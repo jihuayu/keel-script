@@ -34,7 +34,7 @@ import x.script.{
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
     ClosureCell, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
-    format_f64_js, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint,
+    is_symbol_prop_key, parse_f64_str, push_utf8_codepoint,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
     utf16_slice, utf16_to_well_formed,
 }
@@ -178,7 +178,7 @@ impl LangSemantics for TsSemantics {
         if val.tag == TAG_NULL { return Ok("null") }
         if val.tag == TAG_BOOL { return Ok(if val.payload != 0 { "true" } else { "false" }) }
         if val.tag == TAG_INT { return Ok(fmt_i64(val.payload)) }
-        if val.tag == TAG_FLOAT { return Ok(format_f64_js(val.as_f64())) }
+        if val.tag == TAG_FLOAT { return Ok(format_ts_number(val.as_f64())) }
         if val.tag == TAG_BIGINT { return Ok(fmt_i64(val.payload)) }
         if val.tag == TAG_SYMBOL {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot convert a Symbol value to a string"))
@@ -1473,6 +1473,10 @@ fn dispatch_object_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
             let p1 = arg_at(args, 1)
             let new_p = if p1.is_null() { -1 } else if p1.is_object() { p1.obj_id() as i64 } else { -1 }
             let mut obj = vm.realm.objects.iter_get(a0.obj_id() as i64)
+            if vm.realm.shapes.get_proto(obj.shape_id) == new_p { return Ok(a0) }
+            if (obj.flags & OBJ_EXTENSIBLE) == 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot change the prototype of a non-extensible object"))
+            }
             obj.shape_id = vm.realm.shapes.fork_with_proto(obj.shape_id, new_p)
             vm.realm.update_object(a0.obj_id(), obj)
         }
@@ -2495,7 +2499,7 @@ fn dispatch_scalar_and_math_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, 
         let radix = if args.len() >= 1 && !a0.is_undefined() { (try js_to_number(vm, a0)) as i64 } else { 10 }
         let d = try js_to_number(vm, this_val)
         if radix == 10 || is_nan(d) || is_inf(d) {
-            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(format_f64_js(d))))
+            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(format_ts_number(d))))
         }
         if radix < 2 || radix > 36 {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "toString() radix must be between 2 and 36"))
