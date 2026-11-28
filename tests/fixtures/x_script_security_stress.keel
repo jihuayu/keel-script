@@ -83,11 +83,15 @@ fn expect_depth_error(code: String, label: String) -> Result[void, ScriptError] 
 // 1. Unbounded loops, iterators, and microtask chains.
 
 fn case_while_loop() -> Result[void, ScriptError] {
-    return expect_fuel("while (true) {}", 300, "while(false) must exhaust fuel")
+    return expect_fuel("while (true) {}", 300, "while(true) must exhaust fuel")
 }
 
 fn case_for_loop() -> Result[void, ScriptError] {
-    return expect_fuel("while (true) { for (;;) {} }", 300, "nested for(false) must exhaust fuel")
+    return expect_fuel("for (;;) {}", 300, "for(;;) must exhaust fuel")
+}
+
+fn case_nested_loops() -> Result[void, ScriptError] {
+    return expect_fuel("while (true) { for (;;) {} }", 300, "nested loops must exhaust fuel")
 }
 
 fn case_generator_loop() -> Result[void, ScriptError] {
@@ -406,6 +410,8 @@ fn run() -> Result[void, ScriptError] {
     try case_while_loop()
     baseline.unchanged()
     try case_for_loop()
+    baseline.unchanged()
+    try case_nested_loops()
     baseline.unchanged()
     try case_generator_loop()
     baseline.unchanged()
