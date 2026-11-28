@@ -1455,6 +1455,30 @@ fn check_closure_capture(
     return Ok(void)
 }
 
+fn check_sync_cleanup(
+    instruction: CheckInstruction,
+    function_index: i64,
+    instruction_index: i64,
+) -> Result[void, VerifyError] {
+    if instruction.opcode == OP_PUSH_DISPOSE && instruction.b == 1 {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidOperand,
+            "async disposal requires an async frame",
+            function_index,
+            instruction_index,
+        ))
+    }
+    if instruction.opcode == OP_PUSH_ITER_CLOSE && instruction.b != NO_REGISTER {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidOperand,
+            "async iterator cleanup requires an async frame",
+            function_index,
+            instruction_index,
+        ))
+    }
+    return Ok(void)
+}
+
 fn check_instruction(
     module: CheckModule,
     function: CheckFunction,
@@ -1540,13 +1564,8 @@ fn check_instruction(
                     instruction_index,
                 ))
             }
-            if instruction.b == 1 && !has_async_frame {
-                return Err(verify_error(
-                    VerifyErrorKind.InvalidOperand,
-                    "async disposal requires an async frame",
-                    function_index,
-                    instruction_index,
-                ))
+            if !has_async_frame {
+                try check_sync_cleanup(instruction, function_index, instruction_index)
             }
         }
         try check_register(function, function_index, instruction_index, instruction.a as i64)
@@ -1830,12 +1849,7 @@ fn check_instruction(
         try check_register(function, function_index, instruction_index, instruction.a as i64)
         if instruction.b != NO_REGISTER {
             if !has_async_frame {
-                return Err(verify_error(
-                    VerifyErrorKind.InvalidOperand,
-                    "async iterator cleanup requires an async frame",
-                    function_index,
-                    instruction_index,
-                ))
+                try check_sync_cleanup(instruction, function_index, instruction_index)
             }
             try check_register(function, function_index, instruction_index, instruction.b as i64)
         }
@@ -2346,6 +2360,15 @@ fn check_closure_graph(
                     index,
                     -1,
                 ))
+            }
+            // Super calls can run any closure synchronously, including one
+            // passed across module boundaries. Even an entry can be a closure target.
+            if indegree.iter_get(index) > 0 && function.is_async && index != module.instantiate {
+                let mut pc = 0
+                while pc < function.code.len() {
+                    try check_sync_cleanup(function.code.iter_get(pc), index, pc)
+                    pc += 1
+                }
             }
             index += 1
         }

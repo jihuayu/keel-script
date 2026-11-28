@@ -1130,6 +1130,40 @@ fn test_execution_modes_and_empty_initializer() -> void {
     println("execution modes and initializer ok")
 }
 
+fn test_closure_cleanup_modes() -> void {
+    let code = two_instr(
+        O_PUSH_DISPOSE, 0, 1, 0, 0,
+        O_RETURN, 0, 0, 0, 0,
+    )
+    let mut module = one_function_module(code, 1)
+    defer module.destroy()
+    let mut entry = module.funcs.iter_get(0)
+    entry.is_async = true
+    let _ = module.funcs.set(0, entry)
+    expect_runtime_ok(module, "async cleanup in an entry without a closure reference")
+
+    // Entry metadata does not prevent the initializer from creating a closure for it.
+    let init_code = two_instr(
+        O_CLOSURE, 0, 0, 0, 0,
+        O_RETURN, 0, 0, 0, 0,
+    )
+    module.funcs.push(compiled_func(0, 0, 1, init_code))
+    module.instantiate_func = Some(1)
+    expect_runtime_error(module, "invalid_operand", "closure may run async disposal synchronously")
+    let _ = code.set(0, Instr.make(O_PUSH_ITER_CLOSE, 0, 0, 0, 0))
+    expect_runtime_error(
+        module,
+        "invalid_operand",
+        "closure may run async iterator cleanup synchronously",
+    )
+
+    let _ = code.set(0, Instr.make(O_NOP, 0, 0, 0, 0))
+    expect_runtime_ok(module, "async closure without async cleanup")
+    let _ = code.set(0, Instr.make(O_PUSH_DISPOSE, 0, 0, 0, 0))
+    expect_runtime_ok(module, "closure with sync disposal")
+    println("closure cleanup modes ok")
+}
+
 fn test_unwind_saved_dispose_depth() -> void {
     let code = Vec[Instr].with_capacity(7)
     code.push(Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
@@ -1302,6 +1336,7 @@ fn main() -> i64 {
     test_limits_and_hard_bounds()
     test_property_operands()
     test_execution_modes_and_empty_initializer()
+    test_closure_cleanup_modes()
     test_unwind_saved_dispose_depth()
     test_finally_completions()
     test_declared_wire_ceilings()
