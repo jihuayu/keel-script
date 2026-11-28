@@ -2,12 +2,12 @@
 
 Generated directly from executed Test262-format cases. No compatibility counts are hardcoded.
 
-- Generated: `2026-11-28T06:17:36.103Z`
+- Generated: `2026-11-28T06:27:40.255Z`
 - Command: `/Users/jihuayu/.local/share/mise/installs/node/26.4.0/bin/node /private/tmp/keel-script-wt-conformance/scripts/test262_runner.mjs --strict --markdown-out docs/es2023-2026-compatibility-matrix.md`
 - Evaluator: `tools/keel_script_eval.keel`
 - Builder: `/tmp/keel-script-toolchain/keelc`
 - Runtime: Node v26.4.0 on darwin/arm64
-- Wall time: 0.30s
+- Wall time: 0.18s
 
 `GAP` means a case intentionally records a real, reproducible failure in the current runtime. Gaps are not counted as passes.
 
@@ -15,7 +15,7 @@ Generated directly from executed Test262-format cases. No compatibility counts a
 
 | Cases | Pass | Fail | Expected gaps | Unexpected gap passes | Observed pass rate |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 101 | 96 | 0 | 5 | 0 | 95.0% |
+| 102 | 97 | 0 | 5 | 0 | 95.1% |
 
 ## Editions
 
@@ -25,7 +25,7 @@ Generated directly from executed Test262-format cases. No compatibility counts a
 | ES2024 | 19 | 17 | 0 | 2 | 0 | 89.5% |
 | ES2025 | 24 | 23 | 0 | 1 | 0 | 95.8% |
 | ES2026 | 21 | 19 | 0 | 2 | 0 | 90.5% |
-| Core+TS7 | 22 | 22 | 0 | 0 | 0 | 100.0% |
+| Core+TS7 | 23 | 23 | 0 | 0 | 0 | 100.0% |
 
 ## Features
 
@@ -126,7 +126,7 @@ Generated directly from executed Test262-format cases. No compatibility counts a
 | Core+TS7 | `super` | 1 | 1 | 0 | 0 |
 | Core+TS7 | `syntax` | 2 | 2 | 0 | 0 |
 | Core+TS7 | `temporal-dead-zone` | 2 | 2 | 0 | 0 |
-| Core+TS7 | `test262-flags` | 3 | 3 | 0 | 0 |
+| Core+TS7 | `test262-flags` | 4 | 4 | 0 | 0 |
 | Core+TS7 | `this-parameter` | 1 | 1 | 0 | 0 |
 | Core+TS7 | `top-level-await` | 1 | 1 | 0 | 0 |
 | Core+TS7 | `try-finally` | 1 | 1 | 0 | 0 |
@@ -222,6 +222,7 @@ Generated directly from executed Test262-format cases. No compatibility counts a
 | PASS | Core+TS7 | `core-ts7/esm/cyclic-imports.js` | Cyclic modules can call hoisted functions with TDZ-aware exports | modules, cyclic-imports |
 | PASS | Core+TS7 | `core-ts7/esm/live-bindings.js` | ESM imports observe live updates to exported bindings | modules, live-bindings |
 | PASS | Core+TS7 | `core-ts7/flags/no-strict.js` | noStrict tests execute without strict-mode setup | test262-flags |
+| PASS | Core+TS7 | `core-ts7/flags/only-strict-harness-body-directive.js` | onlyStrict remains strict when harness files precede a body directive | test262-flags |
 | PASS | Core+TS7 | `core-ts7/flags/only-strict.js` | onlyStrict tests execute with strict-mode setup | test262-flags |
 | PASS | Core+TS7 | `core-ts7/flags/raw-no-harness.js` | Raw tests run without standard or requested harness files | test262-flags |
 | PASS | Core+TS7 | `core-ts7/for-let-closures.js` | for-let creates a fresh binding for each loop iteration | let, closures |

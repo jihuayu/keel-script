@@ -397,58 +397,11 @@ fn preload_imports(rt: TsRuntime, parent_path: String, source: String,
     }
 }
 
-fn has_use_strict_directive(source: String) -> bool {
-    let size = unsafe { keel_str_byte_len(source) }
-    let mut index = 0
-    while index < size {
-        let byte = unsafe { keel_str_byte_at(source, index) }
-        if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
-            index += 1
-        } else if byte == 47 && index + 1 < size &&
-                  unsafe { keel_str_byte_at(source, index + 1) } == 47 {
-            index += 2
-            while index < size && unsafe { keel_str_byte_at(source, index) } != 10 {
-                index += 1
-            }
-        } else if byte == 47 && index + 1 < size &&
-                  unsafe { keel_str_byte_at(source, index + 1) } == 42 {
-            index += 2
-            while index + 1 < size {
-                if unsafe { keel_str_byte_at(source, index) } == 42 &&
-                   unsafe { keel_str_byte_at(source, index + 1) } == 47 {
-                    index += 2
-                    break
-                }
-                index += 1
-            }
-        } else {
-            break
-        }
-    }
-    if index >= size {
-        return false
-    }
-    let quote = unsafe { keel_str_byte_at(source, index) }
-    if quote != 34 && quote != 39 {
-        return false
-    }
-    let start = index + 1
-    let mut end = start
-    while end < size && unsafe { keel_str_byte_at(source, end) } != quote {
-        if unsafe { keel_str_byte_at(source, end) } == 92 {
-            return false
-        }
-        end += 1
-    }
-    return end < size && byte_slice(source, start, end) == "use strict"
-}
-
 fn compose_source(harnesses: Vec[String], body: String, strict_mode: bool) -> Result[String, String] {
     let mut writer = StringWriter.create()
     defer writer.close()
-    if strict_mode && !has_use_strict_directive(body) {
-        writer.write_str("\"use strict\";") catch |_| {}
-        writer.write_str("\n") catch |_| {}
+    if strict_mode {
+        writer.write_str("\"use strict\";\n") catch |_| {}
     }
     let mut index = 0
     while index < harnesses.len() {

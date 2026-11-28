@@ -48,8 +48,9 @@ KEELC=/path/to/keelc node scripts/test262_runner.mjs \
 
 The runner loads `harness/assert.js`, `harness/sta.js`, and every `includes`
 entry from each case's YAML frontmatter, except for `raw` tests, which run
-without harness files or preambles. `onlyStrict` tests receive a `"use strict";`
-directive when needed, while `noStrict` tests run without one. Negative tests
-are validated by exact error phase and type; parse failures must exit `2`, while
+without harness files or preambles. `onlyStrict` tests always start with a
+`"use strict";` directive before any harness file, even when the test body
+already contains one, while `noStrict` tests run without one. Negative tests are
+validated by exact error phase and type; parse failures must exit `2`, while
 resolution and runtime failures must exit `1` and report the expected phase and
 error name.
