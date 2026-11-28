@@ -763,7 +763,14 @@ test "scoped modifier lists support i m and s without adding captures" {
         assert_eq(parsed.flags.ignore_case, false)
         assert_eq(parsed.flags.multiline, false)
         assert_eq(parsed.flags.dot_all, false)
-        for invalid in ["(?ii:a)", "(?i-i:a)", "(?i-:a)", "(?-:a)", "(?i--s:a)", "(?g:a)", "(?i)"] {
+        for valid in ["(?i-:a)", "(?:a)"] {
+            let group = parse_pattern(valid, flags) catch |error| {
+                assert_msg(false, error.format())
+                return
+            }
+            assert_eq(group.capturing_groups, 0)
+        }
+        for invalid in ["(?ii:a)", "(?i-i:a)", "(?-:a)", "(?i--s:a)", "(?g:a)", "(?i)"] {
             expect_pattern_error(
                 invalid,
                 flags,
@@ -773,12 +780,12 @@ test "scoped modifier lists support i m and s without adding captures" {
         }
     }
     let set = "[[\\q{ab}]--\\q{AB}]"
-    let enabled = parse_pattern("(?i:" ++ set ++ ")", "v") catch |error| {
+    let enabled = parse_pattern("(?i-:" ++ set ++ ")", "v") catch |error| {
         assert_msg(false, error.format())
         return
     }
     assert_eq(enabled.has_properties_of_strings, false)
-    let restored = parse_pattern("(?i:" ++ set ++ ")" ++ set, "v") catch |error| {
+    let restored = parse_pattern("(?i-:" ++ set ++ ")" ++ set, "v") catch |error| {
         assert_msg(false, error.format())
         return
     }

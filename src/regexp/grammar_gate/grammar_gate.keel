@@ -1821,8 +1821,11 @@ impl PatternParser {
             }
             self.advance(1)
         }
-        if removing && removed == 0 {
-            return Err(self.fail(GateErrorKind.InvalidGroup, "expected a modifier after `-`"))
+        if (added | removed) == 0 {
+            return Err(self.fail(
+                GateErrorKind.InvalidGroup,
+                "expected at least one group modifier",
+            ))
         }
         self.advance(1)
         self.flags.ignore_case = ((self.flags.ignore_case || (added & 1) != 0) && (removed & 1) == 0)
