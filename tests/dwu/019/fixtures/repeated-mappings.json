@@ -1,0 +1,79 @@
+{
+  "description": "Repeated Source Map segments and collapsed erasure anchors expose first/last bias",
+  "originalText": "interface A {}\nconst value: number = 1;\n",
+  "generatedText": "\nconst value = 1;\n",
+  "erasures": [
+    { "start": 0, "end": 14 },
+    { "start": 26, "end": 34 }
+  ],
+  "sourceMap": {
+    "version": 3,
+    "file": "output.js",
+    "sources": ["fixture.ts"],
+    "sourcesContent": ["interface A {}\nconst value: number = 1;\n"],
+    "names": [],
+    "mappings": ";AAAA,AACA"
+  },
+  "queries": [
+    {
+      "name": "const start defaults to last repeated segment",
+      "generatedOffset": 1,
+      "span": { "line": 1, "column": 0, "offset": 15 },
+      "sourceMap": { "line": 1, "column": 0, "offset": 15 },
+      "unified": { "via": "span-table", "line": 1, "column": 0, "offset": 15 },
+      "unifiedSourceMap": { "via": "source-map", "line": 1, "column": 0, "offset": 15 }
+    },
+    {
+      "name": "const start bias first selects erased interface segment",
+      "generatedOffset": 1,
+      "bias": "first",
+      "span": { "line": 1, "column": 0, "offset": 15 },
+      "sourceMap": { "line": 0, "column": 0, "offset": 0 },
+      "unified": { "via": "span-table", "line": 1, "column": 0, "offset": 15 },
+      "unifiedSourceMap": { "via": "source-map", "line": 0, "column": 0, "offset": 0 }
+    },
+    {
+      "name": "leading blank line defaults to copied newline",
+      "generatedOffset": 0,
+      "span": { "line": 0, "column": 14, "offset": 14 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 0, "column": 14, "offset": 14 }
+    },
+    {
+      "name": "leading blank line bias first selects erased interface anchor",
+      "generatedOffset": 0,
+      "bias": "first",
+      "span": { "line": 0, "column": 0, "offset": 0 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 0, "column": 0, "offset": 0 }
+    },
+    {
+      "name": "second erasure collapse defaults to following copy",
+      "generatedOffset": 12,
+      "span": { "line": 1, "column": 19, "offset": 34 },
+      "sourceMap": { "line": 1, "column": 0, "offset": 15 },
+      "unified": { "via": "span-table", "line": 1, "column": 19, "offset": 34 }
+    },
+    {
+      "name": "second erasure collapse bias first selects annotation",
+      "generatedOffset": 12,
+      "bias": "first",
+      "span": { "line": 1, "column": 11, "offset": 26 },
+      "sourceMap": { "line": 0, "column": 0, "offset": 0 },
+      "unified": { "via": "span-table", "line": 1, "column": 11, "offset": 26 }
+    },
+    {
+      "name": "trailing EOF",
+      "generatedOffset": 18,
+      "span": { "line": 2, "column": 0, "offset": 40 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 2, "column": 0, "offset": 40 }
+    }
+  ],
+  "outOfRange": [
+    { "name": "negative offset", "generatedOffset": -1 },
+    { "name": "offset beyond text", "generatedOffset": 19 },
+    { "name": "line beyond text", "generated": { "line": 3, "column": 0 } },
+    { "name": "column beyond line", "generated": { "line": 1, "column": 99 } }
+  ]
+}
