@@ -8,9 +8,12 @@ import builtins.float16.{
     ArrayBuffer, DataView, F16_CANONICAL_NAN_BITS, F16_MAX_FINITE_BITS,
     F16_MAX_SUBNORMAL_BITS, F16_MIN_NORMAL_BITS, F16_MIN_SUBNORMAL_BITS,
     F16_NEGATIVE_INFINITY_BITS, F16_NEGATIVE_ZERO_BITS, F16_ONE_BITS,
-    F16_POSITIVE_INFINITY_BITS, F16_POSITIVE_ZERO_BITS, FLOAT16_ARRAY_CONSTRUCTOR_LENGTH,
-    FLOAT16_ARRAY_NAME, FLOAT16_ARRAY_TO_STRING_TAG, Float16Array, Float16Error,
-    Float16ErrorKind, MATH_F16ROUND_NAME, Math, PropertyDescriptor,
+    F16_POSITIVE_INFINITY_BITS, F16_POSITIVE_ZERO_BITS, FLOAT16_ARRAY_BYTES_PER_ELEMENT,
+    FLOAT16_ARRAY_CONSTRUCTOR_LENGTH, FLOAT16_ARRAY_NAME,
+    FLOAT16_ARRAY_PROTOTYPE_BYTES_PER_ELEMENT, FLOAT16_ARRAY_TO_STRING_TAG, Float16Array,
+    Float16Error, Float16ErrorKind, MATH_F16ROUND_LENGTH, MATH_F16ROUND_NAME, Math,
+    PropertyDescriptor, DATA_VIEW_GET_FLOAT16_LENGTH, DATA_VIEW_GET_FLOAT16_NAME,
+    DATA_VIEW_SET_FLOAT16_LENGTH, DATA_VIEW_SET_FLOAT16_NAME,
     data_view_get_float16_descriptor, data_view_set_float16_descriptor,
     float16_array_bytes_per_element_descriptor, float16_array_length_descriptor,
     float16_array_name_descriptor, float16_array_prototype_bytes_per_element_descriptor,
@@ -127,6 +130,8 @@ test "Float16Array metadata and property descriptors" {
     defer array.destroy()
 
     assert_eq(array.bytes_per_element(), 2)
+    assert_eq(FLOAT16_ARRAY_BYTES_PER_ELEMENT, 2)
+    assert_eq(FLOAT16_ARRAY_PROTOTYPE_BYTES_PER_ELEMENT, 2)
     assert_eq(array.name(), FLOAT16_ARRAY_NAME)
     assert_eq(array.name(), "Float16Array")
     assert_eq(array.constructor_length(), FLOAT16_ARRAY_CONSTRUCTOR_LENGTH)
@@ -151,6 +156,11 @@ test "Float16Array metadata and property descriptors" {
     expect_method_property(data_view_get_float16_descriptor(), "DataView.prototype.getFloat16")
     expect_method_property(data_view_set_float16_descriptor(), "DataView.prototype.setFloat16")
     assert_eq(MATH_F16ROUND_NAME, "f16round")
+    assert_eq(MATH_F16ROUND_LENGTH, 1)
+    assert_eq(DATA_VIEW_GET_FLOAT16_NAME, "getFloat16")
+    assert_eq(DATA_VIEW_SET_FLOAT16_NAME, "setFloat16")
+    assert_eq(DATA_VIEW_GET_FLOAT16_LENGTH, 1)
+    assert_eq(DATA_VIEW_SET_FLOAT16_LENGTH, 2)
 }
 
 test "Float16Array stores every canonical binary16 pattern" {
