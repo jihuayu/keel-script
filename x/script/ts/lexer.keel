@@ -142,6 +142,7 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
     let mut brace_depth: i64 = 0
     let mut prev_kind: u16 = TK_SEMI
     let mut prev_text = ""
+    let mut prev_bang_is_postfix = false
 
     while true {
         let mut saw_nl = false
@@ -254,8 +255,8 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
                 pos += 1
             }
             let ident = byte_slice_raw(source, start, pos)
+            prev_text = if prev_kind == TK_DOT || prev_kind == TK_OPT_CHAIN { "" } else { ident }
             prev_kind = TK_IDENT
-            prev_text = ident
             tokens.push(Token {
                 kind: TK_IDENT, newline_before: saw_nl, is_int_lit: false,
                 offset: start as i32, text: ident, aux_text: "", num_val: 0.0, int_val: 0,
@@ -322,7 +323,8 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
         }
 
         // Slash: RegExp literal `/pattern/flags` vs `/` or `/=`
-        if ch == 47 && prev_allows_regex(prev_kind, prev_text) {
+        if ch == 47 && !(prev_kind == TK_BANG && prev_bang_is_postfix) &&
+           prev_allows_regex(prev_kind, prev_text) {
             match scan_regexp_literal(file, source, len, pos, saw_nl, line_map) {
                 Ok(rres) => {
                     pos = rres.next_pos
@@ -426,6 +428,12 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
 
         let spelling = byte_slice_raw(source, start, start + width)
         pos += width
+        // A TypeScript non-null assertion leaves the preceding expression
+        // complete, so a following slash is division.
+        if kind == TK_BANG {
+            let after_postfix = prev_kind == TK_BANG && prev_bang_is_postfix
+            prev_bang_is_postfix = !saw_nl && (after_postfix || !prev_allows_regex(prev_kind, prev_text))
+        }
         prev_kind = kind
         prev_text = spelling
         tokens.push(Token {

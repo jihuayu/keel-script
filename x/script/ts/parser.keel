@@ -390,7 +390,7 @@ impl TsParser {
                 try self.cur.skip_type_alias_decl()
                 return Ok(None)
             }
-            if t.text == "declare" && !self.cur.peek_at(1).newline_before {
+            if self.cur.at_declare_stmt() {
                 try self.cur.skip_declare_stmt()
                 return Ok(None)
             }
@@ -550,6 +550,7 @@ impl TsParser {
         }
         // Overload signature without `{` body -> erase!
         if !self.cur.at_kind(TK_LBRACE) {
+            params.destroy()
             try self.cur.expect_semi()
             return Ok(None)
         }
@@ -778,6 +779,7 @@ impl TsParser {
                 }
                 // Overload or abstract method without `{` body -> erase!
                 if !self.cur.at_kind(TK_LBRACE) {
+                    params.destroy()
                     try self.cur.expect_semi()
                     continue
                 }
