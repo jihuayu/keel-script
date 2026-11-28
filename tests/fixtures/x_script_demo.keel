@@ -465,6 +465,22 @@ fn modern_syntax() -> Result[void, ScriptError] {
         "}\n" ++
         "check(await earlyReturn() === 29 && cleanupOrder.at(-1) === 'before return', 'return awaits async cleanup');\n" ++
         "\n" ++
+        "const returnOrder = [];\n" ++
+        "async function catchDuringReturn() {\n" ++
+        "    using outer = { [Symbol.dispose]() { returnOrder.push('outer'); } };\n" ++
+        "    try {\n" ++
+        "        await using inner = { async [Symbol.asyncDispose]() {\n" ++
+        "            await Promise.resolve(); returnOrder.push('inner'); throw disposeErr;\n" ++
+        "        }};\n" ++
+        "        return 99;\n" ++
+        "    } catch (err) {\n" ++
+        "        check(err === disposeErr, 'return rejects with the original cleanup error');\n" ++
+        "        returnOrder.push('catch'); return 42;\n" ++
+        "    }\n" ++
+        "}\n" ++
+        "check(await catchDuringReturn() === 42 && returnOrder.join(',') === 'inner,catch,outer',\n" ++
+        "      'a caught cleanup error on return keeps outer resources alive');\n" ++
+        "\n" ++
         "function* pair() { yield 4; yield 9; return 12; }\n" ++
         "const generator = pair();\n" ++
         "const stepOne = generator.next(), stepTwo = generator.next(), end = generator.next();\n" ++

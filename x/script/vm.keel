@@ -946,6 +946,12 @@ impl RegisterVm {
         return Ok(DisposeProgress { work: work, awaited: awaited })
     }
 
+    fn dispose_before_return(self, frame: ExecFrame, value: ScriptValue) -> DisposeWork {
+        // A try handler can catch cleanup errors from inside its scope.
+        let target = match frame.try_stack.last() { Some(handler) => handler.dispose_base, None => 0 }
+        return DisposeWork { target: target, after: DisposeAfter.Return(value), error: None, has_awaited: false }
+    }
+
     fn suspend_frame(self, frame: ExecFrame, depth: i64, status: u8, value: ScriptValue, disposal: Option[DisposeWork]) -> StepSignal {
         let sobj = self.realm.objects.iter_get(frame.susp_obj)
         let mut sp = self.realm.suspended.iter_get(sobj.exotic_idx as i64)
@@ -1079,7 +1085,7 @@ impl RegisterVm {
         } else if resume_mode == 2 {
             pending_err = Some(self.error_from_js_val(resume_val))
         } else if resume_mode == 1 {
-            disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(resume_val), error: None, has_awaited: false })
+            disposal = Some(self.dispose_before_return(frame, resume_val))
         }
 
         while true {
@@ -1104,6 +1110,9 @@ impl RegisterVm {
                     DisposeAfter.Return(value) => {
                         if let Some(err) = work.error {
                             pending_err = Some(err)
+                        } else if let Some(_) = frame.try_stack.pop() {
+                            disposal = Some(self.dispose_before_return(frame, value))
+                            continue
                         } else {
                             self.set_depth(cur_depth)
                             self.cleanup_frame_stack(base, frame)
@@ -1176,7 +1185,7 @@ impl RegisterVm {
             }
 
             if frame.pc >= code.len() {
-                disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(ScriptValue.undefined()), error: None, has_awaited: false })
+                disposal = Some(self.dispose_before_return(frame, ScriptValue.undefined()))
                 continue
             }
 
@@ -1821,7 +1830,7 @@ impl RegisterVm {
                 let thrown_val = self.reg_stack.iter_get(ra)
                 pending_err = Some(self.error_from_js_val(thrown_val))
             } else if op == OP_RETURN {
-                disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(self.reg_stack.iter_get(ra)), error: None, has_awaited: false })
+                disposal = Some(self.dispose_before_return(frame, self.reg_stack.iter_get(ra)))
             }
         }
         return Ok(StepSignal.ReturnVal(ScriptValue.undefined()))
