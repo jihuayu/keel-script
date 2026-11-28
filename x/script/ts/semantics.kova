@@ -42,7 +42,7 @@ import x.script.{
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.fs.{path_dirname, path_join}
-import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
+import std.internal.rt.{byte_slice_raw, kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_buf_push_str, kovar_str_byte_at, kovar_str_byte_len}
 import std.math.{abs_f64, ceil, cos, exp, floor, is_inf, is_nan, log, max_f64, min_f64, pow, round, sin, sqrt, tan}
 import std.text.{contains, ends_with, find_byte_offset, split_vec, starts_with, to_lower, to_upper, trim, trim_end, trim_start}
 
@@ -55,13 +55,13 @@ fn arg_at(args: Vec[ScriptValue], idx: i64) -> ScriptValue {
 }
 
 fn parse_array_index(name: String) -> i64 {
-    let n = unsafe { keel_str_byte_len(name) }
+    let n = unsafe { kovar_str_byte_len(name) }
     if n == 0 || n > 10 { return -1 }
-    if n > 1 && unsafe { keel_str_byte_at(name, 0) } == 48 { return -1 }
+    if n > 1 && unsafe { kovar_str_byte_at(name, 0) } == 48 { return -1 }
     let mut acc: i64 = 0
     let mut i = 0
     while i < n {
-        let ch = unsafe { keel_str_byte_at(name, i) }
+        let ch = unsafe { kovar_str_byte_at(name, i) }
         if ch < 48 || ch > 57 { return -1 }
         acc = acc * 10 + (ch - 48)
         i += 1
@@ -314,7 +314,7 @@ impl LangSemantics for TsSemantics {
             if lp.is_string() || rp.is_string() {
                 let ls = try self.to_string_val(vm, lp)
                 let rs = try self.to_string_val(vm, rp)
-                let result_bytes = unsafe { keel_str_byte_len(ls) + keel_str_byte_len(rs) }
+                let result_bytes = unsafe { kovar_str_byte_len(ls) + kovar_str_byte_len(rs) }
                 try vm.realm.reserve_arena_bytes(result_bytes)
                 try vm.realm.consume_fuel(1 + result_bytes / 4096)
                 return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ls ++ rs)))
@@ -1158,13 +1158,13 @@ impl LangSemantics for TsSemantics {
 // ============================================================================
 
 fn compare_strings_lex(a: String, b: String) -> i64 {
-    let alen = unsafe { keel_str_byte_len(a) }
-    let blen = unsafe { keel_str_byte_len(b) }
+    let alen = unsafe { kovar_str_byte_len(a) }
+    let blen = unsafe { kovar_str_byte_len(b) }
     let min_l = if alen < blen { alen } else { blen }
     let mut i = 0
     while i < min_l {
-        let ba = unsafe { keel_str_byte_at(a, i) }
-        let bb = unsafe { keel_str_byte_at(b, i) }
+        let ba = unsafe { kovar_str_byte_at(a, i) }
+        let bb = unsafe { kovar_str_byte_at(b, i) }
         if ba != bb {
             return if ba < bb { -1 } else { 1 }
         }
@@ -1296,15 +1296,15 @@ fn lookup_proto_chain(vm: RegisterVm, start_proto: i64, orig_recv: ScriptValue, 
 }
 
 fn exec_parse_int(s: String, mut radix: i64) -> ScriptValue {
-    let len = unsafe { keel_str_byte_len(s) }
+    let len = unsafe { kovar_str_byte_len(s) }
     if len == 0 { return ScriptValue.from_f64_raw(0.0 / 0.0) }
     let mut pos = 0
     let mut sign: i64 = 1
-    let c0 = unsafe { keel_str_byte_at(s, 0) }
+    let c0 = unsafe { kovar_str_byte_at(s, 0) }
     if c0 == 45 { sign = -1; pos += 1 }
     else if c0 == 43 { pos += 1 }
-    if (radix == 0 || radix == 16) && pos + 1 < len && unsafe { keel_str_byte_at(s, pos) } == 48 {
-        let x = unsafe { keel_str_byte_at(s, pos + 1) }
+    if (radix == 0 || radix == 16) && pos + 1 < len && unsafe { kovar_str_byte_at(s, pos) } == 48 {
+        let x = unsafe { kovar_str_byte_at(s, pos + 1) }
         if x == 120 || x == 88 {
             radix = 16
             pos += 2
@@ -1316,7 +1316,7 @@ fn exec_parse_int(s: String, mut radix: i64) -> ScriptValue {
     let mut acc = 0.0
     let mut count = 0
     while pos < len {
-        let b = unsafe { keel_str_byte_at(s, pos) }
+        let b = unsafe { kovar_str_byte_at(s, pos) }
         let d = if b >= 48 && b <= 57 { b - 48 }
                 else if b >= 65 && b <= 90 { b - 55 }
                 else if b >= 97 && b <= 122 { b - 87 }
@@ -1357,19 +1357,19 @@ fn construct_error_builtin(vm: RegisterVm, builtin_id: i64, args: Vec[ScriptValu
 fn array_join_helper(vm: RegisterVm, arr_oid: u32, sep: String) -> Result[String, ScriptError] {
     let elems = vm.realm.objects.iter_get(arr_oid as i64).elements.clone()
     defer elems.destroy()
-    let buf = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buf) } }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
     let mut i = 0
     while i < elems.len() {
-        if i > 0 { unsafe { keel_buf_push_str(buf, sep) } }
+        if i > 0 { unsafe { kovar_buf_push_str(buf, sep) } }
         let v = elems.iter_get(i)
         if !v.is_nullish() {
             let s = try vm.lang.to_string_val(vm, v)
-            unsafe { keel_buf_push_str(buf, s) }
+            unsafe { kovar_buf_push_str(buf, s) }
         }
         i += 1
     }
-    return Ok(unsafe { keel_buf_as_str(buf) } ++ "")
+    return Ok(unsafe { kovar_buf_as_str(buf) } ++ "")
 }
 
 fn has_own_property(vm: RegisterVm, value: ScriptValue, key: u32) -> bool {
@@ -2322,33 +2322,33 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(try sem.to_string_val(vm, a0))))
     }
     if bid == BI_STRING_FROM_CHAR_CODE || bid == BI_STRING_FROM_CODE_POINT {
-        let buf = unsafe { keel_buf_new() }
-        defer { unsafe { keel_buf_free(buf) } }
+        let buf = unsafe { kovar_buf_new() }
+        defer { unsafe { kovar_buf_free(buf) } }
         let mut i = 0
         while i < args.len() {
             let cp = (try js_to_number(vm, args.iter_get(i))) as i64
             push_utf8_codepoint(buf, if bid == BI_STRING_FROM_CHAR_CODE { cp & 0xffff } else { cp })
             i += 1
         }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } ++ "")))
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
     }
     if bid == BI_STRING_RAW {
         let tmpl = arg_at(args, 0)
         let raw_arr = try vm.get_prop_fast_or_slow(tmpl, ATOM_RAW, -1)
         let rlen = (try js_to_number(vm, try vm.get_prop_fast_or_slow(raw_arr, ATOM_LENGTH, -1))) as i64
-        let buf = unsafe { keel_buf_new() }
-        defer { unsafe { keel_buf_free(buf) } }
+        let buf = unsafe { kovar_buf_new() }
+        defer { unsafe { kovar_buf_free(buf) } }
         let mut i: i64 = 0
         while i < rlen {
             let seg = try sem.to_string_val(vm, try sem.get_elem(vm, raw_arr, ScriptValue.from_i64(i)))
-            unsafe { keel_buf_push_str(buf, seg) }
+            unsafe { kovar_buf_push_str(buf, seg) }
             if i + 1 < rlen && i + 1 < args.len() {
                 let sub = try sem.to_string_val(vm, args.iter_get(i + 1))
-                unsafe { keel_buf_push_str(buf, sub) }
+                unsafe { kovar_buf_push_str(buf, sub) }
             }
             i += 1
         }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } ++ "")))
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
     }
 
     let s = try sem.to_string_val(vm, this_val)
@@ -2446,7 +2446,7 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         if count_integer < 0.0 {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
         }
-        let s_bytes = unsafe { keel_str_byte_len(s) }
+        let s_bytes = unsafe { kovar_str_byte_len(s) }
         if count_integer == 0.0 || s_bytes == 0 { return Ok(ScriptValue.from_atom(ATOM_EMPTY)) }
         if count_integer > 9007199254740991.0 {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
@@ -2457,11 +2457,11 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         }
         try vm.realm.reserve_arena_bytes(result_bytes)
         try vm.realm.consume_fuel(cnt)
-        let buf = unsafe { keel_buf_new() }
-        defer { unsafe { keel_buf_free(buf) } }
+        let buf = unsafe { kovar_buf_new() }
+        defer { unsafe { kovar_buf_free(buf) } }
         let mut i = 0
-        while i < cnt { unsafe { keel_buf_push_str(buf, s) }; i += 1 }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } ++ "")))
+        while i < cnt { unsafe { kovar_buf_push_str(buf, s) }; i += 1 }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
     }
     if bid == BI_STR_PAD_START || bid == BI_STR_PAD_END {
         let target_len = (try js_to_number(vm, arg_at(args, 0))) as i64
@@ -2473,28 +2473,28 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let needed = target_len - ulen
         let full_cycles = needed / pad_ul
         let remainder_units = needed % pad_ul
-        let full_bytes = (unsafe { keel_str_byte_len(pad_s) }).checked_mul(full_cycles) orelse {
+        let full_bytes = (unsafe { kovar_str_byte_len(pad_s) }).checked_mul(full_cycles) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
         let fill_bytes = full_bytes.checked_add(utf16_prefix_byte_len(pad_s, pad_asc, remainder_units)) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
-        let result_bytes = fill_bytes.checked_add(unsafe { keel_str_byte_len(s) }) orelse {
+        let result_bytes = fill_bytes.checked_add(unsafe { kovar_str_byte_len(s) }) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
         try vm.realm.reserve_arena_bytes(result_bytes)
         try vm.realm.consume_fuel(1 + result_bytes / 16)
-        let buf = unsafe { keel_buf_new() }
-        defer { unsafe { keel_buf_free(buf) } }
-        if bid == BI_STR_PAD_END { unsafe { keel_buf_push_str(buf, s) } }
+        let buf = unsafe { kovar_buf_new() }
+        defer { unsafe { kovar_buf_free(buf) } }
+        if bid == BI_STR_PAD_END { unsafe { kovar_buf_push_str(buf, s) } }
         let mut cycle = 0
         while cycle < full_cycles {
-            unsafe { keel_buf_push_str(buf, pad_s) }
+            unsafe { kovar_buf_push_str(buf, pad_s) }
             cycle += 1
         }
         push_utf16_prefix(buf, pad_s, pad_asc, remainder_units)
-        if bid == BI_STR_PAD_START { unsafe { keel_buf_push_str(buf, s) } }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } ++ "")))
+        if bid == BI_STR_PAD_START { unsafe { kovar_buf_push_str(buf, s) } }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
     }
     if bid == BI_STR_SPLIT {
         let out_id = try vm.realm.alloc_array(4)
@@ -2505,8 +2505,8 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
             return Ok(ScriptValue.from_object(out_id))
         }
         let sep = try sem.to_string_val(vm, arg_at(args, 0))
-        let slen = unsafe { keel_str_byte_len(s) }
-        let sep_len = unsafe { keel_str_byte_len(sep) }
+        let slen = unsafe { kovar_str_byte_len(s) }
+        let sep_len = unsafe { kovar_str_byte_len(sep) }
         let mut o = vm.realm.objects.iter_get(out_id as i64)
         if sep_len == 0 {
             let mut i = 0
@@ -2536,8 +2536,8 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
     if bid == BI_STR_REPLACE || bid == BI_STR_REPLACE_ALL {
         let search = try sem.to_string_val(vm, arg_at(args, 0))
         let rep = try sem.to_string_val(vm, arg_at(args, 1))
-        let slen = unsafe { keel_str_byte_len(s) }
-        let nlen = unsafe { keel_str_byte_len(search) }
+        let slen = unsafe { kovar_str_byte_len(s) }
+        let nlen = unsafe { kovar_str_byte_len(search) }
         if nlen == 0 {
             return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(rep ++ s)))
         }
@@ -2548,25 +2548,25 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
             }
             return Ok(ScriptValue.from_atom(sid))
         }
-        let buf = unsafe { keel_buf_new() }
-        defer { unsafe { keel_buf_free(buf) } }
+        let buf = unsafe { kovar_buf_new() }
+        defer { unsafe { kovar_buf_free(buf) } }
         let mut cur = 0
         while cur <= slen {
             match find_byte_offset(s, search, cur) {
                 Some(off) => {
                     unsafe {
-                        keel_buf_push_str(buf, byte_slice_raw(s, cur, off))
-                        keel_buf_push_str(buf, rep)
+                        kovar_buf_push_str(buf, byte_slice_raw(s, cur, off))
+                        kovar_buf_push_str(buf, rep)
                     }
                     cur = off + nlen
                 },
                 None => {
-                    unsafe { keel_buf_push_str(buf, byte_slice_raw(s, cur, slen)) }
+                    unsafe { kovar_buf_push_str(buf, byte_slice_raw(s, cur, slen)) }
                     break
                 },
             }
         }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } ++ "")))
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
     }
     if bid == BI_STR_MATCH {
         let a0 = arg_at(args, 0)
@@ -2711,18 +2711,18 @@ fn format_int_radix(val: i64, radix: i64) -> String {
     defer rev.destroy()
     while mag != 0 {
         let d = (mag % (radix as u64)) as i64
-        rev.push(unsafe { keel_str_byte_at(chars, d) })
+        rev.push(unsafe { kovar_str_byte_at(chars, d) })
         mag /= radix as u64
     }
-    let buf = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buf) } }
-    if neg { unsafe { keel_buf_push_byte(buf, 45) } }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
+    if neg { unsafe { kovar_buf_push_byte(buf, 45) } }
     let mut i = rev.len() - 1
     while i >= 0 {
-        unsafe { keel_buf_push_byte(buf, rev.iter_get(i)) }
+        unsafe { kovar_buf_push_byte(buf, rev.iter_get(i)) }
         i -= 1
     }
-    return unsafe { keel_buf_as_str(buf) } ++ ""
+    return unsafe { kovar_buf_as_str(buf) } ++ ""
 }
 
 fn make_promise_Capabilities_fn(vm: RegisterVm, promise_oid: u32, is_resolve: bool) -> Result[ScriptValue, ScriptError] {
@@ -3399,7 +3399,7 @@ fn regexp_result_array(vm: RegisterVm, found: RegExpMatch, text: String) -> Resu
 
 fn match_global_regexp(vm: RegisterVm, recv: ScriptValue, regex: RegExpCell, text: String) -> Result[ScriptValue, ScriptError] {
     try vm.set_prop_fast_or_slow(recv, vm.realm.atoms.intern("lastIndex"), ScriptValue.from_i64(0), -1)
-    let end_offset = (unsafe { keel_str_byte_len(text) }) << 1
+    let end_offset = (unsafe { kovar_str_byte_len(text) }) << 1
     let unicode = regexp_is_unicode(regex.flags)
     let groups = Vec[CaptureSpan].new()
     defer groups.destroy()

@@ -165,7 +165,7 @@ pub fn compile_frozen_ts(name: String, source: String, island_budget: i64) -> Re
 }
 
 // Run a one-shot sandboxed TypeScript evaluation inside `std.err.isolate` with strict fuel & object limits,
-// returning a pure Keel String snapshot and releasing 100% of Realm memory before returning.
+// returning a pure Kovar String snapshot and releasing 100% of Realm memory before returning.
 pub fn eval_ts_sandboxed(code: String, fuel: i64, max_objects: i64) -> Result[String, String] {
     let iso_res: Result[Result[String, String], TrapInfo] = isolate(|| -> Result[String, String] {
         let limits = SandboxLimits { fuel: fuel, max_call_depth: 128, max_objects: max_objects }

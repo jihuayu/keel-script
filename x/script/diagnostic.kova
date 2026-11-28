@@ -5,7 +5,7 @@ package x.script
 import value
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
-import std.internal.rt.{keel_str_byte_at, keel_str_byte_len}
+import std.internal.rt.{kovar_str_byte_at, kovar_str_byte_len}
 import std.text.{starts_with}
 
 pub enum ScriptErrKind {
@@ -38,10 +38,10 @@ impl LineMap {
     pub fn build(source: String) -> LineMap {
         let starts = Vec[i64].with_capacity(32)
         starts.push(0)
-        let n = unsafe { keel_str_byte_len(source) }
+        let n = unsafe { kovar_str_byte_len(source) }
         let mut i = 0
         while i < n {
-            let b = unsafe { keel_str_byte_at(source, i) }
+            let b = unsafe { kovar_str_byte_at(source, i) }
             i += 1
             if b == 10 {
                 starts.push(i)

@@ -22,7 +22,7 @@ import x.script.{
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
-import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
+import std.internal.rt.{byte_slice_raw, kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_buf_push_str, kovar_str_byte_at, kovar_str_byte_len}
 import std.math.{abs_f64, is_inf, is_nan}
 import std.mem.{ArenaMgr}
 
@@ -316,7 +316,7 @@ pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepRes
 
     if it.kind == ITER_STRING_CHARS {
         let s = vm.realm.atoms.resolve(it.target.atom_id())
-        let slen = unsafe { keel_str_byte_len(s) }
+        let slen = unsafe { kovar_str_byte_len(s) }
         if it.index >= slen {
             it.done = true
             let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
@@ -760,7 +760,7 @@ fn read_hex_digits(text: String, start: i64, count: i64) -> i64 {
     let mut value = 0
     let mut i = 0
     while i < count {
-        let digit = hex_nibble(unsafe { keel_str_byte_at(text, start + i) })
+        let digit = hex_nibble(unsafe { kovar_str_byte_at(text, start + i) })
         if digit < 0 { return -1 }
         value = (value << 4) | digit
         i += 1
@@ -770,17 +770,17 @@ fn read_hex_digits(text: String, start: i64, count: i64) -> i64 {
 
 fn push_hex_escape(buf: i64, prefix: String, value: i64, digits: i64) -> void {
     let hex = "0123456789abcdef"
-    unsafe { keel_buf_push_str(buf, prefix) }
+    unsafe { kovar_buf_push_str(buf, prefix) }
     let mut shift = (digits - 1) * 4
     while shift >= 0 {
-        unsafe { keel_buf_push_byte(buf, keel_str_byte_at(hex, (value >> shift) & 15)) }
+        unsafe { kovar_buf_push_byte(buf, kovar_str_byte_at(hex, (value >> shift) & 15)) }
         shift -= 4
     }
 }
 
 // ES2026 `Uint8Array.fromHex(str)` & `u8.toHex()`
 pub fn uint8_from_hex(vm: RegisterVm, hex_str: String) -> Result[ScriptValue, ScriptError] {
-    let slen = unsafe { keel_str_byte_len(hex_str) }
+    let slen = unsafe { kovar_str_byte_len(hex_str) }
     if (slen % 2) != 0 {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Hex string must have an even number of digits"))
     }
@@ -789,8 +789,8 @@ pub fn uint8_from_hex(vm: RegisterVm, hex_str: String) -> Result[ScriptValue, Sc
     defer bytes.destroy()
     let mut i = 0
     while i < count {
-        let hi = hex_nibble(unsafe { keel_str_byte_at(hex_str, i * 2) })
-        let lo = hex_nibble(unsafe { keel_str_byte_at(hex_str, i * 2 + 1) })
+        let hi = hex_nibble(unsafe { kovar_str_byte_at(hex_str, i * 2) })
+        let lo = hex_nibble(unsafe { kovar_str_byte_at(hex_str, i * 2 + 1) })
         if hi < 0 || lo < 0 {
             return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid character in hex string"))
         }
@@ -816,19 +816,19 @@ fn bytes_to_uint8(vm: RegisterVm, bytes: Vec[u8]) -> Result[ScriptValue, ScriptE
 
 pub fn uint8_to_hex(vm: RegisterVm, view_oid: u32) -> Result[ScriptValue, ScriptError] {
     let len = typed_array_len(vm, view_oid)
-    let buf = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buf) } }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
     let digits = "0123456789abcdef"
     let mut i = 0
     while i < len {
         let b = typed_array_read(vm, view_oid, i).payload
         unsafe {
-            keel_buf_push_byte(buf, keel_str_byte_at(digits, (b >> 4) & 15))
-            keel_buf_push_byte(buf, keel_str_byte_at(digits, b & 15))
+            kovar_buf_push_byte(buf, kovar_str_byte_at(digits, (b >> 4) & 15))
+            kovar_buf_push_byte(buf, kovar_str_byte_at(digits, b & 15))
         }
         i += 1
     }
-    let out = unsafe { keel_buf_as_str(buf) } ++ ""
+    let out = unsafe { kovar_buf_as_str(buf) } ++ ""
     return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
 }
 
@@ -845,13 +845,13 @@ fn b64_decode_char(ch: i64, url_safe: bool) -> i64 {
 
 // ES2026 `Uint8Array.fromBase64(str, options?)` & `u8.toBase64(options?)`
 pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool, last_chunk: String) -> Result[ScriptValue, ScriptError] {
-    let slen = unsafe { keel_str_byte_len(text) }
+    let slen = unsafe { kovar_str_byte_len(text) }
     let clean = Vec[i64].with_capacity(slen)
     defer clean.destroy()
     let mut i = 0
     let mut pad = 0
     while i < slen {
-        let ch = unsafe { keel_str_byte_at(text, i) }
+        let ch = unsafe { kovar_str_byte_at(text, i) }
         i += 1
         if ch == 32 || ch == 9 || ch == 10 || ch == 12 || ch == 13 { continue }
         if ch == 61 {
@@ -916,8 +916,8 @@ pub fn uint8_to_base64(vm: RegisterVm, view_oid: u32, url_safe: bool, omit_paddi
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     }
     let len = typed_array_len(vm, view_oid)
-    let buf = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buf) } }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
     let mut i = 0
     while i + 2 < len {
         let b0 = typed_array_read(vm, view_oid, i).payload
@@ -925,10 +925,10 @@ pub fn uint8_to_base64(vm: RegisterVm, view_oid: u32, url_safe: bool, omit_paddi
         let b2 = typed_array_read(vm, view_oid, i + 2).payload
         let n = (b0 << 16) | (b1 << 8) | b2
         unsafe {
-            keel_buf_push_byte(buf, keel_str_byte_at(alphabet, (n >> 18) & 63))
-            keel_buf_push_byte(buf, keel_str_byte_at(alphabet, (n >> 12) & 63))
-            keel_buf_push_byte(buf, keel_str_byte_at(alphabet, (n >> 6) & 63))
-            keel_buf_push_byte(buf, keel_str_byte_at(alphabet, n & 63))
+            kovar_buf_push_byte(buf, kovar_str_byte_at(alphabet, (n >> 18) & 63))
+            kovar_buf_push_byte(buf, kovar_str_byte_at(alphabet, (n >> 12) & 63))
+            kovar_buf_push_byte(buf, kovar_str_byte_at(alphabet, (n >> 6) & 63))
+            kovar_buf_push_byte(buf, kovar_str_byte_at(alphabet, n & 63))
         }
         i += 3
     }
@@ -937,13 +937,13 @@ pub fn uint8_to_base64(vm: RegisterVm, view_oid: u32, url_safe: bool, omit_paddi
         let b0 = typed_array_read(vm, view_oid, i).payload
         let n = b0 << 16
         unsafe {
-            keel_buf_push_byte(buf, keel_str_byte_at(alphabet, (n >> 18) & 63))
-            keel_buf_push_byte(buf, keel_str_byte_at(alphabet, (n >> 12) & 63))
+            kovar_buf_push_byte(buf, kovar_str_byte_at(alphabet, (n >> 18) & 63))
+            kovar_buf_push_byte(buf, kovar_str_byte_at(alphabet, (n >> 12) & 63))
         }
         if !omit_padding {
             unsafe {
-                keel_buf_push_byte(buf, 61)
-                keel_buf_push_byte(buf, 61)
+                kovar_buf_push_byte(buf, 61)
+                kovar_buf_push_byte(buf, 61)
             }
         }
     } else if rem == 2 {
@@ -951,15 +951,15 @@ pub fn uint8_to_base64(vm: RegisterVm, view_oid: u32, url_safe: bool, omit_paddi
         let b1 = typed_array_read(vm, view_oid, i + 1).payload
         let n = (b0 << 16) | (b1 << 8)
         unsafe {
-            keel_buf_push_byte(buf, keel_str_byte_at(alphabet, (n >> 18) & 63))
-            keel_buf_push_byte(buf, keel_str_byte_at(alphabet, (n >> 12) & 63))
-            keel_buf_push_byte(buf, keel_str_byte_at(alphabet, (n >> 6) & 63))
+            kovar_buf_push_byte(buf, kovar_str_byte_at(alphabet, (n >> 18) & 63))
+            kovar_buf_push_byte(buf, kovar_str_byte_at(alphabet, (n >> 12) & 63))
+            kovar_buf_push_byte(buf, kovar_str_byte_at(alphabet, (n >> 6) & 63))
         }
         if !omit_padding {
-            unsafe { keel_buf_push_byte(buf, 61) }
+            unsafe { kovar_buf_push_byte(buf, 61) }
         }
     }
-    let out = unsafe { keel_buf_as_str(buf) } ++ ""
+    let out = unsafe { kovar_buf_as_str(buf) } ++ ""
     return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
 }
 
@@ -992,7 +992,7 @@ impl JsonParseState {
 
     fn at(self, p: i64) -> i64 {
         if p >= self.len { return -1 }
-        return unsafe { keel_str_byte_at(self.text, p) }
+        return unsafe { kovar_str_byte_at(self.text, p) }
     }
 
     fn skip_ws(self) -> void {
@@ -1129,14 +1129,14 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
 }
 
 fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
-    let buf = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buf) } }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
     let mut p = st.cur() + 1
     while p < st.len {
-        let ch = unsafe { keel_str_byte_at(st.text, p) }
+        let ch = unsafe { kovar_str_byte_at(st.text, p) }
         if ch == 34 {
             st.set_cur(p + 1)
-            return Ok(unsafe { keel_buf_as_str(buf) } ++ "")
+            return Ok(unsafe { kovar_buf_as_str(buf) } ++ "")
         }
         if ch < 32 {
             return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Bad control character in JSON string"))
@@ -1144,13 +1144,13 @@ fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
         if ch == 92 {
             p += 1
             if p >= st.len { break }
-            let esc = unsafe { keel_str_byte_at(st.text, p) }
-            if esc == 34 || esc == 92 || esc == 47 { unsafe { keel_buf_push_byte(buf, esc) }; p += 1 }
-            else if esc == 98 { unsafe { keel_buf_push_byte(buf, 8) }; p += 1 }
-            else if esc == 102 { unsafe { keel_buf_push_byte(buf, 12) }; p += 1 }
-            else if esc == 110 { unsafe { keel_buf_push_byte(buf, 10) }; p += 1 }
-            else if esc == 114 { unsafe { keel_buf_push_byte(buf, 13) }; p += 1 }
-            else if esc == 116 { unsafe { keel_buf_push_byte(buf, 9) }; p += 1 }
+            let esc = unsafe { kovar_str_byte_at(st.text, p) }
+            if esc == 34 || esc == 92 || esc == 47 { unsafe { kovar_buf_push_byte(buf, esc) }; p += 1 }
+            else if esc == 98 { unsafe { kovar_buf_push_byte(buf, 8) }; p += 1 }
+            else if esc == 102 { unsafe { kovar_buf_push_byte(buf, 12) }; p += 1 }
+            else if esc == 110 { unsafe { kovar_buf_push_byte(buf, 10) }; p += 1 }
+            else if esc == 114 { unsafe { kovar_buf_push_byte(buf, 13) }; p += 1 }
+            else if esc == 116 { unsafe { kovar_buf_push_byte(buf, 9) }; p += 1 }
             else if esc == 117 && p + 4 < st.len {
                 let high = read_hex_digits(st.text, p + 1, 4)
                 if high < 0 {
@@ -1170,7 +1170,7 @@ fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
                 return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid escape in JSON string"))
             }
         } else {
-            unsafe { keel_buf_push_byte(buf, ch) }
+            unsafe { kovar_buf_push_byte(buf, ch) }
             p += 1
         }
     }
@@ -1232,7 +1232,7 @@ pub fn exec_json_parse(vm: RegisterVm, text: String, reviver: ScriptValue) -> Re
     pos.push(0)
     let sources: Option[HashMap[i64, JsonParsedNode]] = if reviver.is_undefined() { None } else { Some(HashMap[i64, JsonParsedNode].new()) }
     defer { if let Some(map) = sources { map.destroy() } }
-    let st = JsonParseState { text: text, len: unsafe { keel_str_byte_len(text) }, pos: pos, sources: sources }
+    let st = JsonParseState { text: text, len: unsafe { kovar_str_byte_len(text) }, pos: pos, sources: sources }
     let root = try parse_json_node(vm, st, 0)
     st.skip_ws()
     if st.cur() != st.len {
@@ -1251,7 +1251,7 @@ pub fn exec_json_raw_json(vm: RegisterVm, raw: String) -> Result[ScriptValue, Sc
     let pos = Vec[i64].with_capacity(1)
     defer pos.destroy()
     pos.push(0)
-    let st = JsonParseState { text: raw, len: unsafe { keel_str_byte_len(raw) }, pos: pos, sources: None }
+    let st = JsonParseState { text: raw, len: unsafe { kovar_str_byte_len(raw) }, pos: pos, sources: None }
     st.skip_ws()
     let first = st.at(0)
     if st.cur() != 0 || first == 91 || first == 123 {
@@ -1287,18 +1287,18 @@ pub fn format_ts_number(number: f64) -> String {
 }
 
 fn push_json_escaped_str(buf: i64, s: String) -> void {
-    unsafe { keel_buf_push_byte(buf, 34) }
-    let n = unsafe { keel_str_byte_len(s) }
+    unsafe { kovar_buf_push_byte(buf, 34) }
+    let n = unsafe { kovar_str_byte_len(s) }
     let mut i = 0
     while i < n {
-        let ch = unsafe { keel_str_byte_at(s, i) }
-        if ch == 34 { unsafe { keel_buf_push_str(buf, "\\\"") } }
-        else if ch == 92 { unsafe { keel_buf_push_str(buf, "\\\\") } }
-        else if ch == 8 { unsafe { keel_buf_push_str(buf, "\\b") } }
-        else if ch == 12 { unsafe { keel_buf_push_str(buf, "\\f") } }
-        else if ch == 10 { unsafe { keel_buf_push_str(buf, "\\n") } }
-        else if ch == 13 { unsafe { keel_buf_push_str(buf, "\\r") } }
-        else if ch == 9 { unsafe { keel_buf_push_str(buf, "\\t") } }
+        let ch = unsafe { kovar_str_byte_at(s, i) }
+        if ch == 34 { unsafe { kovar_buf_push_str(buf, "\\\"") } }
+        else if ch == 92 { unsafe { kovar_buf_push_str(buf, "\\\\") } }
+        else if ch == 8 { unsafe { kovar_buf_push_str(buf, "\\b") } }
+        else if ch == 12 { unsafe { kovar_buf_push_str(buf, "\\f") } }
+        else if ch == 10 { unsafe { kovar_buf_push_str(buf, "\\n") } }
+        else if ch == 13 { unsafe { kovar_buf_push_str(buf, "\\r") } }
+        else if ch == 9 { unsafe { kovar_buf_push_str(buf, "\\t") } }
         else if ch < 32 { push_hex_escape(buf, "\\u", ch, 4) }
         else if ch >= 128 {
             let scalar = utf8_next(s, i, n)
@@ -1308,17 +1308,17 @@ fn push_json_escaped_str(buf: i64, s: String) -> void {
                 let end = i + scalar.width
                 let mut j = i
                 while j < end {
-                    unsafe { keel_buf_push_byte(buf, keel_str_byte_at(s, j)) }
+                    unsafe { kovar_buf_push_byte(buf, kovar_str_byte_at(s, j)) }
                     j += 1
                 }
             }
             i += scalar.width
             continue
         }
-        else { unsafe { keel_buf_push_byte(buf, ch) } }
+        else { unsafe { kovar_buf_push_byte(buf, ch) } }
         i += 1
     }
-    unsafe { keel_buf_push_byte(buf, 34) }
+    unsafe { kovar_buf_push_byte(buf, 34) }
 }
 
 pub fn exec_json_stringify(vm: RegisterVm, root_val: ScriptValue, replacer: ScriptValue) -> Result[ScriptValue, ScriptError] {
@@ -1337,33 +1337,33 @@ pub fn exec_json_stringify(vm: RegisterVm, root_val: ScriptValue, replacer: Scri
     if val.is_undefined() || val.is_symbol() {
         return Ok(ScriptValue.undefined())
     }
-    let buf = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buf) } }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
     let ancestors = Vec[u32].new()
     defer ancestors.destroy()
     let wrote = try stringify_into(vm, buf, val, replacer, ancestors)
     if !wrote {
         return Ok(ScriptValue.undefined())
     }
-    let out = unsafe { keel_buf_as_str(buf) } ++ ""
+    let out = unsafe { kovar_buf_as_str(buf) } ++ ""
     return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
 }
 
 fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptValue, ancestors: Vec[u32]) -> Result[bool, ScriptError] {
     if val.is_null() {
-        unsafe { keel_buf_push_str(buf, "null") }
+        unsafe { kovar_buf_push_str(buf, "null") }
         return Ok(true)
     }
     if val.is_bool() {
-        unsafe { keel_buf_push_str(buf, if val.payload != 0 { "true" } else { "false" }) }
+        unsafe { kovar_buf_push_str(buf, if val.payload != 0 { "true" } else { "false" }) }
         return Ok(true)
     }
     if val.is_number() {
         let d = val.as_f64()
         if is_nan(d) || is_inf(d) {
-            unsafe { keel_buf_push_str(buf, "null") }
+            unsafe { kovar_buf_push_str(buf, "null") }
         } else {
-            unsafe { keel_buf_push_str(buf, format_ts_number(d)) }
+            unsafe { kovar_buf_push_str(buf, format_ts_number(d)) }
         }
         return Ok(true)
     }
@@ -1379,7 +1379,7 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
     }
     let obj = vm.realm.objects.iter_get(val.obj_id() as i64)
     if obj.exotic_kind == EXOTIC_RAW_JSON {
-        unsafe { keel_buf_push_str(buf, vm.realm.raw_jsons.iter_get(obj.exotic_idx as i64)) }
+        unsafe { kovar_buf_push_str(buf, vm.realm.raw_jsons.iter_get(obj.exotic_idx as i64)) }
         return Ok(true)
     }
     //Callable objects serialize to undefined in JSON.
@@ -1399,10 +1399,10 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
     ancestors.push(val.obj_id())
     defer { let _ = ancestors.pop() }
     if obj.exotic_kind == 1 { // Array
-        unsafe { keel_buf_push_byte(buf, 91) }
+        unsafe { kovar_buf_push_byte(buf, 91) }
         let mut i = 0
         while i < obj.elements.len() {
-            if i > 0 { unsafe { keel_buf_push_byte(buf, 44) } }
+            if i > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
             let mut item = obj.elements.iter_get(i)
             if !replacer.is_nullish() && replacer.is_object() && vm.realm.objects.iter_get(replacer.obj_id() as i64).exotic_kind != 1 {
                 let rargs = Vec[ScriptValue].with_capacity(2)
@@ -1413,16 +1413,16 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
             }
             let ok = try stringify_into(vm, buf, item, replacer, ancestors)
             if !ok {
-                unsafe { keel_buf_push_str(buf, "null") }
+                unsafe { kovar_buf_push_str(buf, "null") }
             }
             i += 1
         }
-        unsafe { keel_buf_push_byte(buf, 93) }
+        unsafe { kovar_buf_push_byte(buf, 93) }
         return Ok(true)
     }
 
     // Ordinary object
-    unsafe { keel_buf_push_byte(buf, 123) }
+    unsafe { kovar_buf_push_byte(buf, 123) }
     let shape = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64)
     let mut first = true
     let mut i = 0
@@ -1439,16 +1439,16 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
                 pval = try vm.call_value(replacer, val, rargs)
             }
             if !pval.is_undefined() && !pval.is_symbol() && !(pval.is_object() && (vm.realm.objects.iter_get(pval.obj_id() as i64).exotic_kind == 2 || vm.realm.objects.iter_get(pval.obj_id() as i64).exotic_kind == 3)) {
-                if !first { unsafe { keel_buf_push_byte(buf, 44) } }
+                if !first { unsafe { kovar_buf_push_byte(buf, 44) } }
                 first = false
                 push_json_escaped_str(buf, key_str)
-                unsafe { keel_buf_push_byte(buf, 58) }
+                unsafe { kovar_buf_push_byte(buf, 58) }
                 let _ = try stringify_into(vm, buf, pval, replacer, ancestors)
             }
         }
         i += 1
     }
-    unsafe { keel_buf_push_byte(buf, 125) }
+    unsafe { kovar_buf_push_byte(buf, 125) }
     return Ok(true)
 }
 
@@ -1469,9 +1469,9 @@ fn regexp_unicode_whitespace(code: i64) -> bool {
 }
 
 pub fn exec_regexp_escape(vm: RegisterVm, input: String) -> ScriptValue {
-    let len = unsafe { keel_str_byte_len(input) }
-    let buf = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buf) } }
+    let len = unsafe { kovar_str_byte_len(input) }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
     let mut i = 0
     while i < len {
         let scalar = utf8_next(input, i, len)
@@ -1481,23 +1481,23 @@ pub fn exec_regexp_escape(vm: RegisterVm, input: String) -> ScriptValue {
             push_hex_escape(buf, "\\x", ch, 2)
         } else if regexp_syntax_char(ch) || ch == 47 {
             unsafe {
-                keel_buf_push_byte(buf, 92)
-                keel_buf_push_byte(buf, ch)
+                kovar_buf_push_byte(buf, 92)
+                kovar_buf_push_byte(buf, ch)
             }
         } else if ch == 45 || ch == 44 || ch == 61 || ch == 60 || ch == 62 || ch == 58 ||
                   ch == 33 || ch == 35 || ch == 37 || ch == 38 || ch == 59 || ch == 64 ||
                   ch == 126 || ch == 96 || ch == 34 || ch == 39 || ch == 32 {
             push_hex_escape(buf, "\\x", ch, 2)
         } else if ch == 10 {
-            unsafe { keel_buf_push_str(buf, "\\n") }
+            unsafe { kovar_buf_push_str(buf, "\\n") }
         } else if ch == 13 {
-            unsafe { keel_buf_push_str(buf, "\\r") }
+            unsafe { kovar_buf_push_str(buf, "\\r") }
         } else if ch == 9 {
-            unsafe { keel_buf_push_str(buf, "\\t") }
+            unsafe { kovar_buf_push_str(buf, "\\t") }
         } else if ch == 12 {
-            unsafe { keel_buf_push_str(buf, "\\f") }
+            unsafe { kovar_buf_push_str(buf, "\\f") }
         } else if ch == 11 {
-            unsafe { keel_buf_push_str(buf, "\\v") }
+            unsafe { kovar_buf_push_str(buf, "\\v") }
         } else if regexp_unicode_whitespace(ch) || (ch >= 0xd800 && ch <= 0xdfff) {
             push_hex_escape(buf, "\\u", ch, 4)
         } else {
@@ -1505,25 +1505,25 @@ pub fn exec_regexp_escape(vm: RegisterVm, input: String) -> ScriptValue {
         }
         i += scalar.width
     }
-    let out = unsafe { keel_buf_as_str(buf) } ++ ""
+    let out = unsafe { kovar_buf_as_str(buf) } ++ ""
     return ScriptValue.from_atom(vm.realm.atoms.intern(out))
 }
 
 // Translate ECMAScript literal escapes to the equivalent std.regex tokens.
 // Preserve metacharacters as literals when they came from hex escapes.
 pub fn regexp_backend_pattern(pattern: String) -> Result[String, ScriptError] {
-    let buf = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buf) } }
-    let len = unsafe { keel_str_byte_len(pattern) }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
+    let len = unsafe { kovar_str_byte_len(pattern) }
     let mut i = 0
     while i < len {
-        let ch = unsafe { keel_str_byte_at(pattern, i) }
+        let ch = unsafe { kovar_str_byte_at(pattern, i) }
         i += 1
         if ch != 92 || i >= len {
-            unsafe { keel_buf_push_byte(buf, ch) }
+            unsafe { kovar_buf_push_byte(buf, ch) }
             continue
         }
-        let esc = unsafe { keel_str_byte_at(pattern, i) }
+        let esc = unsafe { kovar_str_byte_at(pattern, i) }
         i += 1
         if esc == 120 || esc == 117 {
             let digits = if esc == 120 { 2 } else { 4 }
@@ -1532,18 +1532,18 @@ pub fn regexp_backend_pattern(pattern: String) -> Result[String, ScriptError] {
                 return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid or unsupported regular expression escape"))
             }
             if regexp_syntax_char(code) || code == 45 {
-                unsafe { keel_buf_push_byte(buf, 92) }
+                unsafe { kovar_buf_push_byte(buf, 92) }
             }
             push_utf8_codepoint(buf, code)
             i += digits
         } else if esc == 47 || esc == 102 || esc == 118 {
-            unsafe { keel_buf_push_byte(buf, if esc == 102 { 12 } else if esc == 118 { 11 } else { 47 }) }
+            unsafe { kovar_buf_push_byte(buf, if esc == 102 { 12 } else if esc == 118 { 11 } else { 47 }) }
         } else {
             unsafe {
-                keel_buf_push_byte(buf, 92)
-                keel_buf_push_byte(buf, esc)
+                kovar_buf_push_byte(buf, 92)
+                kovar_buf_push_byte(buf, esc)
             }
         }
     }
-    return Ok(unsafe { keel_buf_as_str(buf) } ++ "")
+    return Ok(unsafe { kovar_buf_as_str(buf) } ++ "")
 }

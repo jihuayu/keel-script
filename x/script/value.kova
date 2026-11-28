@@ -3,7 +3,7 @@
 package x.script
 
 import std.fmt.{fmt_i64}
-import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte}
+import std.internal.rt.{kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte}
 import std.math.{abs_f64, is_inf, is_nan}
 import std.mem.{__alloc_state, __free_state}
 
@@ -148,16 +148,16 @@ pub fn format_f64_js(v: f64) -> String {
     let buf = __alloc_state(64)
     defer __free_state(buf)
     let _ = unsafe { snprintf(buf, 64, "%.16g", v) }
-    let out = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(out) } }
+    let out = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(out) } }
     let mut i = 0
     while i < 63 {
         let b = unsafe { ptr_load[u8](buf, i) }
         if b == 0 { break }
-        unsafe { keel_buf_push_byte(out, b as i64) }
+        unsafe { kovar_buf_push_byte(out, b as i64) }
         i += 1
     }
-    return unsafe { keel_buf_as_str(out) } ++ ""
+    return unsafe { kovar_buf_as_str(out) } ++ ""
 }
 
 // 16-byte universal value cell (ModeCrossing safe, zero heap allocation for scalars).

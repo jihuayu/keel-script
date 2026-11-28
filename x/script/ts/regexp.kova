@@ -6,7 +6,7 @@ import builtins_collections
 import regexp_case
 import x.script.{RegisterVm, ScriptErrKind, ScriptError, Utf8Step, byte_slice_raw, check_is_ascii, push_utf8_codepoint, utf16_len, utf8_next}
 import std.collections.{Vec}
-import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_str_byte_at, keel_str_byte_len}
+import std.internal.rt.{kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_str_byte_at, kovar_str_byte_len}
 import std.mem.{ArenaMgr}
 import std.regex.{RegexErr, RxRegex}
 import std.text.{contains}
@@ -91,7 +91,7 @@ impl TaggedCompiler {
     }
 
     fn byte(self, index: i64) -> i64 {
-        return if index < self.length { unsafe { keel_str_byte_at(self.pattern, index) } } else { -1 }
+        return if index < self.length { unsafe { kovar_str_byte_at(self.pattern, index) } } else { -1 }
     }
 
     fn emit(self, op: i64, a: i64, b: i64) -> i64 {
@@ -459,9 +459,9 @@ fn low_surrogate(code: i64) -> i64 { return 0xdc00 + ((code - 0x10000) & 0x3ff) 
 
 fn legacy_pattern(pattern: String) -> String {
     if check_is_ascii(pattern) { return pattern }
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let length = unsafe { keel_str_byte_len(pattern) }
+    let buffer = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buffer) } }
+    let length = unsafe { kovar_str_byte_len(pattern) }
     let mut byte = 0
     while byte < length {
         let scalar = utf8_next(pattern, byte, length)
@@ -473,7 +473,7 @@ fn legacy_pattern(pattern: String) -> String {
         }
         byte += scalar.width
     }
-    return unsafe { keel_buf_as_str(buffer) } ++ ""
+    return unsafe { kovar_buf_as_str(buffer) } ++ ""
 }
 
 pub fn regexp_is_unicode(flags: String) -> bool {
@@ -481,10 +481,10 @@ pub fn regexp_is_unicode(flags: String) -> bool {
 }
 
 fn compile_tagged(source: String, flags: String) -> Result[TaggedRegex, RegexErr] {
-    if unsafe { keel_str_byte_len(source) } > RX_MAX_PATTERN_BYTES { return Err(RegexErr.PatternTooComplex) }
+    if unsafe { kovar_str_byte_len(source) } > RX_MAX_PATTERN_BYTES { return Err(RegexErr.PatternTooComplex) }
     let unicode = regexp_is_unicode(flags)
     let pattern = if unicode { source } else { legacy_pattern(source) }
-    let length = unsafe { keel_str_byte_len(pattern) }
+    let length = unsafe { kovar_str_byte_len(pattern) }
     let cursor = Vec[i64].with_capacity(2)
     defer cursor.destroy()
     cursor.push(0)
@@ -599,7 +599,7 @@ fn match_character(text: String, offset: i64, length: i64, unicode: bool) -> Mat
 }
 
 pub fn regexp_input_offset(text: String, index: i64, unicode: bool) -> i64 {
-    let length = unsafe { keel_str_byte_len(text) }
+    let length = unsafe { kovar_str_byte_len(text) }
     let mut byte = 0
     let mut units = 0
     while byte < length && units < index {
@@ -620,7 +620,7 @@ pub fn regexp_index(text: String, offset: i64) -> i64 {
 }
 
 pub fn advance_regexp_offset(text: String, offset: i64, unicode: bool) -> i64 {
-    return match_character(text, offset, unsafe { keel_str_byte_len(text) }, unicode).next_offset
+    return match_character(text, offset, unsafe { kovar_str_byte_len(text) }, unicode).next_offset
 }
 
 pub fn regexp_match_text(text: String, start: i64, end: i64) -> String {
@@ -628,9 +628,9 @@ pub fn regexp_match_text(text: String, start: i64, end: i64) -> String {
     let start_byte = start >> 1
     let end_byte = end >> 1
     if ((start | end) & 1) == 0 { return byte_slice_raw(text, start_byte, end_byte) }
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    let length = unsafe { keel_str_byte_len(text) }
+    let buffer = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buffer) } }
+    let length = unsafe { kovar_str_byte_len(text) }
     let mut byte = start_byte
     if (start & 1) != 0 {
         let scalar = utf8_next(text, byte, length)
@@ -645,7 +645,7 @@ pub fn regexp_match_text(text: String, start: i64, end: i64) -> String {
     if (end & 1) != 0 {
         push_utf8_codepoint(buffer, high_surrogate(utf8_next(text, end_byte, length).code))
     }
-    return unsafe { keel_buf_as_str(buffer) } ++ ""
+    return unsafe { kovar_buf_as_str(buffer) } ++ ""
 }
 
 struct MatchPosition {
@@ -660,7 +660,7 @@ fn position_at(text: String, offset: i64, length: i64, multiline: bool, code: i6
     if multiline {
         if !can_begin && (offset & 1) == 0 {
             let mut prev = (offset >> 1) - 1
-            while prev > 0 && (unsafe { keel_str_byte_at(text, prev) } & 192) == 128 { prev -= 1 }
+            while prev > 0 && (unsafe { kovar_str_byte_at(text, prev) } & 192) == 128 { prev -= 1 }
             can_begin = line_terminator(utf8_next(text, prev, length).code)
         }
         if !can_end { can_end = line_terminator(code) }
@@ -771,7 +771,7 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
     defer second.destroy()
     let mut current = first
     let mut next = second
-    let length = unsafe { keel_str_byte_len(text) }
+    let length = unsafe { kovar_str_byte_len(text) }
     let mut begin = -1
     let mut end = -1
     let mut character = match_character(text, from, length, regex.unicode)
@@ -861,14 +861,14 @@ pub fn exec_regexp_match_first(vm: RegisterVm, pattern: String, flags: String, t
 }
 
 pub fn validate_regexp_flags(flags: String) -> Result[void, ScriptError] {
-    let len = unsafe { keel_str_byte_len(flags) }
+    let len = unsafe { kovar_str_byte_len(flags) }
     let valid = "dgimsuvy"
     let mut seen: i64 = 0
     let mut i = 0
     while i < len {
-        let flag = unsafe { keel_str_byte_at(flags, i) }
+        let flag = unsafe { kovar_str_byte_at(flags, i) }
         let mut bit = 0
-        while bit < 8 && unsafe { keel_str_byte_at(valid, bit) } != flag { bit += 1 }
+        while bit < 8 && unsafe { kovar_str_byte_at(valid, bit) } != flag { bit += 1 }
         if bit == 8 || (seen & (1 << bit)) != 0 {
             return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid regular expression flags"))
         }

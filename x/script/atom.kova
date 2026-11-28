@@ -3,7 +3,7 @@
 package x.script
 
 import std.collections.{HashMap, Vec}
-import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
+import std.internal.rt.{byte_slice_raw, kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_buf_push_str, kovar_str_byte_at, kovar_str_byte_len}
 
 // Pre-seeded well-known Atom IDs shared across script realms.
 pub const ATOM_EMPTY: u32 = 0
@@ -55,10 +55,10 @@ pub fn is_symbol_prop_key(key: u32) -> bool {
 }
 
 pub fn check_is_ascii(s: String) -> bool {
-    let n = unsafe { keel_str_byte_len(s) }
+    let n = unsafe { kovar_str_byte_len(s) }
     let mut i = 0
     while i < n {
-        if unsafe { keel_str_byte_at(s, i) } >= 128 {
+        if unsafe { kovar_str_byte_at(s, i) } >= 128 {
             return false
         }
         i += 1
@@ -207,25 +207,25 @@ pub struct Utf8Step {
 }
 
 pub fn utf8_next(s: String, pos: i64, total: i64) -> Utf8Step {
-    let b0 = unsafe { keel_str_byte_at(s, pos) }
+    let b0 = unsafe { kovar_str_byte_at(s, pos) }
     if b0 < 0x80 {
         return Utf8Step { code: b0, width: 1 }
     }
     if (b0 & 0xe0) == 0xc0 && pos + 1 < total {
-        let b1 = unsafe { keel_str_byte_at(s, pos + 1) }
+        let b1 = unsafe { kovar_str_byte_at(s, pos + 1) }
         let cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
         return Utf8Step { code: cp, width: 2 }
     }
     if (b0 & 0xf0) == 0xe0 && pos + 2 < total {
-        let b1 = unsafe { keel_str_byte_at(s, pos + 1) }
-        let b2 = unsafe { keel_str_byte_at(s, pos + 2) }
+        let b1 = unsafe { kovar_str_byte_at(s, pos + 1) }
+        let b2 = unsafe { kovar_str_byte_at(s, pos + 2) }
         let cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
         return Utf8Step { code: cp, width: 3 }
     }
     if (b0 & 0xf8) == 0xf0 && pos + 3 < total {
-        let b1 = unsafe { keel_str_byte_at(s, pos + 1) }
-        let b2 = unsafe { keel_str_byte_at(s, pos + 2) }
-        let b3 = unsafe { keel_str_byte_at(s, pos + 3) }
+        let b1 = unsafe { kovar_str_byte_at(s, pos + 1) }
+        let b2 = unsafe { kovar_str_byte_at(s, pos + 2) }
+        let b3 = unsafe { kovar_str_byte_at(s, pos + 3) }
         let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
         return Utf8Step { code: cp, width: 4 }
     }
@@ -234,30 +234,30 @@ pub fn utf8_next(s: String, pos: i64, total: i64) -> Utf8Step {
 
 pub fn push_utf8_codepoint(buf: i64, cp: i64) -> void {
     if cp <= 0x7f {
-        unsafe { keel_buf_push_byte(buf, cp) }
+        unsafe { kovar_buf_push_byte(buf, cp) }
     } else if cp <= 0x7ff {
         unsafe {
-            keel_buf_push_byte(buf, 0xc0 | (cp >> 6))
-            keel_buf_push_byte(buf, 0x80 | (cp & 0x3f))
+            kovar_buf_push_byte(buf, 0xc0 | (cp >> 6))
+            kovar_buf_push_byte(buf, 0x80 | (cp & 0x3f))
         }
     } else if cp <= 0xffff {
         unsafe {
-            keel_buf_push_byte(buf, 0xe0 | (cp >> 12))
-            keel_buf_push_byte(buf, 0x80 | ((cp >> 6) & 0x3f))
-            keel_buf_push_byte(buf, 0x80 | (cp & 0x3f))
+            kovar_buf_push_byte(buf, 0xe0 | (cp >> 12))
+            kovar_buf_push_byte(buf, 0x80 | ((cp >> 6) & 0x3f))
+            kovar_buf_push_byte(buf, 0x80 | (cp & 0x3f))
         }
     } else {
         unsafe {
-            keel_buf_push_byte(buf, 0xf0 | (cp >> 18))
-            keel_buf_push_byte(buf, 0x80 | ((cp >> 12) & 0x3f))
-            keel_buf_push_byte(buf, 0x80 | ((cp >> 6) & 0x3f))
-            keel_buf_push_byte(buf, 0x80 | (cp & 0x3f))
+            kovar_buf_push_byte(buf, 0xf0 | (cp >> 18))
+            kovar_buf_push_byte(buf, 0x80 | ((cp >> 12) & 0x3f))
+            kovar_buf_push_byte(buf, 0x80 | ((cp >> 6) & 0x3f))
+            kovar_buf_push_byte(buf, 0x80 | (cp & 0x3f))
         }
     }
 }
 
 pub fn utf16_len(s: String, ascii_fast: bool) -> i64 {
-    let n = unsafe { keel_str_byte_len(s) }
+    let n = unsafe { kovar_str_byte_len(s) }
     if ascii_fast {
         return n
     }
@@ -275,7 +275,7 @@ pub fn utf16_len(s: String, ascii_fast: bool) -> i64 {
 // split by the boundary contributes its high surrogate as three WTF-8 bytes.
 pub fn utf16_prefix_byte_len(s: String, ascii_fast: bool, end_unit: i64) -> i64 {
     if end_unit <= 0 { return 0 }
-    let n = unsafe { keel_str_byte_len(s) }
+    let n = unsafe { kovar_str_byte_len(s) }
     if ascii_fast {
         return if end_unit < n { end_unit } else { n }
     }
@@ -299,10 +299,10 @@ pub fn utf16_prefix_byte_len(s: String, ascii_fast: bool, end_unit: i64) -> i64 
 pub fn push_utf16_prefix(buf: i64, s: String, ascii_fast: bool, end_unit: i64) -> void {
     if end_unit <= 0 { return }
     if ascii_fast {
-        unsafe { keel_buf_push_str(buf, byte_slice_raw(s, 0, end_unit)) }
+        unsafe { kovar_buf_push_str(buf, byte_slice_raw(s, 0, end_unit)) }
         return
     }
-    let n = unsafe { keel_str_byte_len(s) }
+    let n = unsafe { kovar_str_byte_len(s) }
     let mut pos = 0
     let mut units = 0
     while pos < n && units < end_unit {
@@ -324,10 +324,10 @@ pub fn push_utf16_prefix(buf: i64, s: String, ascii_fast: bool, end_unit: i64) -
 
 pub fn utf16_code_unit_at(s: String, ascii_fast: bool, target_unit: i64) -> i64 {
     if target_unit < 0 { return -1 }
-    let n = unsafe { keel_str_byte_len(s) }
+    let n = unsafe { kovar_str_byte_len(s) }
     if ascii_fast {
         if target_unit >= n { return -1 }
-        return unsafe { keel_str_byte_at(s, target_unit) }
+        return unsafe { kovar_str_byte_at(s, target_unit) }
     }
     let mut pos = 0
     let mut unit = 0
@@ -354,9 +354,9 @@ pub fn utf16_slice(s: String, ascii_fast: bool, start_unit: i64, end_unit: i64) 
     if ascii_fast {
         return byte_slice_raw(s, start_unit, end_unit)
     }
-    let n = unsafe { keel_str_byte_len(s) }
-    let buf = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buf) } }
+    let n = unsafe { kovar_str_byte_len(s) }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
     let mut pos = 0
     let mut unit = 0
     while pos < n && unit < end_unit {
@@ -384,13 +384,13 @@ pub fn utf16_slice(s: String, ascii_fast: bool, start_unit: i64, end_unit: i64) 
         }
         pos += step.width
     }
-    return unsafe { keel_buf_as_str(buf) } ++ ""
+    return unsafe { kovar_buf_as_str(buf) } ++ ""
 }
 
 // ES2024 String.prototype.isWellFormed(): checks for lone UTF-16 surrogates.
 pub fn utf16_is_well_formed(s: String, ascii_fast: bool) -> bool {
     if ascii_fast { return true }
-    let n = unsafe { keel_str_byte_len(s) }
+    let n = unsafe { kovar_str_byte_len(s) }
     let mut pos = 0
     while pos < n {
         let step = utf8_next(s, pos, n)
@@ -414,9 +414,9 @@ pub fn utf16_to_well_formed(s: String, ascii_fast: bool) -> String {
     if utf16_is_well_formed(s, ascii_fast) {
         return s
     }
-    let n = unsafe { keel_str_byte_len(s) }
-    let buf = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buf) } }
+    let n = unsafe { kovar_str_byte_len(s) }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
     let mut pos = 0
     while pos < n {
         let step = utf8_next(s, pos, n)
@@ -437,5 +437,5 @@ pub fn utf16_to_well_formed(s: String, ascii_fast: bool) -> String {
             pos += step.width
         }
     }
-    return unsafe { keel_buf_as_str(buf) } ++ ""
+    return unsafe { kovar_buf_as_str(buf) } ++ ""
 }
