@@ -296,6 +296,18 @@ test "pattern parser accepts standard groups, references, and quantifiers" {
     assert_eq(nested_disjoint.named_groups, 2)
 }
 
+test "decimal backreferences cannot wrap to a valid capture number" {
+    for flags in ["u", "v"] {
+        for source in [
+            "(a)\\9223372036854775807",
+            "(a)\\9223372036854775808",
+            "(a)\\92233720368547758081",
+        ] {
+            expect_pattern_error(source, flags, GateErrorKind.InvalidBackreference, source)
+        }
+    }
+}
+
 test "pattern parser reports strict early errors" {
     expect_pattern_error("(", "u", GateErrorKind.UnclosedGroup, "unclosed group")
     expect_pattern_error("a)", "u", GateErrorKind.UnmatchedGroup, "unmatched group")

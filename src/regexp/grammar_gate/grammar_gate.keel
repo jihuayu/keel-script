@@ -1917,11 +1917,12 @@ impl PatternParser {
     }
 
     fn parse_decimal_reference(mut self, start: i64, first: i64) -> Result[void, GateError] {
+        let max_value = 9223372036854775807
         let mut value = first - 48
         while decimal_digit(self.peek()) {
             let digit = self.peek() - 48
-            if value > 922337203685477580 {
-                value = 9223372036854775807
+            if value > (max_value - digit) / 10 {
+                value = max_value
             } else {
                 value = value * 10 + digit
             }
