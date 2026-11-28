@@ -382,6 +382,13 @@ fn test_corruption_rejection() -> void {
         "invalid UTF-8 constant",
         "invalid_utf8",
     )
+    reject_u8(
+        fixture,
+        constant_tag_offset(fixture, 2) + 5,
+        0,
+        "NUL constant text",
+        "invalid_utf8",
+    )
     reject_u8(fixture, source_uri_offset(fixture), 32, "invalid URI byte", "invalid_uri")
 
     reject_u16(

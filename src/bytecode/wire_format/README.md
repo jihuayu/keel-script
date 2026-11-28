@@ -72,6 +72,11 @@ The payload starts with a `u32` constant count, followed by tagged values:
 | 5 | canonical IEEE-754 binary64 bits |
 | 6 | `u32` UTF-8 byte length followed by the bytes |
 
+Constant text must be well-formed UTF-8 and must not contain U+0000. KBC1
+defines text through the NUL-terminated bootstrap `String` ABI, so an encoder
+rejects an embedded NUL as `invalid_constant` and a decoder rejects one as
+`invalid_utf8`.
+
 All NaN payloads canonicalize to `0x7ff8000000000000`. A decoder rejects any
 other NaN bit pattern. Integer and float tags remain distinct.
 
