@@ -71,6 +71,12 @@ pub struct CleanupRecord {
 
 pub type CleanupCallback = fn(WeakLiveness, CleanupRecord) -> void
 
+pub struct CleanupLifecycle {
+    pub enter: fn() -> bool,
+    pub leave: fn(ObjectId) -> void,
+    pub release: fn(ObjectId) -> void,
+}
+
 struct ObjectSlot {
     pub alive: bool,
     pub marked: bool,
@@ -78,6 +84,7 @@ struct ObjectSlot {
     pub kind: ObjectKind,
     pub weak_target: Option[ObjectId],
     pub cleanup_callback: Option[CleanupCallback],
+    pub cleanup_lifecycle: Option[CleanupLifecycle],
 }
 
 struct StrongEdge {
@@ -123,6 +130,7 @@ pub struct WeakLiveness {
     weak_entries: Vec[WeakEntry],
     cleanup_cells: Vec[CleanupCell],
     callback_roots: Vec[ObjectId],
+    cleanup_resources: Vec[(ObjectId, fn(ObjectId) -> void)],
     counters: Vec[i64],
 }
 
@@ -143,11 +151,18 @@ impl WeakLiveness {
             weak_entries: Vec[WeakEntry].with_capacity(16),
             cleanup_cells: Vec[CleanupCell].with_capacity(8),
             callback_roots: Vec[ObjectId].with_capacity(4),
+            cleanup_resources: Vec[(ObjectId, fn(ObjectId) -> void)].new(),
             counters: counters,
         }
     }
 
     pub fn destroy(self) -> void {
+        let mut index = 0
+        while index < self.cleanup_resources.len() {
+            let (registry, release) = self.cleanup_resources.iter_get(index)
+            release(registry)
+            index += 1
+        }
         let objects = self.objects
         let free_objects = self.free_objects
         let roots = self.roots
@@ -156,6 +171,7 @@ impl WeakLiveness {
         let weak_entries = self.weak_entries
         let cleanup_cells = self.cleanup_cells
         let callback_roots = self.callback_roots
+        let cleanup_resources = self.cleanup_resources
         let counters = self.counters
         objects.destroy()
         free_objects.destroy()
@@ -165,6 +181,7 @@ impl WeakLiveness {
         weak_entries.destroy()
         cleanup_cells.destroy()
         callback_roots.destroy()
+        cleanup_resources.destroy()
         counters.destroy()
     }
 
@@ -312,6 +329,7 @@ impl WeakLiveness {
             slot.kind = ObjectKind.Ordinary
             slot.weak_target = None
             slot.cleanup_callback = None
+            slot.cleanup_lifecycle = None
             let _ = self.objects.set(index, slot)
             return ObjectId { index: index, generation: next_generation }
         }
@@ -323,6 +341,7 @@ impl WeakLiveness {
             kind: ObjectKind.Ordinary,
             weak_target: None,
             cleanup_callback: None,
+            cleanup_lifecycle: None,
         })
         return ObjectId { index: index, generation: 1 }
     }
@@ -357,10 +376,29 @@ impl WeakLiveness {
     }
 
     pub fn new_finalization_registry(self, callback: CleanupCallback) -> ObjectId {
+        return self.allocate_finalization_registry(callback, None)
+    }
+
+    /// Attach a host lifecycle to every drain of this registry. Its release
+    /// hook is owned by the heap and runs once when the heap is destroyed.
+    pub fn new_managed_finalization_registry(self,
+        callback: CleanupCallback,
+        lifecycle: CleanupLifecycle,
+    ) -> ObjectId {
+        let registry = self.allocate_finalization_registry(callback, Some(lifecycle))
+        self.cleanup_resources.push((registry, lifecycle.release))
+        return registry
+    }
+
+    fn allocate_finalization_registry(self,
+        callback: CleanupCallback,
+        lifecycle: Option[CleanupLifecycle],
+    ) -> ObjectId {
         let registry = self.new_object()
         let mut slot = self.objects.iter_get(registry.index)
         slot.kind = ObjectKind.FinalizationRegistry
         slot.cleanup_callback = Some(callback)
+        slot.cleanup_lifecycle = lifecycle
         let _ = self.objects.set(registry.index, slot)
         return registry
     }
@@ -800,12 +838,32 @@ impl WeakLiveness {
     /// candidate set is snapshotted before user code runs, so cells queued by
     /// a callback are deferred to a later cleanup pass.
     pub fn cleanup_some(self, registry: ObjectId, limit: i64) -> i64 {
+        return self.cleanup_some_with(registry, limit, None)
+    }
+
+    /// Supply a cleanup callback for this VM drain only.
+    pub fn cleanup_some_with(self,
+        registry: ObjectId,
+        limit: i64,
+        callback: Option[CleanupCallback],
+    ) -> i64 {
         if limit == 0 || !self.is_alive(registry) {
             return 0
         }
         let slot = self.objects.iter_get(registry.index)
         if slot.kind != ObjectKind.FinalizationRegistry {
             return 0
+        }
+        let cleanup = callback orelse (slot.cleanup_callback orelse { return 0 })
+        if let Some(lifecycle) = slot.cleanup_lifecycle {
+            if !lifecycle.enter() {
+                return 0
+            }
+        }
+        defer {
+            if let Some(lifecycle) = slot.cleanup_lifecycle {
+                lifecycle.leave(registry)
+            }
         }
 
         let candidates = Vec[i64].with_capacity(self.cleanup_cells.len())
@@ -848,30 +906,23 @@ impl WeakLiveness {
                 continue
             }
 
-            let registry_slot = self.objects.iter_get(cell.registry.index)
-            let callback = registry_slot.cleanup_callback
-            if let Some(cleanup) = callback {
-                cell.state = CleanupState.Delivered
-                let _ = self.cleanup_cells.set(cell_index, cell)
-                let record = CleanupRecord {
-                    registry: cell.registry,
-                    target: cell.target,
-                    held_value: cell.held_value,
-                    held_object: cell.held_object,
-                    token: cell.token,
-                }
-                if let Some(held) = cell.held_object {
-                    self.callback_roots.push(held)
-                }
-                cleanup(self, record)
-                if cell.held_object != None {
-                    let _ = self.callback_roots.pop()
-                }
-                delivered += 1
-            } else {
-                cell.state = CleanupState.Canceled
-                let _ = self.cleanup_cells.set(cell_index, cell)
+            cell.state = CleanupState.Delivered
+            let _ = self.cleanup_cells.set(cell_index, cell)
+            let record = CleanupRecord {
+                registry: cell.registry,
+                target: cell.target,
+                held_value: cell.held_value,
+                held_object: cell.held_object,
+                token: cell.token,
             }
+            if let Some(held) = cell.held_object {
+                self.callback_roots.push(held)
+            }
+            cleanup(self, record)
+            if cell.held_object != None {
+                let _ = self.callback_roots.pop()
+            }
+            delivered += 1
         }
 
         let _ = self.counters.set(
@@ -1046,6 +1097,7 @@ impl WeakLiveness {
                     slot.kind = ObjectKind.Ordinary
                     slot.weak_target = None
                     slot.cleanup_callback = None
+                    slot.cleanup_lifecycle = None
                     let _ = self.objects.set(index, slot)
                     self.free_objects.push(index)
                     reclaimed += 1

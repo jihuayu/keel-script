@@ -8,6 +8,8 @@ import std.collections.{Vec}
 import errors.{WeakRefsError}
 import value.{WeakValue}
 import vm.weak_liveness.{
+    CleanupCallback,
+    CleanupLifecycle,
     CleanupRecord,
     GcReport,
     ObjectId,
@@ -50,9 +52,6 @@ struct RegistryCell {
 
 struct FinalizationState {
     heap: WeakLiveness,
-    object_ids: Vec[ObjectId],
-    default_callback: FinalizationCallback,
-    overrides: Vec[Option[FinalizationCallback]],
     cells: Vec[RegistryCell],
     counters: Vec[i64],
 }
@@ -78,14 +77,6 @@ impl FinalizationState {
 
     fn bump(self, slot: i64, delta: i64) -> void {
         self.set_counter(slot, self.counter(slot) + delta)
-    }
-
-    fn object(self) -> ObjectId {
-        return self.object_ids.iter_get(0)
-    }
-
-    fn set_object(self, object: ObjectId) -> void {
-        let _ = self.object_ids.set(0, object)
     }
 
     fn is_destroyed(self) -> bool {
@@ -120,16 +111,6 @@ impl FinalizationState {
         return true
     }
 
-    fn current_callback(self) -> FinalizationCallback {
-        if self.overrides.len() > 0 {
-            let top = self.overrides.iter_get(self.overrides.len() - 1)
-            if let Some(callback) = top {
-                return callback
-            }
-        }
-        return self.default_callback
-    }
-
     fn refresh_states(self) -> void {
         if self.is_destroyed() {
             return
@@ -146,10 +127,7 @@ impl FinalizationState {
         }
     }
 
-    fn deliver(self, record: CleanupRecord) -> void {
-        if self.is_destroyed() {
-            return
-        }
+    fn deliver(self, record: CleanupRecord, callback: FinalizationCallback) -> void {
         let index = self.find_cell(record.held_value)
         if index < 0 {
             return
@@ -160,27 +138,23 @@ impl FinalizationState {
         let _ = self.cells.set(index, cell)
         self.bump(COUNTER_DELIVERED, 1)
 
-        let callback = self.current_callback()
         let entry = CleanupEntry {
             held_value: cell.held_value,
             target: WeakValue.object(cell.target),
             unregister_token: cell.token,
-            registry: FinalizationRegistry { state: self },
+            registry: FinalizationRegistry { object: record.registry, state: self },
         }
         callback(entry)
         let _ = self.remove_cell(cell.id)
     }
 
-    fn finish_destroy(self) -> void {
+    fn finish_destroy(self, object: ObjectId) -> void {
         if self.is_destroyed() {
             return
         }
         self.set_counter(COUNTER_DESTROYED, 1)
-        let _ = self.heap.unpin_root(self.object())
-        let cells = self.cells
-        let overrides = self.overrides
-        cells.destroy()
-        overrides.destroy()
+        let _ = self.heap.unpin_root(object)
+        self.cells.destroy()
     }
 
     fn mark_canceled(self, token: ObjectId) -> i64 {
@@ -206,6 +180,7 @@ impl FinalizationState {
 }
 
 pub struct FinalizationRegistry {
+    object: ObjectId,
     state: FinalizationState,
 }
 
@@ -226,22 +201,35 @@ impl FinalizationRegistry {
 
         let state = FinalizationState {
             heap: heap,
-            object_ids: Vec[ObjectId].with_capacity(1),
-            default_callback: cleanup,
-            overrides: Vec[Option[FinalizationCallback]].with_capacity(4),
             cells: Vec[RegistryCell].with_capacity(8),
             counters: fresh_counters(),
         }
-        state.object_ids.push(ObjectId.invalid())
-
-        let object = heap.new_finalization_registry(
+        let object = heap.new_managed_finalization_registry(
             |_driver: WeakLiveness, record: CleanupRecord| -> void {
-                state.deliver(record)
+                state.deliver(record, cleanup)
+            },
+            CleanupLifecycle {
+                enter: || -> bool {
+                    if state.is_destroyed() {
+                        return false
+                    }
+                    state.bump(COUNTER_ACTIVE_CALLS, 1)
+                    return true
+                },
+                leave: |registry: ObjectId| -> void {
+                    state.bump(COUNTER_ACTIVE_CALLS, -1)
+                    if state.active_calls() == 0 && state.destroy_requested() {
+                        state.finish_destroy(registry)
+                    }
+                },
+                release: |registry: ObjectId| -> void {
+                    state.finish_destroy(registry)
+                    state.counters.destroy()
+                },
             },
         )
-        state.set_object(object)
         let _ = heap.pin_root(object)
-        return Ok(FinalizationRegistry { state: state })
+        return Ok(FinalizationRegistry { object: object, state: state })
     }
 
     pub fn with_callback(heap: WeakLiveness,
@@ -251,7 +239,7 @@ impl FinalizationRegistry {
     }
 
     pub fn handle(self) -> ObjectId {
-        return self.state.object()
+        return self.object
     }
 
     pub fn driver(self) -> WeakLiveness {
@@ -259,7 +247,7 @@ impl FinalizationRegistry {
     }
 
     pub fn is_alive(self) -> bool {
-        return self.state.heap.is_alive(self.state.object())
+        return self.state.heap.is_alive(self.object)
     }
 
     /// Register a target and held value. Targets and unregister tokens must be
@@ -325,14 +313,14 @@ impl FinalizationRegistry {
         self.state.set_counter(COUNTER_NEXT_CELL_ID, cell_id + 1)
         let registered = match held_object {
             Some(held) => self.state.heap.register_with_object(
-                self.state.object(),
+                self.object,
                 target_object,
                 cell_id,
                 Some(held),
                 token_object,
             ),
             None => self.state.heap.register(
-                self.state.object(),
+                self.object,
                 target_object,
                 cell_id,
                 token_object,
@@ -382,7 +370,7 @@ impl FinalizationRegistry {
                 ))
             },
         }
-        let canceled = self.state.heap.unregister_in(self.state.object(), token_object)
+        let canceled = self.state.heap.unregister_in(self.object, token_object)
         if canceled > 0 {
             let _ = self.state.mark_canceled(token_object)
         }
@@ -405,17 +393,17 @@ impl FinalizationRegistry {
         if limit == 0 || self.state.is_destroyed() {
             return 0
         }
-        self.state.refresh_states()
-        self.state.bump(COUNTER_ACTIVE_CALLS, 1)
-        self.state.overrides.push(callback)
-        defer {
-            let _ = self.state.overrides.pop()
-            self.state.bump(COUNTER_ACTIVE_CALLS, -1)
-            if self.state.active_calls() == 0 && self.state.destroy_requested() {
-                self.state.finish_destroy()
-            }
+        let override: Option[CleanupCallback] = match callback {
+            Some(cleanup) => {
+                let state = self.state
+                Some(|_driver: WeakLiveness, record: CleanupRecord| -> void {
+                    state.deliver(record, cleanup)
+                },
+                )
+            },
+            None => None,
         }
-        return self.state.heap.cleanup_some(self.state.object(), limit)
+        return self.state.heap.cleanup_some_with(self.object, limit, override)
     }
 
     pub fn cleanupSome(self,
@@ -500,7 +488,7 @@ impl FinalizationRegistry {
             self.state.set_counter(COUNTER_DESTROY_REQUESTED, 1)
             return
         }
-        self.state.finish_destroy()
+        self.state.finish_destroy(self.object)
     }
 }
 

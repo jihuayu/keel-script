@@ -103,7 +103,9 @@ registry and target for reentrant work.
 Callbacks may register, unregister, collect, create WeakRefs, and create other
 registries. Active cleanup uses stable cell IDs and checks cell state before
 every delivery. Destruction requested inside a callback is deferred until the
-active drain unwinds.
+outermost drain unwinds, including when cleanup starts through the VM driver.
+The heap owns the registry's counters until heap teardown so detached handles
+can still report their statistics after the registry object is collected.
 
 ## Deterministic job drain
 
