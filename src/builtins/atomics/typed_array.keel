@@ -1,0 +1,382 @@
+//! Integer TypedArray metadata and `ValidateIntegerTypedArray` checks.
+
+package builtins.atomics
+
+import std.collections.{Vec}
+import std.sync.{Mutex}
+
+import errors.{AtomicsError}
+import vm.shared_memory.{SharedBuffer, SharedMemoryError}
+
+pub enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    BigInt64,
+    BigUint64,
+    Float16,
+    Float32,
+    Float64,
+}
+
+impl TypedArrayKind {
+    pub fn name(self) -> String {
+        return match self {
+            TypedArrayKind.Int8 => "Int8Array",
+            TypedArrayKind.Uint8 => "Uint8Array",
+            TypedArrayKind.Uint8Clamped => "Uint8ClampedArray",
+            TypedArrayKind.Int16 => "Int16Array",
+            TypedArrayKind.Uint16 => "Uint16Array",
+            TypedArrayKind.Int32 => "Int32Array",
+            TypedArrayKind.Uint32 => "Uint32Array",
+            TypedArrayKind.BigInt64 => "BigInt64Array",
+            TypedArrayKind.BigUint64 => "BigUint64Array",
+            TypedArrayKind.Float16 => "Float16Array",
+            TypedArrayKind.Float32 => "Float32Array",
+            TypedArrayKind.Float64 => "Float64Array",
+        }
+    }
+
+    pub fn bytes_per_element(self) -> i64 {
+        return match self {
+            TypedArrayKind.Int8 => 1,
+            TypedArrayKind.Uint8 => 1,
+            TypedArrayKind.Uint8Clamped => 1,
+            TypedArrayKind.Int16 => 2,
+            TypedArrayKind.Uint16 => 2,
+            TypedArrayKind.Int32 => 4,
+            TypedArrayKind.Uint32 => 4,
+            TypedArrayKind.BigInt64 => 8,
+            TypedArrayKind.BigUint64 => 8,
+            TypedArrayKind.Float16 => 2,
+            TypedArrayKind.Float32 => 4,
+            TypedArrayKind.Float64 => 8,
+        }
+    }
+
+    pub fn is_bigint(self) -> bool {
+        return self == TypedArrayKind.BigInt64 || self == TypedArrayKind.BigUint64
+    }
+
+    pub fn is_signed(self) -> bool {
+        return self == TypedArrayKind.Int8 ||
+        self == TypedArrayKind.Int16 ||
+        self == TypedArrayKind.Int32 ||
+        self == TypedArrayKind.BigInt64
+    }
+
+    /// Atomics uses `IsUnclampedIntegerElementType`; Uint8ClampedArray and
+    /// the floating-point views are not valid receivers.
+    pub fn is_integer(self) -> bool {
+        return self == TypedArrayKind.Int8 ||
+        self == TypedArrayKind.Uint8 ||
+        self == TypedArrayKind.Int16 ||
+        self == TypedArrayKind.Uint16 ||
+        self == TypedArrayKind.Int32 ||
+        self == TypedArrayKind.Uint32 ||
+        self == TypedArrayKind.BigInt64 ||
+        self == TypedArrayKind.BigUint64
+    }
+
+    pub fn is_waitable(self) -> bool {
+        return self == TypedArrayKind.Int32 || self == TypedArrayKind.BigInt64
+    }
+}
+
+pub enum ViewState {
+    InBounds,
+    Detached,
+    OutOfBounds,
+}
+
+/// Storage for a non-shared ArrayBuffer view. Copies share the same mutex and
+/// bytes, matching the shared backing-store behavior of the VM value model.
+pub struct ExclusiveStore {
+    bytes: Mutex[Vec[u8]],
+}
+
+impl ExclusiveStore {
+    pub fn create(byte_length: i64) -> ExclusiveStore {
+        let bytes = Vec[u8].with_capacity(byte_length)
+        let mut index = 0
+        while index < byte_length {
+            bytes.push(0)
+            index += 1
+        }
+        return ExclusiveStore { bytes: Mutex[Vec[u8]].create(bytes) }
+    }
+
+    pub fn byte_length(self) -> i64 {
+        return self.bytes.with_lock(|bytes: Vec[u8]| -> i64 {
+            return bytes.len()
+        })
+    }
+
+    pub fn read_byte(self, offset: i64) -> u8 {
+        return self.bytes.with_lock(|bytes: Vec[u8]| -> u8 {
+            return bytes.iter_get(offset)
+        })
+    }
+
+    pub fn read_word(self, offset: i64, width: i64) -> i64 {
+        return self.bytes.with_lock(|bytes: Vec[u8]| -> i64 {
+            return read_bytes_word(bytes, offset, width)
+        })
+    }
+
+    pub fn write_word(self, offset: i64, width: i64, value: i64) -> void {
+        let _ = self.bytes.update(|bytes: Vec[u8]| -> Vec[u8] {
+            let mut next = bytes
+            write_bytes_word(next, offset, width, value)
+            return next
+        })
+    }
+
+    pub fn destroy(self) -> void {
+        self.bytes.destroy()
+    }
+}
+
+pub fn read_bytes_word(bytes: Vec[u8], offset: i64, width: i64) -> i64 {
+    let mut value: u64 = 0
+    let mut index = 0
+    while index < width {
+        let byte = bytes.iter_get(offset + index) as u64
+        value |= byte << ((index * 8) as u64)
+        index += 1
+    }
+    return value as i64
+}
+
+pub fn write_bytes_word(bytes: Vec[u8], offset: i64, width: i64, value: i64) -> void {
+    let bits = value as u64
+    let mut index = 0
+    while index < width {
+        let byte = ((bits >> ((index * 8) as u64)) & 0xff) as u8
+        let _ = bytes.set(offset + index, byte)
+        index += 1
+    }
+}
+
+pub enum AtomicBacking {
+    Shared(SharedBuffer),
+    Exclusive(ExclusiveStore),
+    Empty,
+}
+
+pub struct TypedArrayView {
+    kind: TypedArrayKind,
+    backing: AtomicBacking,
+    byte_offset: i64,
+    element_length: i64,
+    state: ViewState,
+}
+
+impl TypedArrayView {
+    pub fn shared_all(
+        buffer: SharedBuffer,
+        kind: TypedArrayKind,
+    ) -> Result[TypedArrayView, AtomicsError] {
+        let width = kind.bytes_per_element()
+        if buffer.byte_length() % width != 0 {
+            return Err(AtomicsError.range_error(
+                "SharedArrayBuffer byte length is not a multiple of the element size",
+            ))
+        }
+        return TypedArrayView.shared(buffer, kind, 0, buffer.byte_length() / width)
+    }
+
+    /// Create an integer TypedArray view over a SharedArrayBuffer-style
+    /// buffer. `byte_offset` is relative to `buffer`.
+    pub fn shared(
+        buffer: SharedBuffer,
+        kind: TypedArrayKind,
+        byte_offset: i64,
+        element_length: i64,
+    ) -> Result[TypedArrayView, AtomicsError] {
+        let width = kind.bytes_per_element()
+        if byte_offset < 0 || element_length < 0 {
+            return Err(AtomicsError.range_error("TypedArray byte offset and length must be non-negative"))
+        }
+        if byte_offset % width != 0 {
+            return Err(AtomicsError.range_error("TypedArray byte offset is not element-aligned"))
+        }
+        let byte_length = element_length.checked_mul(width) orelse {
+            return Err(AtomicsError.range_error("TypedArray byte length is too large"))
+        }
+        let end = byte_offset.checked_add(byte_length) orelse {
+            return Err(AtomicsError.range_error("TypedArray view range overflows"))
+        }
+        if end > buffer.byte_length() {
+            return Err(AtomicsError.range_error("TypedArray view exceeds its buffer"))
+        }
+        let slice = buffer.slice(byte_offset, end) catch |error| {
+            return Err(AtomicsError.range_error(
+                "TypedArray view exceeds its buffer: " ++ error.message,
+            ))
+        }
+        return Ok(TypedArrayView {
+            kind: kind,
+            backing: AtomicBacking.Shared(slice),
+            byte_offset: buffer.byte_offset() + byte_offset,
+            element_length: element_length,
+            state: ViewState.InBounds,
+        })
+    }
+
+    /// Create a non-shared integer TypedArray. Atomics load/store/RMW are
+    /// valid on this view, while wait/waitAsync/notify reject it.
+    pub fn exclusive(
+        kind: TypedArrayKind,
+        element_length: i64,
+    ) -> Result[TypedArrayView, AtomicsError] {
+        if element_length < 0 {
+            return Err(AtomicsError.range_error("TypedArray length must be non-negative"))
+        }
+        let byte_length = element_length.checked_mul(kind.bytes_per_element()) orelse {
+            return Err(AtomicsError.range_error("TypedArray byte length is too large"))
+        }
+        return Ok(TypedArrayView {
+            kind: kind,
+            backing: AtomicBacking.Exclusive(ExclusiveStore.create(byte_length)),
+            byte_offset: 0,
+            element_length: element_length,
+            state: ViewState.InBounds,
+        })
+    }
+
+    pub fn detached(kind: TypedArrayKind, element_length: i64) -> TypedArrayView {
+        return TypedArrayView {
+            kind: kind,
+            backing: AtomicBacking.Empty,
+            byte_offset: 0,
+            element_length: element_length,
+            state: ViewState.Detached,
+        }
+    }
+
+    pub fn out_of_bounds(kind: TypedArrayKind, element_length: i64) -> TypedArrayView {
+        return TypedArrayView {
+            kind: kind,
+            backing: AtomicBacking.Empty,
+            byte_offset: 0,
+            element_length: element_length,
+            state: ViewState.OutOfBounds,
+        }
+    }
+
+    pub fn as_detached(self) -> TypedArrayView {
+        return TypedArrayView {
+            kind: self.kind,
+            backing: self.backing,
+            byte_offset: self.byte_offset,
+            element_length: self.element_length,
+            state: ViewState.Detached,
+        }
+    }
+
+    pub fn as_out_of_bounds(self) -> TypedArrayView {
+        return TypedArrayView {
+            kind: self.kind,
+            backing: self.backing,
+            byte_offset: self.byte_offset,
+            element_length: self.element_length,
+            state: ViewState.OutOfBounds,
+        }
+    }
+
+    pub fn kind(self) -> TypedArrayKind {
+        return self.kind
+    }
+
+    pub fn state(self) -> ViewState {
+        return self.state
+    }
+
+    pub fn element_length(self) -> i64 {
+        return self.element_length
+    }
+
+    pub fn byte_offset(self) -> i64 {
+        return self.byte_offset
+    }
+
+    pub fn byte_length(self) -> i64 {
+        return self.element_length * self.kind.bytes_per_element()
+    }
+
+    pub fn is_shared(self) -> bool {
+        return match self.backing {
+            AtomicBacking.Shared(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn shared_buffer(self) -> Option[SharedBuffer] {
+        return match self.backing {
+            AtomicBacking.Shared(buffer) => Some(buffer),
+            _ => None,
+        }
+    }
+
+    pub fn exclusive_store(self) -> Option[ExclusiveStore] {
+        return match self.backing {
+            AtomicBacking.Exclusive(store) => Some(store),
+            _ => None,
+        }
+    }
+
+    /// ECMA-262 `ValidateIntegerTypedArray`, including the waitable and shared
+    /// requirements used by wait, waitAsync, and notify.
+    pub fn validate_integer(self, waitable: bool) -> Result[void, AtomicsError] {
+        if self.state == ViewState.Detached {
+            return Err(AtomicsError.type_error(
+                "Cannot perform Atomics on a detached ArrayBuffer",
+            ))
+        }
+        if self.state == ViewState.OutOfBounds {
+            return Err(AtomicsError.type_error(
+                "Cannot perform Atomics on an out-of-bounds TypedArray",
+            ))
+        }
+        if !self.kind.is_integer() {
+            return Err(AtomicsError.type_error(
+                "Atomics requires an integer TypedArray, not " ++ self.kind.name(),
+            ))
+        }
+        if waitable {
+            if !self.kind.is_waitable() {
+                return Err(AtomicsError.type_error(
+                    "Atomics wait operations require Int32Array or BigInt64Array",
+                ))
+            }
+            if !self.is_shared() {
+                return Err(AtomicsError.type_error(
+                    "Atomics wait operations require a SharedArrayBuffer",
+                ))
+            }
+        }
+        return Ok(void)
+    }
+
+    pub fn destroy(self) -> void {
+        match self.backing {
+            AtomicBacking.Exclusive(store) => store.destroy(),
+            _ => {},
+        }
+    }
+}
+
+pub fn shared_memory_error(error: SharedMemoryError) -> AtomicsError {
+    if error.name() == "TypeError" {
+        return AtomicsError.type_error(error.message)
+    }
+    if error.name() == "RangeError" {
+        return AtomicsError.range_error(error.message)
+    }
+    return AtomicsError.operation_error(error.format())
+}

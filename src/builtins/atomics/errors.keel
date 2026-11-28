@@ -1,0 +1,49 @@
+//! Error values surfaced by the ECMAScript Atomics builtin model.
+
+package builtins.atomics
+
+pub enum AtomicsErrorKind {
+    TypeError,
+    RangeError,
+    Error,
+}
+
+pub struct AtomicsError {
+    pub kind: AtomicsErrorKind,
+    pub name: String,
+    pub message: String,
+}
+
+impl AtomicsError {
+    pub fn type_error(message: String) -> AtomicsError {
+        return AtomicsError {
+            kind: AtomicsErrorKind.TypeError,
+            name: "TypeError",
+            message: message,
+        }
+    }
+
+    pub fn range_error(message: String) -> AtomicsError {
+        return AtomicsError {
+            kind: AtomicsErrorKind.RangeError,
+            name: "RangeError",
+            message: message,
+        }
+    }
+
+    pub fn operation_error(message: String) -> AtomicsError {
+        return AtomicsError {
+            kind: AtomicsErrorKind.Error,
+            name: "Error",
+            message: message,
+        }
+    }
+
+    pub fn format(self) -> String {
+        return self.name ++ ": " ++ self.message
+    }
+
+    pub fn code(self) -> String {
+        return self.name
+    }
+}

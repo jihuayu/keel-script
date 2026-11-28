@@ -1,0 +1,214 @@
+//! Test262-style Atomics receiver, index, and coercion ordering cases.
+
+package dwu.atomics_test
+
+import builtins.atomics.{
+    ATOMICS_ADD_LENGTH,
+    ATOMICS_ADD_NAME,
+    ATOMICS_COMPARE_EXCHANGE_LENGTH,
+    ATOMICS_IS_LOCK_FREE_LENGTH,
+    ATOMICS_NAME,
+    ATOMICS_TO_STRING_TAG,
+    ATOMICS_WAIT_ASYNC_LENGTH,
+    ATOMICS_WAIT_ASYNC_NAME,
+    ATOMICS_WAIT_LENGTH,
+    ATOMICS_WAIT_NAME,
+    AtomicsError,
+    AtomicsErrorKind,
+    AtomicsValue,
+    TypedArrayKind,
+    TypedArrayView,
+    ViewState,
+    atomics_add_descriptor,
+    atomics_namespace_descriptor,
+    atomics_to_string_tag_descriptor,
+    atomics_wait_async_descriptor,
+}
+import vm.shared_memory.{SharedBlock}
+
+fn expect_error(kind: AtomicsErrorKind, result: Result[void, AtomicsError], label: String) -> void {
+    match result {
+        Ok(_) => assert_msg(
+            false,
+            label ++ ": expected " ++ if kind == AtomicsErrorKind.TypeError { "TypeError" } else { "RangeError" },
+        ),
+        Err(error) => {
+            assert_msg(error.kind == kind, label ++ ": got " ++ error.format())
+        },
+    }
+}
+
+fn expect_index_error(
+    kind: AtomicsErrorKind,
+    result: Result[i64, AtomicsError],
+    label: String,
+) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected an index error"),
+        Err(error) => assert_msg(error.kind == kind, label ++ ": got " ++ error.format()),
+    }
+}
+
+fn must_block(byte_length: i64) -> SharedBlock {
+    return match SharedBlock.create(byte_length, byte_length) {
+        Ok(block) => block,
+        Err(error) => {
+            assert_msg(false, "create shared block: " ++ error.format())
+            return must_block(0)
+        },
+    }
+}
+
+fn shared_view(
+    block: SharedBlock,
+    agent: i64,
+    kind: TypedArrayKind,
+    byte_offset: i64,
+    element_length: i64,
+) -> TypedArrayView {
+    return match TypedArrayView.shared(block.buffer(agent), kind, byte_offset, element_length) {
+        Ok(view) => view,
+        Err(error) => {
+            assert_msg(false, "create shared TypedArray view: " ++ error.format())
+            return TypedArrayView.detached(kind, 0)
+        },
+    }
+}
+
+fn shared_int32(block: SharedBlock) -> TypedArrayView {
+    return shared_view(block, 1, TypedArrayKind.Int32, 0, 4)
+}
+
+fn index_of(value: AtomicsValue) -> i64 {
+    return match value.to_index() {
+        Ok(index) => index,
+        Err(_) => -1,
+    }
+}
+
+test "Atomics namespace property metadata" {
+    assert_eq(ATOMICS_NAME, "Atomics")
+    assert_eq(ATOMICS_TO_STRING_TAG, "Atomics")
+    assert_eq(ATOMICS_ADD_NAME, "add")
+    assert_eq(ATOMICS_ADD_LENGTH, 3)
+    assert_eq(ATOMICS_COMPARE_EXCHANGE_LENGTH, 4)
+    assert_eq(ATOMICS_IS_LOCK_FREE_LENGTH, 1)
+    assert_eq(ATOMICS_WAIT_NAME, "wait")
+    assert_eq(ATOMICS_WAIT_LENGTH, 4)
+    assert_eq(ATOMICS_WAIT_ASYNC_NAME, "waitAsync")
+    assert_eq(ATOMICS_WAIT_ASYNC_LENGTH, 4)
+
+    let namespace = atomics_namespace_descriptor()
+    assert_msg(!namespace.writable && !namespace.enumerable && !namespace.configurable,
+        "Atomics namespace is immutable",
+    )
+    let method = atomics_add_descriptor()
+    assert_msg(method.writable && !method.enumerable && method.configurable,
+        "Atomics methods are writable, non-enumerable, configurable",
+    )
+    let tag = atomics_to_string_tag_descriptor()
+    assert_msg(!tag.writable && !tag.enumerable && tag.configurable,
+        "Atomics @@toStringTag metadata",
+    )
+}
+
+test "ValidateIntegerTypedArray receiver and waitable checks" {
+    let block = must_block(16)
+    defer {
+        let _ = block.release(1)
+    }
+    let view = shared_int32(block)
+    assert_msg(view.validate_integer(false) == Ok(void), "shared Int32Array is an integer view")
+    assert_msg(view.validate_integer(true) == Ok(void), "shared Int32Array is waitable")
+
+    let bytes = shared_view(block, 2, TypedArrayKind.Uint8, 0, 16)
+    assert_msg(bytes.validate_integer(false) == Ok(void), "Uint8Array supports numeric atomics")
+    match bytes.validate_integer(true) {
+        Ok(_) => assert_msg(false, "Uint8Array must not be waitable"),
+        Err(error) => assert_eq(error.kind, AtomicsErrorKind.TypeError),
+    }
+
+    let big = shared_view(block, 3, TypedArrayKind.BigInt64, 0, 2)
+    assert_msg(big.validate_integer(true) == Ok(void), "BigInt64Array is waitable")
+
+    let floats = shared_view(block, 4, TypedArrayKind.Float32, 0, 4)
+    match floats.validate_integer(false) {
+        Ok(_) => assert_msg(false, "Float32Array must be rejected"),
+        Err(error) => assert_eq(error.kind, AtomicsErrorKind.TypeError),
+    }
+
+    let clamped = shared_view(block, 5, TypedArrayKind.Uint8Clamped, 0, 16)
+    match clamped.validate_integer(false) {
+        Ok(_) => assert_msg(false, "Uint8ClampedArray must be rejected"),
+        Err(error) => assert_eq(error.kind, AtomicsErrorKind.TypeError),
+    }
+
+    let unshared = match TypedArrayView.exclusive(TypedArrayKind.Int32, 4) {
+        Ok(view) => view,
+        Err(error) => {
+            assert_msg(false, "exclusive Int32Array: " ++ error.format())
+            TypedArrayView.detached(TypedArrayKind.Int32, 0)
+        },
+    }
+    defer unshared.destroy()
+    assert_msg(
+        unshared.validate_integer(false) == Ok(void),
+        "numeric atomics accept an unshared view",
+    )
+    match unshared.validate_integer(true) {
+        Ok(_) => assert_msg(false, "wait operations reject an unshared view"),
+        Err(error) => assert_eq(error.kind, AtomicsErrorKind.TypeError),
+    }
+}
+
+test "detached and out-of-bounds views throw TypeError" {
+    let detached = TypedArrayView.detached(TypedArrayKind.Int32, 1)
+    expect_error(AtomicsErrorKind.TypeError, detached.validate_integer(false), "detached view")
+    assert_eq(detached.state(), ViewState.Detached)
+
+    let out_of_bounds = TypedArrayView.out_of_bounds(TypedArrayKind.BigInt64, 1)
+    expect_error(AtomicsErrorKind.TypeError, out_of_bounds.validate_integer(true),
+        "out-of-bounds view",
+    )
+    assert_eq(out_of_bounds.state(), ViewState.OutOfBounds)
+
+    let block = must_block(16)
+    defer {
+        let _ = block.release(6)
+    }
+    let live = shared_int32(block)
+    expect_error(AtomicsErrorKind.TypeError, live.as_detached().validate_integer(false),
+        "live view detached after construction",
+    )
+    expect_error(AtomicsErrorKind.TypeError, live.as_out_of_bounds().validate_integer(false),
+        "live view made out-of-bounds after construction",
+    )
+}
+
+test "ToIndex follows ToIntegerOrInfinity and safe-integer bounds" {
+    assert_eq(index_of(AtomicsValue.integer(3)), 3)
+    assert_eq(index_of(AtomicsValue.number(3.9)), 3)
+    assert_eq(index_of(AtomicsValue.number(-0.0)), 0)
+    assert_eq(index_of(AtomicsValue.number(0.0 / 0.0)), 0)
+    assert_eq(index_of(AtomicsValue.undefined()), 0)
+    assert_eq(index_of(AtomicsValue.null()), 0)
+    assert_eq(index_of(AtomicsValue.boolean(true)), 1)
+    assert_eq(index_of(AtomicsValue.string("4")), 4)
+    assert_eq(index_of(AtomicsValue.string("4.8")), 4)
+
+    expect_index_error(AtomicsErrorKind.RangeError, AtomicsValue.number(-1.0).to_index(),
+        "negative index",
+    )
+    expect_index_error(AtomicsErrorKind.RangeError,
+        AtomicsValue.number(1.0 / 0.0).to_index(), "infinite index",
+    )
+    expect_index_error(AtomicsErrorKind.RangeError,
+        AtomicsValue.number(9007199254740992.0).to_index(), "unsafe index",
+    )
+    expect_index_error(AtomicsErrorKind.TypeError, AtomicsValue.bigint(1).to_index(),
+        "BigInt index",
+    )
+    expect_index_error(AtomicsErrorKind.TypeError, AtomicsValue.object(7).to_index(),
+        "object index",
+    )
+}
