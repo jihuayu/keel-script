@@ -323,3 +323,53 @@ test("case hashes cover original bytes and malformed UTF-8 fails before parsing"
   fs.writeFileSync(casePath, invalid);
   assert.throws(() => buildCorpus({ corpusDir }), errorCode("ERR_TEST262_CASE_ENCODING"));
 });
+
+test("pinned paths reject symlink components even when target bytes match", (t) => {
+  const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-test262-pins-"));
+  t.after(() => fs.rmSync(tempDirectory, { recursive: true, force: true }));
+
+  const manifest = structuredClone(loadManifest());
+  const manifestPath = path.join(tempDirectory, "corpus_manifest.json");
+  fs.symlinkSync(TOOLS_ROOT, path.join(tempDirectory, "external"), "dir");
+  manifest.license.path = "external/LICENSE.test262";
+  assert.throws(() => verifyProvenance(manifest, { manifestPath }), {
+    code: "ERR_TEST262_LICENSE_FILE",
+    message: /symbolic links are not allowed/,
+  });
+
+  manifest.license.path = "LICENSE.test262";
+  fs.copyFileSync(path.join(TOOLS_ROOT, manifest.license.path),
+    path.join(tempDirectory, manifest.license.path));
+  const catalogDir = path.join(tempDirectory, "catalog");
+  fs.mkdirSync(catalogDir);
+  fs.copyFileSync(path.join(TOOLS_ROOT, "features.txt"), path.join(catalogDir, "features.txt"));
+  fs.symlinkSync(catalogDir, path.join(tempDirectory, "catalog-link"), "dir");
+  manifest.featureCatalog.path = "catalog-link/features.txt";
+  assert.throws(() => verifyProvenance(manifest, { manifestPath }), {
+    code: "ERR_TEST262_FEATURE_CATALOG_FILE",
+    message: /symbolic links are not allowed/,
+  });
+
+  fs.symlinkSync(path.join(TOOLS_ROOT, "harness"), path.join(tempDirectory, "harness"), "dir");
+  assert.throws(() => verifyHarness(manifest, { manifestPath }), {
+    code: "ERR_TEST262_HARNESS_FILE",
+    message: /symbolic links are not allowed/,
+  });
+});
+
+test("the CLI rejects a symlink as the corpus override root", (t) => {
+  const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-test262-root-"));
+  t.after(() => fs.rmSync(tempDirectory, { recursive: true, force: true }));
+  const corpusDir = path.join(tempDirectory, "corpus-link");
+  const manifest = loadManifest();
+  const originalRoot = path.resolve(TOOLS_ROOT, manifest.corpus.root);
+  fs.symlinkSync(originalRoot, corpusDir, "dir");
+
+  const validation = spawnSync(process.execPath, [CLI, "validate", "--corpus-dir", corpusDir], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  assert.ifError(validation.error);
+  assert.equal(validation.status, 1);
+  assert.match(validation.stderr, /symbolic links are not allowed as a corpus root/);
+});

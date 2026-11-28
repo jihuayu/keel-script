@@ -165,13 +165,33 @@ function requireDigest(value, field, manifestPath) {
   requireString(value, field, manifestPath, { pattern: SHA256_TAG });
 }
 
-function resolveContainedPath(baseDirectory, relativePath, field, manifestPath) {
-  const resolved = path.resolve(baseDirectory, relativePath);
+function requireContainedPath(baseDirectory, resolved, field, options) {
   const relative = path.relative(baseDirectory, resolved);
   if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    manifestFail(`'${field}' escapes ${baseDirectory}`, { manifestPath });
+    manifestFail(`'${field}' escapes ${baseDirectory}`, options);
   }
-  return resolved;
+  return relative;
+}
+
+function resolveContainedPath(baseDirectory, relativePath, field, options) {
+  const resolved = path.resolve(baseDirectory, relativePath);
+  const relative = requireContainedPath(baseDirectory, resolved, field, options);
+  let current = baseDirectory;
+  let realPath;
+  try {
+    for (const segment of relative.split(path.sep)) {
+      current = path.join(current, segment);
+      if (fs.lstatSync(current).isSymbolicLink()) {
+        manifestFail(`symbolic links are not allowed in '${field}': ${current}`, options);
+      }
+    }
+    realPath = fs.realpathSync(resolved);
+  } catch (error) {
+    if (error instanceof Test262CorpusError) throw error;
+    manifestFail(`cannot resolve '${field}' at ${resolved}: ${error.message}`, options);
+  }
+  requireContainedPath(baseDirectory, realPath, field, options);
+  return realPath;
 }
 
 function readPinnedFile(filePath, field, manifestPath, code) {
@@ -482,18 +502,18 @@ export function verifyProvenance(manifest, {
   manifestPath = DEFAULT_MANIFEST_PATH,
 } = {}) {
   verifyUpstreamUrls(manifest, manifestPath);
-  const baseDirectory = path.dirname(path.resolve(manifestPath));
+  const baseDirectory = fs.realpathSync(path.dirname(path.resolve(manifestPath)));
   const licensePath = resolveContainedPath(
     baseDirectory,
     manifest.license.path,
     "license.path",
-    manifestPath,
+    { manifestPath, code: "ERR_TEST262_LICENSE_FILE" },
   );
   const catalogPath = resolveContainedPath(
     baseDirectory,
     manifest.featureCatalog.path,
     "featureCatalog.path",
-    manifestPath,
+    { manifestPath, code: "ERR_TEST262_FEATURE_CATALOG_FILE" },
   );
 
   const licenseBytes = readPinnedFile(
@@ -559,12 +579,13 @@ export function verifyProvenance(manifest, {
 export function verifyHarness(manifest, {
   manifestPath = DEFAULT_MANIFEST_PATH,
 } = {}) {
-  const baseDirectory = path.dirname(path.resolve(manifestPath));
+  const baseDirectory = fs.realpathSync(path.dirname(path.resolve(manifestPath)));
+  const options = { manifestPath, code: "ERR_TEST262_HARNESS_FILE" };
   const harnessRoot = resolveContainedPath(
     baseDirectory,
     manifest.harness.root,
     "harness.root",
-    manifestPath,
+    options,
   );
 
   const files = manifest.harness.files.map((file) => {
@@ -572,7 +593,7 @@ export function verifyHarness(manifest, {
       harnessRoot,
       file.path,
       `harness.files.${file.path}`,
-      manifestPath,
+      options,
     );
     const bytes = readPinnedFile(
       filePath,
@@ -619,10 +640,16 @@ function isExcludedName(name, manifest) {
 export function discoverTest262Files(corpusRoot, manifest) {
   let rootStats;
   try {
-    rootStats = fs.statSync(corpusRoot);
+    rootStats = fs.lstatSync(path.resolve(corpusRoot));
   } catch {
     throw new Test262CorpusError(`corpus directory does not exist: ${corpusRoot}`, {
       code: "ERR_TEST262_CORPUS_ROOT",
+      source: corpusRoot,
+    });
+  }
+  if (rootStats.isSymbolicLink()) {
+    throw new Test262CorpusError(`symbolic links are not allowed as a corpus root: ${corpusRoot}`, {
+      code: "ERR_TEST262_CORPUS_SYMLINK",
       source: corpusRoot,
     });
   }
