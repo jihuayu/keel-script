@@ -109,7 +109,7 @@ impl ModuleCompiler {
     fn next_priv_atom(self, raw_name: String) -> u32 {
         let id = self.counters.iter_get(1)
         let _ = self.counters.set(1, id + 1)
-        return self.atoms.intern("__priv#" ++ fmt_i64(id) ++ "_" ++ raw_name)
+        return self.atoms.intern("#private:" ++ self.file ++ ":" ++ fmt_i64(id) ++ ":" ++ raw_name)
     }
 
     fn resolve_priv_atom(self, raw_name: String) -> Result[u32, ScriptError] {
@@ -1578,11 +1578,12 @@ impl ModuleCompiler {
         }
 
         let mut init_helper_atom: i64 = -1
+        let mut init_helper_reg: u16 = 0
         if need_inst_init {
             let helper_name = "#class_init_" ++ fmt_i64(class_id as i64)
             init_helper_atom = self.atoms.intern(helper_name) as i64
-            let init_helper_reg = self.declare_local(helper_name, true, true)
-            let fn_idx = try self.compile_instance_initializer_fn(cls, class_id)
+            init_helper_reg = self.declare_local(helper_name, true, true)
+            let fn_idx = try self.compile_instance_initializer_fn(cls, class_id, init_helper_atom as i32)
             let _ = self.emit(OP_CLOSURE, init_helper_reg, 0, 0, fn_idx as i64, cls.offset)
         }
 
@@ -1604,6 +1605,9 @@ impl ModuleCompiler {
         let proto_reg = self.alloc_reg()
         let _ = self.emit(OP_GET_PROP_IC, proto_reg, ctor_reg, 65535, ATOM_PROTOTYPE as i64, cls.offset)
         let _ = self.emit(OP_SET_HOME_OBJ, ctor_reg, proto_reg, 0, 0, cls.offset)
+        if need_inst_init {
+            let _ = self.emit(OP_SET_HOME_OBJ, init_helper_reg, proto_reg, 0, 0, cls.offset)
+        }
 
         mi = 0
         while mi < cls.members.len() {
@@ -1685,7 +1689,7 @@ impl ModuleCompiler {
         return Ok(dst)
     }
 
-    fn compile_instance_initializer_fn(self, cls: ClassDeclData, class_id: i32) -> Result[u32, ScriptError] {
+    fn compile_instance_initializer_fn(self, cls: ClassDeclData, class_id: i32, home_binding: i32) -> Result[u32, ScriptError] {
         self.active_frames.push(FuncState {
             name_atom: self.atoms.intern("<init_fields>"),
             param_count: 0,
@@ -1699,7 +1703,7 @@ impl ModuleCompiler {
             is_generator: false,
             is_constructor: false,
             is_derived_ctor: false,
-            self_fn_reg: -1,
+            self_fn_reg: home_binding,
             init_fields_fn_reg: -1,
             code: Vec[Instr].new(),
             locals: Vec[LocalVar].new(),
