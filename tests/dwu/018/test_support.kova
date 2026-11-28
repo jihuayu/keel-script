@@ -198,6 +198,30 @@ pub fn large_constant_module() -> BytecodeModule {
     )
 }
 
+pub fn oversized_constants_module() -> BytecodeModule {
+    let text = repeat("a", 4 * 1024 * 1024)
+    let constants = Vec[Constant].with_capacity(17)
+    let mut index = 0
+    while index < 17 {
+        constants.push(Constant.Text(text))
+        index += 1
+    }
+    let limits = ResourceLimits {
+        max_stack: 16,
+        max_locals: 8,
+        max_constants: 32,
+        max_instructions: 16,
+        max_recursion: 4,
+        max_memory_bytes: 1048576,
+    }
+    return BytecodeModule.create(
+        fixture_source(),
+        limits,
+        constants,
+        Vec[WireFunction].with_capacity(0),
+    )
+}
+
 pub fn load_fixture() -> Result[ByteBuffer, i64] {
     let fs = OsFs.open(".") catch |_| { return Err(1) }
     defer fs.destroy()

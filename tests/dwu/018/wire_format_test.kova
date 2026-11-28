@@ -11,6 +11,8 @@ import bytecode.wire_format.wire_format.{
     ResourceLimits,
     SourceIdentity,
     decode_bytecode,
+    decode_bytecode_hex,
+    decode_bytecode_hex_with_policy,
     encode_bytecode,
     encode_bytecode_hex,
 }
@@ -185,9 +187,18 @@ fn test_golden_fixture() -> void {
         return
     }
     assert_msg(encoded_hex == fixture_hex, "golden hexadecimal fixture")
+    let hex_decoded = decode_bytecode_hex(fixture_hex) catch |_| {
+        assert_msg(false, "golden hexadecimal decode")
+        encoded.destroy()
+        expected.destroy()
+        decoded.destroy()
+        return
+    }
+    assert_msg(hex_decoded.same_as(expected), "golden hexadecimal decode model")
 
     let source = ByteBuffer.from_str(SOURCE_TEXT) catch |_| {
         assert_msg(false, "allocate golden source")
+        hex_decoded.destroy()
         encoded.destroy()
         expected.destroy()
         decoded.destroy()
@@ -196,6 +207,7 @@ fn test_golden_fixture() -> void {
     assert_msg(decoded.source.matches(source), "golden fixture source identity")
 
     source.destroy()
+    hex_decoded.destroy()
     encoded.destroy()
     expected.destroy()
     decoded.destroy()
@@ -316,6 +328,89 @@ fn test_large_constant_round_trip() -> void {
     encoded.destroy()
     module.destroy()
     println("large constant round trip ok")
+}
+
+fn test_encoder_size_preflight() -> void {
+    let module = oversized_constants_module()
+    let audit = LeakAudit.read()
+    arm_allocation_failure(0)
+    let result = encode_bytecode(module)
+    let hit = allocation_failure_hit()
+    disarm_allocation_failure()
+    assert_msg(!hit, "encoder size preflight must run before allocation")
+    match result {
+        Ok(bytes) => {
+            bytes.destroy()
+            assert_msg(false, "oversized encode must be rejected")
+        },
+        Err(error) => {
+            assert_msg(
+                error.code() == "limit_exceeded",
+                "oversized encode: got " ++ error.code(),
+            )
+        },
+    }
+    audit.unchanged("encoder size preflight cleanup")
+    module.destroy()
+    println("encoder size preflight ok")
+}
+
+fn test_decode_hex_preflight() -> void {
+    let base = DecodePolicy.canonical()
+    let policy = DecodePolicy {
+        max_file_bytes: 8,
+        max_constants: base.max_constants,
+        max_functions: base.max_functions,
+        max_instructions: base.max_instructions,
+        max_string_bytes: base.max_string_bytes,
+    }
+    let oversized = repeat("00", 9)
+    arm_allocation_failure(0)
+    let result = decode_bytecode_hex_with_policy(oversized, policy)
+    let hit = allocation_failure_hit()
+    disarm_allocation_failure()
+    assert_msg(!hit, "hex size preflight must run before allocation")
+    match result {
+        Ok(module) => {
+            module.destroy()
+            assert_msg(false, "oversized hex must be rejected")
+        },
+        Err(error) => {
+            assert_msg(
+                error.code() == "limit_exceeded",
+                "oversized hex: got " ++ error.code(),
+            )
+        },
+    }
+
+    let exact = repeat("zz", 8)
+    match decode_bytecode_hex_with_policy(exact, policy) {
+        Ok(module) => {
+            module.destroy()
+            assert_msg(false, "invalid hex at the cap must be rejected")
+        },
+        Err(error) => {
+            assert_msg(
+                error.code() == "invalid_header",
+                "invalid hex at the cap: got " ++ error.code(),
+            )
+        },
+    }
+
+    let odd = repeat("0", 3)
+    match decode_bytecode_hex_with_policy(odd, policy) {
+        Ok(module) => {
+            module.destroy()
+            assert_msg(false, "odd hex length must be rejected")
+        },
+        Err(error) => {
+            assert_msg(
+                error.code() == "invalid_header",
+                "odd hex length: got " ++ error.code(),
+            )
+        },
+    }
+    println("decode hex preflight ok")
 }
 
 fn test_corruption_rejection() -> void {
@@ -576,6 +671,8 @@ fn main() -> i64 {
     test_decoder_cleanup_on_truncation()
     test_decoder_oom_recovery()
     test_large_constant_round_trip()
+    test_encoder_size_preflight()
+    test_decode_hex_preflight()
     test_corruption_rejection()
     test_declared_limits()
     test_encoder_validation()
