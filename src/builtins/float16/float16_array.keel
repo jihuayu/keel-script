@@ -18,6 +18,7 @@ pub struct Float16Array {
     byte_offset: i64,
     requested_length: i64,
     tracking_length: bool,
+    owns_buffer: bool,
 }
 
 impl Float16Array {
@@ -34,6 +35,7 @@ impl Float16Array {
             byte_offset: 0,
             requested_length: length,
             tracking_length: false,
+            owns_buffer: true,
         })
     }
 
@@ -77,6 +79,7 @@ impl Float16Array {
             byte_offset: byte_offset,
             requested_length: length,
             tracking_length: false,
+            owns_buffer: false,
         })
     }
 
@@ -111,6 +114,7 @@ impl Float16Array {
                 remaining / F16_BYTES_PER_ELEMENT
             },
             tracking_length: buffer.is_resizable(),
+            owns_buffer: false,
         })
     }
 
@@ -145,6 +149,9 @@ impl Float16Array {
     }
 
     pub fn byte_offset(self) -> i64 {
+        if !self.in_bounds() {
+            return 0
+        }
         return self.byte_offset
     }
 
@@ -210,6 +217,9 @@ impl Float16Array {
     }
 
     pub fn slice(self, start: i64, end: i64) -> Result[Float16Array, Float16Error] {
+        if !self.in_bounds() {
+            return Err(Float16Error.type_error("Float16Array is detached or out of bounds"))
+        }
         let count = self.length()
         let relative_start = if start < 0 { count + start } else { start }
         let relative_end = if end < 0 { count + end } else { end }
@@ -252,6 +262,8 @@ impl Float16Array {
     }
 
     pub fn destroy(self) -> void {
-        self.buffer.destroy()
+        if self.owns_buffer {
+            self.buffer.destroy()
+        }
     }
 }

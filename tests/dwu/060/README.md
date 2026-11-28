@@ -28,8 +28,12 @@ Coverage includes:
 - `Float16Array.BYTES_PER_ELEMENT == 2`, constructor name/length, prototype
   metadata, and immutable `BYTES_PER_ELEMENT` descriptors;
 - shared `ArrayBuffer` views, alignment and bounds failures, detached-buffer
-  behavior, resizable tracking views, and inert indexed out-of-bounds access;
+  behavior, borrowed-view lifetime, resizable tracking views, transfer
+  resizability, fallible allocation failures, and inert indexed out-of-bounds
+  access;
 - `DataView` big-endian defaults, explicit little-endian access, offsets,
-  raw binary16 patterns, partial reads/writes, and detached/OOB errors; and
+  raw binary16 patterns, partial reads/writes, invalidated-view `TypeError`s,
+  and detached/OOB errors;
+- invalidated `Float16Array` byte offsets and `slice` errors; and
 - `Math.f16round` values, signed zero, infinities, NaNs, and property
   descriptors.

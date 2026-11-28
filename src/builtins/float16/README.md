@@ -28,7 +28,10 @@ The canonical constants are exported, including `0x0000`, `0x8000`, `0x0001`,
 `ArrayBuffer` owns a growable `Vec[u8]` plus shared state for resizability and
 detachment. Copies of the struct alias the same backing vectors, so
 `Float16Array` and `DataView` objects created from the same buffer observe each
-other's writes and detachment state.
+other's writes and detachment state. An `ArrayBuffer` value is the explicit
+owner: views created with `from_buffer`, `from_buffer_auto`, or `DataView`
+borrow it, and destroying a borrowed `Float16Array` does not release the shared
+storage.
 
 ```keel
 import builtins.float16.{ArrayBuffer, DataView, Float16Array, Float16Error, Math}

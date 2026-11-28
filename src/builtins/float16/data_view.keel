@@ -82,16 +82,23 @@ impl DataView {
         return self.buffer.is_detached()
     }
 
-    pub fn byte_length(self) -> i64 {
+    pub fn in_bounds(self) -> bool {
         if self.buffer.is_detached() || self.byte_offset < 0 ||
         self.byte_offset > self.buffer.byte_length() {
+            return false
+        }
+        if self.tracking_length {
+            return true
+        }
+        return self.requested_byte_length <= self.buffer.byte_length() - self.byte_offset
+    }
+
+    pub fn byte_length(self) -> i64 {
+        if !self.in_bounds() {
             return 0
         }
         if self.tracking_length {
             return self.buffer.byte_length() - self.byte_offset
-        }
-        if self.requested_byte_length > self.buffer.byte_length() - self.byte_offset {
-            return 0
         }
         return self.requested_byte_length
     }
@@ -116,8 +123,14 @@ impl DataView {
         if self.buffer.is_detached() {
             return Err(Float16Error.type_error("DataView buffer is detached"))
         }
+        if byte_offset < 0 || size < 0 {
+            return Err(Float16Error.range_error("DataView access is out of bounds"))
+        }
+        if !self.in_bounds() {
+            return Err(Float16Error.type_error("DataView is out of bounds"))
+        }
         let available = self.byte_length()
-        if byte_offset < 0 || size < 0 || byte_offset > available || size > available - byte_offset {
+        if byte_offset > available || size > available - byte_offset {
             return Err(Float16Error.range_error("DataView access is out of bounds"))
         }
         return Ok(void)

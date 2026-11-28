@@ -68,6 +68,21 @@ fn expect_array_error(result: Result[Float16Array, Float16Error], kind: Float16E
     }
 }
 
+fn expect_buffer_error(result: Result[ArrayBuffer, Float16Error], kind: Float16ErrorKind,
+    name: String, label: String,
+) -> void {
+    match result {
+        Ok(buffer) => {
+            buffer.destroy()
+            assert_msg(false, label ++ ": expected " ++ name)
+        },
+        Err(error) => {
+            assert_msg(error.kind == kind, label ++ ": wrong error kind")
+            assert_msg(error.name == name, label ++ ": wrong error name")
+        },
+    }
+}
+
 fn expect_dataview_error(result: Result[DataView, Float16Error], kind: Float16ErrorKind,
     name: String, label: String,
 ) -> void {
@@ -294,6 +309,40 @@ test "shared buffer views observe writes and detachment" {
     )
 }
 
+test "destroying a borrowed Float16Array preserves shared storage" {
+    println("[float16_builtins_test] borrowed view lifetime")
+    let buffer = buffer_ok(4)
+    defer buffer.destroy()
+    let array = view_ok(buffer, 0, 2)
+    let data = data_view_ok(buffer)
+
+    assert_msg(array.set_element(0, 1.0), "write through borrowed view")
+    array.destroy()
+    assert_eq(buffer.byte_length(), 4)
+    assert_eq(data.get_f16_bits(0, true) catch |_| { 0 }, F16_ONE_BITS)
+    assert_eq(data.get_float16_le(0) catch |_| { -1.0 }, 1.0)
+}
+
+test "ArrayBuffer allocation failures return RangeError without resizing" {
+    println("[float16_builtins_test] allocation failures")
+    expect_buffer_error(ArrayBuffer.new(9223372036854775807),
+        Float16ErrorKind.RangeError, "RangeError", "oversized ArrayBuffer",
+    )
+
+    let buffer = match ArrayBuffer.resizable(0, 9223372036854775807) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "large resizable buffer: " ++ error.format())
+            buffer_ok(0)
+        },
+    }
+    defer buffer.destroy()
+    expect_void_error(buffer.resize(9223372036854775807),
+        Float16ErrorKind.RangeError, "RangeError", "oversized resize",
+    )
+    assert_eq(buffer.byte_length(), 0)
+}
+
 test "resizable ArrayBuffer views track length and validate bounds" {
     println("[float16_builtins_test] resizable views")
     let buffer = match ArrayBuffer.resizable(4, 8) {
@@ -325,6 +374,66 @@ test "resizable ArrayBuffer views track length and validate bounds" {
     )
 }
 
+test "ArrayBuffer transfer preserves resizability and validates the maximum" {
+    println("[float16_builtins_test] transfer")
+    let buffer = match ArrayBuffer.resizable(4, 8) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "resizable transfer source: " ++ error.format())
+            buffer_ok(0)
+        },
+    }
+    defer buffer.destroy()
+
+    expect_buffer_error(buffer.transfer(9), Float16ErrorKind.RangeError, "RangeError",
+        "transfer beyond maxByteLength",
+    )
+    assert_msg(!buffer.is_detached(), "failed transfer must keep the source attached")
+    assert_eq(buffer.byte_length(), 4)
+
+    let replacement = match buffer.transfer(6) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "valid transfer: " ++ error.format())
+            buffer_ok(0)
+        },
+    }
+    defer replacement.destroy()
+    assert_msg(buffer.is_detached(), "successful transfer detaches the source")
+    assert_eq(replacement.byte_length(), 6)
+    assert_eq(replacement.max_byte_length(), 8)
+    assert_msg(replacement.is_resizable(), "transfer preserves resizability")
+    replacement.resize(8) catch |error| {
+        assert_msg(false, "transferred maximum was not preserved: " ++ error.format())
+    }
+    assert_eq(replacement.byte_length(), 8)
+}
+
+test "DataView invalidated by resizing reports TypeError" {
+    println("[float16_builtins_test] invalidated DataView")
+    let buffer = match ArrayBuffer.resizable(8, 8) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "resizable DataView buffer: " ++ error.format())
+            buffer_ok(0)
+        },
+    }
+    defer buffer.destroy()
+    let view = data_view_range(buffer, 2, 4)
+    buffer.resize(4) catch |error| {
+        assert_msg(false, "shrink DataView buffer: " ++ error.format())
+    }
+
+    assert_msg(!view.in_bounds(), "shrunk range must be out of bounds")
+    assert_eq(view.byte_length(), 0)
+    expect_f64_error(view.get_float16(0), Float16ErrorKind.TypeError, "TypeError",
+        "out-of-bounds get",
+    )
+    expect_void_error(view.set_float16(0, 1.0), Float16ErrorKind.TypeError, "TypeError",
+        "out-of-bounds set",
+    )
+}
+
 test "Float16Array out-of-bounds access is inert" {
     println("[float16_builtins_test] out-of-bounds")
     let array = array_ok(2)
@@ -338,6 +447,44 @@ test "Float16Array out-of-bounds access is inert" {
     assert_msg(!array.set_bits(-1, F16_ONE_BITS), "negative set")
     assert_msg(!array.set_bits(2, F16_ONE_BITS), "past-end set")
     assert_msg(!array.set_element(99, 1.0), "far past-end set")
+}
+
+test "invalidated Float16Array reports zero offset and rejects slice" {
+    println("[float16_builtins_test] invalidated Float16Array")
+    let buffer = match ArrayBuffer.resizable(8, 8) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "resizable Float16Array buffer: " ++ error.format())
+            buffer_ok(0)
+        },
+    }
+    defer buffer.destroy()
+    let array = view_ok(buffer, 2, 2)
+    assert_eq(array.byte_offset(), 2)
+
+    buffer.resize(4) catch |error| {
+        assert_msg(false, "shrink Float16Array buffer: " ++ error.format())
+    }
+    assert_eq(array.length(), 0)
+    assert_eq(array.byte_offset(), 0)
+    expect_array_error(array.slice(0, 0), Float16ErrorKind.TypeError, "TypeError",
+        "out-of-bounds empty slice",
+    )
+
+    buffer.resize(8) catch |error| {
+        assert_msg(false, "grow Float16Array buffer: " ++ error.format())
+    }
+    assert_eq(array.byte_offset(), 2)
+    assert_eq(array.length(), 2)
+
+    buffer.detach()
+    assert_eq(array.byte_offset(), 0)
+    expect_array_error(array.slice(0, 0), Float16ErrorKind.TypeError, "TypeError",
+        "detached empty slice",
+    )
+    expect_array_error(array.slice(0, 1), Float16ErrorKind.TypeError, "TypeError",
+        "detached slice",
+    )
 }
 
 test "DataView honors big-endian default and explicit little-endian order" {
