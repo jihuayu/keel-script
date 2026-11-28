@@ -8,7 +8,7 @@ import std.unicode.properties.{
 }
 
 import regexp.v_sets.casefold.{simple_fold, simple_fold_string}
-import regexp.v_sets.codepoints.{slice}
+import regexp.v_sets.codepoints.{slice, take_buffer_string}
 import regexp.v_sets.parser.{
     ParseErrorKind, parse_class_set, validate_class_set,
 }
@@ -319,6 +319,10 @@ test "class strings preserve NUL through parsing and case folding" {
     assert(folded.contains_string_caseless("aB\0ẞ"))
     assert(!folded.contains_string_caseless("aB\0X"))
     assert(!folded.contains_string_caseless("aB"))
+}
+
+test "failed string buffers convert to empty strings" {
+    assert_eq(take_buffer_string(0), "")
 }
 
 test "negated classes reject static string content" {

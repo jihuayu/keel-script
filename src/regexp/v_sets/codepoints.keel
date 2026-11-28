@@ -110,9 +110,14 @@ pub fn push_code_point(buffer: i64, code: i64) -> void {
 }
 
 // Copy the buffer by byte length and reset it. Load the String value before
-// the caller frees the buffer that holds its descriptor.
+// the caller frees the buffer that holds its descriptor. A failed buffer
+// allocation yields a null descriptor, so preserve the empty-string result.
 pub fn take_buffer_string(buffer: i64) -> String {
-    return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+    let descriptor = unsafe { keel_buf_take_text_value(buffer) }
+    if descriptor == 0 {
+        return ""
+    }
+    return unsafe { ptr_load[String](descriptor, 0) }
 }
 
 pub fn from_code_points(values: Vec[i64]) -> String {
