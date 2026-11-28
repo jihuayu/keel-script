@@ -50,6 +50,7 @@ struct Options {
     max_objects: i64,
     max_call_depth: i64,
     is_module: bool,
+    strict_mode: bool,
     check_leaks: bool,
     require_done: bool,
 }
@@ -139,7 +140,7 @@ fn precheck_source(file: String, source: String) -> i64 {
 
 fn usage() -> void {
     println("usage: keel-script-eval [--file] <path> [--harness <path>]... [--fuel <n>]")
-    println("       [--max-objects <n>] [--max-call-depth <n>] [--module] [--check-leaks] [--async]")
+    println("       [--max-objects <n>] [--max-call-depth <n>] [--module] [--strict] [--check-leaks] [--async]")
 }
 
 fn parse_args(argv: Vec[String]) -> Result[Options, String] {
@@ -150,6 +151,7 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
     let mut max_objects = DEFAULT_MAX_OBJECTS
     let mut max_call_depth = DEFAULT_MAX_CALL_DEPTH
     let mut is_module = false
+    let mut strict_mode = false
     let mut check_leaks = false
     let mut require_done = false
     let mut index = 1
@@ -197,6 +199,9 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
         } else if arg == "--module" {
             is_module = true
             index += 1
+        } else if arg == "--strict" {
+            strict_mode = true
+            index += 1
         } else if arg == "--check-leaks" {
             check_leaks = true
             index += 1
@@ -225,6 +230,7 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
         max_objects: max_objects,
         max_call_depth: max_call_depth,
         is_module: is_module,
+        strict_mode: strict_mode,
         check_leaks: check_leaks,
         require_done: require_done,
     })
@@ -359,9 +365,59 @@ fn preload_imports(rt: TsRuntime, parent_path: String, source: String,
     }
 }
 
-fn compose_source(harnesses: Vec[String], body: String) -> Result[String, String] {
+fn has_use_strict_directive(source: String) -> bool {
+    let size = unsafe { keel_str_byte_len(source) }
+    let mut index = 0
+    while index < size {
+        let byte = unsafe { keel_str_byte_at(source, index) }
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            index += 1
+        } else if byte == 47 && index + 1 < size &&
+                  unsafe { keel_str_byte_at(source, index + 1) } == 47 {
+            index += 2
+            while index < size && unsafe { keel_str_byte_at(source, index) } != 10 {
+                index += 1
+            }
+        } else if byte == 47 && index + 1 < size &&
+                  unsafe { keel_str_byte_at(source, index + 1) } == 42 {
+            index += 2
+            while index + 1 < size {
+                if unsafe { keel_str_byte_at(source, index) } == 42 &&
+                   unsafe { keel_str_byte_at(source, index + 1) } == 47 {
+                    index += 2
+                    break
+                }
+                index += 1
+            }
+        } else {
+            break
+        }
+    }
+    if index >= size {
+        return false
+    }
+    let quote = unsafe { keel_str_byte_at(source, index) }
+    if quote != 34 && quote != 39 {
+        return false
+    }
+    let start = index + 1
+    let mut end = start
+    while end < size && unsafe { keel_str_byte_at(source, end) } != quote {
+        if unsafe { keel_str_byte_at(source, end) } == 92 {
+            return false
+        }
+        end += 1
+    }
+    return end < size && byte_slice(source, start, end) == "use strict"
+}
+
+fn compose_source(harnesses: Vec[String], body: String, strict_mode: bool) -> Result[String, String] {
     let mut writer = StringWriter.create()
     defer writer.close()
+    if strict_mode && !has_use_strict_directive(body) {
+        writer.write_str("\"use strict\";") catch |_| {}
+        writer.write_str("\n") catch |_| {}
+    }
     let mut index = 0
     while index < harnesses.len() {
         let harness_path = harnesses.iter_get(index)
@@ -460,7 +516,7 @@ fn main() -> i64 {
         print_error("IOError", "HostError", message)
         return 4
     }
-    let composed = compose_source(options.harnesses, source)
+    let composed = compose_source(options.harnesses, source, options.strict_mode)
     let program = match composed {
         Ok(value) => value,
         Err(message) => {

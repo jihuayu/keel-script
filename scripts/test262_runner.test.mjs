@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  executionPlan,
   isFixtureEntry,
   parseFrontmatter,
   walkJavaScriptFiles,
@@ -47,4 +48,11 @@ test("fixture names are excluded recursively from standalone discovery", (t) => 
   assert.deepEqual(discovered, ["case.js", "nested/case.js"]);
   assert.equal(isFixtureEntry("shared_FIXTURE.js"), true);
   assert.equal(isFixtureEntry("_FIXTURE"), true);
+});
+
+test("raw, onlyStrict, and noStrict produce distinct execution plans", () => {
+  assert.deepEqual(executionPlan({ flags: ["raw"] }), { raw: true, strict: false });
+  assert.deepEqual(executionPlan({ flags: ["raw", "onlyStrict"] }), { raw: true, strict: false });
+  assert.deepEqual(executionPlan({ flags: ["onlyStrict"] }), { raw: false, strict: true });
+  assert.deepEqual(executionPlan({ flags: ["noStrict"] }), { raw: false, strict: false });
 });

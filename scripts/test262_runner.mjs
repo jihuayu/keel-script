@@ -369,6 +369,15 @@ function expectedPhase(testCase) {
   return phase;
 }
 
+function executionPlan(testCase) {
+  const flags = new Set((testCase.flags || []).map((flag) => String(flag)));
+  const raw = flags.has("raw");
+  return {
+    raw,
+    strict: !raw && flags.has("onlyStrict"),
+  };
+}
+
 function classifyExecution(testCase, execution) {
   const diagnostic = diagnosticFor(execution.stderr);
   let outcome = "pass";
@@ -432,40 +441,44 @@ async function executeCase(binary, testCase, timeoutMs) {
   }
 
   const args = [testCase.absolutePath];
-  const harnessFiles = [];
-  for (const standardHarness of ["assert.js", "sta.js"]) {
-    const harnessPath = path.join(testCase.harnessDir, standardHarness);
-    if (fs.existsSync(harnessPath)) harnessFiles.push(harnessPath);
-  }
-  const missingIncludes = [];
-  for (const include of testCase.includes) {
-    if (include === "assert.js" || include === "sta.js") continue;
-    const includePath = path.join(testCase.harnessDir, include);
-    if (fs.existsSync(includePath)) {
-      harnessFiles.push(includePath);
-    } else {
-      missingIncludes.push(include);
+  const plan = executionPlan(testCase);
+  if (!plan.raw) {
+    const harnessFiles = [];
+    for (const standardHarness of ["assert.js", "sta.js"]) {
+      const harnessPath = path.join(testCase.harnessDir, standardHarness);
+      if (fs.existsSync(harnessPath)) harnessFiles.push(harnessPath);
     }
-  }
-  if (missingIncludes.length > 0) {
-    return {
-      ...testCase,
-      code: null,
-      stdout: "",
-      stderr: "",
-      timedOut: false,
-      spawnError: null,
-      timeoutMs,
-      diagnostic: null,
-      outcome: testCase.expectedGap ? "gap" : "fail",
-      reason: `missing harness include(s): ${missingIncludes.join(", ")}`,
-    };
-  }
-  for (const harnessPath of harnessFiles) {
-    args.push("--harness", harnessPath);
+    const missingIncludes = [];
+    for (const include of testCase.includes) {
+      if (include === "assert.js" || include === "sta.js") continue;
+      const includePath = path.join(testCase.harnessDir, include);
+      if (fs.existsSync(includePath)) {
+        harnessFiles.push(includePath);
+      } else {
+        missingIncludes.push(include);
+      }
+    }
+    if (missingIncludes.length > 0) {
+      return {
+        ...testCase,
+        code: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        spawnError: null,
+        timeoutMs,
+        diagnostic: null,
+        outcome: testCase.expectedGap ? "gap" : "fail",
+        reason: `missing harness include(s): ${missingIncludes.join(", ")}`,
+      };
+    }
+    for (const harnessPath of harnessFiles) {
+      args.push("--harness", harnessPath);
+    }
   }
   if (testCase.flags.includes("module")) args.push("--module");
   if (testCase.flags.includes("async")) args.push("--async");
+  if (plan.strict) args.push("--strict");
 
   const started = process.hrtime.bigint();
   const execution = await runProcess(binary, args, timeoutMs);
@@ -894,6 +907,7 @@ if (IS_MAIN) {
 }
 
 export {
+  executionPlan,
   isFixtureEntry,
   parseFrontmatter,
   walkJavaScriptFiles,
