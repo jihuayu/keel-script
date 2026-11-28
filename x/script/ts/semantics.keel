@@ -902,10 +902,20 @@ impl LangSemantics for TsSemantics {
             return Ok(ScriptValue.from_bool(!is_nan(d) && !is_inf(d)))
         }
         if builtin_id == BI_QUEUE_MICROTASK {
+            let callback = arg_at(args, 0)
+            if !is_callable_obj(vm.realm, callback) {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "queueMicrotask requires a callback"))
+            }
+            let handler = try make_aux_native_fn(vm, BI_RUN_MICROTASK, 0, callback)
             vm.realm.enqueue_microtask(MicrotaskJob {
-                handler: arg_at(args, 0), arg: ScriptValue.undefined(), is_rejection: false, child_promise: -1, resume_susp_obj: -1,
+                handler: handler, arg: ScriptValue.undefined(), is_rejection: false, child_promise: -1, resume_susp_obj: -1,
             })
             return Ok(ScriptValue.undefined())
+        }
+        if builtin_id == BI_RUN_MICROTASK {
+            let empty = Vec[ScriptValue].new()
+            defer empty.destroy()
+            return vm.call_value(nf_cell.aux_val, ScriptValue.undefined(), empty)
         }
         if builtin_id == BI_CONSOLE_LOG {
             return Ok(ScriptValue.undefined())
@@ -1663,7 +1673,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
         return Ok(ScriptValue.from_object(out_id))
     }
     if bid == BI_ARRAY_FROM_ASYNC {
-        return exec_array_from_async(sem, vm, arg_at(args, 0), arg_at(args, 1), arg_at(args, 2))
+        return exec_array_from_async(vm, arg_at(args, 0), arg_at(args, 1), arg_at(args, 2))
     }
 
     if !this_val.is_object() {
@@ -2082,87 +2092,147 @@ fn flatten_into(vm: RegisterVm, out_id: u32, elems: Vec[ScriptValue], depth: i64
     return Ok(void)
 }
 
-// ES2026 `Array.fromAsync(asyncItems, mapfn?, thisArg?)`
-fn exec_array_from_async(sem: TsSemantics, vm: RegisterVm, items: ScriptValue, map_fn: ScriptValue, this_arg: ScriptValue) -> Result[ScriptValue, ScriptError] {
-    let out_promise = try vm.alloc_promise_object()
-    let out_arr = try vm.realm.alloc_array(4)
-    let has_map = is_callable_obj(vm.realm, map_fn)
+const FROM_ASYNC_ARRAY_LIKE: i64 = 0
+const FROM_ASYNC_ASYNC_ITERATOR: i64 = 1
+const FROM_ASYNC_SYNC_ITERATOR: i64 = 2
 
-    // Check async iterator first (`[Symbol.asyncIterator]`), else sync iterator whose values may be Promises!
-    let akey = symbol_to_prop_key(SYM_ASYNC_ITERATOR)
-    let afn = if items.is_object() { try vm.get_prop_fast_or_slow(items, akey, -1) } else { ScriptValue.undefined() }
-    if !afn.is_nullish() {
+// Each Array.fromAsync call owns one continuation state. The Promise and
+// pending reactions keep the inputs, result array, and callbacks reachable.
+struct FromAsyncSource {
+    mode: i64,
+    value: ScriptValue,
+    next: ScriptValue,
+    length: i64,
+}
+
+fn from_async_source(vm: RegisterVm, items: ScriptValue) -> Result[FromAsyncSource, ScriptError] {
+    let no_next = ScriptValue.undefined()
+    if items.is_string() {
+        let iter = try vm.lang.get_iterator(vm, items, false)
+        return Ok(FromAsyncSource { mode: FROM_ASYNC_SYNC_ITERATOR, value: iter, next: no_next, length: 0 })
+    }
+    let async_method = try vm.get_prop_fast_or_slow(items, symbol_to_prop_key(SYM_ASYNC_ITERATOR), -1)
+    let method = if async_method.is_nullish() {
+        try vm.get_prop_fast_or_slow(items, symbol_to_prop_key(SYM_ITERATOR), -1)
+    } else {
+        async_method
+    }
+    if !method.is_nullish() {
         let empty = Vec[ScriptValue].new()
-        let aiter = match vm.call_value(afn, items, empty) {
-            Ok(it) => it,
-            Err(e) => {
-                empty.destroy()
-                let je = try vm.error_to_js_val(e)
-                try vm.settle_promise(out_promise, false, je)
-                return Ok(ScriptValue.from_object(out_promise))
-            },
+        defer empty.destroy()
+        let iter = try vm.call_value(method, items, empty)
+        if !iter.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Array.fromAsync requires an iterator object"))
         }
-        empty.destroy()
-        try step_array_from_async_iter(vm, aiter, out_arr, out_promise, map_fn, has_map, this_arg, 0)
-        return Ok(ScriptValue.from_object(out_promise))
+        let mode = if async_method.is_nullish() { FROM_ASYNC_SYNC_ITERATOR } else { FROM_ASYNC_ASYNC_ITERATOR }
+        let next = try vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)
+        return Ok(FromAsyncSource { mode: mode, value: iter, next: next, length: 0 })
     }
 
-    let iter_res = sem.get_iterator(vm, items, false)
-    match iter_res {
-        Ok(siter) => {
-            try step_array_from_sync_iter_of_promises(sem, vm, siter, out_arr, out_promise, map_fn, has_map, this_arg, 0)
-        },
-        Err(e) => {
-            let je = try vm.error_to_js_val(e)
-            try vm.settle_promise(out_promise, false, je)
-        },
-    }
-    return Ok(ScriptValue.from_object(out_promise))
+    let length_value = try vm.get_prop_fast_or_slow(items, ATOM_LENGTH, -1)
+    let number = try js_to_number(vm, length_value)
+    let length = if is_nan(number) || number <= 0.0 { 0 }
+                 else if number >= 9007199254740991.0 { 9007199254740991 }
+                 else { number as i64 }
+    return Ok(FromAsyncSource { mode: FROM_ASYNC_ARRAY_LIKE, value: items, next: no_next, length: length })
 }
 
-fn step_array_from_async_iter(vm: RegisterVm, aiter: ScriptValue, out_arr: u32, out_promise: u32, map_fn: ScriptValue, has_map: bool, this_arg: ScriptValue, idx: i64) -> Result[void, ScriptError] {
-    let next_fn = try vm.get_prop_fast_or_slow(aiter, ATOM_NEXT, -1)
-    let empty = Vec[ScriptValue].new()
-    let step_p = try vm.call_value(next_fn, aiter, empty)
-    empty.destroy()
-    let pid = try vm.wrap_into_promise(step_p)
+fn exec_array_from_async(vm: RegisterVm, items: ScriptValue, map_fn: ScriptValue, this_arg: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    let promise = try vm.alloc_promise_object()
+    let started = start_array_from_async(vm, promise, items, map_fn, this_arg)
+    if let Err(err) = started { try reject_array_from_async(vm, promise, err) }
+    return Ok(ScriptValue.from_object(promise))
+}
 
-    // Store continuation state in a helper object attached to `BI_ARRAY_FROM_ASYNC_STEP`
-    let st_oid = try vm.realm.alloc_ordinary()
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("mode"), ScriptValue.from_i64(1), PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("iter"), aiter, PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("arr"), ScriptValue.from_object(out_arr), PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("prom"), ScriptValue.from_object(out_promise), PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("map"), if has_map { map_fn } else { ScriptValue.undefined() }, PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("thisArg"), this_arg, PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("idx"), ScriptValue.from_i64(idx), PROP_DEFAULT)
+fn reject_array_from_async(vm: RegisterVm, promise: u32, err: ScriptError) -> Result[void, ScriptError] {
+    if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+        return Err(err)
+    }
+    let reason = try vm.error_to_js_val(err)
+    return vm.settle_promise(promise, false, reason)
+}
 
-    let cb_fn = try make_aux_native_fn(vm, BI_ARRAY_FROM_ASYNC_STEP, 0, ScriptValue.from_object(st_oid))
-    let rej_fn = try make_promise_Capabilities_fn(vm, out_promise, false)
-    vm.attach_promise_reaction(pid, cb_fn, rej_fn, -1, -1)
+fn start_array_from_async(vm: RegisterVm, promise: u32, items: ScriptValue, map_fn: ScriptValue, this_arg: ScriptValue) -> Result[void, ScriptError] {
+    if !map_fn.is_undefined() && !is_callable_obj(vm.realm, map_fn) {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Array.fromAsync mapper must be callable"))
+    }
+    let source = try from_async_source(vm, items)
+    let arr = ScriptValue.from_object(try vm.realm.alloc_array(4))
+    let st = try vm.realm.alloc_ordinary()
+    let state = ScriptValue.from_object(st)
+    let step = try make_aux_native_fn(vm, BI_ARRAY_FROM_ASYNC_STEP, 0, state)
+    let append = try make_aux_native_fn(vm, BI_ARRAY_FROM_ASYNC_STEP, 1, state)
+    try vm.realm.define_own_prop(st, vm.realm.atoms.intern("mode"), ScriptValue.from_i64(source.mode), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st, vm.realm.atoms.intern("source"), source.value, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st, ATOM_NEXT, source.next, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st, ATOM_LENGTH, ScriptValue.from_i64(source.length), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st, vm.realm.atoms.intern("array"), arr, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st, ATOM_PROMISE, ScriptValue.from_object(promise), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st, vm.realm.atoms.intern("map"), map_fn, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st, vm.realm.atoms.intern("thisArg"), this_arg, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st, vm.realm.atoms.intern("step"), step, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st, vm.realm.atoms.intern("append"), append, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st, ATOM_REJECT, try make_promise_Capabilities_fn(vm, promise, false), PROP_DEFAULT)
+    return queue_from_async_input(vm, state, promise, arr)
+}
+
+fn queue_from_async_input(vm: RegisterVm, st: ScriptValue, promise: u32, arr: ScriptValue) -> Result[void, ScriptError] {
+    let mode = (try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("mode"), -1)).payload
+    let source = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("source"), -1)
+    let next = try vm.get_prop_fast_or_slow(st, ATOM_NEXT, -1)
+    let index = vm.realm.objects.iter_get(arr.obj_id() as i64).elements.len()
+    let value = if mode == FROM_ASYNC_ASYNC_ITERATOR {
+        let empty = Vec[ScriptValue].new()
+        defer empty.destroy()
+        try vm.call_value(next, source, empty)
+    } else if mode == FROM_ASYNC_SYNC_ITERATOR {
+        let item = if next.is_undefined() { try vm.lang.iter_next(vm, source) } else { try step_script_iterator(vm, source, next) }
+        if item.done { return vm.settle_promise(promise, true, arr) }
+        item.value
+    } else {
+        let length = (try vm.get_prop_fast_or_slow(st, ATOM_LENGTH, -1)).payload
+        if index >= length { return vm.settle_promise(promise, true, arr) }
+        try vm.lang.get_elem(vm, source, ScriptValue.from_i64(index))
+    }
+    let step = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("step"), -1)
+    return await_from_async_value(vm, st, value, step)
+}
+
+fn await_from_async_value(vm: RegisterVm, st: ScriptValue, value: ScriptValue, callback: ScriptValue) -> Result[void, ScriptError] {
+    let rejection = try vm.get_prop_fast_or_slow(st, ATOM_REJECT, -1)
+    let pending = try vm.wrap_into_promise(value)
+    vm.attach_promise_reaction(pending, callback, rejection, -1, -1)
     return Ok(void)
 }
 
-fn step_array_from_sync_iter_of_promises(sem: TsSemantics, vm: RegisterVm, siter: ScriptValue, out_arr: u32, out_promise: u32, map_fn: ScriptValue, has_map: bool, this_arg: ScriptValue, idx: i64) -> Result[void, ScriptError] {
-    let step = try sem.iter_next(vm, siter)
-    if step.done {
-        try vm.settle_promise(out_promise, true, ScriptValue.from_object(out_arr))
-        return Ok(void)
+fn continue_array_from_async(vm: RegisterVm, st: ScriptValue, promise: u32, mapped: bool, value: ScriptValue) -> Result[void, ScriptError] {
+    let arr = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("array"), -1)
+    let elements = vm.realm.objects.iter_get(arr.obj_id() as i64).elements
+    let mut item = value
+    if !mapped {
+        let mode = (try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("mode"), -1)).payload
+        if mode == FROM_ASYNC_ASYNC_ITERATOR {
+            if !item.is_object() {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator result is not an object"))
+            }
+            let done = try vm.get_prop_fast_or_slow(item, ATOM_DONE, -1)
+            if vm.lang.is_truthy(vm.realm, done) { return vm.settle_promise(promise, true, arr) }
+            item = try vm.get_prop_fast_or_slow(item, ATOM_VALUE, -1)
+        }
+        let mapper = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("map"), -1)
+        if !mapper.is_undefined() {
+            let this_arg = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("thisArg"), -1)
+            let args = Vec[ScriptValue].with_capacity(2)
+            defer args.destroy()
+            args.push(item)
+            args.push(ScriptValue.from_i64(elements.len()))
+            let result = try vm.call_value(mapper, this_arg, args)
+            let append = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("append"), -1)
+            return await_from_async_value(vm, st, result, append)
+        }
     }
-    let pid = try vm.wrap_into_promise(step.value)
-    let st_oid = try vm.realm.alloc_ordinary()
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("mode"), ScriptValue.from_i64(2), PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("iter"), siter, PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("arr"), ScriptValue.from_object(out_arr), PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("prom"), ScriptValue.from_object(out_promise), PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("map"), if has_map { map_fn } else { ScriptValue.undefined() }, PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("thisArg"), this_arg, PROP_DEFAULT)
-    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("idx"), ScriptValue.from_i64(idx), PROP_DEFAULT)
-
-    let cb_fn = try make_aux_native_fn(vm, BI_ARRAY_FROM_ASYNC_STEP, 0, ScriptValue.from_object(st_oid))
-    let rej_fn = try make_promise_Capabilities_fn(vm, out_promise, false)
-    vm.attach_promise_reaction(pid, cb_fn, rej_fn, -1, -1)
-    return Ok(void)
+    elements.push(item)
+    return queue_from_async_input(vm, st, promise, arr)
 }
 
 fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
@@ -2544,7 +2614,7 @@ fn format_int_radix(val: i64, radix: i64) -> String {
 }
 
 fn make_promise_Capabilities_fn(vm: RegisterVm, promise_oid: u32, is_resolve: bool) -> Result[ScriptValue, ScriptError] {
-    return make_aux_native_fn(vm, if is_resolve { BI_PROMISE_RESOLVE_FN } else { BI_PROMISE_REJECT_FN }, promise_oid as i64, ScriptValue.undefined())
+    return make_aux_native_fn(vm, if is_resolve { BI_PROMISE_RESOLVE_FN } else { BI_PROMISE_REJECT_FN }, promise_oid as i64, ScriptValue.from_object(promise_oid))
 }
 
 fn make_aux_native_fn(vm: RegisterVm, bid: i64, aux_i64: i64, aux_val: ScriptValue) -> Result[ScriptValue, ScriptError] {
@@ -2767,49 +2837,10 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
         return Ok(ScriptValue.undefined())
     }
     if bid == BI_ARRAY_FROM_ASYNC_STEP {
-        let st = nf_cell.aux_val
-        let mode = (try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("mode"), -1)).payload
-        let iter_v = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("iter"), -1)
-        let arr_v = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("arr"), -1)
-        let prom_v = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("prom"), -1)
-        let map_fn = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("map"), -1)
-        let this_arg = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("thisArg"), -1)
-        let idx = (try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("idx"), -1)).payload
-        let has_map = !map_fn.is_undefined()
-
-        let mut item = arg_at(args, 0)
-        if mode == 1 {
-            let done_v = try vm.get_prop_fast_or_slow(item, ATOM_DONE, -1)
-            if sem.is_truthy(vm.realm, done_v) {
-                try vm.settle_promise(prom_v.obj_id(), true, arr_v)
-                return Ok(ScriptValue.undefined())
-            }
-            item = try vm.get_prop_fast_or_slow(item, ATOM_VALUE, -1)
-        }
-        if has_map {
-            let margs = Vec[ScriptValue].with_capacity(2)
-            margs.push(item)
-            margs.push(ScriptValue.from_i64(idx))
-            let mres = vm.call_value(map_fn, this_arg, margs)
-            margs.destroy()
-            match mres {
-                Ok(mv) => { item = mv },
-                Err(e) => {
-                    let je = try vm.error_to_js_val(e)
-                    try vm.settle_promise(prom_v.obj_id(), false, je)
-                    return Ok(ScriptValue.undefined())
-                },
-            }
-        }
-        let mut ao = vm.realm.objects.iter_get(arr_v.obj_id() as i64)
-        ao.elements.push(item)
-        vm.realm.update_object(arr_v.obj_id(), ao)
-
-        if mode == 1 {
-            try step_array_from_async_iter(vm, iter_v, arr_v.obj_id(), prom_v.obj_id(), map_fn, has_map, this_arg, idx + 1)
-        } else {
-            try step_array_from_sync_iter_of_promises(sem, vm, iter_v, arr_v.obj_id(), prom_v.obj_id(), map_fn, has_map, this_arg, idx + 1)
-        }
+        let state = nf_cell.aux_val
+        let promise = try vm.get_prop_fast_or_slow(state, ATOM_PROMISE, -1)
+        let result = continue_array_from_async(vm, state, promise.obj_id(), nf_cell.aux_i64 == 1, arg_at(args, 0))
+        if let Err(err) = result { try reject_array_from_async(vm, promise.obj_id(), err) }
         return Ok(ScriptValue.undefined())
     }
     return Ok(ScriptValue.undefined())
