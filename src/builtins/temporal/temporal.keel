@@ -14,7 +14,7 @@ import date_math.{
     floor_div_i128, floor_div_i64, floor_mod_i128, floor_mod_i64, format_date,
     format_frac, format_time, format_year, i128_text, is_digit, iso_weekday,
     leap_year, max_epoch_nanoseconds, min_epoch_nanoseconds, month_days,
-    pad_i128, pad_i64, read_digits, text_byte, text_len,
+    pad_i64, read_digits, text_byte, text_len,
     text_slice, valid_date, valid_time, weekday_from_date,
 }
 import timezone.{
@@ -1069,9 +1069,14 @@ fn duration_from_nanoseconds(value: i128,
             "a relative date is required to balance years or months",
         ))
     }
+    // Once the largest field fits, every remaining field is bounded by its radix.
+    let largest_field = value / (try duration_unit_nanoseconds(largest))
+    if largest_field < -9223372036854775808 || largest_field > 9223372036854775807 {
+        return Err(temporal_error(TemporalErrorKind.OutOfRange,
+            "duration is outside the range of the requested unit",
+        ))
+    }
     let mut remaining = value
-    let mut years = 0
-    let mut months = 0
     let mut weeks = 0
     let mut days = 0
     if largest_code == 2 {
@@ -1107,8 +1112,8 @@ fn duration_from_nanoseconds(value: i128,
         microseconds = (remaining / NANOS_PER_MICROSECOND) as i64
         remaining -= (microseconds as i128) * NANOS_PER_MICROSECOND
     }
-    let nanoseconds = if largest_code <= 9 { remaining as i64 } else { 0 }
-    return Ok(Duration.new(years, months, weeks, days, hours, minutes, seconds,
+    let nanoseconds = remaining as i64
+    return Ok(Duration.new(0, 0, weeks, days, hours, minutes, seconds,
         milliseconds, microseconds, nanoseconds,
     ))
 }
@@ -1299,12 +1304,13 @@ fn duration_string(duration: Duration) -> String {
     let days = if duration.days < 0 { -duration.days } else { duration.days }
     let hours = if duration.hours < 0 { -duration.hours } else { duration.hours }
     let minutes = if duration.minutes < 0 { -duration.minutes } else { duration.minutes }
-    let seconds = if duration.seconds < 0 { -duration.seconds } else { duration.seconds }
-    let milliseconds = if duration.milliseconds < 0 { -duration.milliseconds } else { duration.milliseconds }
-    let microseconds = if duration.microseconds < 0 { -duration.microseconds } else { duration.microseconds }
-    let nanoseconds = if duration.nanoseconds < 0 { -duration.nanoseconds } else { duration.nanoseconds }
-    let subsecond = milliseconds as i128 * NANOS_PER_MILLISECOND +
-    microseconds as i128 * NANOS_PER_MICROSECOND + nanoseconds as i128
+    let second_nanoseconds = (duration.seconds as i128) * NANOS_PER_SECOND +
+    (duration.milliseconds as i128) * NANOS_PER_MILLISECOND +
+    (duration.microseconds as i128) * NANOS_PER_MICROSECOND +
+    duration.nanoseconds as i128
+    let magnitude = if second_nanoseconds < 0 { -second_nanoseconds } else { second_nanoseconds }
+    let seconds = magnitude / NANOS_PER_SECOND
+    let subsecond = (magnitude % NANOS_PER_SECOND) as i64
     let mut output = if negative { "-P" } else { "P" }
     if years != 0 {
         output = output ++ fmt_i64(years) ++ "Y"
@@ -1328,16 +1334,7 @@ fn duration_string(duration: Duration) -> String {
             output = output ++ fmt_i64(minutes) ++ "M"
         }
         if seconds != 0 || subsecond != 0 {
-            output = output ++ fmt_i64(seconds)
-            if subsecond != 0 {
-                let fraction = pad_i128(subsecond, 9)
-                let mut end = 9
-                while end > 0 && text_byte(fraction, end - 1) == 48 {
-                    end -= 1
-                }
-                output = output ++ "." ++ text_slice(fraction, 0, end)
-            }
-            output = output ++ "S"
+            output = output ++ i128_text(seconds) ++ format_frac(subsecond) ++ "S"
         }
     }
     if output == "P" || output == "-P" {

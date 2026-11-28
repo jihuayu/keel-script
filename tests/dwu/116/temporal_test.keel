@@ -376,6 +376,56 @@ fn test_durations() -> void {
     assert_msg(total == 90.0, "ninety minutes")
 }
 
+fn test_duration_second_carry() -> void {
+    let whole = Duration.new(0, 0, 0, 0, 0, 0, 0, 1000, 0, 0)
+    assert_eq(whole.to_string(), "PT1S")
+    let fractional = Duration.new(0, 0, 0, 0, 0, 0, -2, -999, -1000, -42)
+    assert_eq(fractional.to_string(), "-PT3.000000042S")
+    let parsed = Duration.from_string(fractional.to_string()) catch |err| {
+        assert_msg(false, "carried duration parse: " ++ err.format())
+        return
+    }
+    assert_eq(parsed.seconds, -3)
+    assert_eq(parsed.nanoseconds, -42)
+}
+
+fn assert_nanosecond_difference_overflow(start: Instant, end: Instant) -> void {
+    let difference = start.until_with_largest(end, DurationUnit.Nanosecond) catch |err| {
+        assert_msg(err.kind == TemporalErrorKind.OutOfRange, err.format())
+        return
+    }
+    assert_msg(false, "overflowing difference: " ++ difference.to_string())
+}
+
+fn test_instant_difference_range() -> void {
+    let start = Instant.from_epoch_nanoseconds(0) catch |err| {
+        assert_msg(false, "zero instant: " ++ err.format())
+        return
+    }
+    let two_to_32 = 4294967296 as i128
+    let end = Instant.from_epoch_nanoseconds(two_to_32 * two_to_32) catch |err| {
+        assert_msg(false, "distant instant: " ++ err.format())
+        return
+    }
+    assert_nanosecond_difference_overflow(start, end)
+    assert_nanosecond_difference_overflow(end, start)
+    let difference = start.until_with_largest(end, DurationUnit.Microsecond) catch |err| {
+        assert_msg(false, "microsecond difference: " ++ err.format())
+        return
+    }
+    assert_eq(difference.microseconds, 18446744073709551)
+    assert_eq(difference.nanoseconds, 616)
+    let minimum = Instant.from_epoch_nanoseconds(-9223372036854775808) catch |err| {
+        assert_msg(false, "minimum difference endpoint: " ++ err.format())
+        return
+    }
+    let smallest = start.until_with_largest(minimum, DurationUnit.Nanosecond) catch |err| {
+        assert_msg(false, "minimum i64 difference: " ++ err.format())
+        return
+    }
+    assert_eq(smallest.nanoseconds, -9223372036854775808)
+}
+
 fn test_maximum_instant() -> void {
     let maximum = Instant.from_epoch_seconds(8640000000000) catch |err| {
         assert_msg(false, "maximum instant: " ++ err.format())
@@ -482,6 +532,10 @@ fn main() -> i64 {
     println("zones ok")
     test_durations()
     println("durations ok")
+    test_duration_second_carry()
+    println("duration second carry ok")
+    test_instant_difference_range()
+    println("instant difference range ok")
     test_maximum_instant()
     println("maximum instant ok")
     test_half_rounding_ties()
@@ -490,6 +544,6 @@ fn main() -> i64 {
     println("duration grammar ok")
     test_plain_time_difference_units()
     println("plain-time difference units ok")
-    println("DWU 116: 12 groups passed, 0 skipped")
+    println("DWU 116: 14 groups passed, 0 skipped")
     return 0
 }
