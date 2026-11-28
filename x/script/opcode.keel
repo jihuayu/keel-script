@@ -1,0 +1,203 @@
+//! Shared register bytecode instructions, function prototypes, and frozen-ready ScriptModule.
+
+package x.script
+
+import atom
+import diagnostic
+import value
+import std.collections.{Vec}
+
+pub const OP_NOP: u8 = 0
+pub const OP_LOAD_UNDEF: u8 = 1
+pub const OP_LOAD_NULL: u8 = 2
+pub const OP_LOAD_BOOL: u8 = 3
+pub const OP_LOAD_INT: u8 = 4
+pub const OP_LOAD_CONST: u8 = 5
+pub const OP_LOAD_UNINIT: u8 = 6
+pub const OP_MOVE: u8 = 7
+
+pub const OP_JUMP: u8 = 8
+pub const OP_JUMP_IF_TRUE: u8 = 9
+pub const OP_JUMP_IF_FALSE: u8 = 10
+pub const OP_JUMP_IF_NULLISH: u8 = 11
+pub const OP_JUMP_IF_NOT_UNDEF: u8 = 12
+pub const OP_LOOP_BACKEDGE: u8 = 13
+
+pub const OP_CHECK_TDZ: u8 = 14
+pub const OP_GET_GLOBAL: u8 = 15
+pub const OP_SET_GLOBAL: u8 = 16
+pub const OP_DEF_GLOBAL: u8 = 17
+pub const OP_GET_UPVAL: u8 = 18
+pub const OP_SET_UPVAL: u8 = 19
+pub const OP_CLOSE_UPVALS: u8 = 20
+
+pub const OP_NEW_OBJ: u8 = 21
+pub const OP_NEW_ARR: u8 = 22
+pub const OP_ARR_PUSH: u8 = 23
+pub const OP_ARR_SPREAD: u8 = 24
+pub const OP_OBJ_SPREAD: u8 = 25
+pub const OP_COPY_DATA_PROPS: u8 = 26
+
+pub const OP_GET_PROP_IC: u8 = 27
+pub const OP_SET_PROP_IC: u8 = 28
+pub const OP_DEFINE_PROP: u8 = 29
+pub const OP_DEFINE_ACCESSOR: u8 = 30
+pub const OP_GET_ELEM: u8 = 31
+pub const OP_SET_ELEM: u8 = 32
+pub const OP_DELETE_PROP: u8 = 33
+pub const OP_DELETE_ELEM: u8 = 34
+
+pub const OP_DEF_PRIVATE: u8 = 35
+pub const OP_GET_PRIVATE: u8 = 36
+pub const OP_SET_PRIVATE: u8 = 37
+pub const OP_HAS_PRIVATE: u8 = 38
+
+pub const OP_CLOSURE: u8 = 39
+pub const OP_CLASS_EXTENDS: u8 = 40
+pub const OP_SET_HOME_OBJ: u8 = 41
+pub const OP_GET_THIS: u8 = 42
+pub const OP_SET_THIS: u8 = 43
+
+pub const OP_CALL: u8 = 44
+pub const OP_CALL_METHOD: u8 = 45
+pub const OP_CALL_SPREAD: u8 = 46
+pub const OP_CONSTRUCT: u8 = 47
+pub const OP_CONSTRUCT_SPREAD: u8 = 48
+pub const OP_SUPER_CALL: u8 = 49
+pub const OP_SUPER_CALL_SPREAD: u8 = 50
+pub const OP_GET_SUPER_PROP: u8 = 51
+
+pub const OP_RETURN: u8 = 52
+pub const OP_THROW: u8 = 53
+pub const OP_PUSH_TRY: u8 = 54
+pub const OP_POP_TRY: u8 = 55
+pub const OP_PUSH_DISPOSE: u8 = 56
+pub const OP_RUN_DISPOSE: u8 = 57
+
+pub const OP_GET_ITER: u8 = 58
+pub const OP_ITER_NEXT: u8 = 59
+pub const OP_ITER_CLOSE: u8 = 60
+
+pub const OP_YIELD: u8 = 61
+pub const OP_AWAIT: u8 = 62
+pub const OP_NEW_REGEXP: u8 = 63
+
+// Binary & Unary operators (`OP_BINARY` uses `c` as sub-opcode; `OP_UNARY` uses `c` as sub-opcode).
+pub const OP_BINARY: u8 = 64
+pub const OP_UNARY: u8 = 65
+pub const OP_EXPORT_SET: u8 = 66
+pub const OP_IMPORT_GET: u8 = 67
+pub const OP_REST_ARGS: u8 = 68
+pub const OP_ARR_SLICE_REST: u8 = 69
+pub const OP_TYPEOF_GLOBAL: u8 = 70
+
+pub const BIN_ADD: u16 = 0
+pub const BIN_SUB: u16 = 1
+pub const BIN_MUL: u16 = 2
+pub const BIN_DIV: u16 = 3
+pub const BIN_MOD: u16 = 4
+pub const BIN_POW: u16 = 5
+pub const BIN_BIT_AND: u16 = 6
+pub const BIN_BIT_OR: u16 = 7
+pub const BIN_BIT_XOR: u16 = 8
+pub const BIN_SHL: u16 = 9
+pub const BIN_SAR: u16 = 10
+pub const BIN_SHR: u16 = 11
+pub const BIN_EQ_STRICT: u16 = 12
+pub const BIN_NE_STRICT: u16 = 13
+pub const BIN_EQ_LOOSE: u16 = 14
+pub const BIN_NE_LOOSE: u16 = 15
+pub const BIN_LT: u16 = 16
+pub const BIN_LE: u16 = 17
+pub const BIN_GT: u16 = 18
+pub const BIN_GE: u16 = 19
+pub const BIN_IN: u16 = 20
+pub const BIN_INSTANCEOF: u16 = 21
+
+pub const UN_NEG: u16 = 0
+pub const UN_POS: u16 = 1
+pub const UN_NOT: u16 = 2
+pub const UN_BIT_NOT: u16 = 3
+pub const UN_TYPEOF: u16 = 4
+pub const UN_VOID: u16 = 5
+
+pub struct Instr {
+    pub op: u8,
+    pub flags: u8,
+    pub a: u16,
+    pub b: u16,
+    pub c: u16,
+    pub imm: i64,
+    pub span_offset: i32,
+}
+
+impl Instr {
+    pub fn make(op: u8, a: u16, b: u16, c: u16, imm: i64, span_offset: i32) -> Instr {
+        return Instr { op: op, flags: 0, a: a, b: b, c: c, imm: imm, span_offset: span_offset }
+    }
+}
+
+pub struct UpvalDesc {
+    pub is_local: bool,
+    pub index: u16,
+}
+
+pub struct CompiledFunc {
+    pub name_atom: u32,
+    pub param_count: u16,
+    pub reg_count: u16,
+    pub is_arrow: bool,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub is_constructor: bool,
+    pub is_derived_ctor: bool,
+    pub ic_count: u32,
+    pub code: Vec[Instr],
+    pub upvals: Vec[UpvalDesc],
+}
+
+pub struct ImportBinding {
+    pub spec_atom: u32,
+    pub imported_atom: u32,
+    pub local_atom: u32,
+    pub is_json: bool,
+    pub is_namespace: bool,
+}
+
+pub struct ScriptModule {
+    pub name: String,
+    pub atoms: AtomTable,
+    pub constants: Vec[ScriptValue],
+    pub funcs: Vec[CompiledFunc],
+    pub imports: Vec[ImportBinding],
+    pub exports: Vec[u32],
+    pub line_map: LineMap,
+    pub entry_func: u32,
+    pub total_ic_slots: u32,
+}
+
+impl ScriptModule {
+    pub fn destroy(self) -> void {
+        let atoms = self.atoms
+        let constants = self.constants
+        let funcs = self.funcs
+        let imports = self.imports
+        let exports = self.exports
+        let line_map = self.line_map
+        atoms.destroy()
+        constants.destroy()
+        let mut i = 0
+        while i < funcs.len() {
+            let f = funcs.iter_get(i)
+            let code = f.code
+            let upvals = f.upvals
+            code.destroy()
+            upvals.destroy()
+            i += 1
+        }
+        funcs.destroy()
+        imports.destroy()
+        exports.destroy()
+        line_map.destroy()
+    }
+}

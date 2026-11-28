@@ -1,0 +1,1052 @@
+//! Dual-mode Realm object heap, exotic cells, microtask queue, and Ephemeron mark-sweep GC.
+
+package x.script
+
+import atom
+import diagnostic
+import opcode
+import shape
+import value
+import std.collections.{Handle, HashMap, TaggedSlotMap, Vec}
+
+pub const OBJ_EXTENSIBLE: u16 = 1
+pub const OBJ_SEALED: u16 = 2
+pub const OBJ_FROZEN: u16 = 4
+
+pub const EXOTIC_ORDINARY: u16 = 0
+pub const EXOTIC_ARRAY: u16 = 1
+pub const EXOTIC_CLOSURE: u16 = 2
+pub const EXOTIC_NATIVE_FN: u16 = 3
+pub const EXOTIC_SUSPENDED: u16 = 4
+pub const EXOTIC_PROMISE: u16 = 5
+pub const EXOTIC_MAP: u16 = 6
+pub const EXOTIC_ARRAY_BUFFER: u16 = 7
+pub const EXOTIC_TYPED_ARRAY: u16 = 8
+pub const EXOTIC_ITERATOR: u16 = 9
+pub const EXOTIC_ERROR: u16 = 10
+pub const EXOTIC_REGEXP: u16 = 11
+pub const EXOTIC_PROXY: u16 = 12
+pub const EXOTIC_RAW_JSON: u16 = 13
+
+pub const PROMISE_PENDING: u8 = 0
+pub const PROMISE_FULFILLED: u8 = 1
+pub const PROMISE_REJECTED: u8 = 2
+
+pub const SUSP_START: u8 = 0
+pub const SUSP_YIELD: u8 = 1
+pub const SUSP_AWAIT: u8 = 2
+pub const SUSP_RUNNING: u8 = 3
+pub const SUSP_DONE: u8 = 4
+
+pub const TYPED_UINT8: u8 = 0
+pub const TYPED_INT32: u8 = 1
+pub const TYPED_FLOAT64: u8 = 2
+pub const TYPED_FLOAT16: u8 = 3
+
+pub const ITER_ARRAY_VALUES: u8 = 0
+pub const ITER_ARRAY_KEYS: u8 = 1
+pub const ITER_ARRAY_ENTRIES: u8 = 2
+pub const ITER_STRING_CHARS: u8 = 3
+pub const ITER_MAP_ENTRIES: u8 = 4
+pub const ITER_MAP_KEYS: u8 = 5
+pub const ITER_MAP_VALUES: u8 = 6
+pub const ITER_SET_VALUES: u8 = 7
+pub const ITER_HELPER_MAP: u8 = 8
+pub const ITER_HELPER_FILTER: u8 = 9
+pub const ITER_HELPER_TAKE: u8 = 10
+pub const ITER_HELPER_DROP: u8 = 11
+pub const ITER_HELPER_CONCAT: u8 = 12
+pub const ITER_GENERATOR: u8 = 13
+
+pub const CNT_FUEL: i64 = 0
+pub const CNT_MAX_DEPTH: i64 = 1
+pub const CNT_MAX_OBJECTS: i64 = 2
+pub const CNT_LIVE_OBJECTS: i64 = 3
+pub const CNT_GC_RUNS: i64 = 4
+pub const CNT_GC_RECLAIMED: i64 = 5
+pub const CNT_MICROTASK_HEAD: i64 = 6
+pub const CNT_IC_HITS: i64 = 7
+pub const CNT_IC_MISSES: i64 = 8
+pub const CNT_PROTO_OBJECT: i64 = 9
+pub const CNT_PROTO_ARRAY: i64 = 10
+pub const CNT_PROTO_FUNCTION: i64 = 11
+pub const CNT_PROTO_STRING: i64 = 12
+pub const CNT_PROTO_NUMBER: i64 = 13
+pub const CNT_PROTO_BOOLEAN: i64 = 14
+pub const CNT_PROTO_PROMISE: i64 = 15
+pub const CNT_PROTO_MAP: i64 = 16
+pub const CNT_PROTO_SET: i64 = 17
+pub const CNT_PROTO_WEAKMAP: i64 = 18
+pub const CNT_PROTO_WEAKSET: i64 = 19
+pub const CNT_PROTO_ITERATOR: i64 = 20
+pub const CNT_PROTO_ERROR: i64 = 21
+pub const CNT_PROTO_UINT8ARRAY: i64 = 22
+pub const CNT_PROTO_FLOAT16ARRAY: i64 = 23
+pub const CNT_PROTO_ARRAYBUFFER: i64 = 24
+pub const CNT_PROTO_REGEXP: i64 = 25
+pub const CNT_COUNT: i64 = 26
+
+pub struct ExternalResourceTag {}
+
+pub struct AccessorPair {
+    pub getter: ScriptValue,
+    pub setter: ScriptValue,
+}
+
+pub struct HeapObject {
+    pub alive: u8,
+    pub gc_mark: u8,
+    pub flags: u16,
+    pub shape_id: u32,
+    pub exotic_kind: u16,
+    pub exotic_idx: u32,
+    pub slots: Vec[ScriptValue],
+    pub accessors: Vec[AccessorPair],
+    pub elements: Vec[ScriptValue],
+    pub private_keys: Vec[u32],
+    pub private_vals: Vec[ScriptValue],
+}
+
+pub struct ClosureCell {
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub upvals: Vec[u32],
+    pub has_bound_this: bool,
+    pub bound_this: ScriptValue,
+    pub bound_args: Vec[ScriptValue],
+    pub home_obj: i64,
+    pub super_ctor: i64,
+}
+
+pub struct NativeFnCell {
+    pub name_atom: u32,
+    pub builtin_id: i64,
+    pub host_idx: i64,
+    pub has_bound_recv: bool,
+    pub bound_recv: ScriptValue,
+    pub aux_i64: i64,
+    pub aux_val: ScriptValue,
+}
+
+pub struct UpvalueCell {
+    pub is_open: bool,
+    pub abs_reg: i64,
+    pub closed: ScriptValue,
+}
+
+pub struct PromiseReaction {
+    pub on_fulfilled: ScriptValue,
+    pub on_rejected: ScriptValue,
+    pub child_promise: i64,
+    pub resume_susp_obj: i64,
+}
+
+pub struct PromiseCell {
+    pub state: u8,
+    pub result: ScriptValue,
+    pub reactions: Vec[PromiseReaction],
+}
+
+pub struct TryEntry {
+    pub catch_pc: i64,
+    pub finally_pc: i64,
+    pub catch_reg: u16,
+    pub dispose_base: i64,
+}
+
+pub struct DisposeEntry {
+    pub resource: ScriptValue,
+    pub method: ScriptValue,
+    pub is_async: bool,
+}
+
+pub struct SuspendedCell {
+    pub status: u8,
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub pc: i64,
+    pub regs: Vec[ScriptValue],
+    pub this_val: ScriptValue,
+    pub upvals: Vec[u32],
+    pub try_stack: Vec[TryEntry],
+    pub dispose_stack: Vec[DisposeEntry],
+    pub async_promise_obj: i64,
+}
+
+pub struct MapPair {
+    pub alive: bool,
+    pub key: ScriptValue,
+    pub val: ScriptValue,
+}
+
+pub struct OrderedMapCell {
+    pub is_set: bool,
+    pub is_weak: bool,
+    pub entries: Vec[MapPair],
+    pub live_len: i64,
+}
+
+pub struct ArrayBufferCell {
+    pub bytes: Vec[u8],
+    pub max_byte_len: i64,
+    pub resizable: bool,
+    pub detached: bool,
+}
+
+pub struct TypedViewCell {
+    pub kind: u8,
+    pub buffer_obj: u32,
+    pub byte_offset: i64,
+    pub elem_len: i64,
+    pub auto_len: bool,
+}
+
+pub struct IteratorCell {
+    pub kind: u8,
+    pub done: bool,
+    pub index: i64,
+    pub step_count: i64,
+    pub limit: i64,
+    pub target: ScriptValue,
+    pub fn_val: ScriptValue,
+    pub inner_iter: ScriptValue,
+    pub sources: Vec[ScriptValue],
+}
+
+pub struct ErrorCell {
+    pub error_name: String,
+    pub message: String,
+    pub has_cause: bool,
+    pub cause: ScriptValue,
+    pub is_suppressed: bool,
+    pub primary_err: ScriptValue,
+    pub suppressed_err: ScriptValue,
+}
+
+pub struct RegExpCell {
+    pub pattern: String,
+    pub flags: String,
+}
+
+pub struct ProxyCell {
+    pub target: ScriptValue,
+    pub handler: ScriptValue,
+    pub revoked: bool,
+}
+
+pub struct MicrotaskJob {
+    pub handler: ScriptValue,
+    pub arg: ScriptValue,
+    pub is_rejection: bool,
+    pub child_promise: i64,
+    pub resume_susp_obj: i64,
+}
+
+pub struct LoadedModule {
+    pub module: ScriptModule,
+    pub owns_module: bool,
+    pub atom_remap: Vec[u32],
+    pub ic_base: i64,
+    pub exports_obj: u32,
+    pub evaluated: bool,
+}
+
+pub struct SandboxLimits {
+    pub fuel: i64,
+    pub max_call_depth: i64,
+    pub max_objects: i64,
+}
+
+impl SandboxLimits {
+    pub fn default_limits() -> SandboxLimits {
+        return SandboxLimits {
+            fuel: 1000000,
+            max_call_depth: 256,
+            max_objects: 65536,
+        }
+    }
+}
+
+pub struct HostCallCtx {
+    pub realm: Realm,
+    pub this_val: ScriptValue,
+}
+
+pub type HostCallback = fn(HostCallCtx, Vec[ScriptValue]) -> Result[ScriptValue, ScriptError]
+
+pub struct HostFnEntry {
+    pub name: String,
+    pub callback: HostCallback,
+}
+
+pub struct Realm {
+    pub atoms: AtomTable,
+    pub shapes: ShapeTable,
+    pub counters: Vec[i64],
+    pub objects: Vec[HeapObject],
+    pub free_objects: Vec[u32],
+    pub closures: Vec[ClosureCell],
+    pub native_fns: Vec[NativeFnCell],
+    pub upvalues: Vec[UpvalueCell],
+    pub promises: Vec[PromiseCell],
+    pub suspended: Vec[SuspendedCell],
+    pub maps: Vec[OrderedMapCell],
+    pub buffers: Vec[ArrayBufferCell],
+    pub views: Vec[TypedViewCell],
+    pub iterators: Vec[IteratorCell],
+    pub errors: Vec[ErrorCell],
+    pub regexps: Vec[RegExpCell],
+    pub proxies: Vec[ProxyCell],
+    pub raw_jsons: Vec[String],
+    pub globals: HashMap[i64, ScriptValue],
+    pub const_globals: HashMap[i64, u8],
+    pub modules: Vec[LoadedModule],
+    pub module_by_name: HashMap[String, i64],
+    pub module_sources: HashMap[String, String],
+    pub ics: Vec[InlineCache],
+    pub microtasks: Vec[MicrotaskJob],
+    pub host_fns: Vec[HostFnEntry],
+    pub externals: TaggedSlotMap[ExternalResourceTag, i64],
+    pub pinned_roots: Vec[ScriptValue],
+}
+
+impl Realm {
+    pub fn create(limits: SandboxLimits) -> Realm {
+        let counters = Vec[i64].with_capacity(CNT_COUNT)
+        let mut i = 0
+        while i < CNT_COUNT {
+            counters.push(if i >= CNT_PROTO_OBJECT { -1 } else { 0 })
+            i += 1
+        }
+        let _ = counters.set(CNT_FUEL, limits.fuel)
+        let _ = counters.set(CNT_MAX_DEPTH, limits.max_call_depth)
+        let _ = counters.set(CNT_MAX_OBJECTS, limits.max_objects)
+        return Realm {
+            atoms: AtomTable.create(),
+            shapes: ShapeTable.create(),
+            counters: counters,
+            objects: Vec[HeapObject].with_capacity(64),
+            free_objects: Vec[u32].with_capacity(16),
+            closures: Vec[ClosureCell].with_capacity(16),
+            native_fns: Vec[NativeFnCell].with_capacity(64),
+            upvalues: Vec[UpvalueCell].with_capacity(16),
+            promises: Vec[PromiseCell].with_capacity(16),
+            suspended: Vec[SuspendedCell].with_capacity(8),
+            maps: Vec[OrderedMapCell].with_capacity(8),
+            buffers: Vec[ArrayBufferCell].with_capacity(8),
+            views: Vec[TypedViewCell].with_capacity(8),
+            iterators: Vec[IteratorCell].with_capacity(16),
+            errors: Vec[ErrorCell].with_capacity(8),
+            regexps: Vec[RegExpCell].with_capacity(4),
+            proxies: Vec[ProxyCell].with_capacity(4),
+            raw_jsons: Vec[String].with_capacity(4),
+            globals: HashMap[i64, ScriptValue].with_capacity(64),
+            const_globals: HashMap[i64, u8].with_capacity(32),
+            modules: Vec[LoadedModule].with_capacity(8),
+            module_by_name: HashMap[String, i64].with_capacity(8),
+            module_sources: HashMap[String, String].with_capacity(8),
+            ics: Vec[InlineCache].with_capacity(64),
+            microtasks: Vec[MicrotaskJob].with_capacity(16),
+            host_fns: Vec[HostFnEntry].with_capacity(8),
+            externals: TaggedSlotMap[ExternalResourceTag, i64].with_capacity(8),
+            pinned_roots: Vec[ScriptValue].with_capacity(16),
+        }
+    }
+
+    pub fn counter(self, idx: i64) -> i64 {
+        return self.counters.iter_get(idx)
+    }
+
+    pub fn set_counter(self, idx: i64, val: i64) -> void {
+        let _ = self.counters.set(idx, val)
+    }
+
+    pub fn set_fuel(self, fuel: i64) -> void {
+        self.set_counter(CNT_FUEL, fuel)
+    }
+
+    pub fn remaining_fuel(self) -> i64 {
+        return self.counter(CNT_FUEL)
+    }
+
+    pub fn consume_fuel(self, steps: i64) -> Result[void, ScriptError] {
+        let cur = self.counter(CNT_FUEL)
+        if cur < steps {
+            self.set_counter(CNT_FUEL, 0)
+            return Err(ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+        }
+        self.set_counter(CNT_FUEL, cur - steps)
+        return Ok(void)
+    }
+
+    pub fn alloc_object_with_proto(self, proto_obj: i64, exotic_kind: u16, exotic_idx: u32) -> Result[u32, ScriptError] {
+        let live = self.counter(CNT_LIVE_OBJECTS)
+        let max_objs = self.counter(CNT_MAX_OBJECTS)
+        if max_objs > 0 && live >= max_objs {
+            return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm object quota exceeded"))
+        }
+        let shape_id = self.shapes.new_root(proto_obj)
+        let obj = HeapObject {
+            alive: 1,
+            gc_mark: 0,
+            flags: OBJ_EXTENSIBLE,
+            shape_id: shape_id,
+            exotic_kind: exotic_kind,
+            exotic_idx: exotic_idx,
+            slots: Vec[ScriptValue].new(),
+            accessors: Vec[AccessorPair].new(),
+            elements: Vec[ScriptValue].new(),
+            private_keys: Vec[u32].new(),
+            private_vals: Vec[ScriptValue].new(),
+        }
+        self.set_counter(CNT_LIVE_OBJECTS, live + 1)
+        if let Some(reused) = self.free_objects.pop() {
+            let _ = self.objects.set(reused as i64, obj)
+            return Ok(reused)
+        }
+        let id = self.objects.len() as u32
+        self.objects.push(obj)
+        return Ok(id)
+    }
+
+    pub fn alloc_ordinary(self) -> Result[u32, ScriptError] {
+        return self.alloc_object_with_proto(self.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
+    }
+
+    pub fn alloc_array(self, cap: i64) -> Result[u32, ScriptError] {
+        let id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ARRAY), EXOTIC_ARRAY, 0)
+        if cap > 0 {
+            self.objects.iter_get(id as i64).elements.reserve(cap)
+        }
+        return Ok(id)
+    }
+
+    pub fn alloc_native_fn(self, name: String, builtin_id: i64, host_idx: i64) -> Result[u32, ScriptError] {
+        let name_atom = self.atoms.intern(name)
+        let fn_idx = self.native_fns.len() as u32
+        self.native_fns.push(NativeFnCell {
+            name_atom: name_atom,
+            builtin_id: builtin_id,
+            host_idx: host_idx,
+            has_bound_recv: false,
+            bound_recv: ScriptValue.undefined(),
+            aux_i64: 0,
+            aux_val: ScriptValue.undefined(),
+        })
+        return self.alloc_object_with_proto(self.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, fn_idx)
+    }
+
+    pub fn alloc_error(self, err_name: String, msg: String, has_cause: bool, cause: ScriptValue) -> Result[u32, ScriptError] {
+        let idx = self.errors.len() as u32
+        self.errors.push(ErrorCell {
+            error_name: err_name,
+            message: msg,
+            has_cause: has_cause,
+            cause: cause,
+            is_suppressed: false,
+            primary_err: ScriptValue.undefined(),
+            suppressed_err: ScriptValue.undefined(),
+        })
+        let obj_id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ERROR), EXOTIC_ERROR, idx)
+        try self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(self.atoms.intern(err_name)), PROP_DEFAULT)
+        try self.define_own_prop(obj_id, ATOM_MESSAGE, ScriptValue.from_atom(self.atoms.intern(msg)), PROP_DEFAULT)
+        if has_cause {
+            try self.define_own_prop(obj_id, ATOM_CAUSE, cause, PROP_METHOD)
+        }
+        return Ok(obj_id)
+    }
+
+    pub fn alloc_suppressed_error(self, err_val: ScriptValue, suppressed_val: ScriptValue, msg: String) -> Result[u32, ScriptError] {
+        let idx = self.errors.len() as u32
+        self.errors.push(ErrorCell {
+            error_name: "SuppressedError",
+            message: msg,
+            has_cause: false,
+            cause: ScriptValue.undefined(),
+            is_suppressed: true,
+            primary_err: err_val,
+            suppressed_err: suppressed_val,
+        })
+        let obj_id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ERROR), EXOTIC_ERROR, idx)
+        try self.define_own_prop(obj_id, ATOM_NAME, ScriptValue.from_atom(self.atoms.intern("SuppressedError")), PROP_DEFAULT)
+        try self.define_own_prop(obj_id, ATOM_MESSAGE, ScriptValue.from_atom(self.atoms.intern(msg)), PROP_DEFAULT)
+        try self.define_own_prop(obj_id, ATOM_ERROR, err_val, PROP_DEFAULT)
+        try self.define_own_prop(obj_id, ATOM_SUPPRESSED, suppressed_val, PROP_DEFAULT)
+        return Ok(obj_id)
+    }
+
+    pub fn get_object(self, obj_id: u32) -> Option[HeapObject] {
+        if let Some(o) = self.objects.get(obj_id as i64) {
+            if o.alive != 0 {
+                return Some(o)
+            }
+        }
+        return None
+    }
+
+    pub fn update_object(self, obj_id: u32, obj: HeapObject) -> void {
+        let _ = self.objects.set(obj_id as i64, obj)
+    }
+
+    pub fn define_own_prop(self, obj_id: u32, key: u32, val: ScriptValue, attrs: u8) -> Result[void, ScriptError] {
+        let mut obj = self.get_object(obj_id) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
+        }
+        if let Some(existing) = self.shapes.find_prop(obj.shape_id, key) {
+            let _ = obj.slots.set(existing.slot as i64, val)
+            if existing.attrs != attrs {
+                obj.shape_id = self.shapes.fork_update_attrs(obj.shape_id, key, attrs)
+                self.update_object(obj_id, obj)
+            }
+            return Ok(void)
+        }
+        if (obj.flags & OBJ_EXTENSIBLE) == 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot add property to non-extensible object"))
+        }
+        let next_shape = self.shapes.transition_add(obj.shape_id, key, attrs)
+        obj.slots.push(val)
+        obj.shape_id = next_shape
+        self.update_object(obj_id, obj)
+        return Ok(void)
+    }
+
+    pub fn define_accessor(self, obj_id: u32, key: u32, getter: ScriptValue, setter: ScriptValue) -> Result[void, ScriptError] {
+        let mut obj = self.get_object(obj_id) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
+        }
+        if let Some(existing) = self.shapes.find_prop(obj.shape_id, key) {
+            if (existing.attrs & PROP_ACCESSOR) != 0 {
+                let acc_idx = obj.slots.iter_get(existing.slot as i64).payload
+                let cur = obj.accessors.iter_get(acc_idx)
+                let next_get = if getter.is_undefined() { cur.getter } else { getter }
+                let next_set = if setter.is_undefined() { cur.setter } else { setter }
+                let _ = obj.accessors.set(acc_idx, AccessorPair { getter: next_get, setter: next_set })
+                return Ok(void)
+            }
+            let acc_idx = obj.accessors.len()
+            obj.accessors.push(AccessorPair { getter: getter, setter: setter })
+            let _ = obj.slots.set(existing.slot as i64, ScriptValue.from_i64(acc_idx))
+            obj.shape_id = self.shapes.fork_update_attrs(obj.shape_id, key, PROP_ACCESSOR | PROP_ENUMERABLE | PROP_CONFIGURABLE)
+            self.update_object(obj_id, obj)
+            return Ok(void)
+        }
+        if (obj.flags & OBJ_EXTENSIBLE) == 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot define accessor on non-extensible object"))
+        }
+        let acc_idx = obj.accessors.len()
+        obj.accessors.push(AccessorPair { getter: getter, setter: setter })
+        let next_shape = self.shapes.transition_add(obj.shape_id, key, PROP_ACCESSOR | PROP_ENUMERABLE | PROP_CONFIGURABLE)
+        obj.slots.push(ScriptValue.from_i64(acc_idx))
+        obj.shape_id = next_shape
+        self.update_object(obj_id, obj)
+        return Ok(void)
+    }
+
+    pub fn register_module_owned(self, module: ScriptModule, owns: bool) -> Result[u32, ScriptError] {
+        let remap = Vec[u32].with_capacity(module.atoms.strings.len())
+        let mut i = 0
+        while i < module.atoms.strings.len() {
+            let s = module.atoms.strings.iter_get(i)
+            remap.push(self.atoms.intern(s))
+            i += 1
+        }
+        let ic_base = self.ics.len()
+        let mut k: u32 = 0
+        while k < module.total_ic_slots {
+            self.ics.push(InlineCache { shape_id: -1, slot: -1 })
+            k += 1
+        }
+        let exports_obj = try self.alloc_ordinary()
+        let idx = self.modules.len() as u32
+        let mod_name = module.name
+        self.modules.push(LoadedModule {
+            module: module,
+            owns_module: owns,
+            atom_remap: remap,
+            ic_base: ic_base,
+            exports_obj: exports_obj,
+            evaluated: false,
+        })
+        if mod_name != "" {
+            let _ = self.module_by_name.insert(mod_name, idx as i64)
+        }
+        return Ok(idx)
+    }
+
+    pub fn remap_atom(self, mod_idx: u32, local_key: u32) -> u32 {
+        if is_symbol_prop_key(local_key) {
+            return local_key
+        }
+        let m = self.modules.iter_get(mod_idx as i64)
+        return m.atom_remap.get(local_key as i64) orelse local_key
+    }
+
+    pub fn register_external(self, raw_word: i64) -> ScriptValue {
+        let h: Handle[ExternalResourceTag] = self.externals.insert(raw_word)
+        return ScriptValue.from_external(h.idx, h.generation)
+    }
+
+    pub fn resolve_external(self, val: ScriptValue) -> Option[i64] {
+        if !val.is_external() {
+            return None
+        }
+        let h = Handle[ExternalResourceTag] { idx: val.payload as u32, generation: val.aux }
+        return self.externals.get(h)
+    }
+
+    pub fn release_external(self, val: ScriptValue) -> Option[i64] {
+        if !val.is_external() {
+            return None
+        }
+        let h = Handle[ExternalResourceTag] { idx: val.payload as u32, generation: val.aux }
+        return self.externals.remove(h)
+    }
+
+    pub fn enqueue_microtask(self, job: MicrotaskJob) -> void {
+        self.microtasks.push(job)
+    }
+
+    pub fn has_pending_microtasks(self) -> bool {
+        return self.counter(CNT_MICROTASK_HEAD) < self.microtasks.len()
+    }
+
+    pub fn pop_microtask(self) -> Option[MicrotaskJob] {
+        let head = self.counter(CNT_MICROTASK_HEAD)
+        if head >= self.microtasks.len() {
+            return None
+        }
+        let job = self.microtasks.iter_get(head)
+        let next_head = head + 1
+        if next_head == self.microtasks.len() {
+            self.microtasks.clear()
+            self.set_counter(CNT_MICROTASK_HEAD, 0)
+        } else {
+            self.set_counter(CNT_MICROTASK_HEAD, next_head)
+        }
+        return Some(job)
+    }
+
+    fn push_mark_val(self, worklist: Vec[u32], val: ScriptValue) -> void {
+        if val.is_object() {
+            let oid = val.obj_id()
+            if let Some(mut obj) = self.objects.get(oid as i64) {
+                if obj.alive != 0 && obj.gc_mark == 0 {
+                    obj.gc_mark = 1
+                    self.update_object(oid, obj)
+                    worklist.push(oid)
+                }
+            }
+        }
+    }
+
+    // Exact tri-color bitmap + Ephemeron WeakMap/WeakSet mark-sweep garbage collector.
+    pub fn collect_gc(self, extra_roots: Vec[ScriptValue]) -> i64 {
+        let work = Vec[u32].with_capacity(64)
+        defer work.destroy()
+
+        // 1. Seed roots: prototypes, globals, modules, upvalues, microtasks, pinned & stack roots.
+        let mut p = CNT_PROTO_OBJECT
+        while p < CNT_COUNT {
+            let pid = self.counter(p)
+            if pid >= 0 {
+                self.push_mark_val(work, ScriptValue.from_object(pid as u32))
+            }
+            p += 1
+        }
+        let gvals = self.globals.values()
+        defer gvals.destroy()
+        let mut i = 0
+        while i < gvals.len() {
+            self.push_mark_val(work, gvals.iter_get(i))
+            i += 1
+        }
+        i = 0
+        while i < self.modules.len() {
+            self.push_mark_val(work, ScriptValue.from_object(self.modules.iter_get(i).exports_obj))
+            i += 1
+        }
+        i = self.counter(CNT_MICROTASK_HEAD)
+        while i < self.microtasks.len() {
+            let job = self.microtasks.iter_get(i)
+            self.push_mark_val(work, job.handler)
+            self.push_mark_val(work, job.arg)
+            if job.child_promise >= 0 {
+                self.push_mark_val(work, ScriptValue.from_object(job.child_promise as u32))
+            }
+            if job.resume_susp_obj >= 0 {
+                self.push_mark_val(work, ScriptValue.from_object(job.resume_susp_obj as u32))
+            }
+            i += 1
+        }
+        i = 0
+        while i < self.pinned_roots.len() {
+            self.push_mark_val(work, self.pinned_roots.iter_get(i))
+            i += 1
+        }
+        i = 0
+        while i < extra_roots.len() {
+            self.push_mark_val(work, extra_roots.iter_get(i))
+            i += 1
+        }
+
+        // 2. Drain transitive mark stack + Ephemeron WeakMap fixpoint.
+        let mut fixpoint = false
+        while !fixpoint {
+            while let Some(oid) = work.pop() {
+                self.trace_object_children(work, oid)
+            }
+            fixpoint = true
+            let mut obj_idx = 0
+            while obj_idx < self.objects.len() {
+                let obj = self.objects.iter_get(obj_idx)
+                if obj.alive != 0 && obj.gc_mark != 0 && obj.exotic_kind == EXOTIC_MAP {
+                    let mc = self.maps.iter_get(obj.exotic_idx as i64)
+                    if mc.is_weak {
+                        let mut ei = 0
+                        while ei < mc.entries.len() {
+                            let pair = mc.entries.iter_get(ei)
+                            if pair.alive && self.is_weak_key_marked(pair.key) {
+                                let before = work.len()
+                                self.push_mark_val(work, pair.val)
+                                if work.len() > before {
+                                    fixpoint = false
+                                }
+                            }
+                            ei += 1
+                        }
+                    }
+                }
+                obj_idx += 1
+            }
+        }
+
+        // 3. Prune dead keys in surviving WeakMaps/WeakSets before sweeping dead objects.
+        i = 0
+        while i < self.objects.len() {
+            let obj = self.objects.iter_get(i)
+            if obj.alive != 0 && obj.gc_mark != 0 && obj.exotic_kind == EXOTIC_MAP {
+                let mut mc = self.maps.iter_get(obj.exotic_idx as i64)
+                if mc.is_weak {
+                    let mut ei = 0
+                    while ei < mc.entries.len() {
+                        let pair = mc.entries.iter_get(ei)
+                        if pair.alive && !self.is_weak_key_marked(pair.key) {
+                            let _ = mc.entries.set(ei, MapPair {
+                                alive: false,
+                                key: ScriptValue.undefined(),
+                                val: ScriptValue.undefined(),
+                            })
+                            mc.live_len -= 1
+                        }
+                        ei += 1
+                    }
+                    let _ = self.maps.set(obj.exotic_idx as i64, mc)
+                }
+            }
+            i += 1
+        }
+
+        // 4. Sweep unmarked objects onto freelist and clear marks on survivors.
+        let mut reclaimed = 0
+        i = 0
+        while i < self.objects.len() {
+            let mut obj = self.objects.iter_get(i)
+            if obj.alive != 0 {
+                if obj.gc_mark != 0 {
+                    obj.gc_mark = 0
+                    let _ = self.objects.set(i, obj)
+                } else {
+                    obj.slots.clear()
+                    obj.accessors.clear()
+                    obj.elements.clear()
+                    obj.private_keys.clear()
+                    obj.private_vals.clear()
+                    obj.alive = 0
+                    let _ = self.objects.set(i, obj)
+                    self.free_objects.push(i as u32)
+                    reclaimed += 1
+                }
+            }
+            i += 1
+        }
+        self.set_counter(CNT_LIVE_OBJECTS, self.counter(CNT_LIVE_OBJECTS) - reclaimed)
+        self.set_counter(CNT_GC_RUNS, self.counter(CNT_GC_RUNS) + 1)
+        self.set_counter(CNT_GC_RECLAIMED, self.counter(CNT_GC_RECLAIMED) + reclaimed)
+        return reclaimed
+    }
+
+    fn is_weak_key_marked(self, key: ScriptValue) -> bool {
+        if key.is_symbol() {
+            // Non-registered symbols stay valid while referenced; registered symbols are immortal.
+            return true
+        }
+        if key.is_object() {
+            if let Some(ko) = self.objects.get(key.obj_id() as i64) {
+                return ko.alive != 0 && ko.gc_mark != 0
+            }
+        }
+        return false
+    }
+
+    fn trace_object_children(self, work: Vec[u32], oid: u32) -> void {
+        let obj = self.objects.iter_get(oid as i64)
+        let proto = self.shapes.get_proto(obj.shape_id)
+        if proto >= 0 {
+            self.push_mark_val(work, ScriptValue.from_object(proto as u32))
+        }
+        let mut i = 0
+        while i < obj.slots.len() {
+            self.push_mark_val(work, obj.slots.iter_get(i))
+            i += 1
+        }
+        i = 0
+        while i < obj.accessors.len() {
+            let acc = obj.accessors.iter_get(i)
+            self.push_mark_val(work, acc.getter)
+            self.push_mark_val(work, acc.setter)
+            i += 1
+        }
+        i = 0
+        while i < obj.elements.len() {
+            self.push_mark_val(work, obj.elements.iter_get(i))
+            i += 1
+        }
+        i = 0
+        while i < obj.private_vals.len() {
+            self.push_mark_val(work, obj.private_vals.iter_get(i))
+            i += 1
+        }
+        let eidx = obj.exotic_idx as i64
+        if obj.exotic_kind == EXOTIC_CLOSURE {
+            let cl = self.closures.iter_get(eidx)
+            if cl.has_bound_this { self.push_mark_val(work, cl.bound_this) }
+            if cl.home_obj >= 0 { self.push_mark_val(work, ScriptValue.from_object(cl.home_obj as u32)) }
+            if cl.super_ctor >= 0 { self.push_mark_val(work, ScriptValue.from_object(cl.super_ctor as u32)) }
+            let mut ui = 0
+            while ui < cl.upvals.len() {
+                let uv = self.upvalues.iter_get(cl.upvals.iter_get(ui) as i64)
+                if !uv.is_open { self.push_mark_val(work, uv.closed) }
+                ui += 1
+            }
+            ui = 0
+            while ui < cl.bound_args.len() {
+                self.push_mark_val(work, cl.bound_args.iter_get(ui))
+                ui += 1
+            }
+        } else if obj.exotic_kind == EXOTIC_NATIVE_FN {
+            let nf = self.native_fns.iter_get(eidx)
+            if nf.has_bound_recv { self.push_mark_val(work, nf.bound_recv) }
+            self.push_mark_val(work, nf.aux_val)
+        } else if obj.exotic_kind == EXOTIC_PROMISE {
+            let pr = self.promises.iter_get(eidx)
+            self.push_mark_val(work, pr.result)
+            let mut ri = 0
+            while ri < pr.reactions.len() {
+                let rx = pr.reactions.iter_get(ri)
+                self.push_mark_val(work, rx.on_fulfilled)
+                self.push_mark_val(work, rx.on_rejected)
+                if rx.child_promise >= 0 {
+                    self.push_mark_val(work, ScriptValue.from_object(rx.child_promise as u32))
+                }
+                if rx.resume_susp_obj >= 0 {
+                    self.push_mark_val(work, ScriptValue.from_object(rx.resume_susp_obj as u32))
+                }
+                ri += 1
+            }
+        } else if obj.exotic_kind == EXOTIC_SUSPENDED {
+            let sp = self.suspended.iter_get(eidx)
+            self.push_mark_val(work, sp.this_val)
+            if sp.async_promise_obj >= 0 {
+                self.push_mark_val(work, ScriptValue.from_object(sp.async_promise_obj as u32))
+            }
+            let mut ri = 0
+            while ri < sp.regs.len() {
+                self.push_mark_val(work, sp.regs.iter_get(ri))
+                ri += 1
+            }
+            ri = 0
+            while ri < sp.upvals.len() {
+                let uv = self.upvalues.iter_get(sp.upvals.iter_get(ri) as i64)
+                if !uv.is_open { self.push_mark_val(work, uv.closed) }
+                ri += 1
+            }
+            ri = 0
+            while ri < sp.dispose_stack.len() {
+                let de = sp.dispose_stack.iter_get(ri)
+                self.push_mark_val(work, de.resource)
+                self.push_mark_val(work, de.method)
+                ri += 1
+            }
+        } else if obj.exotic_kind == EXOTIC_MAP {
+            let mc = self.maps.iter_get(eidx)
+            if !mc.is_weak {
+                let mut mi = 0
+                while mi < mc.entries.len() {
+                    let pair = mc.entries.iter_get(mi)
+                    if pair.alive {
+                        self.push_mark_val(work, pair.key)
+                        self.push_mark_val(work, pair.val)
+                    }
+                    mi += 1
+                }
+            }
+        } else if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
+            let tv = self.views.iter_get(eidx)
+            self.push_mark_val(work, ScriptValue.from_object(tv.buffer_obj))
+        } else if obj.exotic_kind == EXOTIC_ITERATOR {
+            let it = self.iterators.iter_get(eidx)
+            self.push_mark_val(work, it.target)
+            self.push_mark_val(work, it.fn_val)
+            self.push_mark_val(work, it.inner_iter)
+            let mut si = 0
+            while si < it.sources.len() {
+                self.push_mark_val(work, it.sources.iter_get(si))
+                si += 1
+            }
+        } else if obj.exotic_kind == EXOTIC_ERROR {
+            let ec = self.errors.iter_get(eidx)
+            if ec.has_cause { self.push_mark_val(work, ec.cause) }
+            if ec.is_suppressed {
+                self.push_mark_val(work, ec.primary_err)
+                self.push_mark_val(work, ec.suppressed_err)
+            }
+        } else if obj.exotic_kind == EXOTIC_PROXY {
+            let px = self.proxies.iter_get(eidx)
+            self.push_mark_val(work, px.target)
+            self.push_mark_val(work, px.handler)
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let atoms = self.atoms
+        let shapes = self.shapes
+        let counters = self.counters
+        let objects = self.objects
+        let free_objects = self.free_objects
+        let closures = self.closures
+        let native_fns = self.native_fns
+        let upvalues = self.upvalues
+        let promises = self.promises
+        let suspended = self.suspended
+        let maps = self.maps
+        let buffers = self.buffers
+        let views = self.views
+        let iterators = self.iterators
+        let errors = self.errors
+        let regexps = self.regexps
+        let proxies = self.proxies
+        let raw_jsons = self.raw_jsons
+        let globals = self.globals
+        let const_globals = self.const_globals
+        let modules = self.modules
+        let module_by_name = self.module_by_name
+        let module_sources = self.module_sources
+        let ics = self.ics
+        let microtasks = self.microtasks
+        let host_fns = self.host_fns
+        let externals = self.externals
+        let pinned_roots = self.pinned_roots
+
+        atoms.destroy()
+        shapes.destroy()
+        counters.destroy()
+        let mut i = 0
+        while i < objects.len() {
+            let obj = objects.iter_get(i)
+            let slots = obj.slots
+            let accessors = obj.accessors
+            let elements = obj.elements
+            let private_keys = obj.private_keys
+            let private_vals = obj.private_vals
+            slots.destroy()
+            accessors.destroy()
+            elements.destroy()
+            private_keys.destroy()
+            private_vals.destroy()
+            i += 1
+        }
+        objects.destroy()
+        free_objects.destroy()
+        i = 0
+        while i < closures.len() {
+            let cl = closures.iter_get(i)
+            let upvals = cl.upvals
+            let bound_args = cl.bound_args
+            upvals.destroy()
+            bound_args.destroy()
+            i += 1
+        }
+        closures.destroy()
+        native_fns.destroy()
+        upvalues.destroy()
+        i = 0
+        while i < promises.len() {
+            let reactions = promises.iter_get(i).reactions
+            reactions.destroy()
+            i += 1
+        }
+        promises.destroy()
+        i = 0
+        while i < suspended.len() {
+            let sp = suspended.iter_get(i)
+            let regs = sp.regs
+            let upvals = sp.upvals
+            let try_stack = sp.try_stack
+            let dispose_stack = sp.dispose_stack
+            regs.destroy()
+            upvals.destroy()
+            try_stack.destroy()
+            dispose_stack.destroy()
+            i += 1
+        }
+        suspended.destroy()
+        i = 0
+        while i < maps.len() {
+            let entries = maps.iter_get(i).entries
+            entries.destroy()
+            i += 1
+        }
+        maps.destroy()
+        i = 0
+        while i < buffers.len() {
+            let bytes = buffers.iter_get(i).bytes
+            bytes.destroy()
+            i += 1
+        }
+        buffers.destroy()
+        views.destroy()
+        i = 0
+        while i < iterators.len() {
+            let sources = iterators.iter_get(i).sources
+            sources.destroy()
+            i += 1
+        }
+        iterators.destroy()
+        errors.destroy()
+        regexps.destroy()
+        proxies.destroy()
+        raw_jsons.destroy()
+        globals.destroy()
+        const_globals.destroy()
+        i = 0
+        while i < modules.len() {
+            let lm = modules.iter_get(i)
+            let remap = lm.atom_remap
+            let owns = lm.owns_module
+            let m = lm.module
+            remap.destroy()
+            if owns {
+                m.destroy()
+            }
+            i += 1
+        }
+        modules.destroy()
+        module_by_name.destroy()
+        module_sources.destroy()
+        ics.destroy()
+        microtasks.destroy()
+        host_fns.destroy()
+        externals.destroy()
+        pinned_roots.destroy()
+    }
+}

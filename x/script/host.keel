@@ -1,0 +1,62 @@
+//! Host function registration, capability binding, and LangSemantics plugin trait.
+
+package x.script
+
+import diagnostic
+import heap
+import shape
+import value
+import std.collections.{Vec}
+
+pub struct IterStepResult {
+    pub value: ScriptValue,
+    pub done: bool,
+}
+
+// Pluggable language semantics hook invoked by RegisterVm on polymorphic / slow-path ops.
+pub trait LangSemantics {
+    pub fn lang_name(self) -> String
+    pub fn is_truthy(self, realm: Realm, val: ScriptValue) -> bool
+    pub fn typeof_str(self, realm: Realm, val: ScriptValue) -> String
+    pub fn to_string_val(self, vm: RegisterVm, val: ScriptValue) -> Result[String, ScriptError]
+    pub fn to_prop_key(self, vm: RegisterVm, val: ScriptValue) -> Result[u32, ScriptError]
+    pub fn binary_op(self, vm: RegisterVm, op: u16, lhs: ScriptValue, rhs: ScriptValue) -> Result[ScriptValue, ScriptError]
+    pub fn unary_op(self, vm: RegisterVm, op: u16, operand: ScriptValue) -> Result[ScriptValue, ScriptError]
+    pub fn get_prop_slow(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError]
+    pub fn set_prop_slow(self, vm: RegisterVm, recv: ScriptValue, key: u32, val: ScriptValue) -> Result[void, ScriptError]
+    pub fn get_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[ScriptValue, ScriptError]
+    pub fn set_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[void, ScriptError]
+    pub fn delete_prop(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[bool, ScriptError]
+    pub fn delete_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[bool, ScriptError]
+    pub fn call_builtin(self, vm: RegisterVm, builtin_id: i64, this_val: ScriptValue, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError]
+    pub fn construct_builtin(self, vm: RegisterVm, builtin_id: i64, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError]
+    pub fn get_iterator(self, vm: RegisterVm, iterable: ScriptValue, is_async: bool) -> Result[ScriptValue, ScriptError]
+    pub fn iter_next(self, vm: RegisterVm, iter_val: ScriptValue) -> Result[IterStepResult, ScriptError]
+    pub fn make_runtime_error_val(self, vm: RegisterVm, err: ScriptError) -> Result[ScriptValue, ScriptError]
+    pub fn resolve_import(self, vm: RegisterVm, referrer: String, specifier: String, is_json: bool) -> Result[u32, ScriptError]
+}
+
+impl Realm {
+    pub fn register_host_fn(self, name: String, callback: HostCallback) -> Result[ScriptValue, ScriptError] {
+        let host_idx = self.host_fns.len()
+        self.host_fns.push(HostFnEntry { name: name, callback: callback })
+        let fn_obj = try self.alloc_native_fn(name, -1, host_idx)
+        let fn_val = ScriptValue.from_object(fn_obj)
+        let atom = self.atoms.intern(name)
+        let _ = self.globals.insert(atom as i64, fn_val)
+        return Ok(fn_val)
+    }
+
+    pub fn set_global(self, name: String, val: ScriptValue, is_const: bool) -> void {
+        let atom = self.atoms.intern(name)
+        let _ = self.globals.insert(atom as i64, val)
+        if is_const {
+            let _ = self.const_globals.insert(atom as i64, 1)
+        }
+    }
+
+    pub fn get_global_by_name(self, name: String) -> ScriptValue {
+        let atom = self.atoms.intern(name)
+        return self.globals.get(atom as i64) orelse ScriptValue.undefined()
+    }
+}

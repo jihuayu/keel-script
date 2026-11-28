@@ -1,0 +1,286 @@
+//! Compact arena-allocated flat AST structures for ES2026 + TypeScript 7.0.
+
+package x.script.ts
+
+import std.collections.{Vec}
+
+// Pattern kinds
+pub const PAT_IDENT: u8 = 0
+pub const PAT_ARRAY: u8 = 1
+pub const PAT_OBJECT: u8 = 2
+pub const PAT_REST: u8 = 3
+pub const PAT_ASSIGN_TARGET: u8 = 4
+
+pub struct ObjPatProp {
+    pub key_name: String,
+    pub key_expr: i32,
+    pub target_pat: i32,
+    pub default_expr: i32,
+    pub is_rest: bool,
+}
+
+pub struct PatternNode {
+    pub kind: u8,
+    pub name: String,
+    pub default_expr: i32,
+    pub expr_target: i32,
+    pub elements: Vec[i32],
+    pub props: Vec[ObjPatProp],
+}
+
+// Expression kinds
+pub const EX_UNDEF: u8 = 0
+pub const EX_NULL: u8 = 1
+pub const EX_BOOL: u8 = 2
+pub const EX_INT: u8 = 3
+pub const EX_FLOAT: u8 = 4
+pub const EX_BIGINT: u8 = 5
+pub const EX_STRING: u8 = 6
+pub const EX_REGEXP: u8 = 7
+pub const EX_THIS: u8 = 8
+pub const EX_IDENT: u8 = 9
+pub const EX_ARRAY: u8 = 10
+pub const EX_SPREAD: u8 = 11
+pub const EX_OBJECT: u8 = 12
+pub const EX_MEMBER: u8 = 13
+pub const EX_INDEX: u8 = 14
+pub const EX_PRIVATE_MEMBER: u8 = 15
+pub const EX_CALL: u8 = 16
+pub const EX_NEW: u8 = 17
+pub const EX_SUPER_CALL: u8 = 18
+pub const EX_SUPER_PROP: u8 = 19
+pub const EX_UNARY: u8 = 20
+pub const EX_UPDATE: u8 = 21
+pub const EX_BINARY: u8 = 22
+pub const EX_LOGICAL: u8 = 23
+pub const EX_PRIVATE_IN: u8 = 24
+pub const EX_COND: u8 = 25
+pub const EX_ASSIGN: u8 = 26
+pub const EX_PAT_ASSIGN: u8 = 27
+pub const EX_SEQ: u8 = 28
+pub const EX_FUNC: u8 = 29
+pub const EX_CLASS: u8 = 30
+pub const EX_YIELD: u8 = 31
+pub const EX_AWAIT: u8 = 32
+pub const EX_TEMPLATE: u8 = 33
+pub const EX_TAGGED_TEMPLATE: u8 = 34
+
+pub const PROP_INIT: u8 = 0
+pub const PROP_SPREAD: u8 = 1
+pub const PROP_GET: u8 = 2
+pub const PROP_SET: u8 = 3
+pub const PROP_METHOD: u8 = 4
+
+pub struct ObjLitProp {
+    pub kind: u8,
+    pub key_name: String,
+    pub key_expr: i32,
+    pub val_expr: i32,
+}
+
+pub struct FuncParam {
+    pub pat: i32,
+    pub default_expr: i32,
+    pub is_rest: bool,
+}
+
+pub struct FuncDeclData {
+    pub name: String,
+    pub is_arrow: bool,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub is_expr_body: bool,
+    pub params: Vec[FuncParam],
+    pub body_stmt: i32,
+    pub body_expr: i32,
+    pub offset: i32,
+}
+
+pub const CM_METHOD: u8 = 0
+pub const CM_GET: u8 = 1
+pub const CM_SET: u8 = 2
+pub const CM_FIELD: u8 = 3
+pub const CM_STATIC_BLOCK: u8 = 4
+
+pub struct ClassMember {
+    pub kind: u8,
+    pub is_static: bool,
+    pub is_private: bool,
+    pub key_name: String,
+    pub key_expr: i32,
+    pub func_id: i32,
+    pub init_expr: i32,
+    pub block_stmt: i32,
+}
+
+pub struct ClassDeclData {
+    pub name: String,
+    pub super_expr: i32,
+    pub ctor_func_id: i32,
+    pub ctor_param_props: Vec[String],
+    pub ctor_param_indices: Vec[i32],
+    pub members: Vec[ClassMember],
+    pub offset: i32,
+}
+
+pub struct ExprNode {
+    pub kind: u8,
+    pub op: u16,
+    pub flags: u8, // bit0: optional_chain, bit1: prefix_update / yield_delegate
+    pub offset: i32,
+    pub int_val: i64,
+    pub num_val: f64,
+    pub text: String,
+    pub aux_text: String,
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+    pub list: Vec[i32],
+    pub obj_props: Vec[ObjLitProp],
+    pub cooked_parts: Vec[String],
+    pub raw_parts: Vec[String],
+}
+
+// Statement kinds
+pub const ST_EMPTY: u8 = 0
+pub const ST_BLOCK: u8 = 1
+pub const ST_EXPR: u8 = 2
+pub const ST_VAR: u8 = 3
+pub const ST_FUNC_DECL: u8 = 4
+pub const ST_CLASS_DECL: u8 = 5
+pub const ST_IF: u8 = 6
+pub const ST_WHILE: u8 = 7
+pub const ST_DO_WHILE: u8 = 8
+pub const ST_FOR: u8 = 9
+pub const ST_FOR_OF: u8 = 10
+pub const ST_FOR_IN: u8 = 11
+pub const ST_SWITCH: u8 = 12
+pub const ST_RETURN: u8 = 13
+pub const ST_THROW: u8 = 14
+pub const ST_BREAK: u8 = 15
+pub const ST_CONTINUE: u8 = 16
+pub const ST_TRY: u8 = 17
+pub const ST_EXPORT_NAMED: u8 = 18
+pub const ST_EXPORT_DEFAULT: u8 = 19
+
+pub const VAR_VAR: u8 = 0
+pub const VAR_LET: u8 = 1
+pub const VAR_CONST: u8 = 2
+pub const VAR_USING: u8 = 3
+pub const VAR_AWAIT_USING: u8 = 4
+
+pub struct VarDeclarator {
+    pub pat: i32,
+    pub init_expr: i32,
+}
+
+pub struct SwitchCase {
+    pub test_expr: i32, // -1 for `default:`
+    pub stmts: Vec[i32],
+}
+
+pub struct ExportSpec {
+    pub local_name: String,
+    pub exported_name: String,
+}
+
+pub struct ImportSpecAst {
+    pub module_spec: String,
+    pub imported_name: String,
+    pub local_name: String,
+    pub is_json: bool,
+    pub is_namespace: bool,
+}
+
+pub struct StmtNode {
+    pub kind: u8,
+    pub var_kind: u8,
+    pub is_exported: bool,
+    pub is_for_await: bool,
+    pub offset: i32,
+    pub label: String,
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+    pub d: i32,
+    pub stmts: Vec[i32],
+    pub decls: Vec[VarDeclarator],
+    pub cases: Vec[SwitchCase],
+    pub exports: Vec[ExportSpec],
+}
+
+pub struct AstArena {
+    pub patterns: Vec[PatternNode],
+    pub exprs: Vec[ExprNode],
+    pub stmts: Vec[StmtNode],
+    pub funcs: Vec[FuncDeclData],
+    pub classes: Vec[ClassDeclData],
+    pub imports: Vec[ImportSpecAst],
+    pub root_stmts: Vec[i32],
+    pub has_top_level_await: Vec[u8],
+}
+
+impl AstArena {
+    pub fn create() -> AstArena {
+        let tla = Vec[u8].with_capacity(1)
+        tla.push(0)
+        return AstArena {
+            patterns: Vec[PatternNode].with_capacity(32),
+            exprs: Vec[ExprNode].with_capacity(128),
+            stmts: Vec[StmtNode].with_capacity(64),
+            funcs: Vec[FuncDeclData].with_capacity(16),
+            classes: Vec[ClassDeclData].with_capacity(8),
+            imports: Vec[ImportSpecAst].with_capacity(8),
+            root_stmts: Vec[i32].with_capacity(32),
+            has_top_level_await: tla,
+        }
+    }
+
+    pub fn add_pat(self, node: PatternNode) -> i32 {
+        let id = self.patterns.len() as i32
+        self.patterns.push(node)
+        return id
+    }
+
+    pub fn add_expr(self, node: ExprNode) -> i32 {
+        let id = self.exprs.len() as i32
+        self.exprs.push(node)
+        return id
+    }
+
+    pub fn add_stmt(self, node: StmtNode) -> i32 {
+        let id = self.stmts.len() as i32
+        self.stmts.push(node)
+        return id
+    }
+
+    pub fn add_func(self, node: FuncDeclData) -> i32 {
+        let id = self.funcs.len() as i32
+        self.funcs.push(node)
+        return id
+    }
+
+    pub fn add_class(self, node: ClassDeclData) -> i32 {
+        let id = self.classes.len() as i32
+        self.classes.push(node)
+        return id
+    }
+
+    pub fn simple_expr(self, kind: u8, offset: i32) -> i32 {
+        return self.add_expr(ExprNode {
+            kind: kind, op: 0, flags: 0, offset: offset, int_val: 0, num_val: 0.0,
+            text: "", aux_text: "", a: -1, b: -1, c: -1,
+            list: Vec[i32].new(), obj_props: Vec[ObjLitProp].new(),
+            cooked_parts: Vec[String].new(), raw_parts: Vec[String].new(),
+        })
+    }
+
+    pub fn simple_stmt(self, kind: u8, offset: i32) -> i32 {
+        return self.add_stmt(StmtNode {
+            kind: kind, var_kind: 0, is_exported: false, is_for_await: false,
+            offset: offset, label: "", a: -1, b: -1, c: -1, d: -1,
+            stmts: Vec[i32].new(), decls: Vec[VarDeclarator].new(),
+            cases: Vec[SwitchCase].new(), exports: Vec[ExportSpec].new(),
+        })
+    }
+}

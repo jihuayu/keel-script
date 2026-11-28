@@ -1,0 +1,137 @@
+//! Cross-language source spans, line maps, stack traces, and ScriptError diagnostics.
+
+package x.script
+
+import value
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.internal.rt.{keel_str_byte_at, keel_str_byte_len}
+
+pub enum ScriptErrKind {
+    SyntaxError,
+    TypeError,
+    ReferenceError,
+    RangeError,
+    FuelExhausted,
+    MemoryQuotaExceeded,
+    ThrownValue,
+    HostError,
+}
+
+pub struct SourceLoc {
+    pub line: i64,
+    pub col: i64,
+}
+
+pub struct LineMap {
+    pub line_starts: Vec[i64],
+}
+
+impl LineMap {
+    pub fn build(source: String) -> LineMap {
+        let starts = Vec[i64].with_capacity(32)
+        starts.push(0)
+        let n = unsafe { keel_str_byte_len(source) }
+        let mut i = 0
+        while i < n {
+            let b = unsafe { keel_str_byte_at(source, i) }
+            i += 1
+            if b == 10 {
+                starts.push(i)
+            }
+        }
+        return LineMap { line_starts: starts }
+    }
+
+    pub fn locate(self, byte_offset: i64) -> SourceLoc {
+        let count = self.line_starts.len()
+        if count == 0 {
+            return SourceLoc { line: 1, col: 1 }
+        }
+        let mut lo = 0
+        let mut hi = count - 1
+        let mut best = 0
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let start = self.line_starts.iter_get(mid)
+            if start <= byte_offset {
+                best = mid
+                lo = mid + 1
+            } else {
+                if mid == 0 { break }
+                hi = mid - 1
+            }
+        }
+        let line_start = self.line_starts.iter_get(best)
+        return SourceLoc { line: best + 1, col: (byte_offset - line_start) + 1 }
+    }
+
+    pub fn clone(self) -> LineMap {
+        return LineMap { line_starts: self.line_starts.clone() }
+    }
+
+    pub fn destroy(self) -> void {
+        self.line_starts.destroy()
+    }
+}
+
+pub struct ScriptError {
+    pub kind: ScriptErrKind,
+    pub name: String,
+    pub message: String,
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+    pub stack: String,
+    pub thrown: ScriptValue,
+}
+
+impl ScriptError {
+    pub fn syntax(file: String, line: i64, col: i64, message: String) -> ScriptError {
+        return ScriptError {
+            kind: ScriptErrKind.SyntaxError,
+            name: "SyntaxError",
+            message: message,
+            file: file,
+            line: line,
+            col: col,
+            stack: file ++ ":" ++ fmt_i64(line) ++ ":" ++ fmt_i64(col),
+            thrown: ScriptValue.undefined(),
+        }
+    }
+
+    pub fn runtime(kind: ScriptErrKind, name: String, message: String) -> ScriptError {
+        return ScriptError {
+            kind: kind,
+            name: name,
+            message: message,
+            file: "",
+            line: 0,
+            col: 0,
+            stack: "",
+            thrown: ScriptValue.undefined(),
+        }
+    }
+
+    pub fn from_thrown(val: ScriptValue, summary: String) -> ScriptError {
+        return ScriptError {
+            kind: ScriptErrKind.ThrownValue,
+            name: "Error",
+            message: summary,
+            file: "",
+            line: 0,
+            col: 0,
+            stack: "",
+            thrown: val,
+        }
+    }
+
+    pub fn format(self) -> String {
+        let loc = if self.line > 0 {
+            " (" ++ self.file ++ ":" ++ fmt_i64(self.line) ++ ":" ++ fmt_i64(self.col) ++ ")"
+        } else {
+            ""
+        }
+        return self.name ++ ": " ++ self.message ++ loc
+    }
+}

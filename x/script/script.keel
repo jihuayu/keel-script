@@ -1,0 +1,21 @@
+//! x.script — Shared modal substrate for embedded polyglot scripting engines in Keel.
+
+package x.script
+
+import value
+import atom
+import checkpoint
+import diagnostic
+import shape
+import opcode
+import heap
+import host
+import vm
+
+import std.mem.{FrozenIsland, MutIsland}
+
+// Freeze a compiled ScriptModule into a zero-RC cross-fiber shareable FrozenIsland.
+pub fn freeze_module(budget_bytes: i64, module: ScriptModule) -> FrozenIsland[ScriptModule] {
+    let island = MutIsland[ScriptModule].create(budget_bytes, module)
+    return island.freeze()
+}

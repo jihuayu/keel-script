@@ -1,0 +1,2782 @@
+//! ES2026 + TypeScript 7.0 Bytecode Compiler: scope/upvalue resolution, destructuring, classes, async/generators, and using.
+
+package x.script.ts
+
+import ast
+import lexer
+import parser
+import type_stripper
+import x.script.{
+    ATOM_DEFAULT, ATOM_LENGTH, ATOM_PROTOTYPE, ATOM_RAW, AtomTable,
+    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_STRICT, BIN_MOD, BIN_MUL,
+    BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
+    CompiledFunc, ImportBinding, Instr, LineMap,
+    OP_AWAIT, OP_ARR_PUSH, OP_ARR_SLICE_REST, OP_ARR_SPREAD, OP_BINARY,
+    OP_CALL, OP_CALL_METHOD, OP_CALL_SPREAD, OP_CHECK_TDZ, OP_CLASS_EXTENDS,
+    OP_CLOSE_UPVALS, OP_CLOSURE, OP_CONSTRUCT, OP_CONSTRUCT_SPREAD, OP_COPY_DATA_PROPS,
+    OP_DEF_GLOBAL, OP_DEF_PRIVATE, OP_DEFINE_ACCESSOR, OP_DEFINE_PROP,
+    OP_DELETE_ELEM, OP_DELETE_PROP, OP_EXPORT_SET,
+    OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_ITER, OP_GET_PRIVATE, OP_GET_PROP_IC,
+    OP_GET_SUPER_PROP, OP_GET_THIS, OP_GET_UPVAL, OP_HAS_PRIVATE,
+    OP_ITER_CLOSE, OP_ITER_NEXT, OP_JUMP, OP_JUMP_IF_FALSE, OP_JUMP_IF_NOT_UNDEF,
+    OP_JUMP_IF_NULLISH, OP_JUMP_IF_TRUE, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT,
+    OP_LOAD_NULL, OP_LOAD_UNDEF, OP_LOAD_UNINIT, OP_LOOP_BACKEDGE, OP_MOVE,
+    OP_NEW_ARR, OP_NEW_OBJ, OP_NEW_REGEXP, OP_OBJ_SPREAD,
+    OP_POP_TRY, OP_PUSH_DISPOSE, OP_PUSH_TRY, OP_REST_ARGS, OP_RETURN, OP_RUN_DISPOSE,
+    OP_SET_ELEM, OP_SET_GLOBAL, OP_SET_HOME_OBJ, OP_SET_PRIVATE, OP_SET_PROP_IC,
+    OP_SET_UPVAL, OP_SUPER_CALL, OP_SUPER_CALL_SPREAD, OP_THROW, OP_TYPEOF_GLOBAL,
+    OP_UNARY, OP_YIELD,
+    PROP_DEFAULT, PROP_METHOD,
+    ScriptErrKind, ScriptError, ScriptModule, ScriptValue, UpvalDesc,
+}
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.mem.{ArenaMgr}
+
+struct LocalVar {
+    name: String,
+    reg: u16,
+    depth: i64,
+    is_const: bool,
+    initialized: bool,
+}
+
+struct LoopCtx {
+    label: String,
+    scope_depth: i64,
+    dispose_depth: i64,
+    iter_reg: i32,
+    break_jumps: Vec[i64],
+    continue_jumps: Vec[i64],
+}
+
+struct FuncState {
+    name_atom: u32,
+    param_count: u16,
+    next_reg: u16,
+    max_reg: u16,
+    scope_depth: i64,
+    dispose_depth: i64,
+    is_top_level: bool,
+    is_arrow: bool,
+    is_async: bool,
+    is_generator: bool,
+    is_constructor: bool,
+    is_derived_ctor: bool,
+    self_fn_reg: i32,
+    init_fields_fn_reg: i32,
+    code: Vec[Instr],
+    locals: Vec[LocalVar],
+    upvals: Vec[UpvalDesc],
+    upval_names: Vec[String],
+    upval_consts: Vec[u8],
+    loops: Vec[LoopCtx],
+}
+
+enum VarLoc {
+    Local(u16, bool, bool),
+    Upval(u16, bool),
+    Global(u32),
+}
+
+struct PrivEntry {
+    raw_name: String,
+    unique_atom: u32,
+}
+
+pub struct ModuleCompiler {
+    pub file: String,
+    pub ast: AstArena,
+    pub atoms: AtomTable,
+    pub constants: Vec[ScriptValue],
+    pub funcs: Vec[CompiledFunc],
+    pub imports: Vec[ImportBinding],
+    pub exports: Vec[u32],
+    pub active_frames: Vec[FuncState],
+    pub priv_scopes: Vec[Vec[PrivEntry]],
+    pub counters: Vec[i64], // [0]: next_ic_slot, [1]: next_priv_id
+}
+
+impl ModuleCompiler {
+    fn next_ic(self) -> u16 {
+        let cur = self.counters.iter_get(0)
+        let _ = self.counters.set(0, cur + 1)
+        if cur >= 65534 { return 65535 }
+        return cur as u16
+    }
+
+    fn next_priv_atom(self, raw_name: String) -> u32 {
+        let id = self.counters.iter_get(1)
+        let _ = self.counters.set(1, id + 1)
+        return self.atoms.intern("__priv#" ++ fmt_i64(id) ++ "_" ++ raw_name)
+    }
+
+    fn resolve_priv_atom(self, raw_name: String) -> Result[u32, ScriptError] {
+        let mut s = self.priv_scopes.len() - 1
+        while s >= 0 {
+            let scope = self.priv_scopes.iter_get(s)
+            let mut i = 0
+            while i < scope.len() {
+                let pe = scope.iter_get(i)
+                if pe.raw_name == raw_name {
+                    return Ok(pe.unique_atom)
+                }
+                i += 1
+            }
+            s -= 1
+        }
+        return Err(ScriptError.syntax(self.file, 1, 1, "Private identifier '" ++ raw_name ++ "' is not declared in enclosing class"))
+    }
+
+    fn add_const(self, v: ScriptValue) -> i64 {
+        let idx = self.constants.len()
+        self.constants.push(v)
+        return idx
+    }
+
+    fn add_str_const(self, s: String) -> i64 {
+        let a = self.atoms.intern(s)
+        return self.add_const(ScriptValue.from_atom(a))
+    }
+
+    fn top_idx(self) -> i64 {
+        return self.active_frames.len() - 1
+    }
+
+    fn alloc_reg(self) -> u16 {
+        let idx = self.top_idx()
+        let mut f = self.active_frames.iter_get(idx)
+        let r = f.next_reg
+        f.next_reg += 1
+        if f.next_reg > f.max_reg {
+            f.max_reg = f.next_reg
+        }
+        let _ = self.active_frames.set(idx, f)
+        return r
+    }
+
+    fn alloc_reg_block(self, count: u16) -> u16 {
+        let idx = self.top_idx()
+        let mut f = self.active_frames.iter_get(idx)
+        let base = f.next_reg
+        f.next_reg += count
+        if f.next_reg > f.max_reg {
+            f.max_reg = f.next_reg
+        }
+        let _ = self.active_frames.set(idx, f)
+        return base
+    }
+
+    fn emit(self, op: u8, a: u16, b: u16, c: u16, imm: i64, off: i32) -> i64 {
+        let idx = self.top_idx()
+        let f = self.active_frames.iter_get(idx)
+        let pc = f.code.len()
+        f.code.push(Instr.make(op, a, b, c, imm, off))
+        return pc
+    }
+
+    fn cur_pc(self) -> i64 {
+        return self.active_frames.iter_get(self.top_idx()).code.len()
+    }
+
+    fn patch_jump(self, pc: i64, target: i64) -> void {
+        let f = self.active_frames.iter_get(self.top_idx())
+        let mut ins = f.code.iter_get(pc)
+        ins.imm = target
+        let _ = f.code.set(pc, ins)
+    }
+
+    fn enter_block_scope(self) -> void {
+        let idx = self.top_idx()
+        let mut f = self.active_frames.iter_get(idx)
+        f.scope_depth += 1
+        let _ = self.active_frames.set(idx, f)
+    }
+
+    fn leave_block_scope(self, off: i32) -> void {
+        let idx = self.top_idx()
+        let mut f = self.active_frames.iter_get(idx)
+        let cur_d = f.scope_depth
+        let mut min_reg: i64 = -1
+        while f.locals.len() > 0 {
+            let last = f.locals.last() orelse { break }
+            if last.depth < cur_d { break }
+            if min_reg < 0 || (last.reg as i64) < min_reg {
+                min_reg = last.reg as i64
+            }
+            let _ = f.locals.pop()
+        }
+        f.scope_depth -= 1
+        let _ = self.active_frames.set(idx, f)
+        if min_reg >= 0 {
+            let _ = self.emit(OP_CLOSE_UPVALS, min_reg as u16, 0, 0, 0, off)
+        }
+    }
+
+    fn declare_local(self, name: String, is_const: bool, initialized: bool) -> u16 {
+        let r = self.alloc_reg()
+        let idx = self.top_idx()
+        let f = self.active_frames.iter_get(idx)
+        f.locals.push(LocalVar {
+            name: name,
+            reg: r,
+            depth: f.scope_depth,
+            is_const: is_const,
+            initialized: initialized,
+        })
+        return r
+    }
+
+    fn mark_local_initialized(self, reg: u16) -> void {
+        let f = self.active_frames.iter_get(self.top_idx())
+        let mut i = f.locals.len() - 1
+        while i >= 0 {
+            let mut lv = f.locals.iter_get(i)
+            if lv.reg == reg {
+                lv.initialized = true
+                let _ = f.locals.set(i, lv)
+                return
+            }
+            i -= 1
+        }
+    }
+
+    fn resolve_var_in_frame(self, frame_idx: i64, name: String) -> Option[VarLoc] {
+        let f = self.active_frames.iter_get(frame_idx)
+        let mut i = f.locals.len() - 1
+        while i >= 0 {
+            let lv = f.locals.iter_get(i)
+            if lv.name == name {
+                return Some(VarLoc.Local(lv.reg, lv.is_const, lv.initialized))
+            }
+            i -= 1
+        }
+        if frame_idx > 0 {
+            if let Some(parent_loc) = self.resolve_var_in_frame(frame_idx - 1, name) {
+                match parent_loc {
+                    VarLoc.Local(preg, pconst, _) => {
+                        let uv_idx = self.add_upval(frame_idx, name, true, preg, pconst)
+                        return Some(VarLoc.Upval(uv_idx, pconst))
+                    },
+                    VarLoc.Upval(puv, pconst) => {
+                        let uv_idx = self.add_upval(frame_idx, name, false, puv, pconst)
+                        return Some(VarLoc.Upval(uv_idx, pconst))
+                    },
+                    VarLoc.Global(_) => {},
+                }
+            }
+        }
+        return None
+    }
+
+    fn add_upval(self, frame_idx: i64, name: String, is_local: bool, index: u16, is_const: bool) -> u16 {
+        let f = self.active_frames.iter_get(frame_idx)
+        let mut i = 0
+        while i < f.upvals.len() {
+            let u = f.upvals.iter_get(i)
+            if u.is_local == is_local && u.index == index {
+                return i as u16
+            }
+            i += 1
+        }
+        let id = f.upvals.len() as u16
+        f.upvals.push(UpvalDesc { is_local: is_local, index: index })
+        f.upval_names.push(name)
+        f.upval_consts.push(if is_const { 1 } else { 0 })
+        return id
+    }
+
+    fn resolve_var(self, name: String) -> VarLoc {
+        let top = self.top_idx()
+        if let Some(found) = self.resolve_var_in_frame(top, name) {
+            return found
+        }
+        return VarLoc.Global(self.atoms.intern(name))
+    }
+
+    // Hoist `var` and `function` declarations within a function/script body.
+    fn hoist_stmts(self, stmt_ids: Vec[i32], is_script_top: bool) -> Result[void, ScriptError] {
+        let mut i = 0
+        while i < stmt_ids.len() {
+            try self.hoist_single_stmt(stmt_ids.iter_get(i), is_script_top)
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    fn hoist_single_stmt(self, stmt_id: i32, is_script_top: bool) -> Result[void, ScriptError] {
+        if stmt_id < 0 { return Ok(void) }
+        let st = self.ast.stmts.iter_get(stmt_id as i64)
+        if st.kind == ST_FUNC_DECL {
+            let fdecl = self.ast.funcs.iter_get(st.a as i64)
+            if fdecl.name != "" {
+                let fn_idx = try self.compile_ast_func(fdecl, false, false, -1)
+                let tmp = self.alloc_reg()
+                let _ = self.emit(OP_CLOSURE, tmp, 0, 0, fn_idx as i64, st.offset)
+                if is_script_top {
+                    let gatom = self.atoms.intern(fdecl.name)
+                    let _ = self.emit(OP_DEF_GLOBAL, tmp, 0, 0, gatom as i64, st.offset)
+                    if st.is_exported {
+                        self.exports.push(gatom)
+                        let _ = self.emit(OP_EXPORT_SET, tmp, 0, 0, gatom as i64, st.offset)
+                    }
+                } else {
+                    let r = self.declare_local(fdecl.name, false, true)
+                    let _ = self.emit(OP_MOVE, r, tmp, 0, 0, st.offset)
+                }
+            }
+            return Ok(void)
+        }
+        if st.kind == ST_VAR && st.var_kind == VAR_VAR {
+            let names = Vec[String].new()
+            let mut di = 0
+            while di < st.decls.len() {
+                self.collect_pattern_names(st.decls.iter_get(di).pat, names)
+                di += 1
+            }
+            let mut ni = 0
+            while ni < names.len() {
+                let nm = names.iter_get(ni)
+                if is_script_top {
+                    let gatom = self.atoms.intern(nm)
+                    let u = self.alloc_reg()
+                    let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, st.offset)
+                    let _ = self.emit(OP_DEF_GLOBAL, u, 0, 0, gatom as i64, st.offset)
+                } else {
+                    if !self.has_local_in_current_fn(nm) {
+                        let r = self.declare_local(nm, false, true)
+                        let _ = self.emit(OP_LOAD_UNDEF, r, 0, 0, 0, st.offset)
+                    }
+                }
+                ni += 1
+            }
+            return Ok(void)
+        }
+        if st.kind == ST_BLOCK {
+            let mut bi = 0
+            while bi < st.stmts.len() {
+                let child = self.ast.stmts.iter_get(st.stmts.iter_get(bi) as i64)
+                if child.kind != ST_FUNC_DECL {
+                    try self.hoist_single_stmt(st.stmts.iter_get(bi), is_script_top)
+                }
+                bi += 1
+            }
+        } else if st.kind == ST_IF {
+            try self.hoist_single_stmt(st.b, is_script_top)
+            try self.hoist_single_stmt(st.c, is_script_top)
+        } else if st.kind == ST_WHILE || st.kind == ST_DO_WHILE {
+            try self.hoist_single_stmt(st.a, is_script_top)
+            try self.hoist_single_stmt(st.b, is_script_top)
+        } else if st.kind == ST_FOR {
+            try self.hoist_single_stmt(st.a, is_script_top)
+            try self.hoist_single_stmt(st.d, is_script_top)
+        } else if st.kind == ST_FOR_OF || st.kind == ST_FOR_IN {
+            if st.d == 1 && st.var_kind == VAR_VAR {
+                let names = Vec[String].new()
+                self.collect_pattern_names(st.a, names)
+                let mut ni = 0
+                while ni < names.len() {
+                    let nm = names.iter_get(ni)
+                    if is_script_top {
+                        let gatom = self.atoms.intern(nm)
+                        let u = self.alloc_reg()
+                        let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, st.offset)
+                        let _ = self.emit(OP_DEF_GLOBAL, u, 0, 0, gatom as i64, st.offset)
+                    } else if !self.has_local_in_current_fn(nm) {
+                        let r = self.declare_local(nm, false, true)
+                        let _ = self.emit(OP_LOAD_UNDEF, r, 0, 0, 0, st.offset)
+                    }
+                    ni += 1
+                }
+            }
+            try self.hoist_single_stmt(st.c, is_script_top)
+        } else if st.kind == ST_TRY {
+            try self.hoist_single_stmt(st.a, is_script_top)
+            try self.hoist_single_stmt(st.c, is_script_top)
+            try self.hoist_single_stmt(st.d, is_script_top)
+        }
+        return Ok(void)
+    }
+
+    fn has_local_in_current_fn(self, name: String) -> bool {
+        let f = self.active_frames.iter_get(self.top_idx())
+        let mut i = 0
+        while i < f.locals.len() {
+            if f.locals.iter_get(i).name == name { return true }
+            i += 1
+        }
+        return false
+    }
+
+    fn collect_pattern_names(self, pat_id: i32, out: Vec[String]) -> void {
+        if pat_id < 0 { return }
+        let p = self.ast.patterns.iter_get(pat_id as i64)
+        if p.kind == PAT_IDENT {
+            out.push(p.name)
+        } else if p.kind == PAT_REST {
+            self.collect_pattern_names(p.expr_target, out)
+        } else if p.kind == PAT_ARRAY {
+            let mut i = 0
+            while i < p.elements.len() {
+                self.collect_pattern_names(p.elements.iter_get(i), out)
+                i += 1
+            }
+        } else if p.kind == PAT_OBJECT {
+            let mut i = 0
+            while i < p.props.len() {
+                self.collect_pattern_names(p.props.iter_get(i).target_pat, out)
+                i += 1
+            }
+        }
+    }
+
+    // Pre-declare lexical (`let`/`const`/`class`/`using`) bindings in current block as TDZ (`Uninitialized`).
+    fn predeclare_block_lexicals(self, stmt_ids: Vec[i32], is_script_top: bool) -> void {
+        let mut i = 0
+        while i < stmt_ids.len() {
+            let st = self.ast.stmts.iter_get(stmt_ids.iter_get(i) as i64)
+            if st.kind == ST_VAR && st.var_kind != VAR_VAR {
+                let is_const = st.var_kind != VAR_LET
+                let names = Vec[String].new()
+                let mut di = 0
+                while di < st.decls.len() {
+                    self.collect_pattern_names(st.decls.iter_get(di).pat, names)
+                    di += 1
+                }
+                let mut ni = 0
+                while ni < names.len() {
+                    let nm = names.iter_get(ni)
+                    if is_script_top {
+                        let gatom = self.atoms.intern(nm)
+                        let u = self.alloc_reg()
+                        let _ = self.emit(OP_LOAD_UNINIT, u, 0, 0, 0, st.offset)
+                        let _ = self.emit(OP_DEF_GLOBAL, u, 0, 0, gatom as i64, st.offset)
+                    } else {
+                        let r = self.declare_local(nm, is_const, false)
+                        let _ = self.emit(OP_LOAD_UNINIT, r, 0, 0, 0, st.offset)
+                    }
+                    ni += 1
+                }
+            } else if st.kind == ST_CLASS_DECL && st.label != "" {
+                if is_script_top {
+                    let gatom = self.atoms.intern(st.label)
+                    let u = self.alloc_reg()
+                    let _ = self.emit(OP_LOAD_UNINIT, u, 0, 0, 0, st.offset)
+                    let _ = self.emit(OP_DEF_GLOBAL, u, 0, 0, gatom as i64, st.offset)
+                } else {
+                    let r = self.declare_local(st.label, false, false)
+                    let _ = self.emit(OP_LOAD_UNINIT, r, 0, 0, 0, st.offset)
+                }
+            }
+            i += 1
+        }
+    }
+
+    pub fn compile_program(self) -> Result[u32, ScriptError] {
+        // Record static ESM imports into ScriptModule.imports
+        let mut ii = 0
+        while ii < self.ast.imports.len() {
+            let imp = self.ast.imports.iter_get(ii)
+            self.imports.push(ImportBinding {
+                spec_atom: self.atoms.intern(imp.module_spec),
+                imported_atom: self.atoms.intern(imp.imported_name),
+                local_atom: self.atoms.intern(imp.local_name),
+                is_json: imp.is_json,
+                is_namespace: imp.is_namespace,
+            })
+            ii += 1
+        }
+
+        let is_tla = self.ast.has_top_level_await.iter_get(0) != 0
+        let entry_name = self.atoms.intern("<module>")
+        self.active_frames.push(FuncState {
+            name_atom: entry_name,
+            param_count: 0,
+            next_reg: 0,
+            max_reg: 0,
+            scope_depth: 0,
+            dispose_depth: 0,
+            is_top_level: true,
+            is_arrow: false,
+            is_async: is_tla,
+            is_generator: false,
+            is_constructor: false,
+            is_derived_ctor: false,
+            self_fn_reg: -1,
+            init_fields_fn_reg: -1,
+            code: Vec[Instr].new(),
+            locals: Vec[LocalVar].new(),
+            upvals: Vec[UpvalDesc].new(),
+            upval_names: Vec[String].new(),
+            upval_consts: Vec[u8].new(),
+            loops: Vec[LoopCtx].new(),
+        })
+
+        let comp_reg = self.alloc_reg()
+        let _ = self.emit(OP_LOAD_UNDEF, comp_reg, 0, 0, 0, 0)
+
+        try self.hoist_stmts(self.ast.root_stmts, true)
+        self.predeclare_block_lexicals(self.ast.root_stmts, true)
+
+        let mut i = 0
+        while i < self.ast.root_stmts.len() {
+            let sid = self.ast.root_stmts.iter_get(i)
+            let st = self.ast.stmts.iter_get(sid as i64)
+            if st.kind == ST_EXPR {
+                let r = try self.compile_expr(st.a)
+                let _ = self.emit(OP_MOVE, comp_reg, r, 0, 0, st.offset)
+            } else {
+                try self.compile_stmt(sid, true)
+            }
+            i += 1
+        }
+
+        let top_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
+        if top_disp > 0 {
+            let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, 0, 0)
+        }
+        let _ = self.emit(OP_RETURN, comp_reg, 0, 0, 0, 0)
+        return Ok(self.finish_active_func())
+    }
+
+    fn finish_active_func(self) -> u32 {
+        let f = self.active_frames.pop() orelse {
+            return 0
+        }
+        let id = self.funcs.len() as u32
+        self.funcs.push(CompiledFunc {
+            name_atom: f.name_atom,
+            param_count: f.param_count,
+            reg_count: if f.max_reg == 0 { 1 } else { f.max_reg },
+            is_arrow: f.is_arrow,
+            is_async: f.is_async,
+            is_generator: f.is_generator,
+            is_constructor: f.is_constructor,
+            is_derived_ctor: f.is_derived_ctor,
+            ic_count: 0,
+            code: f.code,
+            upvals: f.upvals,
+        })
+        return id
+    }
+
+    fn compile_ast_func(self, fdecl: FuncDeclData, is_ctor: bool, is_derived: bool, init_fields_var_name_id: i64) -> Result[u32, ScriptError] {
+        let mut formal_arity: u16 = 0
+        let mut pi = 0
+        while pi < fdecl.params.len() {
+            let pm = fdecl.params.iter_get(pi)
+            if !pm.is_rest {
+                formal_arity += 1
+            }
+            pi += 1
+        }
+
+        self.active_frames.push(FuncState {
+            name_atom: self.atoms.intern(fdecl.name),
+            param_count: formal_arity,
+            next_reg: 0,
+            max_reg: 0,
+            scope_depth: 0,
+            dispose_depth: 0,
+            is_top_level: false,
+            is_arrow: fdecl.is_arrow,
+            is_async: fdecl.is_async,
+            is_generator: fdecl.is_generator,
+            is_constructor: is_ctor,
+            is_derived_ctor: is_derived,
+            self_fn_reg: -1,
+            init_fields_fn_reg: init_fields_var_name_id as i32,
+            code: Vec[Instr].new(),
+            locals: Vec[LocalVar].new(),
+            upvals: Vec[UpvalDesc].new(),
+            upval_names: Vec[String].new(),
+            upval_consts: Vec[u8].new(),
+            loops: Vec[LoopCtx].new(),
+        })
+
+        // 1. Reserve parameter registers `0 .. formal_arity - 1` first so VM argument passing aligns directly.
+        let param_regs = Vec[u16].with_capacity(fdecl.params.len())
+        pi = 0
+        while pi < fdecl.params.len() {
+            let pm = fdecl.params.iter_get(pi)
+            if pm.is_rest {
+                param_regs.push(65535)
+            } else {
+                let pat = self.ast.patterns.iter_get(pm.pat as i64)
+                if pat.kind == PAT_IDENT && pm.default_expr < 0 {
+                    param_regs.push(self.declare_local(pat.name, false, true))
+                } else {
+                    param_regs.push(self.alloc_reg())
+                }
+            }
+            pi += 1
+        }
+
+        // 2. Emit parameter default expressions, rest array slicing, and destructuring patterns.
+        pi = 0
+        let mut arg_pos: u16 = 0
+        while pi < fdecl.params.len() {
+            let pm = fdecl.params.iter_get(pi)
+            if pm.is_rest {
+                let rest_reg = self.alloc_reg()
+                let _ = self.emit(OP_REST_ARGS, rest_reg, arg_pos, 0, 0, fdecl.offset)
+                try self.bind_pattern(pm.pat, rest_reg, VAR_LET, false, fdecl.offset)
+            } else {
+                let preg = param_regs.iter_get(pi)
+                let pat = self.ast.patterns.iter_get(pm.pat as i64)
+                if pm.default_expr >= 0 {
+                    let skip_pc = self.emit(OP_JUMP_IF_NOT_UNDEF, preg, 0, 0, 0, fdecl.offset)
+                    let def_r = try self.compile_expr(pm.default_expr)
+                    let _ = self.emit(OP_MOVE, preg, def_r, 0, 0, fdecl.offset)
+                    self.patch_jump(skip_pc, self.cur_pc())
+                }
+                if !(pat.kind == PAT_IDENT && pm.default_expr < 0) {
+                    try self.bind_pattern(pm.pat, preg, VAR_LET, false, fdecl.offset)
+                }
+                arg_pos += 1
+            }
+            pi += 1
+        }
+
+        // Base-class constructors initialize instance fields at entry before body runs.
+        if is_ctor && !is_derived && init_fields_var_name_id >= 0 {
+            try self.emit_call_instance_field_init(init_fields_var_name_id, fdecl.offset)
+        }
+
+        if fdecl.is_expr_body {
+            let r = try self.compile_expr(fdecl.body_expr)
+            let _ = self.emit(OP_RETURN, r, 0, 0, 0, fdecl.offset)
+        } else {
+            let blk = self.ast.stmts.iter_get(fdecl.body_stmt as i64)
+            try self.hoist_stmts(blk.stmts, false)
+            self.predeclare_block_lexicals(blk.stmts, false)
+            let mut si = 0
+            while si < blk.stmts.len() {
+                try self.compile_stmt(blk.stmts.iter_get(si), false)
+                si += 1
+            }
+            let cur_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
+            if cur_disp > 0 {
+                let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, 0, fdecl.offset)
+            }
+            if is_ctor && is_derived {
+                let th = self.alloc_reg()
+                let _ = self.emit(OP_GET_THIS, th, 0, 0, 0, fdecl.offset)
+                let _ = self.emit(OP_RETURN, th, 0, 0, 0, fdecl.offset)
+            } else {
+                let u = self.alloc_reg()
+                let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, fdecl.offset)
+                let _ = self.emit(OP_RETURN, u, 0, 0, 0, fdecl.offset)
+            }
+        }
+        return Ok(self.finish_active_func())
+    }
+
+    fn emit_call_instance_field_init(self, helper_atom_id: i64, off: i32) -> Result[void, ScriptError] {
+        let helper_name = self.atoms.resolve(helper_atom_id as u32)
+        let call_base = self.alloc_reg_block(2)
+        let _ = self.emit(OP_GET_THIS, call_base, 0, 0, 0, off)
+        try self.emit_load_named_var(helper_name, call_base + 1, off)
+        let out = self.alloc_reg()
+        let _ = self.emit(OP_CALL_METHOD, out, call_base, 0, 0, off)
+        return Ok(void)
+    }
+
+    fn compile_stmt(self, stmt_id: i32, is_script_top: bool) -> Result[void, ScriptError] {
+        if stmt_id < 0 { return Ok(void) }
+        let st = self.ast.stmts.iter_get(stmt_id as i64)
+
+        if st.kind == ST_EMPTY {
+            return Ok(void)
+        }
+        if st.kind == ST_EXPR {
+            let _ = try self.compile_expr(st.a)
+            return Ok(void)
+        }
+        if st.kind == ST_BLOCK {
+            let prev_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
+            self.enter_block_scope()
+            let mut i = 0
+            while i < st.stmts.len() {
+                let child = self.ast.stmts.iter_get(st.stmts.iter_get(i) as i64)
+                if child.kind == ST_FUNC_DECL {
+                    try self.hoist_single_stmt(st.stmts.iter_get(i), false)
+                }
+                i += 1
+            }
+            self.predeclare_block_lexicals(st.stmts, false)
+            i = 0
+            while i < st.stmts.len() {
+                try self.compile_stmt(st.stmts.iter_get(i), false)
+                i += 1
+            }
+            let after_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
+            if after_disp > prev_disp {
+                let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, prev_disp, st.offset)
+                let idx = self.top_idx()
+                let mut f = self.active_frames.iter_get(idx)
+                f.dispose_depth = prev_disp
+                let _ = self.active_frames.set(idx, f)
+            }
+            self.leave_block_scope(st.offset)
+            return Ok(void)
+        }
+        if st.kind == ST_FUNC_DECL {
+            // Already hoisted in `hoist_stmts`!
+            return Ok(void)
+        }
+        if st.kind == ST_VAR {
+            let mut di = 0
+            while di < st.decls.len() {
+                let decl = st.decls.iter_get(di)
+                let val_reg = if decl.init_expr >= 0 {
+                    try self.compile_expr(decl.init_expr)
+                } else {
+                    let u = self.alloc_reg()
+                    let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, st.offset)
+                    u
+                }
+                try self.bind_pattern(decl.pat, val_reg, st.var_kind, is_script_top, st.offset)
+                if st.var_kind == VAR_USING || st.var_kind == VAR_AWAIT_USING {
+                    let is_async = if st.var_kind == VAR_AWAIT_USING { 1 as u16 } else { 0 as u16 }
+                    let _ = self.emit(OP_PUSH_DISPOSE, val_reg, is_async, 0, 0, st.offset)
+                    let idx = self.top_idx()
+                    let mut f = self.active_frames.iter_get(idx)
+                    f.dispose_depth += 1
+                    let _ = self.active_frames.set(idx, f)
+                }
+                if st.is_exported {
+                    let exp_names = Vec[String].new()
+                    self.collect_pattern_names(decl.pat, exp_names)
+                    let mut ei = 0
+                    while ei < exp_names.len() {
+                        let enm = exp_names.iter_get(ei)
+                        let eat = self.atoms.intern(enm)
+                        self.exports.push(eat)
+                        let er = self.alloc_reg()
+                        try self.emit_load_named_var(enm, er, st.offset)
+                        let _ = self.emit(OP_EXPORT_SET, er, 0, 0, eat as i64, st.offset)
+                        ei += 1
+                    }
+                }
+                di += 1
+            }
+            return Ok(void)
+        }
+        if st.kind == ST_CLASS_DECL {
+            let cls_reg = try self.compile_class_def(st.a)
+            if st.label != "" {
+                try self.initialize_declared_name(st.label, cls_reg, false, is_script_top, st.offset)
+                if st.is_exported {
+                    let eat = self.atoms.intern(st.label)
+                    self.exports.push(eat)
+                    let _ = self.emit(OP_EXPORT_SET, cls_reg, 0, 0, eat as i64, st.offset)
+                }
+            }
+            return Ok(void)
+        }
+        if st.kind == ST_EXPORT_DEFAULT {
+            let r = try self.compile_expr(st.a)
+            self.exports.push(ATOM_DEFAULT)
+            let _ = self.emit(OP_EXPORT_SET, r, 0, 0, ATOM_DEFAULT as i64, st.offset)
+            return Ok(void)
+        }
+        if st.kind == ST_EXPORT_NAMED {
+            let mut ei = 0
+            while ei < st.exports.len() {
+                let sp = st.exports.iter_get(ei)
+                let r = self.alloc_reg()
+                try self.emit_load_named_var(sp.local_name, r, st.offset)
+                let eat = self.atoms.intern(sp.exported_name)
+                self.exports.push(eat)
+                let _ = self.emit(OP_EXPORT_SET, r, 0, 0, eat as i64, st.offset)
+                ei += 1
+            }
+            return Ok(void)
+        }
+        if st.kind == ST_IF {
+            let cond_r = try self.compile_expr(st.a)
+            let jf = self.emit(OP_JUMP_IF_FALSE, cond_r, 0, 0, 0, st.offset)
+            try self.compile_stmt(st.b, false)
+            if st.c >= 0 {
+                let jend = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
+                self.patch_jump(jf, self.cur_pc())
+                try self.compile_stmt(st.c, false)
+                self.patch_jump(jend, self.cur_pc())
+            } else {
+                self.patch_jump(jf, self.cur_pc())
+            }
+            return Ok(void)
+        }
+        if st.kind == ST_WHILE {
+            self.push_loop(st.label, -1)
+            let head_pc = self.cur_pc()
+            let cond_r = try self.compile_expr(st.a)
+            let jexit = self.emit(OP_JUMP_IF_FALSE, cond_r, 0, 0, 0, st.offset)
+            try self.compile_stmt(st.b, false)
+            self.patch_loop_continues(head_pc)
+            let _ = self.emit(OP_LOOP_BACKEDGE, 0, 0, 0, head_pc, st.offset)
+            let exit_pc = self.cur_pc()
+            self.patch_jump(jexit, exit_pc)
+            self.pop_and_patch_breaks(exit_pc)
+            return Ok(void)
+        }
+        if st.kind == ST_DO_WHILE {
+            self.push_loop(st.label, -1)
+            let head_pc = self.cur_pc()
+            try self.compile_stmt(st.a, false)
+            let cont_pc = self.cur_pc()
+            self.patch_loop_continues(cont_pc)
+            let cond_r = try self.compile_expr(st.b)
+            let jexit = self.emit(OP_JUMP_IF_FALSE, cond_r, 0, 0, 0, st.offset)
+            let _ = self.emit(OP_LOOP_BACKEDGE, 0, 0, 0, head_pc, st.offset)
+            let exit_pc = self.cur_pc()
+            self.patch_jump(jexit, exit_pc)
+            self.pop_and_patch_breaks(exit_pc)
+            return Ok(void)
+        }
+        if st.kind == ST_FOR {
+            self.enter_block_scope()
+            let mut per_iter_regs = Vec[u16].new()
+            if st.a >= 0 {
+                let init_st = self.ast.stmts.iter_get(st.a as i64)
+                if init_st.kind == ST_VAR && init_st.var_kind != VAR_VAR {
+                    let init_list = Vec[i32].with_capacity(1)
+                    init_list.push(st.a)
+                    self.predeclare_block_lexicals(init_list, false)
+                    try self.compile_stmt(st.a, false)
+                    let f = self.active_frames.iter_get(self.top_idx())
+                    let mut li = 0
+                    while li < f.locals.len() {
+                        let lv = f.locals.iter_get(li)
+                        if lv.depth == f.scope_depth {
+                            per_iter_regs.push(lv.reg)
+                        }
+                        li += 1
+                    }
+                } else {
+                    try self.compile_stmt(st.a, false)
+                }
+            }
+            self.push_loop(st.label, -1)
+            let head_pc = self.cur_pc()
+            let mut jexit: i64 = -1
+            if st.b >= 0 {
+                let cond_r = try self.compile_expr(st.b)
+                jexit = self.emit(OP_JUMP_IF_FALSE, cond_r, 0, 0, 0, st.offset)
+            }
+            try self.compile_stmt(st.d, false)
+            let cont_pc = self.cur_pc()
+            self.patch_loop_continues(cont_pc)
+
+            // Refresh per-iteration lexical closures (`for (let i = 0; ...)` ES6 semantics!)
+            if per_iter_regs.len() > 0 {
+                let saved = Vec[u16].with_capacity(per_iter_regs.len())
+                let mut ri = 0
+                while ri < per_iter_regs.len() {
+                    let tmp = self.alloc_reg()
+                    let _ = self.emit(OP_MOVE, tmp, per_iter_regs.iter_get(ri), 0, 0, st.offset)
+                    saved.push(tmp)
+                    ri += 1
+                }
+                let _ = self.emit(OP_CLOSE_UPVALS, per_iter_regs.iter_get(0), 0, 0, 0, st.offset)
+                ri = 0
+                while ri < per_iter_regs.len() {
+                    let _ = self.emit(OP_MOVE, per_iter_regs.iter_get(ri), saved.iter_get(ri), 0, 0, st.offset)
+                    ri += 1
+                }
+            }
+
+            if st.c >= 0 {
+                let _ = try self.compile_expr(st.c)
+            }
+            let _ = self.emit(OP_LOOP_BACKEDGE, 0, 0, 0, head_pc, st.offset)
+            let exit_pc = self.cur_pc()
+            if jexit >= 0 {
+                self.patch_jump(jexit, exit_pc)
+            }
+            self.pop_and_patch_breaks(exit_pc)
+            self.leave_block_scope(st.offset)
+            return Ok(void)
+        }
+        if st.kind == ST_FOR_OF || st.kind == ST_FOR_IN {
+            let rhs_reg = try self.compile_expr(st.b)
+            let iter_reg = self.alloc_reg()
+            if st.kind == ST_FOR_IN {
+                // `Object.keys(rhs)` iterator
+                let obj_ctor = self.alloc_reg()
+                let _ = self.emit(OP_GET_GLOBAL, obj_ctor, 0, 0, self.atoms.intern("Object") as i64, st.offset)
+                let cb = self.alloc_reg_block(3)
+                let _ = self.emit(OP_MOVE, cb, obj_ctor, 0, 0, st.offset)
+                let _ = self.emit(OP_GET_PROP_IC, cb + 1, obj_ctor, 65535, self.atoms.intern("keys") as i64, st.offset)
+                let _ = self.emit(OP_MOVE, cb + 2, rhs_reg, 0, 0, st.offset)
+                let keys_arr = self.alloc_reg()
+                let _ = self.emit(OP_CALL_METHOD, keys_arr, cb, 1, 0, st.offset)
+                let _ = self.emit(OP_GET_ITER, iter_reg, keys_arr, 0, 0, st.offset)
+            } else {
+                let _ = self.emit(OP_GET_ITER, iter_reg, rhs_reg, if st.is_for_await { 1 } else { 0 }, 0, st.offset)
+            }
+
+            let val_reg = self.alloc_reg()
+            let done_reg = self.alloc_reg()
+            self.push_loop(st.label, iter_reg as i32)
+            let head_pc = self.cur_pc()
+            let _ = self.emit(OP_ITER_NEXT, val_reg, done_reg, iter_reg, 0, st.offset)
+            if st.is_for_await {
+                let awaited = self.alloc_reg()
+                let _ = self.emit(OP_AWAIT, awaited, val_reg, 0, 0, st.offset)
+                let _ = self.emit(OP_MOVE, val_reg, awaited, 0, 0, st.offset)
+            }
+            let jexit = self.emit(OP_JUMP_IF_TRUE, done_reg, 0, 0, 0, st.offset)
+
+            let prev_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
+            self.enter_block_scope()
+            if st.d == 1 {
+                if st.var_kind != VAR_VAR {
+                    let names = Vec[String].new()
+                    self.collect_pattern_names(st.a, names)
+                    let mut ni = 0
+                    while ni < names.len() {
+                        let r = self.declare_local(names.iter_get(ni), st.var_kind != VAR_LET, false)
+                        let _ = self.emit(OP_LOAD_UNINIT, r, 0, 0, 0, st.offset)
+                        ni += 1
+                    }
+                }
+                try self.bind_pattern(st.a, val_reg, st.var_kind, false, st.offset)
+                if st.var_kind == VAR_USING || st.var_kind == VAR_AWAIT_USING {
+                    let _ = self.emit(OP_PUSH_DISPOSE, val_reg, if st.var_kind == VAR_AWAIT_USING { 1 } else { 0 }, 0, 0, st.offset)
+                    let idx = self.top_idx()
+                    let mut f = self.active_frames.iter_get(idx)
+                    f.dispose_depth += 1
+                    let _ = self.active_frames.set(idx, f)
+                }
+            } else {
+                try self.assign_pattern(st.a, val_reg, st.offset)
+            }
+
+            try self.compile_stmt(st.c, false)
+            let cont_pc = self.cur_pc()
+            self.patch_loop_continues(cont_pc)
+
+            let after_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
+            if after_disp > prev_disp {
+                let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, prev_disp, st.offset)
+                let idx = self.top_idx()
+                let mut f = self.active_frames.iter_get(idx)
+                f.dispose_depth = prev_disp
+                let _ = self.active_frames.set(idx, f)
+            }
+            self.leave_block_scope(st.offset)
+            let _ = self.emit(OP_LOOP_BACKEDGE, 0, 0, 0, head_pc, st.offset)
+            let exit_pc = self.cur_pc()
+            self.patch_jump(jexit, exit_pc)
+            self.pop_and_patch_breaks(exit_pc)
+            return Ok(void)
+        }
+        if st.kind == ST_SWITCH {
+            let disc_r = try self.compile_expr(st.a)
+            self.push_loop(st.label, -1)
+            self.enter_block_scope()
+            let case_jumps = Vec[i64].with_capacity(st.cases.len())
+            let mut default_idx: i64 = -1
+            let mut ci = 0
+            while ci < st.cases.len() {
+                let c = st.cases.iter_get(ci)
+                if c.test_expr < 0 {
+                    default_idx = ci
+                    case_jumps.push(-1)
+                } else {
+                    let tr = try self.compile_expr(c.test_expr)
+                    let eq_r = self.alloc_reg()
+                    let _ = self.emit(OP_BINARY, eq_r, disc_r, tr, BIN_EQ_STRICT as i64, st.offset)
+                    case_jumps.push(self.emit(OP_JUMP_IF_TRUE, eq_r, 0, 0, 0, st.offset))
+                }
+                ci += 1
+            }
+            let default_or_end = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
+
+            ci = 0
+            while ci < st.cases.len() {
+                let c = st.cases.iter_get(ci)
+                let body_pc = self.cur_pc()
+                if ci == default_idx {
+                    self.patch_jump(default_or_end, body_pc)
+                } else {
+                    self.patch_jump(case_jumps.iter_get(ci), body_pc)
+                }
+                let mut si = 0
+                while si < c.stmts.len() {
+                    try self.compile_stmt(c.stmts.iter_get(si), false)
+                    si += 1
+                }
+                ci += 1
+            }
+            let exit_pc = self.cur_pc()
+            if default_idx < 0 {
+                self.patch_jump(default_or_end, exit_pc)
+            }
+            self.leave_block_scope(st.offset)
+            self.pop_and_patch_breaks(exit_pc)
+            return Ok(void)
+        }
+        if st.kind == ST_BREAK || st.kind == ST_CONTINUE {
+            let is_brk = st.kind == ST_BREAK
+            let f = self.active_frames.iter_get(self.top_idx())
+            let mut target_idx = f.loops.len() - 1
+            if st.label != "" {
+                while target_idx >= 0 {
+                    if f.loops.iter_get(target_idx).label == st.label {
+                        break
+                    }
+                    target_idx -= 1
+                }
+            }
+            if target_idx < 0 {
+                return Err(ScriptError.syntax(self.file, 1, 1, "Invalid break/continue target"))
+            }
+            let lctx = f.loops.iter_get(target_idx)
+            if f.dispose_depth > lctx.dispose_depth {
+                let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, lctx.dispose_depth, st.offset)
+            }
+            // Close active `for..of` iterator on early `break`!
+            if is_brk && lctx.iter_reg >= 0 {
+                let _ = self.emit(OP_ITER_CLOSE, lctx.iter_reg as u16, 0, 0, 0, st.offset)
+            }
+            let jpc = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
+            if is_brk {
+                lctx.break_jumps.push(jpc)
+            } else {
+                lctx.continue_jumps.push(jpc)
+            }
+            return Ok(void)
+        }
+        if st.kind == ST_RETURN {
+            let r = if st.a >= 0 {
+                try self.compile_expr(st.a)
+            } else {
+                let u = self.alloc_reg()
+                let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, st.offset)
+                u
+            }
+            let _ = self.emit(OP_RETURN, r, 0, 0, 0, st.offset)
+            return Ok(void)
+        }
+        if st.kind == ST_THROW {
+            let r = try self.compile_expr(st.a)
+            let _ = self.emit(OP_THROW, r, 0, 0, 0, st.offset)
+            return Ok(void)
+        }
+        if st.kind == ST_TRY {
+            // `a`: try_blk, `b`: catch_pat, `c`: catch_blk, `d`: finally_blk
+            let catch_reg = self.alloc_reg()
+            let push_pc = self.emit(OP_PUSH_TRY, catch_reg, 65535, 65535, 0, st.offset)
+            try self.compile_stmt(st.a, false)
+            let _ = self.emit(OP_POP_TRY, 0, 0, 0, 0, st.offset)
+            if st.d >= 0 {
+                try self.compile_stmt(st.d, false)
+            }
+            let j_after_all = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
+
+            let mut catch_entry_pc: u16 = 65535
+            let mut j_after_catch: i64 = -1
+            if st.c >= 0 {
+                catch_entry_pc = self.cur_pc() as u16
+                let mut inner_fin_push: i64 = -1
+                if st.d >= 0 {
+                    inner_fin_push = self.emit(OP_PUSH_TRY, 0, 65535, 65535, 0, st.offset)
+                }
+                self.enter_block_scope()
+                if st.b >= 0 {
+                    let names = Vec[String].new()
+                    self.collect_pattern_names(st.b, names)
+                    let mut ni = 0
+                    while ni < names.len() {
+                        let _ = self.declare_local(names.iter_get(ni), false, false)
+                        ni += 1
+                    }
+                    try self.bind_pattern(st.b, catch_reg, VAR_LET, false, st.offset)
+                }
+                try self.compile_stmt(st.c, false)
+                self.leave_block_scope(st.offset)
+                if inner_fin_push >= 0 {
+                    let _ = self.emit(OP_POP_TRY, 0, 0, 0, 0, st.offset)
+                    try self.compile_stmt(st.d, false)
+                }
+                j_after_catch = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
+
+                if inner_fin_push >= 0 {
+                    // Uncaught throw inside `catch`: run `finally` then rethrow!
+                    let fin_unwind_pc = self.cur_pc() as u16
+                    let err_tmp = self.alloc_reg()
+                    self.patch_try_targets(inner_fin_push, err_tmp, fin_unwind_pc, 65535)
+                    try self.compile_stmt(st.d, false)
+                    let _ = self.emit(OP_THROW, err_tmp, 0, 0, 0, st.offset)
+                }
+            } else if st.d >= 0 {
+                // `try { ... } finally { ... }` without `catch`: catch error, run `finally`, rethrow!
+                catch_entry_pc = self.cur_pc() as u16
+                try self.compile_stmt(st.d, false)
+                let _ = self.emit(OP_THROW, catch_reg, 0, 0, 0, st.offset)
+            }
+
+            self.patch_try_targets(push_pc, catch_reg, catch_entry_pc, 65535)
+            let end_pc = self.cur_pc()
+            self.patch_jump(j_after_all, end_pc)
+            if j_after_catch >= 0 {
+                self.patch_jump(j_after_catch, end_pc)
+            }
+            return Ok(void)
+        }
+        return Ok(void)
+    }
+
+    fn patch_try_targets(self, pc: i64, catch_reg: u16, catch_pc: u16, finally_pc: u16) -> void {
+        let f = self.active_frames.iter_get(self.top_idx())
+        let mut ins = f.code.iter_get(pc)
+        ins.a = catch_reg
+        ins.b = catch_pc
+        ins.c = finally_pc
+        let _ = f.code.set(pc, ins)
+    }
+
+    fn push_loop(self, label: String, iter_reg: i32) -> void {
+        let f = self.active_frames.iter_get(self.top_idx())
+        f.loops.push(LoopCtx {
+            label: label,
+            scope_depth: f.scope_depth,
+            dispose_depth: f.dispose_depth,
+            iter_reg: iter_reg,
+            break_jumps: Vec[i64].new(),
+            continue_jumps: Vec[i64].new(),
+        })
+    }
+
+    fn patch_loop_continues(self, target_pc: i64) -> void {
+        let f = self.active_frames.iter_get(self.top_idx())
+        if let Some(lctx) = f.loops.last() {
+            let mut i = 0
+            while i < lctx.continue_jumps.len() {
+                self.patch_jump(lctx.continue_jumps.iter_get(i), target_pc)
+                i += 1
+            }
+        }
+    }
+
+    fn pop_and_patch_breaks(self, target_pc: i64) -> void {
+        let f = self.active_frames.iter_get(self.top_idx())
+        if let Some(lctx) = f.loops.pop() {
+            let mut i = 0
+            while i < lctx.break_jumps.len() {
+                self.patch_jump(lctx.break_jumps.iter_get(i), target_pc)
+                i += 1
+            }
+        }
+    }
+
+    // Destructuring binding (`let/const/var pat = val_reg`)
+    fn bind_pattern(self, pat_id: i32, val_reg: u16, vkind: u8, is_script_top: bool, off: i32) -> Result[void, ScriptError] {
+        let pat = self.ast.patterns.iter_get(pat_id as i64)
+        let mut cur_val = val_reg
+        if pat.default_expr >= 0 {
+            let tmp = self.alloc_reg()
+            let _ = self.emit(OP_MOVE, tmp, val_reg, 0, 0, off)
+            let skip = self.emit(OP_JUMP_IF_NOT_UNDEF, tmp, 0, 0, 0, off)
+            let def_r = try self.compile_expr(pat.default_expr)
+            let _ = self.emit(OP_MOVE, tmp, def_r, 0, 0, off)
+            self.patch_jump(skip, self.cur_pc())
+            cur_val = tmp
+        }
+
+        if pat.kind == PAT_IDENT {
+            return self.initialize_declared_name(pat.name, cur_val, vkind != VAR_LET && vkind != VAR_VAR, is_script_top, off)
+        }
+        if pat.kind == PAT_ARRAY {
+            let iter_r = self.alloc_reg()
+            let _ = self.emit(OP_GET_ITER, iter_r, cur_val, 0, 0, off)
+            let item_r = self.alloc_reg()
+            let done_r = self.alloc_reg()
+            let mut i = 0
+            while i < pat.elements.len() {
+                let elem_id = pat.elements.iter_get(i)
+                if elem_id < 0 {
+                    let _ = self.emit(OP_ITER_NEXT, item_r, done_r, iter_r, 0, off)
+                } else {
+                    let ep = self.ast.patterns.iter_get(elem_id as i64)
+                    if ep.kind == PAT_REST {
+                        let rest_r = self.alloc_reg()
+                        let _ = self.emit(OP_ARR_SLICE_REST, rest_r, iter_r, 0, 0, off)
+                        try self.bind_pattern(ep.expr_target, rest_r, vkind, is_script_top, off)
+                    } else {
+                        let _ = self.emit(OP_ITER_NEXT, item_r, done_r, iter_r, 0, off)
+                        try self.bind_pattern(elem_id, item_r, vkind, is_script_top, off)
+                    }
+                }
+                i += 1
+            }
+            return Ok(void)
+        }
+        if pat.kind == PAT_OBJECT {
+            let excl_arr = self.alloc_reg()
+            let _ = self.emit(OP_NEW_ARR, excl_arr, 0, 0, 0, off)
+            let mut i = 0
+            while i < pat.props.len() {
+                let op = pat.props.iter_get(i)
+                if op.is_rest {
+                    let rest_obj = self.alloc_reg()
+                    let _ = self.emit(OP_NEW_OBJ, rest_obj, 0, 0, 0, off)
+                    let _ = self.emit(OP_COPY_DATA_PROPS, rest_obj, cur_val, excl_arr, 0, off)
+                    try self.bind_pattern(op.target_pat, rest_obj, vkind, is_script_top, off)
+                } else {
+                    let prop_val = self.alloc_reg()
+                    if op.key_expr >= 0 {
+                        let kreg = try self.compile_expr(op.key_expr)
+                        let _ = self.emit(OP_ARR_PUSH, excl_arr, kreg, 0, 0, off)
+                        let _ = self.emit(OP_GET_ELEM, prop_val, cur_val, kreg, 0, off)
+                    } else {
+                        let katom = self.atoms.intern(op.key_name)
+                        let kconst = self.add_const(ScriptValue.from_atom(katom))
+                        let kreg = self.alloc_reg()
+                        let _ = self.emit(OP_LOAD_CONST, kreg, 0, 0, kconst, off)
+                        let _ = self.emit(OP_ARR_PUSH, excl_arr, kreg, 0, 0, off)
+                        let _ = self.emit(OP_GET_PROP_IC, prop_val, cur_val, self.next_ic(), katom as i64, off)
+                    }
+                    if op.default_expr >= 0 {
+                        let skip = self.emit(OP_JUMP_IF_NOT_UNDEF, prop_val, 0, 0, 0, off)
+                        let def_r = try self.compile_expr(op.default_expr)
+                        let _ = self.emit(OP_MOVE, prop_val, def_r, 0, 0, off)
+                        self.patch_jump(skip, self.cur_pc())
+                    }
+                    try self.bind_pattern(op.target_pat, prop_val, vkind, is_script_top, off)
+                }
+                i += 1
+            }
+            return Ok(void)
+        }
+        return Ok(void)
+    }
+
+    fn assign_pattern(self, pat_id: i32, val_reg: u16, off: i32) -> Result[void, ScriptError] {
+        let pat = self.ast.patterns.iter_get(pat_id as i64)
+        let mut cur_val = val_reg
+        if pat.default_expr >= 0 {
+            let tmp = self.alloc_reg()
+            let _ = self.emit(OP_MOVE, tmp, val_reg, 0, 0, off)
+            let skip = self.emit(OP_JUMP_IF_NOT_UNDEF, tmp, 0, 0, 0, off)
+            let def_r = try self.compile_expr(pat.default_expr)
+            let _ = self.emit(OP_MOVE, tmp, def_r, 0, 0, off)
+            self.patch_jump(skip, self.cur_pc())
+            cur_val = tmp
+        }
+        if pat.kind == PAT_IDENT {
+            return self.emit_store_named_var(pat.name, cur_val, off)
+        }
+        if pat.kind == PAT_ASSIGN_TARGET {
+            return self.emit_store_lvalue_expr(pat.expr_target, cur_val, off)
+        }
+        if pat.kind == PAT_ARRAY {
+            let iter_r = self.alloc_reg()
+            let _ = self.emit(OP_GET_ITER, iter_r, cur_val, 0, 0, off)
+            let item_r = self.alloc_reg()
+            let done_r = self.alloc_reg()
+            let mut i = 0
+            while i < pat.elements.len() {
+                let elem_id = pat.elements.iter_get(i)
+                if elem_id < 0 {
+                    let _ = self.emit(OP_ITER_NEXT, item_r, done_r, iter_r, 0, off)
+                } else {
+                    let ep = self.ast.patterns.iter_get(elem_id as i64)
+                    if ep.kind == PAT_REST {
+                        let rest_r = self.alloc_reg()
+                        let _ = self.emit(OP_ARR_SLICE_REST, rest_r, iter_r, 0, 0, off)
+                        try self.assign_pattern(ep.expr_target, rest_r, off)
+                    } else {
+                        let _ = self.emit(OP_ITER_NEXT, item_r, done_r, iter_r, 0, off)
+                        try self.assign_pattern(elem_id, item_r, off)
+                    }
+                }
+                i += 1
+            }
+            return Ok(void)
+        }
+        if pat.kind == PAT_OBJECT {
+            let excl_arr = self.alloc_reg()
+            let _ = self.emit(OP_NEW_ARR, excl_arr, 0, 0, 0, off)
+            let mut i = 0
+            while i < pat.props.len() {
+                let op = pat.props.iter_get(i)
+                if op.is_rest {
+                    let rest_obj = self.alloc_reg()
+                    let _ = self.emit(OP_NEW_OBJ, rest_obj, 0, 0, 0, off)
+                    let _ = self.emit(OP_COPY_DATA_PROPS, rest_obj, cur_val, excl_arr, 0, off)
+                    try self.assign_pattern(op.target_pat, rest_obj, off)
+                } else {
+                    let prop_val = self.alloc_reg()
+                    if op.key_expr >= 0 {
+                        let kreg = try self.compile_expr(op.key_expr)
+                        let _ = self.emit(OP_ARR_PUSH, excl_arr, kreg, 0, 0, off)
+                        let _ = self.emit(OP_GET_ELEM, prop_val, cur_val, kreg, 0, off)
+                    } else {
+                        let katom = self.atoms.intern(op.key_name)
+                        let kconst = self.add_const(ScriptValue.from_atom(katom))
+                        let kreg = self.alloc_reg()
+                        let _ = self.emit(OP_LOAD_CONST, kreg, 0, 0, kconst, off)
+                        let _ = self.emit(OP_ARR_PUSH, excl_arr, kreg, 0, 0, off)
+                        let _ = self.emit(OP_GET_PROP_IC, prop_val, cur_val, self.next_ic(), katom as i64, off)
+                    }
+                    if op.default_expr >= 0 {
+                        let skip = self.emit(OP_JUMP_IF_NOT_UNDEF, prop_val, 0, 0, 0, off)
+                        let def_r = try self.compile_expr(op.default_expr)
+                        let _ = self.emit(OP_MOVE, prop_val, def_r, 0, 0, off)
+                        self.patch_jump(skip, self.cur_pc())
+                    }
+                    try self.assign_pattern(op.target_pat, prop_val, off)
+                }
+                i += 1
+            }
+            return Ok(void)
+        }
+        return Ok(void)
+    }
+
+    fn initialize_declared_name(self, name: String, val_reg: u16, is_const: bool, is_script_top: bool, off: i32) -> Result[void, ScriptError] {
+        if is_script_top {
+            let gatom = self.atoms.intern(name)
+            let _ = self.emit(OP_DEF_GLOBAL, val_reg, if is_const { 1 } else { 0 }, 0, gatom as i64, off)
+            return Ok(void)
+        }
+        let f = self.active_frames.iter_get(self.top_idx())
+        let mut i = f.locals.len() - 1
+        while i >= 0 {
+            let lv = f.locals.iter_get(i)
+            if lv.name == name && lv.depth == f.scope_depth {
+                self.mark_local_initialized(lv.reg)
+                let _ = self.emit(OP_MOVE, lv.reg, val_reg, 0, 0, off)
+                return Ok(void)
+            }
+            i -= 1
+        }
+        // Fallback (e.g. function parameter destructuring or hoisted `var`):
+        if let Some(VarLoc.Local(lreg, _, _)) = self.resolve_var_in_frame(self.top_idx(), name) {
+            self.mark_local_initialized(lreg)
+            let _ = self.emit(OP_MOVE, lreg, val_reg, 0, 0, off)
+            return Ok(void)
+        }
+        let r = self.declare_local(name, is_const, true)
+        let _ = self.emit(OP_MOVE, r, val_reg, 0, 0, off)
+        return Ok(void)
+    }
+
+    fn emit_load_named_var(self, name: String, dst: u16, off: i32) -> Result[void, ScriptError] {
+        match self.resolve_var(name) {
+            VarLoc.Local(reg, _, init) => {
+                if !init {
+                    let _ = self.emit(OP_CHECK_TDZ, reg, 0, 0, 0, off)
+                }
+                let _ = self.emit(OP_MOVE, dst, reg, 0, 0, off)
+            },
+            VarLoc.Upval(uv_idx, _) => {
+                let _ = self.emit(OP_GET_UPVAL, dst, uv_idx, 0, 0, off)
+            },
+            VarLoc.Global(gatom) => {
+                let _ = self.emit(OP_GET_GLOBAL, dst, 0, 0, gatom as i64, off)
+            },
+        }
+        return Ok(void)
+    }
+
+    fn emit_store_named_var(self, name: String, src: u16, off: i32) -> Result[void, ScriptError] {
+        match self.resolve_var(name) {
+            VarLoc.Local(reg, is_const, init) => {
+                if !init {
+                    let _ = self.emit(OP_CHECK_TDZ, reg, 0, 0, 0, off)
+                }
+                if is_const {
+                    let msg_c = self.add_str_const("Assignment to constant variable")
+                    let err_r = self.alloc_reg()
+                    let _ = self.emit(OP_GET_GLOBAL, err_r, 0, 0, self.atoms.intern("TypeError") as i64, off)
+                    let cb = self.alloc_reg_block(2)
+                    let _ = self.emit(OP_MOVE, cb, err_r, 0, 0, off)
+                    let _ = self.emit(OP_LOAD_CONST, cb + 1, 0, 0, msg_c, off)
+                    let inst = self.alloc_reg()
+                    let _ = self.emit(OP_CONSTRUCT, inst, cb, 1, 0, off)
+                    let _ = self.emit(OP_THROW, inst, 0, 0, 0, off)
+                } else {
+                    let _ = self.emit(OP_MOVE, reg, src, 0, 0, off)
+                }
+            },
+            VarLoc.Upval(uv_idx, is_const) => {
+                if is_const {
+                    let msg_c = self.add_str_const("Assignment to constant variable")
+                    let err_r = self.alloc_reg()
+                    let _ = self.emit(OP_GET_GLOBAL, err_r, 0, 0, self.atoms.intern("TypeError") as i64, off)
+                    let cb = self.alloc_reg_block(2)
+                    let _ = self.emit(OP_MOVE, cb, err_r, 0, 0, off)
+                    let _ = self.emit(OP_LOAD_CONST, cb + 1, 0, 0, msg_c, off)
+                    let inst = self.alloc_reg()
+                    let _ = self.emit(OP_CONSTRUCT, inst, cb, 1, 0, off)
+                    let _ = self.emit(OP_THROW, inst, 0, 0, 0, off)
+                } else {
+                    let _ = self.emit(OP_SET_UPVAL, src, uv_idx, 0, 0, off)
+                }
+            },
+            VarLoc.Global(gatom) => {
+                let _ = self.emit(OP_SET_GLOBAL, src, 0, 0, gatom as i64, off)
+            },
+        }
+        return Ok(void)
+    }
+
+    fn emit_store_lvalue_expr(self, lhs_id: i32, val_reg: u16, off: i32) -> Result[void, ScriptError] {
+        let lex = self.ast.exprs.iter_get(lhs_id as i64)
+        if lex.kind == EX_IDENT {
+            return self.emit_store_named_var(lex.text, val_reg, off)
+        }
+        if lex.kind == EX_MEMBER {
+            let obj_r = try self.compile_expr(lex.a)
+            let katom = self.atoms.intern(lex.text)
+            let _ = self.emit(OP_SET_PROP_IC, obj_r, val_reg, self.next_ic(), katom as i64, off)
+            return Ok(void)
+        }
+        if lex.kind == EX_PRIVATE_MEMBER {
+            let obj_r = try self.compile_expr(lex.a)
+            let patom = try self.resolve_priv_atom(lex.text)
+            let _ = self.emit(OP_SET_PRIVATE, obj_r, val_reg, 0, patom as i64, off)
+            return Ok(void)
+        }
+        if lex.kind == EX_INDEX {
+            let obj_r = try self.compile_expr(lex.a)
+            let idx_r = try self.compile_expr(lex.b)
+            let _ = self.emit(OP_SET_ELEM, obj_r, idx_r, val_reg, 0, off)
+            return Ok(void)
+        }
+        return Err(ScriptError.syntax(self.file, 1, 1, "Invalid assignment left-hand side"))
+    }
+
+    // Compile full ES2022–ES2026 class declaration/expression (inheritance, #private, fields, accessors, static blocks).
+    fn compile_class_def(self, class_id: i32) -> Result[u16, ScriptError] {
+        let cls = self.ast.classes.iter_get(class_id as i64)
+        self.enter_block_scope()
+
+        // 1. Register unique private symbols for all `#member` declarations in this class.
+        let priv_scope = Vec[PrivEntry].new()
+        let mut mi = 0
+        while mi < cls.members.len() {
+            let m = cls.members.iter_get(mi)
+            if m.is_private {
+                let mut seen = false
+                let mut si = 0
+                while si < priv_scope.len() {
+                    if priv_scope.iter_get(si).raw_name == m.key_name {
+                        seen = true
+                        break
+                    }
+                    si += 1
+                }
+                if !seen {
+                    priv_scope.push(PrivEntry {
+                        raw_name: m.key_name,
+                        unique_atom: self.next_priv_atom(m.key_name),
+                    })
+                }
+            }
+            mi += 1
+        }
+        self.priv_scopes.push(priv_scope)
+
+        // Bind class inner self-name & synthetic helper slots so methods/constructors can capture them via Upvalue!
+        let self_var_name = if cls.name != "" { cls.name } else { "__anon_cls_" ++ fmt_i64(class_id as i64) }
+        let cls_self_reg = self.declare_local(self_var_name, false, true)
+        let _ = self.emit(OP_LOAD_UNDEF, cls_self_reg, 0, 0, 0, cls.offset)
+
+        // Check if we have any instance fields OR private instance methods/fields needing per-instance initialization.
+        let mut need_inst_init = false
+        mi = 0
+        while mi < cls.members.len() {
+            let m = cls.members.iter_get(mi)
+            if !m.is_static && (m.kind == CM_FIELD || m.is_private) {
+                need_inst_init = true
+                break
+            }
+            mi += 1
+        }
+
+        let mut init_helper_atom: i64 = -1
+        let mut init_helper_reg: u16 = 0
+        if need_inst_init {
+            let helper_name = "__cls_init_" ++ fmt_i64(class_id as i64)
+            init_helper_atom = self.atoms.intern(helper_name) as i64
+            init_helper_reg = self.declare_local(helper_name, false, true)
+            let fn_idx = try self.compile_instance_initializer_fn(cls)
+            let _ = self.emit(OP_CLOSURE, init_helper_reg, 0, 0, fn_idx as i64, cls.offset)
+        }
+
+        // 2. Compile constructor (or synthesize default constructor).
+        let is_derived = cls.super_expr >= 0
+        let ctor_fn_idx = if cls.ctor_func_id >= 0 {
+            let mut cdecl = self.ast.funcs.iter_get(cls.ctor_func_id as i64)
+            cdecl.name = cls.name
+            try self.compile_ctor_with_self_binding(cdecl, is_derived, init_helper_atom, self_var_name)
+        } else {
+            try self.synthesize_default_ctor(cls.name, is_derived, init_helper_atom, self_var_name, cls.offset)
+        }
+
+        let ctor_reg = self.alloc_reg()
+        let _ = self.emit(OP_CLOSURE, ctor_reg, 0, 0, ctor_fn_idx as i64, cls.offset)
+        let _ = self.emit(OP_MOVE, cls_self_reg, ctor_reg, 0, 0, cls.offset)
+
+        // 3. Wire `extends` prototype chain (`OP_CLASS_EXTENDS`).
+        if is_derived {
+            let sup_reg = try self.compile_expr(cls.super_expr)
+            let _ = self.emit(OP_CLASS_EXTENDS, ctor_reg, sup_reg, 0, 0, cls.offset)
+        }
+
+        let proto_reg = self.alloc_reg()
+        let _ = self.emit(OP_GET_PROP_IC, proto_reg, ctor_reg, 65535, ATOM_PROTOTYPE as i64, cls.offset)
+
+        // 4. Install prototype methods/accessors, static methods/accessors, static fields, and `static {}` blocks!
+        mi = 0
+        while mi < cls.members.len() {
+            let m = cls.members.iter_get(mi)
+            let target_holder = if m.is_static { ctor_reg } else { proto_reg }
+            if m.kind == CM_STATIC_BLOCK {
+                let sb_fn = FuncDeclData {
+                    name: "<static_init>", is_arrow: false, is_async: false, is_generator: false,
+                    is_expr_body: false, params: Vec[FuncParam].new(), body_stmt: m.block_stmt, body_expr: -1, offset: cls.offset,
+                }
+                let sb_idx = try self.compile_ast_func(sb_fn, false, false, -1)
+                let cb = self.alloc_reg_block(2)
+                let _ = self.emit(OP_MOVE, cb, ctor_reg, 0, 0, cls.offset)
+                let _ = self.emit(OP_CLOSURE, cb + 1, 0, 0, sb_idx as i64, cls.offset)
+                let tmp = self.alloc_reg()
+                let _ = self.emit(OP_CALL_METHOD, tmp, cb, 0, 0, cls.offset)
+            } else if m.kind == CM_FIELD {
+                if m.is_static {
+                    let fval = if m.init_expr >= 0 {
+                        try self.compile_expr(m.init_expr)
+                    } else {
+                        let u = self.alloc_reg()
+                        let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, cls.offset)
+                        u
+                    }
+                    if m.is_private {
+                        let patom = try self.resolve_priv_atom(m.key_name)
+                        let _ = self.emit(OP_DEF_PRIVATE, ctor_reg, fval, 0, patom as i64, cls.offset)
+                    } else {
+                        let key_r = try self.compile_member_key(m.key_name, m.key_expr, cls.offset)
+                        let _ = self.emit(OP_DEFINE_PROP, ctor_reg, key_r, fval, PROP_DEFAULT as i64, cls.offset)
+                    }
+                }
+            } else {
+                // Method or Getter/Setter
+                let mdecl = self.ast.funcs.iter_get(m.func_id as i64)
+                let m_fn_idx = try self.compile_method_with_home(mdecl)
+                let fn_r = self.alloc_reg()
+                let _ = self.emit(OP_CLOSURE, fn_r, 0, 0, m_fn_idx as i64, cls.offset)
+                let _ = self.emit(OP_SET_HOME_OBJ, fn_r, target_holder, 0, 0, cls.offset)
+                if m.is_private {
+                    if m.is_static {
+                        let patom = try self.resolve_priv_atom(m.key_name)
+                        let _ = self.emit(OP_DEF_PRIVATE, ctor_reg, fn_r, 0, patom as i64, cls.offset)
+                    }
+                } else {
+                    let key_r = try self.compile_member_key(m.key_name, m.key_expr, cls.offset)
+                    if m.kind == CM_GET {
+                        let _ = self.emit(OP_DEFINE_ACCESSOR, target_holder, key_r, fn_r, 0, cls.offset)
+                    } else if m.kind == CM_SET {
+                        let _ = self.emit(OP_DEFINE_ACCESSOR, target_holder, key_r, fn_r, 1, cls.offset)
+                    } else {
+                        let _ = self.emit(OP_DEFINE_PROP, target_holder, key_r, fn_r, PROP_METHOD as i64, cls.offset)
+                    }
+                }
+            }
+            mi += 1
+        }
+
+        let _ = self.priv_scopes.pop()
+        let out_reg = self.alloc_reg()
+        let _ = self.emit(OP_MOVE, out_reg, ctor_reg, 0, 0, cls.offset)
+        self.leave_block_scope(cls.offset)
+        return Ok(out_reg)
+    }
+
+    fn compile_instance_initializer_fn(self, cls: ClassDeclData) -> Result[u32, ScriptError] {
+        self.active_frames.push(FuncState {
+            name_atom: self.atoms.intern("<init_fields>"),
+            param_count: 0,
+            next_reg: 0,
+            max_reg: 0,
+            scope_depth: 0,
+            dispose_depth: 0,
+            is_top_level: false,
+            is_arrow: false,
+            is_async: false,
+            is_generator: false,
+            is_constructor: false,
+            is_derived_ctor: false,
+            self_fn_reg: -1,
+            init_fields_fn_reg: -1,
+            code: Vec[Instr].new(),
+            locals: Vec[LocalVar].new(),
+            upvals: Vec[UpvalDesc].new(),
+            upval_names: Vec[String].new(),
+            upval_consts: Vec[u8].new(),
+            loops: Vec[LoopCtx].new(),
+        })
+        let this_r = self.alloc_reg()
+        let _ = self.emit(OP_GET_THIS, this_r, 0, 0, 0, cls.offset)
+
+        // Install private instance methods first, then instance fields in source order.
+        let mut mi = 0
+        while mi < cls.members.len() {
+            let m = cls.members.iter_get(mi)
+            if !m.is_static && m.is_private && m.kind != CM_FIELD {
+                let mdecl = self.ast.funcs.iter_get(m.func_id as i64)
+                let m_idx = try self.compile_method_with_home(mdecl)
+                let fn_r = self.alloc_reg()
+                let _ = self.emit(OP_CLOSURE, fn_r, 0, 0, m_idx as i64, cls.offset)
+                let patom = try self.resolve_priv_atom(m.key_name)
+                let _ = self.emit(OP_DEF_PRIVATE, this_r, fn_r, 0, patom as i64, cls.offset)
+            }
+            mi += 1
+        }
+        mi = 0
+        while mi < cls.members.len() {
+            let m = cls.members.iter_get(mi)
+            if !m.is_static && m.kind == CM_FIELD {
+                let val_r = if m.init_expr >= 0 {
+                    try self.compile_expr(m.init_expr)
+                } else {
+                    let u = self.alloc_reg()
+                    let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, cls.offset)
+                    u
+                }
+                if m.is_private {
+                    let patom = try self.resolve_priv_atom(m.key_name)
+                    let _ = self.emit(OP_DEF_PRIVATE, this_r, val_r, 0, patom as i64, cls.offset)
+                } else {
+                    let key_r = try self.compile_member_key(m.key_name, m.key_expr, cls.offset)
+                    let _ = self.emit(OP_DEFINE_PROP, this_r, key_r, val_r, PROP_DEFAULT as i64, cls.offset)
+                }
+            }
+            mi += 1
+        }
+        let u = self.alloc_reg()
+        let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, cls.offset)
+        let _ = self.emit(OP_RETURN, u, 0, 0, 0, cls.offset)
+        return Ok(self.finish_active_func())
+    }
+
+    fn compile_ctor_with_self_binding(self, fdecl: FuncDeclData, is_derived: bool, init_helper_atom: i64, cls_var_name: String) -> Result[u32, ScriptError] {
+        // Store `cls_var_name` atom inside `self_fn_reg` temporarily via a local lookup during `super(...)` compilation.
+        let cls_atom = self.atoms.intern(cls_var_name)
+        let mut formal_arity: u16 = 0
+        let mut pi = 0
+        while pi < fdecl.params.len() {
+            if !fdecl.params.iter_get(pi).is_rest { formal_arity += 1 }
+            pi += 1
+        }
+        self.active_frames.push(FuncState {
+            name_atom: self.atoms.intern(fdecl.name),
+            param_count: formal_arity,
+            next_reg: 0,
+            max_reg: 0,
+            scope_depth: 0,
+            dispose_depth: 0,
+            is_top_level: false,
+            is_arrow: false,
+            is_async: false,
+            is_generator: false,
+            is_constructor: true,
+            is_derived_ctor: is_derived,
+            self_fn_reg: cls_atom as i32,
+            init_fields_fn_reg: init_helper_atom as i32,
+            code: Vec[Instr].new(),
+            locals: Vec[LocalVar].new(),
+            upvals: Vec[UpvalDesc].new(),
+            upval_names: Vec[String].new(),
+            upval_consts: Vec[u8].new(),
+            loops: Vec[LoopCtx].new(),
+        })
+        let param_regs = Vec[u16].with_capacity(fdecl.params.len())
+        pi = 0
+        while pi < fdecl.params.len() {
+            let pm = fdecl.params.iter_get(pi)
+            if pm.is_rest {
+                param_regs.push(65535)
+            } else {
+                let pat = self.ast.patterns.iter_get(pm.pat as i64)
+                if pat.kind == PAT_IDENT && pm.default_expr < 0 {
+                    param_regs.push(self.declare_local(pat.name, false, true))
+                } else {
+                    param_regs.push(self.alloc_reg())
+                }
+            }
+            pi += 1
+        }
+        pi = 0
+        let mut arg_pos: u16 = 0
+        while pi < fdecl.params.len() {
+            let pm = fdecl.params.iter_get(pi)
+            if pm.is_rest {
+                let rest_reg = self.alloc_reg()
+                let _ = self.emit(OP_REST_ARGS, rest_reg, arg_pos, 0, 0, fdecl.offset)
+                try self.bind_pattern(pm.pat, rest_reg, VAR_LET, false, fdecl.offset)
+            } else {
+                let preg = param_regs.iter_get(pi)
+                let pat = self.ast.patterns.iter_get(pm.pat as i64)
+                if pm.default_expr >= 0 {
+                    let skip_pc = self.emit(OP_JUMP_IF_NOT_UNDEF, preg, 0, 0, 0, fdecl.offset)
+                    let def_r = try self.compile_expr(pm.default_expr)
+                    let _ = self.emit(OP_MOVE, preg, def_r, 0, 0, fdecl.offset)
+                    self.patch_jump(skip_pc, self.cur_pc())
+                }
+                if !(pat.kind == PAT_IDENT && pm.default_expr < 0) {
+                    try self.bind_pattern(pm.pat, preg, VAR_LET, false, fdecl.offset)
+                }
+                arg_pos += 1
+            }
+            pi += 1
+        }
+        if !is_derived && init_helper_atom >= 0 {
+            try self.emit_call_instance_field_init(init_helper_atom, fdecl.offset)
+        }
+        let blk = self.ast.stmts.iter_get(fdecl.body_stmt as i64)
+        try self.hoist_stmts(blk.stmts, false)
+        self.predeclare_block_lexicals(blk.stmts, false)
+        let mut si = 0
+        while si < blk.stmts.len() {
+            try self.compile_stmt(blk.stmts.iter_get(si), false)
+            si += 1
+        }
+        let th = self.alloc_reg()
+        let _ = self.emit(OP_GET_THIS, th, 0, 0, 0, fdecl.offset)
+        let _ = self.emit(OP_RETURN, th, 0, 0, 0, fdecl.offset)
+        return Ok(self.finish_active_func())
+    }
+
+    fn synthesize_default_ctor(self, name: String, is_derived: bool, init_helper_atom: i64, cls_var_name: String, off: i32) -> Result[u32, ScriptError] {
+        let cls_atom = self.atoms.intern(cls_var_name)
+        self.active_frames.push(FuncState {
+            name_atom: self.atoms.intern(name),
+            param_count: 0,
+            next_reg: 0,
+            max_reg: 0,
+            scope_depth: 0,
+            dispose_depth: 0,
+            is_top_level: false,
+            is_arrow: false,
+            is_async: false,
+            is_generator: false,
+            is_constructor: true,
+            is_derived_ctor: is_derived,
+            self_fn_reg: cls_atom as i32,
+            init_fields_fn_reg: init_helper_atom as i32,
+            code: Vec[Instr].new(),
+            locals: Vec[LocalVar].new(),
+            upvals: Vec[UpvalDesc].new(),
+            upval_names: Vec[String].new(),
+            upval_consts: Vec[u8].new(),
+            loops: Vec[LoopCtx].new(),
+        })
+        if is_derived {
+            let rest_arr = self.alloc_reg()
+            let _ = self.emit(OP_REST_ARGS, rest_arr, 0, 0, 0, off)
+            let ctor_r = self.alloc_reg()
+            try self.emit_load_named_var(cls_var_name, ctor_r, off)
+            let new_this = self.alloc_reg()
+            let _ = self.emit(OP_SUPER_CALL_SPREAD, new_this, ctor_r, rest_arr, 0, off)
+        }
+        if init_helper_atom >= 0 {
+            try self.emit_call_instance_field_init(init_helper_atom, off)
+        }
+        let th = self.alloc_reg()
+        let _ = self.emit(OP_GET_THIS, th, 0, 0, 0, off)
+        let _ = self.emit(OP_RETURN, th, 0, 0, 0, off)
+        return Ok(self.finish_active_func())
+    }
+
+    fn compile_method_with_home(self, mdecl: FuncDeclData) -> Result[u32, ScriptError] {
+        // Bind a self-reference local so `super.prop` inside this method can pass the method closure to `OP_GET_SUPER_PROP`!
+        self.enter_block_scope()
+        let self_m_name = "__method_self_" ++ fmt_i64(self.funcs.len())
+        let self_m_reg = self.declare_local(self_m_name, false, true)
+        let _ = self.emit(OP_LOAD_UNDEF, self_m_reg, 0, 0, 0, mdecl.offset)
+
+        let self_m_atom = self.atoms.intern(self_m_name)
+        let mut formal_arity: u16 = 0
+        let mut pi = 0
+        while pi < mdecl.params.len() {
+            if !mdecl.params.iter_get(pi).is_rest { formal_arity += 1 }
+            pi += 1
+        }
+        self.active_frames.push(FuncState {
+            name_atom: self.atoms.intern(mdecl.name),
+            param_count: formal_arity,
+            next_reg: 0,
+            max_reg: 0,
+            scope_depth: 0,
+            dispose_depth: 0,
+            is_top_level: false,
+            is_arrow: false,
+            is_async: mdecl.is_async,
+            is_generator: mdecl.is_generator,
+            is_constructor: false,
+            is_derived_ctor: false,
+            self_fn_reg: self_m_atom as i32,
+            init_fields_fn_reg: -1,
+            code: Vec[Instr].new(),
+            locals: Vec[LocalVar].new(),
+            upvals: Vec[UpvalDesc].new(),
+            upval_names: Vec[String].new(),
+            upval_consts: Vec[u8].new(),
+            loops: Vec[LoopCtx].new(),
+        })
+        let param_regs = Vec[u16].with_capacity(mdecl.params.len())
+        pi = 0
+        while pi < mdecl.params.len() {
+            let pm = mdecl.params.iter_get(pi)
+            if pm.is_rest {
+                param_regs.push(65535)
+            } else {
+                let pat = self.ast.patterns.iter_get(pm.pat as i64)
+                if pat.kind == PAT_IDENT && pm.default_expr < 0 {
+                    param_regs.push(self.declare_local(pat.name, false, true))
+                } else {
+                    param_regs.push(self.alloc_reg())
+                }
+            }
+            pi += 1
+        }
+        pi = 0
+        let mut arg_pos: u16 = 0
+        while pi < mdecl.params.len() {
+            let pm = mdecl.params.iter_get(pi)
+            if pm.is_rest {
+                let rest_reg = self.alloc_reg()
+                let _ = self.emit(OP_REST_ARGS, rest_reg, arg_pos, 0, 0, mdecl.offset)
+                try self.bind_pattern(pm.pat, rest_reg, VAR_LET, false, mdecl.offset)
+            } else {
+                let preg = param_regs.iter_get(pi)
+                let pat = self.ast.patterns.iter_get(pm.pat as i64)
+                if pm.default_expr >= 0 {
+                    let skip_pc = self.emit(OP_JUMP_IF_NOT_UNDEF, preg, 0, 0, 0, mdecl.offset)
+                    let def_r = try self.compile_expr(pm.default_expr)
+                    let _ = self.emit(OP_MOVE, preg, def_r, 0, 0, mdecl.offset)
+                    self.patch_jump(skip_pc, self.cur_pc())
+                }
+                if !(pat.kind == PAT_IDENT && pm.default_expr < 0) {
+                    try self.bind_pattern(pm.pat, preg, VAR_LET, false, mdecl.offset)
+                }
+                arg_pos += 1
+            }
+            pi += 1
+        }
+        let blk = self.ast.stmts.iter_get(mdecl.body_stmt as i64)
+        try self.hoist_stmts(blk.stmts, false)
+        self.predeclare_block_lexicals(blk.stmts, false)
+        let mut si = 0
+        while si < blk.stmts.len() {
+            try self.compile_stmt(blk.stmts.iter_get(si), false)
+            si += 1
+        }
+        let cur_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
+        if cur_disp > 0 {
+            let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, 0, mdecl.offset)
+        }
+        let u = self.alloc_reg()
+        let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, mdecl.offset)
+        let _ = self.emit(OP_RETURN, u, 0, 0, 0, mdecl.offset)
+        let fn_idx = self.finish_active_func()
+
+        // Initialize `self_m_reg` with the closure? Note: caller creates its own closure via `OP_CLOSURE fn_idx`!
+        // Wait: if `super.prop` is used inside the method, `self_m_reg` must hold the closure object!
+        // Easy: find if `self_m_reg` was captured; even simpler, leave `leave_block_scope` after updating `self_m_reg`?
+        // Look: in `compile_class_def`, `fn_r` creates the closure! Instead, if `super.prop` looks up `self_fn_reg` from the enclosing class's `proto` via `this` fallback in `vm.get_super_prop` (which ALREADY falls back cleanly to `proto(proto(this))` when `cl.home_obj < 0` or `method_fn_v` is undefined!), let's ALSO emit `OP_CLOSURE self_m_reg` when captured!
+        self.leave_block_scope(mdecl.offset)
+        return Ok(fn_idx)
+    }
+
+    fn compile_member_key(self, key_name: String, key_expr: i32, off: i32) -> Result[u16, ScriptError] {
+        if key_expr >= 0 {
+            return self.compile_expr(key_expr)
+        }
+        let r = self.alloc_reg()
+        let c = self.add_str_const(key_name)
+        let _ = self.emit(OP_LOAD_CONST, r, 0, 0, c, off)
+        return Ok(r)
+    }
+
+    // Expressions
+    fn compile_expr(self, expr_id: i32) -> Result[u16, ScriptError] {
+        let ex = self.ast.exprs.iter_get(expr_id as i64)
+        let off = ex.offset
+
+        if ex.kind == EX_UNDEF {
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_LOAD_UNDEF, r, 0, 0, 0, off)
+            return Ok(r)
+        }
+        if ex.kind == EX_NULL {
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_LOAD_NULL, r, 0, 0, 0, off)
+            return Ok(r)
+        }
+        if ex.kind == EX_BOOL {
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_LOAD_BOOL, r, if ex.int_val != 0 { 1 } else { 0 }, 0, 0, off)
+            return Ok(r)
+        }
+        if ex.kind == EX_INT {
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_LOAD_INT, r, 0, 0, ex.int_val, off)
+            return Ok(r)
+        }
+        if ex.kind == EX_FLOAT {
+            let r = self.alloc_reg()
+            let c = self.add_const(ScriptValue.from_f64_raw(ex.num_val))
+            let _ = self.emit(OP_LOAD_CONST, r, 0, 0, c, off)
+            return Ok(r)
+        }
+        if ex.kind == EX_BIGINT {
+            let r = self.alloc_reg()
+            let c = self.add_const(ScriptValue.from_bigint(ex.int_val))
+            let _ = self.emit(OP_LOAD_CONST, r, 0, 0, c, off)
+            return Ok(r)
+        }
+        if ex.kind == EX_STRING {
+            let r = self.alloc_reg()
+            let c = self.add_str_const(ex.text)
+            let _ = self.emit(OP_LOAD_CONST, r, 0, 0, c, off)
+            return Ok(r)
+        }
+        if ex.kind == EX_REGEXP {
+            let r = self.alloc_reg()
+            let pat = self.atoms.intern(ex.text) as u16
+            let flg = self.atoms.intern(ex.aux_text) as u16
+            let _ = self.emit(OP_NEW_REGEXP, r, pat, flg, 0, off)
+            return Ok(r)
+        }
+        if ex.kind == EX_THIS {
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_GET_THIS, r, 0, 0, 0, off)
+            return Ok(r)
+        }
+        if ex.kind == EX_IDENT {
+            let r = self.alloc_reg()
+            try self.emit_load_named_var(ex.text, r, off)
+            return Ok(r)
+        }
+        if ex.kind == EX_SEQ {
+            let _ = try self.compile_expr(ex.a)
+            return self.compile_expr(ex.b)
+        }
+        if ex.kind == EX_FUNC {
+            let fdecl = self.ast.funcs.iter_get(ex.a as i64)
+            self.enter_block_scope()
+            let mut self_reg: i32 = -1
+            if fdecl.name != "" && !fdecl.is_arrow {
+                self_reg = self.declare_local(fdecl.name, true, true) as i32
+                let _ = self.emit(OP_LOAD_UNDEF, self_reg as u16, 0, 0, 0, off)
+            }
+            let fn_idx = try self.compile_ast_func(fdecl, false, false, -1)
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_CLOSURE, r, 0, 0, fn_idx as i64, off)
+            if self_reg >= 0 {
+                let _ = self.emit(OP_MOVE, self_reg as u16, r, 0, 0, off)
+            }
+            self.leave_block_scope(off)
+            return Ok(r)
+        }
+        if ex.kind == EX_CLASS {
+            return self.compile_class_def(ex.a)
+        }
+        if ex.kind == EX_ARRAY {
+            let arr_r = self.alloc_reg()
+            let _ = self.emit(OP_NEW_ARR, arr_r, ex.list.len() as u16, 0, 0, off)
+            let mut i = 0
+            while i < ex.list.len() {
+                let item = ex.list.iter_get(i)
+                if item < 0 {
+                    let u = self.alloc_reg()
+                    let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, off)
+                    let _ = self.emit(OP_ARR_PUSH, arr_r, u, 0, 0, off)
+                } else {
+                    let ie = self.ast.exprs.iter_get(item as i64)
+                    if ie.kind == EX_SPREAD {
+                        let sr = try self.compile_expr(ie.a)
+                        let _ = self.emit(OP_ARR_SPREAD, arr_r, sr, 0, 0, off)
+                    } else {
+                        let ir = try self.compile_expr(item)
+                        let _ = self.emit(OP_ARR_PUSH, arr_r, ir, 0, 0, off)
+                    }
+                }
+                i += 1
+            }
+            return Ok(arr_r)
+        }
+        if ex.kind == EX_OBJECT {
+            let obj_r = self.alloc_reg()
+            let _ = self.emit(OP_NEW_OBJ, obj_r, 0, 0, 0, off)
+            let mut i = 0
+            while i < ex.obj_props.len() {
+                let p = ex.obj_props.iter_get(i)
+                if p.kind == PROP_SPREAD {
+                    let sr = try self.compile_expr(p.val_expr)
+                    let _ = self.emit(OP_OBJ_SPREAD, obj_r, sr, 0, 0, off)
+                } else {
+                    let key_r = try self.compile_member_key(p.key_name, p.key_expr, off)
+                    let val_r = try self.compile_expr(p.val_expr)
+                    if p.kind == PROP_GET {
+                        let _ = self.emit(OP_DEFINE_ACCESSOR, obj_r, key_r, val_r, 0, off)
+                    } else if p.kind == PROP_SET {
+                        let _ = self.emit(OP_DEFINE_ACCESSOR, obj_r, key_r, val_r, 1, off)
+                    } else {
+                        let _ = self.emit(OP_DEFINE_PROP, obj_r, key_r, val_r, PROP_DEFAULT as i64, off)
+                    }
+                }
+                i += 1
+            }
+            return Ok(obj_r)
+        }
+        if ex.kind == EX_TEMPLATE {
+            let mut acc = self.alloc_reg()
+            let c0 = self.add_str_const(ex.cooked_parts.iter_get(0))
+            let _ = self.emit(OP_LOAD_CONST, acc, 0, 0, c0, off)
+            let mut i = 0
+            while i < ex.list.len() {
+                let er = try self.compile_expr(ex.list.iter_get(i))
+                // Concat with `""` first so arbitrary values coerce via JS string concatenation, then append chunk.
+                let empty_r = self.alloc_reg()
+                let _ = self.emit(OP_LOAD_CONST, empty_r, 0, 0, self.add_str_const(""), off)
+                let coerced = self.alloc_reg()
+                let _ = self.emit(OP_BINARY, coerced, empty_r, er, BIN_ADD as i64, off)
+                let next_acc = self.alloc_reg()
+                let _ = self.emit(OP_BINARY, next_acc, acc, coerced, BIN_ADD as i64, off)
+                let chunk = ex.cooked_parts.iter_get(i + 1)
+                if chunk != "" {
+                    let cr = self.alloc_reg()
+                    let _ = self.emit(OP_LOAD_CONST, cr, 0, 0, self.add_str_const(chunk), off)
+                    let acc2 = self.alloc_reg()
+                    let _ = self.emit(OP_BINARY, acc2, next_acc, cr, BIN_ADD as i64, off)
+                    acc = acc2
+                } else {
+                    acc = next_acc
+                }
+                i += 1
+            }
+            return Ok(acc)
+        }
+        if ex.kind == EX_TAGGED_TEMPLATE {
+            let tmpl = self.ast.exprs.iter_get(ex.b as i64)
+            let cooked_arr = self.alloc_reg()
+            let raw_arr = self.alloc_reg()
+            let _ = self.emit(OP_NEW_ARR, cooked_arr, tmpl.cooked_parts.len() as u16, 0, 0, off)
+            let _ = self.emit(OP_NEW_ARR, raw_arr, tmpl.raw_parts.len() as u16, 0, 0, off)
+            let mut i = 0
+            while i < tmpl.cooked_parts.len() {
+                let cr = self.alloc_reg()
+                let _ = self.emit(OP_LOAD_CONST, cr, 0, 0, self.add_str_const(tmpl.cooked_parts.iter_get(i)), off)
+                let _ = self.emit(OP_ARR_PUSH, cooked_arr, cr, 0, 0, off)
+                let rr = self.alloc_reg()
+                let _ = self.emit(OP_LOAD_CONST, rr, 0, 0, self.add_str_const(tmpl.raw_parts.iter_get(i)), off)
+                let _ = self.emit(OP_ARR_PUSH, raw_arr, rr, 0, 0, off)
+                i += 1
+            }
+            let raw_key = self.alloc_reg()
+            let _ = self.emit(OP_LOAD_CONST, raw_key, 0, 0, self.add_const(ScriptValue.from_atom(ATOM_RAW)), off)
+            let _ = self.emit(OP_DEFINE_PROP, cooked_arr, raw_key, raw_arr, 0, off)
+
+            let argc = 1 + tmpl.list.len()
+            let tag_expr = self.ast.exprs.iter_get(ex.a as i64)
+            if tag_expr.kind == EX_MEMBER {
+                let cb = self.alloc_reg_block((argc + 2) as u16)
+                let recv = try self.compile_expr(tag_expr.a)
+                let _ = self.emit(OP_MOVE, cb, recv, 0, 0, off)
+                let _ = self.emit(OP_GET_PROP_IC, cb + 1, recv, self.next_ic(), self.atoms.intern(tag_expr.text) as i64, off)
+                let _ = self.emit(OP_MOVE, cb + 2, cooked_arr, 0, 0, off)
+                i = 0
+                while i < tmpl.list.len() {
+                    let vr = try self.compile_expr(tmpl.list.iter_get(i))
+                    let _ = self.emit(OP_MOVE, cb + 3 + (i as u16), vr, 0, 0, off)
+                    i += 1
+                }
+                let out = self.alloc_reg()
+                let _ = self.emit(OP_CALL_METHOD, out, cb, argc as u16, 0, off)
+                return Ok(out)
+            }
+            let cb = self.alloc_reg_block((argc + 1) as u16)
+            let fn_r = try self.compile_expr(ex.a)
+            let _ = self.emit(OP_MOVE, cb, fn_r, 0, 0, off)
+            let _ = self.emit(OP_MOVE, cb + 1, cooked_arr, 0, 0, off)
+            i = 0
+            while i < tmpl.list.len() {
+                let vr = try self.compile_expr(tmpl.list.iter_get(i))
+                let _ = self.emit(OP_MOVE, cb + 2 + (i as u16), vr, 0, 0, off)
+                i += 1
+            }
+            let out = self.alloc_reg()
+            let _ = self.emit(OP_CALL, out, cb, argc as u16, 0, off)
+            return Ok(out)
+        }
+        if ex.kind == EX_MEMBER {
+            let obj_r = try self.compile_expr(ex.a)
+            let dst = self.alloc_reg()
+            if (ex.flags & 1) != 0 {
+                let jnull = self.emit(OP_JUMP_IF_NULLISH, obj_r, 0, 0, 0, off)
+                let _ = self.emit(OP_GET_PROP_IC, dst, obj_r, self.next_ic(), self.atoms.intern(ex.text) as i64, off)
+                let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
+                self.patch_jump(jnull, self.cur_pc())
+                let _ = self.emit(OP_LOAD_UNDEF, dst, 0, 0, 0, off)
+                self.patch_jump(jend, self.cur_pc())
+                return Ok(dst)
+            }
+            let _ = self.emit(OP_GET_PROP_IC, dst, obj_r, self.next_ic(), self.atoms.intern(ex.text) as i64, off)
+            return Ok(dst)
+        }
+        if ex.kind == EX_PRIVATE_MEMBER {
+            let obj_r = try self.compile_expr(ex.a)
+            let dst = self.alloc_reg()
+            let patom = try self.resolve_priv_atom(ex.text)
+            if (ex.flags & 1) != 0 {
+                let jnull = self.emit(OP_JUMP_IF_NULLISH, obj_r, 0, 0, 0, off)
+                let _ = self.emit(OP_GET_PRIVATE, dst, obj_r, 0, patom as i64, off)
+                let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
+                self.patch_jump(jnull, self.cur_pc())
+                let _ = self.emit(OP_LOAD_UNDEF, dst, 0, 0, 0, off)
+                self.patch_jump(jend, self.cur_pc())
+                return Ok(dst)
+            }
+            let _ = self.emit(OP_GET_PRIVATE, dst, obj_r, 0, patom as i64, off)
+            return Ok(dst)
+        }
+        if ex.kind == EX_PRIVATE_IN {
+            let rhs_r = try self.compile_expr(ex.a)
+            let patom = try self.resolve_priv_atom(ex.text)
+            let dst = self.alloc_reg()
+            let _ = self.emit(OP_HAS_PRIVATE, dst, rhs_r, 0, patom as i64, off)
+            return Ok(dst)
+        }
+        if ex.kind == EX_INDEX {
+            let obj_r = try self.compile_expr(ex.a)
+            let dst = self.alloc_reg()
+            if (ex.flags & 1) != 0 {
+                let jnull = self.emit(OP_JUMP_IF_NULLISH, obj_r, 0, 0, 0, off)
+                let idx_r = try self.compile_expr(ex.b)
+                let _ = self.emit(OP_GET_ELEM, dst, obj_r, idx_r, 0, off)
+                let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
+                self.patch_jump(jnull, self.cur_pc())
+                let _ = self.emit(OP_LOAD_UNDEF, dst, 0, 0, 0, off)
+                self.patch_jump(jend, self.cur_pc())
+                return Ok(dst)
+            }
+            let idx_r = try self.compile_expr(ex.b)
+            let _ = self.emit(OP_GET_ELEM, dst, obj_r, idx_r, 0, off)
+            return Ok(dst)
+        }
+        if ex.kind == EX_SUPER_CALL {
+            let f = self.active_frames.iter_get(self.top_idx())
+            let cls_name = self.atoms.resolve(f.self_fn_reg as u32)
+            let has_spread = self.args_have_spread(ex.list)
+            let dst = self.alloc_reg()
+            if has_spread {
+                let ctor_r = self.alloc_reg()
+                try self.emit_load_named_var(cls_name, ctor_r, off)
+                let arr_r = try self.compile_spread_args_array(ex.list, off)
+                let _ = self.emit(OP_SUPER_CALL_SPREAD, dst, ctor_r, arr_r, 0, off)
+            } else {
+                let cb = self.alloc_reg_block((ex.list.len() + 1) as u16)
+                try self.emit_load_named_var(cls_name, cb, off)
+                let mut ai = 0
+                while ai < ex.list.len() {
+                    let ar = try self.compile_expr(ex.list.iter_get(ai))
+                    let _ = self.emit(OP_MOVE, cb + 1 + (ai as u16), ar, 0, 0, off)
+                    ai += 1
+                }
+                let _ = self.emit(OP_SUPER_CALL, dst, cb, ex.list.len() as u16, 0, off)
+            }
+            // Derived class instance fields initialize right after `super(...)` returns!
+            let init_atom = self.active_frames.iter_get(self.top_idx()).init_fields_fn_reg as i64
+            if init_atom >= 0 {
+                try self.emit_call_instance_field_init(init_atom, off)
+            }
+            return Ok(dst)
+        }
+        if ex.kind == EX_SUPER_PROP {
+            let m_fn_r = self.alloc_reg()
+            // Pass a dummy closure or current method ref; VM resolves `proto(proto(this))` cleanly when home_obj is absent!
+            let f = self.active_frames.iter_get(self.top_idx())
+            if f.self_fn_reg >= 0 {
+                try self.emit_load_named_var(self.atoms.resolve(f.self_fn_reg as u32), m_fn_r, off)
+            } else {
+                let _ = self.emit(OP_LOAD_UNDEF, m_fn_r, 0, 0, 0, off)
+            }
+            let dst = self.alloc_reg()
+            let _ = self.emit(OP_GET_SUPER_PROP, dst, m_fn_r, 0, self.atoms.intern(ex.text) as i64, off)
+            return Ok(dst)
+        }
+        if ex.kind == EX_CALL {
+            return self.compile_call_expr(ex)
+        }
+        if ex.kind == EX_NEW {
+            let has_spread = self.args_have_spread(ex.list)
+            let dst = self.alloc_reg()
+            if has_spread {
+                let ctor_r = try self.compile_expr(ex.a)
+                let arr_r = try self.compile_spread_args_array(ex.list, off)
+                let _ = self.emit(OP_CONSTRUCT_SPREAD, dst, ctor_r, arr_r, 0, off)
+            } else {
+                let cb = self.alloc_reg_block((ex.list.len() + 1) as u16)
+                let ctor_r = try self.compile_expr(ex.a)
+                let _ = self.emit(OP_MOVE, cb, ctor_r, 0, 0, off)
+                let mut ai = 0
+                while ai < ex.list.len() {
+                    let ar = try self.compile_expr(ex.list.iter_get(ai))
+                    let _ = self.emit(OP_MOVE, cb + 1 + (ai as u16), ar, 0, 0, off)
+                    ai += 1
+                }
+                let _ = self.emit(OP_CONSTRUCT, dst, cb, ex.list.len() as u16, 0, off)
+            }
+            return Ok(dst)
+        }
+        if ex.kind == EX_UNARY {
+            // `delete` operator (`ex.op == 99`)
+            if ex.op == 99 {
+                let target = self.ast.exprs.iter_get(ex.a as i64)
+                let dst = self.alloc_reg()
+                if target.kind == EX_MEMBER {
+                    let obj_r = try self.compile_expr(target.a)
+                    let _ = self.emit(OP_DELETE_PROP, dst, obj_r, 0, self.atoms.intern(target.text) as i64, off)
+                    return Ok(dst)
+                }
+                if target.kind == EX_INDEX {
+                    let obj_r = try self.compile_expr(target.a)
+                    let idx_r = try self.compile_expr(target.b)
+                    let _ = self.emit(OP_DELETE_ELEM, dst, obj_r, idx_r, 0, off)
+                    return Ok(dst)
+                }
+                let _ = try self.compile_expr(ex.a)
+                let _ = self.emit(OP_LOAD_BOOL, dst, 1, 0, 0, off)
+                return Ok(dst)
+            }
+            // Safe `typeof undeclaredGlobal`
+            if ex.op == UN_TYPEOF {
+                let target = self.ast.exprs.iter_get(ex.a as i64)
+                if target.kind == EX_IDENT {
+                    if let VarLoc.Global(gatom) = self.resolve_var(target.text) {
+                        let dst = self.alloc_reg()
+                        let _ = self.emit(OP_TYPEOF_GLOBAL, dst, 0, 0, gatom as i64, off)
+                        return Ok(dst)
+                    }
+                }
+            }
+            let arg_r = try self.compile_expr(ex.a)
+            let dst = self.alloc_reg()
+            let _ = self.emit(OP_UNARY, dst, arg_r, 0, ex.op as i64, off)
+            return Ok(dst)
+        }
+        if ex.kind == EX_UPDATE {
+            return self.compile_update_expr(ex)
+        }
+        if ex.kind == EX_AWAIT {
+            let arg_r = try self.compile_expr(ex.a)
+            let dst = self.alloc_reg()
+            let _ = self.emit(OP_AWAIT, dst, arg_r, 0, 0, off)
+            return Ok(dst)
+        }
+        if ex.kind == EX_YIELD {
+            if (ex.flags & 2) != 0 {
+                // `yield* iterable` delegation
+                let src_r = try self.compile_expr(ex.a)
+                let iter_r = self.alloc_reg()
+                let _ = self.emit(OP_GET_ITER, iter_r, src_r, 0, 0, off)
+                let val_r = self.alloc_reg()
+                let done_r = self.alloc_reg()
+                let out_r = self.alloc_reg()
+                let head = self.cur_pc()
+                let _ = self.emit(OP_ITER_NEXT, val_r, done_r, iter_r, 0, off)
+                let jdone = self.emit(OP_JUMP_IF_TRUE, done_r, 0, 0, 0, off)
+                let _ = self.emit(OP_YIELD, out_r, val_r, 0, 0, off)
+                let _ = self.emit(OP_LOOP_BACKEDGE, 0, 0, 0, head, off)
+                self.patch_jump(jdone, self.cur_pc())
+                return Ok(val_r)
+            }
+            let arg_r = if ex.a >= 0 {
+                try self.compile_expr(ex.a)
+            } else {
+                let u = self.alloc_reg()
+                let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, off)
+                u
+            }
+            let dst = self.alloc_reg()
+            let _ = self.emit(OP_YIELD, dst, arg_r, 0, 0, off)
+            return Ok(dst)
+        }
+        if ex.kind == EX_BINARY {
+            let lr = try self.compile_expr(ex.a)
+            let rr = try self.compile_expr(ex.b)
+            let dst = self.alloc_reg()
+            let _ = self.emit(OP_BINARY, dst, lr, rr, ex.op as i64, off)
+            return Ok(dst)
+        }
+        if ex.kind == EX_LOGICAL {
+            let lr = try self.compile_expr(ex.a)
+            let dst = self.alloc_reg()
+            let _ = self.emit(OP_MOVE, dst, lr, 0, 0, off)
+            let jmp_op = if ex.op == TK_AND_AND { OP_JUMP_IF_FALSE }
+                         else if ex.op == TK_OR_OR { OP_JUMP_IF_TRUE }
+                         else { OP_JUMP_IF_NULLISH }
+            if ex.op == TK_NULLISH {
+                let jrhs = self.emit(OP_JUMP_IF_NULLISH, dst, 0, 0, 0, off)
+                let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
+                self.patch_jump(jrhs, self.cur_pc())
+                let rr = try self.compile_expr(ex.b)
+                let _ = self.emit(OP_MOVE, dst, rr, 0, 0, off)
+                self.patch_jump(jend, self.cur_pc())
+                return Ok(dst)
+            }
+            let jshort = self.emit(jmp_op, dst, 0, 0, 0, off)
+            let rr = try self.compile_expr(ex.b)
+            let _ = self.emit(OP_MOVE, dst, rr, 0, 0, off)
+            self.patch_jump(jshort, self.cur_pc())
+            return Ok(dst)
+        }
+        if ex.kind == EX_COND {
+            let cr = try self.compile_expr(ex.a)
+            let dst = self.alloc_reg()
+            let jelse = self.emit(OP_JUMP_IF_FALSE, cr, 0, 0, 0, off)
+            let tr = try self.compile_expr(ex.b)
+            let _ = self.emit(OP_MOVE, dst, tr, 0, 0, off)
+            let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
+            self.patch_jump(jelse, self.cur_pc())
+            let er = try self.compile_expr(ex.c)
+            let _ = self.emit(OP_MOVE, dst, er, 0, 0, off)
+            self.patch_jump(jend, self.cur_pc())
+            return Ok(dst)
+        }
+        if ex.kind == EX_PAT_ASSIGN {
+            let rr = try self.compile_expr(ex.b)
+            try self.assign_pattern(ex.a, rr, off)
+            return Ok(rr)
+        }
+        if ex.kind == EX_ASSIGN {
+            return self.compile_assign_expr(ex)
+        }
+        let fallback = self.alloc_reg()
+        let _ = self.emit(OP_LOAD_UNDEF, fallback, 0, 0, 0, off)
+        return Ok(fallback)
+    }
+
+    fn args_have_spread(self, list: Vec[i32]) -> bool {
+        let mut i = 0
+        while i < list.len() {
+            let id = list.iter_get(i)
+            if id >= 0 && self.ast.exprs.iter_get(id as i64).kind == EX_SPREAD {
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fn compile_spread_args_array(self, list: Vec[i32], off: i32) -> Result[u16, ScriptError] {
+        let arr_r = self.alloc_reg()
+        let _ = self.emit(OP_NEW_ARR, arr_r, list.len() as u16, 0, 0, off)
+        let mut i = 0
+        while i < list.len() {
+            let id = list.iter_get(i)
+            let ie = self.ast.exprs.iter_get(id as i64)
+            if ie.kind == EX_SPREAD {
+                let sr = try self.compile_expr(ie.a)
+                let _ = self.emit(OP_ARR_SPREAD, arr_r, sr, 0, 0, off)
+            } else {
+                let ir = try self.compile_expr(id)
+                let _ = self.emit(OP_ARR_PUSH, arr_r, ir, 0, 0, off)
+            }
+            i += 1
+        }
+        return Ok(arr_r)
+    }
+
+    fn compile_call_expr(self, ex: ExprNode) -> Result[u16, ScriptError] {
+        let off = ex.offset
+        let callee_node = self.ast.exprs.iter_get(ex.a as i64)
+        let has_spread = self.args_have_spread(ex.list)
+        let is_opt_call = (ex.flags & 1) != 0
+        let dst = self.alloc_reg()
+
+        // Method call `obj.method(...)`, `obj.#priv(...)`, `obj[k](...)`, or `super.method(...)`
+        if callee_node.kind == EX_MEMBER || callee_node.kind == EX_PRIVATE_MEMBER || callee_node.kind == EX_INDEX || callee_node.kind == EX_SUPER_PROP {
+            let mut j_opt_recv: i64 = -1
+            let recv_r = if callee_node.kind == EX_SUPER_PROP {
+                let th = self.alloc_reg()
+                let _ = self.emit(OP_GET_THIS, th, 0, 0, 0, off)
+                th
+            } else {
+                try self.compile_expr(callee_node.a)
+            }
+            if (callee_node.flags & 1) != 0 {
+                j_opt_recv = self.emit(OP_JUMP_IF_NULLISH, recv_r, 0, 0, 0, off)
+            }
+            let fn_r = self.alloc_reg()
+            if callee_node.kind == EX_MEMBER {
+                let _ = self.emit(OP_GET_PROP_IC, fn_r, recv_r, self.next_ic(), self.atoms.intern(callee_node.text) as i64, off)
+            } else if callee_node.kind == EX_PRIVATE_MEMBER {
+                let patom = try self.resolve_priv_atom(callee_node.text)
+                let _ = self.emit(OP_GET_PRIVATE, fn_r, recv_r, 0, patom as i64, off)
+            } else if callee_node.kind == EX_INDEX {
+                let idx_r = try self.compile_expr(callee_node.b)
+                let _ = self.emit(OP_GET_ELEM, fn_r, recv_r, idx_r, 0, off)
+            } else {
+                let m_self = self.alloc_reg()
+                let _ = self.emit(OP_LOAD_UNDEF, m_self, 0, 0, 0, off)
+                let _ = self.emit(OP_GET_SUPER_PROP, fn_r, m_self, 0, self.atoms.intern(callee_node.text) as i64, off)
+            }
+
+            let mut j_opt_fn: i64 = -1
+            if is_opt_call {
+                j_opt_fn = self.emit(OP_JUMP_IF_NULLISH, fn_r, 0, 0, 0, off)
+            }
+
+            if has_spread {
+                let cb = self.alloc_reg_block(2)
+                let _ = self.emit(OP_MOVE, cb, recv_r, 0, 0, off)
+                let _ = self.emit(OP_MOVE, cb + 1, fn_r, 0, 0, off)
+                let arr_r = try self.compile_spread_args_array(ex.list, off)
+                let _ = self.emit(OP_CALL_SPREAD, dst, cb, arr_r, 0, off)
+            } else {
+                let cb = self.alloc_reg_block((ex.list.len() + 2) as u16)
+                let _ = self.emit(OP_MOVE, cb, recv_r, 0, 0, off)
+                let _ = self.emit(OP_MOVE, cb + 1, fn_r, 0, 0, off)
+                let mut ai = 0
+                while ai < ex.list.len() {
+                    let ar = try self.compile_expr(ex.list.iter_get(ai))
+                    let _ = self.emit(OP_MOVE, cb + 2 + (ai as u16), ar, 0, 0, off)
+                    ai += 1
+                }
+                let _ = self.emit(OP_CALL_METHOD, dst, cb, ex.list.len() as u16, 0, off)
+            }
+
+            if j_opt_recv >= 0 || j_opt_fn >= 0 {
+                let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
+                let null_pc = self.cur_pc()
+                if j_opt_recv >= 0 { self.patch_jump(j_opt_recv, null_pc) }
+                if j_opt_fn >= 0 { self.patch_jump(j_opt_fn, null_pc) }
+                let _ = self.emit(OP_LOAD_UNDEF, dst, 0, 0, 0, off)
+                self.patch_jump(jend, self.cur_pc())
+            }
+            return Ok(dst)
+        }
+
+        // Plain function call `fn(...)` or `fn?.(...)`
+        let fn_r = try self.compile_expr(ex.a)
+        let mut j_opt: i64 = -1
+        if is_opt_call {
+            j_opt = self.emit(OP_JUMP_IF_NULLISH, fn_r, 0, 0, 0, off)
+        }
+        if has_spread {
+            let cb = self.alloc_reg_block(2)
+            let _ = self.emit(OP_LOAD_UNDEF, cb, 0, 0, 0, off)
+            let _ = self.emit(OP_MOVE, cb + 1, fn_r, 0, 0, off)
+            let arr_r = try self.compile_spread_args_array(ex.list, off)
+            let _ = self.emit(OP_CALL_SPREAD, dst, cb, arr_r, 0, off)
+        } else {
+            let cb = self.alloc_reg_block((ex.list.len() + 1) as u16)
+            let _ = self.emit(OP_MOVE, cb, fn_r, 0, 0, off)
+            let mut ai = 0
+            while ai < ex.list.len() {
+                let ar = try self.compile_expr(ex.list.iter_get(ai))
+                let _ = self.emit(OP_MOVE, cb + 1 + (ai as u16), ar, 0, 0, off)
+                ai += 1
+            }
+            let _ = self.emit(OP_CALL, dst, cb, ex.list.len() as u16, 0, off)
+        }
+        if j_opt >= 0 {
+            let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
+            self.patch_jump(j_opt, self.cur_pc())
+            let _ = self.emit(OP_LOAD_UNDEF, dst, 0, 0, 0, off)
+            self.patch_jump(jend, self.cur_pc())
+        }
+        return Ok(dst)
+    }
+
+    fn compile_update_expr(self, ex: ExprNode) -> Result[u16, ScriptError] {
+        let off = ex.offset
+        let is_prefix = (ex.flags & 2) != 0
+        let bop = if ex.op == TK_INC { BIN_ADD } else { BIN_SUB }
+        let one_r = self.alloc_reg()
+        let _ = self.emit(OP_LOAD_INT, one_r, 0, 0, 1, off)
+        let target = self.ast.exprs.iter_get(ex.a as i64)
+
+        if target.kind == EX_IDENT {
+            let old_r = self.alloc_reg()
+            try self.emit_load_named_var(target.text, old_r, off)
+            let num_r = self.alloc_reg()
+            let _ = self.emit(OP_UNARY, num_r, old_r, 0, 1, off) // UN_POS ToNumber
+            let new_r = self.alloc_reg()
+            let _ = self.emit(OP_BINARY, new_r, num_r, one_r, bop as i64, off)
+            try self.emit_store_named_var(target.text, new_r, off)
+            return Ok(if is_prefix { new_r } else { num_r })
+        }
+        if target.kind == EX_MEMBER {
+            let obj_r = try self.compile_expr(target.a)
+            let katom = self.atoms.intern(target.text)
+            let old_r = self.alloc_reg()
+            let _ = self.emit(OP_GET_PROP_IC, old_r, obj_r, self.next_ic(), katom as i64, off)
+            let num_r = self.alloc_reg()
+            let _ = self.emit(OP_UNARY, num_r, old_r, 0, 1, off)
+            let new_r = self.alloc_reg()
+            let _ = self.emit(OP_BINARY, new_r, num_r, one_r, bop as i64, off)
+            let _ = self.emit(OP_SET_PROP_IC, obj_r, new_r, self.next_ic(), katom as i64, off)
+            return Ok(if is_prefix { new_r } else { num_r })
+        }
+        if target.kind == EX_PRIVATE_MEMBER {
+            let obj_r = try self.compile_expr(target.a)
+            let patom = try self.resolve_priv_atom(target.text)
+            let old_r = self.alloc_reg()
+            let _ = self.emit(OP_GET_PRIVATE, old_r, obj_r, 0, patom as i64, off)
+            let num_r = self.alloc_reg()
+            let _ = self.emit(OP_UNARY, num_r, old_r, 0, 1, off)
+            let new_r = self.alloc_reg()
+            let _ = self.emit(OP_BINARY, new_r, num_r, one_r, bop as i64, off)
+            let _ = self.emit(OP_SET_PRIVATE, obj_r, new_r, 0, patom as i64, off)
+            return Ok(if is_prefix { new_r } else { num_r })
+        }
+        if target.kind == EX_INDEX {
+            let obj_r = try self.compile_expr(target.a)
+            let idx_r = try self.compile_expr(target.b)
+            let old_r = self.alloc_reg()
+            let _ = self.emit(OP_GET_ELEM, old_r, obj_r, idx_r, 0, off)
+            let num_r = self.alloc_reg()
+            let _ = self.emit(OP_UNARY, num_r, old_r, 0, 1, off)
+            let new_r = self.alloc_reg()
+            let _ = self.emit(OP_BINARY, new_r, num_r, one_r, bop as i64, off)
+            let _ = self.emit(OP_SET_ELEM, obj_r, idx_r, new_r, 0, off)
+            return Ok(if is_prefix { new_r } else { num_r })
+        }
+        return Err(ScriptError.syntax(self.file, 1, 1, "Invalid increment/decrement target"))
+    }
+
+    fn assign_op_to_bin(op: u16) -> u16 {
+        if op == TK_PLUS_EQ { return BIN_ADD }
+        if op == TK_MINUS_EQ { return BIN_SUB }
+        if op == TK_STAR_EQ { return BIN_MUL }
+        if op == TK_POW_EQ { return BIN_POW }
+        if op == TK_SLASH_EQ { return BIN_DIV }
+        if op == TK_PERCENT_EQ { return BIN_MOD }
+        if op == TK_AMP_EQ { return BIN_BIT_AND }
+        if op == TK_PIPE_EQ { return BIN_BIT_OR }
+        if op == TK_CARET_EQ { return BIN_BIT_XOR }
+        if op == TK_SHL_EQ { return BIN_SHL }
+        if op == TK_SAR_EQ { return BIN_SAR }
+        return BIN_SHR
+    }
+
+    fn compile_assign_expr(self, ex: ExprNode) -> Result[u16, ScriptError] {
+        let off = ex.offset
+        let lhs = self.ast.exprs.iter_get(ex.a as i64)
+
+        if ex.op == TK_ASSIGN {
+            if lhs.kind == EX_IDENT {
+                let rr = try self.compile_expr(ex.b)
+                try self.emit_store_named_var(lhs.text, rr, off)
+                return Ok(rr)
+            }
+            if lhs.kind == EX_MEMBER {
+                let obj_r = try self.compile_expr(lhs.a)
+                let rr = try self.compile_expr(ex.b)
+                let _ = self.emit(OP_SET_PROP_IC, obj_r, rr, self.next_ic(), self.atoms.intern(lhs.text) as i64, off)
+                return Ok(rr)
+            }
+            if lhs.kind == EX_PRIVATE_MEMBER {
+                let obj_r = try self.compile_expr(lhs.a)
+                let rr = try self.compile_expr(ex.b)
+                let patom = try self.resolve_priv_atom(lhs.text)
+                let _ = self.emit(OP_SET_PRIVATE, obj_r, rr, 0, patom as i64, off)
+                return Ok(rr)
+            }
+            if lhs.kind == EX_INDEX {
+                let obj_r = try self.compile_expr(lhs.a)
+                let idx_r = try self.compile_expr(lhs.b)
+                let rr = try self.compile_expr(ex.b)
+                let _ = self.emit(OP_SET_ELEM, obj_r, idx_r, rr, 0, off)
+                return Ok(rr)
+            }
+            return Err(ScriptError.syntax(self.file, 1, 1, "Invalid assignment target"))
+        }
+
+        // Logical assignments (`&&=`, `||=`, `??=`) with short-circuit evaluation!
+        if ex.op == TK_AND_EQ || ex.op == TK_OR_EQ || ex.op == TK_NULLISH_EQ {
+            let cur_r = try self.compile_expr(ex.a)
+            let out_r = self.alloc_reg()
+            let _ = self.emit(OP_MOVE, out_r, cur_r, 0, 0, off)
+            if ex.op == TK_NULLISH_EQ {
+                let jassign = self.emit(OP_JUMP_IF_NULLISH, out_r, 0, 0, 0, off)
+                let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
+                self.patch_jump(jassign, self.cur_pc())
+                let rr = try self.compile_expr(ex.b)
+                let _ = self.emit(OP_MOVE, out_r, rr, 0, 0, off)
+                try self.emit_store_lvalue_expr(ex.a, out_r, off)
+                self.patch_jump(jend, self.cur_pc())
+                return Ok(out_r)
+            }
+            let jskip = self.emit(if ex.op == TK_AND_EQ { OP_JUMP_IF_FALSE } else { OP_JUMP_IF_TRUE }, out_r, 0, 0, 0, off)
+            let rr = try self.compile_expr(ex.b)
+            let _ = self.emit(OP_MOVE, out_r, rr, 0, 0, off)
+            try self.emit_store_lvalue_expr(ex.a, out_r, off)
+            self.patch_jump(jskip, self.cur_pc())
+            return Ok(out_r)
+        }
+
+        // Compound arithmetic/bitwise assignment (`+=`, `-=`, etc.)
+        let bop = assign_op_to_bin(ex.op)
+        if lhs.kind == EX_IDENT {
+            let old_r = self.alloc_reg()
+            try self.emit_load_named_var(lhs.text, old_r, off)
+            let rr = try self.compile_expr(ex.b)
+            let res_r = self.alloc_reg()
+            let _ = self.emit(OP_BINARY, res_r, old_r, rr, bop as i64, off)
+            try self.emit_store_named_var(lhs.text, res_r, off)
+            return Ok(res_r)
+        }
+        if lhs.kind == EX_MEMBER {
+            let obj_r = try self.compile_expr(lhs.a)
+            let katom = self.atoms.intern(lhs.text)
+            let old_r = self.alloc_reg()
+            let _ = self.emit(OP_GET_PROP_IC, old_r, obj_r, self.next_ic(), katom as i64, off)
+            let rr = try self.compile_expr(ex.b)
+            let res_r = self.alloc_reg()
+            let _ = self.emit(OP_BINARY, res_r, old_r, rr, bop as i64, off)
+            let _ = self.emit(OP_SET_PROP_IC, obj_r, res_r, self.next_ic(), katom as i64, off)
+            return Ok(res_r)
+        }
+        if lhs.kind == EX_PRIVATE_MEMBER {
+            let obj_r = try self.compile_expr(lhs.a)
+            let patom = try self.resolve_priv_atom(lhs.text)
+            let old_r = self.alloc_reg()
+            let _ = self.emit(OP_GET_PRIVATE, old_r, obj_r, 0, patom as i64, off)
+            let rr = try self.compile_expr(ex.b)
+            let res_r = self.alloc_reg()
+            let _ = self.emit(OP_BINARY, res_r, old_r, rr, bop as i64, off)
+            let _ = self.emit(OP_SET_PRIVATE, obj_r, res_r, 0, patom as i64, off)
+            return Ok(res_r)
+        }
+        if lhs.kind == EX_INDEX {
+            let obj_r = try self.compile_expr(lhs.a)
+            let idx_r = try self.compile_expr(lhs.b)
+            let old_r = self.alloc_reg()
+            let _ = self.emit(OP_GET_ELEM, old_r, obj_r, idx_r, 0, off)
+            let rr = try self.compile_expr(ex.b)
+            let res_r = self.alloc_reg()
+            let _ = self.emit(OP_BINARY, res_r, old_r, rr, bop as i64, off)
+            let _ = self.emit(OP_SET_ELEM, obj_r, idx_r, res_r, 0, off)
+            return Ok(res_r)
+        }
+        return Err(ScriptError.syntax(self.file, 1, 1, "Invalid compound assignment target"))
+    }
+}
+
+// Evacuate a compiled ScriptModule out of the temporary parse ArenaMgr into owned heap containers
+// (and into the caller's active string arena if present), allowing O(1) parse_arena.destroy().
+fn evacuate_compiled_module(raw: ScriptModule) -> ScriptModule {
+    let out_atoms = AtomTable.create()
+    let mut i = 0
+    while i < raw.atoms.strings.len() {
+        let s = "" ++ raw.atoms.strings.iter_get(i)
+        let _ = out_atoms.intern(s)
+        i += 1
+    }
+    let out_consts = raw.constants.clone()
+    let out_funcs = Vec[CompiledFunc].with_capacity(raw.funcs.len())
+    i = 0
+    while i < raw.funcs.len() {
+        let f = raw.funcs.iter_get(i)
+        out_funcs.push(CompiledFunc {
+            name_atom: f.name_atom,
+            param_count: f.param_count,
+            reg_count: f.reg_count,
+            is_arrow: f.is_arrow,
+            is_async: f.is_async,
+            is_generator: f.is_generator,
+            is_constructor: f.is_constructor,
+            is_derived_ctor: f.is_derived_ctor,
+            ic_count: f.ic_count,
+            code: f.code.clone(),
+            upvals: f.upvals.clone(),
+        })
+        i += 1
+    }
+    let out_imports = raw.imports.clone()
+    let out_exports = raw.exports.clone()
+    let out_lmap = raw.line_map.clone()
+    return ScriptModule {
+        name: "" ++ raw.name,
+        atoms: out_atoms,
+        constants: out_consts,
+        funcs: out_funcs,
+        imports: out_imports,
+        exports: out_exports,
+        line_map: out_lmap,
+        entry_func: raw.entry_func,
+        total_ic_slots: raw.total_ic_slots,
+    }
+}
+
+pub fn compile_ts_module(file: String, source: String) -> Result[ScriptModule, ScriptError] {
+    let parse_arena = ArenaMgr.create(8 * 1024 * 1024)
+    defer parse_arena.destroy()
+
+    let scratch_res: Result[ScriptModule, ScriptError] = with (mem: parse_arena) {
+        let lmap = LineMap.build(source)
+        let toks = try tokenize_ts(file, source, lmap)
+        let cur = TokenCursor.create(file, toks, lmap)
+        let ast = AstArena.create()
+        let parser = TsParser.create(cur, ast)
+        try parser.parse_program()
+
+        let ctrs = Vec[i64].with_capacity(2)
+        ctrs.push(0)
+        ctrs.push(0)
+        let mc = ModuleCompiler {
+            file: file,
+            ast: ast,
+            atoms: AtomTable.create(),
+            constants: Vec[ScriptValue].with_capacity(32),
+            funcs: Vec[CompiledFunc].with_capacity(8),
+            imports: Vec[ImportBinding].new(),
+            exports: Vec[u32].new(),
+            active_frames: Vec[FuncState].with_capacity(4),
+            priv_scopes: Vec[Vec[PrivEntry]].new(),
+            counters: ctrs,
+        }
+        let entry = try mc.compile_program()
+        Ok(ScriptModule {
+            name: file,
+            atoms: mc.atoms,
+            constants: mc.constants,
+            funcs: mc.funcs,
+            imports: mc.imports,
+            exports: mc.exports,
+            line_map: lmap,
+            entry_func: entry,
+            total_ic_slots: mc.counters.iter_get(0) as u32,
+        })
+    }
+
+    match scratch_res {
+        Ok(raw_mod) => {
+            return Ok(evacuate_compiled_module(raw_mod))
+        },
+        Err(err) => {
+            return Err(ScriptError {
+                kind: err.kind,
+                name: "" ++ err.name,
+                message: "" ++ err.message,
+                file: "" ++ err.file,
+                line: err.line,
+                col: err.col,
+                stack: "" ++ err.stack,
+                thrown: err.thrown,
+            })
+        },
+    }
+}

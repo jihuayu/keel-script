@@ -1,0 +1,15 @@
+//! O(1) speculative parser rollback checkpoint shared across script frontends.
+
+package x.script
+
+pub struct ParseCheckpoint {
+    pub tok_pos: i64,
+    pub diag_mark: i64,
+    pub aux_mark: i64,
+}
+
+impl ParseCheckpoint {
+    pub fn save(tok_pos: i64, diag_mark: i64, aux_mark: i64) -> ParseCheckpoint {
+        return ParseCheckpoint { tok_pos: tok_pos, diag_mark: diag_mark, aux_mark: aux_mark }
+    }
+}

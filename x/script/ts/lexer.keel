@@ -1,0 +1,739 @@
+//! ECMAScript 2026 + TypeScript 7.0 Lexer with ASI tracking, regex disambiguation, and template literal stack.
+
+package x.script.ts
+
+import x.script.{ScriptError, LineMap, parse_f64_str, push_utf8_codepoint}
+import std.collections.{Vec}
+import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_str_byte_at, keel_str_byte_len}
+
+pub const TK_EOF: u16 = 0
+pub const TK_IDENT: u16 = 1
+pub const TK_PRIVATE_IDENT: u16 = 2
+pub const TK_NUMBER: u16 = 3
+pub const TK_BIGINT: u16 = 4
+pub const TK_STRING: u16 = 5
+pub const TK_REGEXP: u16 = 6
+pub const TK_TMPL_NOSUB: u16 = 7
+pub const TK_TMPL_HEAD: u16 = 8
+pub const TK_TMPL_MIDDLE: u16 = 9
+pub const TK_TMPL_TAIL: u16 = 10
+
+// Punctuators
+pub const TK_LPAREN: u16 = 20
+pub const TK_RPAREN: u16 = 21
+pub const TK_LBRACE: u16 = 22
+pub const TK_RBRACE: u16 = 23
+pub const TK_LBRACKET: u16 = 24
+pub const TK_RBRACKET: u16 = 25
+pub const TK_SEMI: u16 = 26
+pub const TK_COMMA: u16 = 27
+pub const TK_DOT: u16 = 28
+pub const TK_ELLIPSIS: u16 = 29
+pub const TK_OPT_CHAIN: u16 = 30
+pub const TK_COLON: u16 = 31
+pub const TK_QUESTION: u16 = 32
+pub const TK_NULLISH: u16 = 33
+pub const TK_ARROW: u16 = 34
+pub const TK_AT: u16 = 35
+
+// Operators & Assignments
+pub const TK_PLUS: u16 = 40
+pub const TK_MINUS: u16 = 41
+pub const TK_STAR: u16 = 42
+pub const TK_POW: u16 = 43
+pub const TK_SLASH: u16 = 44
+pub const TK_PERCENT: u16 = 45
+pub const TK_INC: u16 = 46
+pub const TK_DEC: u16 = 47
+pub const TK_AMP: u16 = 48
+pub const TK_PIPE: u16 = 49
+pub const TK_CARET: u16 = 50
+pub const TK_TILDE: u16 = 51
+pub const TK_BANG: u16 = 52
+pub const TK_AND_AND: u16 = 53
+pub const TK_OR_OR: u16 = 54
+pub const TK_SHL: u16 = 55
+pub const TK_SAR: u16 = 56
+pub const TK_SHR: u16 = 57
+pub const TK_LT: u16 = 58
+pub const TK_LE: u16 = 59
+pub const TK_GT: u16 = 60
+pub const TK_GE: u16 = 61
+pub const TK_EQ_EQ: u16 = 62
+pub const TK_NE: u16 = 63
+pub const TK_EQ_EQ_EQ: u16 = 64
+pub const TK_NE_EQ: u16 = 65
+
+pub const TK_ASSIGN: u16 = 70
+pub const TK_PLUS_EQ: u16 = 71
+pub const TK_MINUS_EQ: u16 = 72
+pub const TK_STAR_EQ: u16 = 73
+pub const TK_POW_EQ: u16 = 74
+pub const TK_SLASH_EQ: u16 = 75
+pub const TK_PERCENT_EQ: u16 = 76
+pub const TK_AMP_EQ: u16 = 77
+pub const TK_PIPE_EQ: u16 = 78
+pub const TK_CARET_EQ: u16 = 79
+pub const TK_SHL_EQ: u16 = 80
+pub const TK_SAR_EQ: u16 = 81
+pub const TK_SHR_EQ: u16 = 82
+pub const TK_AND_EQ: u16 = 83
+pub const TK_OR_EQ: u16 = 84
+pub const TK_NULLISH_EQ: u16 = 85
+
+pub struct Token {
+    pub kind: u16,
+    pub newline_before: bool,
+    pub is_int_lit: bool,
+    pub offset: i32,
+    pub text: String,
+    pub aux_text: String,
+    pub num_val: f64,
+    pub int_val: i64,
+}
+
+fn is_ident_start(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch == 36 || ch >= 128
+}
+
+fn is_ident_part(ch: i64) -> bool {
+    return is_ident_start(ch) || (ch >= 48 && ch <= 57)
+}
+
+fn hex_val(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    return -1
+}
+
+fn prev_allows_regex(prev_kind: u16, prev_text: String) -> bool {
+    if prev_kind == TK_IDENT {
+        return prev_text == "return" || prev_text == "throw" || prev_text == "case" ||
+               prev_text == "in" || prev_text == "of" || prev_text == "typeof" ||
+               prev_text == "void" || prev_text == "delete" || prev_text == "instanceof" ||
+               prev_text == "new" || prev_text == "yield" || prev_text == "await" ||
+               prev_text == "else" || prev_text == "do"
+    }
+    if prev_kind == TK_RPAREN || prev_kind == TK_RBRACKET || prev_kind == TK_RBRACE ||
+       prev_kind == TK_NUMBER || prev_kind == TK_BIGINT || prev_kind == TK_STRING ||
+       prev_kind == TK_REGEXP || prev_kind == TK_TMPL_NOSUB || prev_kind == TK_TMPL_TAIL ||
+       prev_kind == TK_PRIVATE_IDENT || prev_kind == TK_INC || prev_kind == TK_DEC {
+        return false
+    }
+    return true
+}
+
+pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Vec[Token], ScriptError] {
+    let tokens = Vec[Token].with_capacity(128)
+    let tmpl_brace_stack = Vec[i64].new()
+    defer tmpl_brace_stack.destroy()
+
+    let len = unsafe { keel_str_byte_len(source) }
+    let mut pos: i64 = 0
+    // ES2023 Hashbang `#!...` at start of file
+    if len >= 2 && unsafe { keel_str_byte_at(source, 0) } == 35 && unsafe { keel_str_byte_at(source, 1) } == 33 {
+        pos = 2
+        while pos < len && unsafe { keel_str_byte_at(source, pos) } != 10 {
+            pos += 1
+        }
+    }
+
+    let mut brace_depth: i64 = 0
+    let mut prev_kind: u16 = TK_SEMI
+    let mut prev_text = ""
+
+    while true {
+        let mut saw_nl = false
+        while pos < len {
+            let ch = unsafe { keel_str_byte_at(source, pos) }
+            if ch == 32 || ch == 9 || ch == 11 || ch == 12 {
+                pos += 1
+            } else if ch == 10 || ch == 13 {
+                saw_nl = true
+                pos += 1
+            } else if ch == 47 && pos + 1 < len && unsafe { keel_str_byte_at(source, pos + 1) } == 47 {
+                pos += 2
+                while pos < len && unsafe { keel_str_byte_at(source, pos) } != 10 {
+                    pos += 1
+                }
+            } else if ch == 47 && pos + 1 < len && unsafe { keel_str_byte_at(source, pos + 1) } == 42 {
+                pos += 2
+                let mut closed = false
+                while pos + 1 < len {
+                    let c0 = unsafe { keel_str_byte_at(source, pos) }
+                    if c0 == 10 || c0 == 13 { saw_nl = true }
+                    if c0 == 42 && unsafe { keel_str_byte_at(source, pos + 1) } == 47 {
+                        pos += 2
+                        closed = true
+                        break
+                    }
+                    pos += 1
+                }
+                if !closed {
+                    let loc = line_map.locate(pos)
+                    tokens.destroy()
+                    return Err(ScriptError.syntax(file, loc.line, loc.col, "Unterminated multi-line comment"))
+                }
+            } else if ch == 0xef && pos + 2 < len &&
+                      unsafe { keel_str_byte_at(source, pos + 1) } == 0xbb &&
+                      unsafe { keel_str_byte_at(source, pos + 2) } == 0xbf {
+                // UTF-8 BOM
+                pos += 3
+            } else {
+                break
+            }
+        }
+
+        if pos >= len {
+            tokens.push(Token {
+                kind: TK_EOF, newline_before: saw_nl, is_int_lit: false,
+                offset: pos as i32, text: "", aux_text: "", num_val: 0.0, int_val: 0,
+            })
+            break
+        }
+
+        let start = pos
+        let ch = unsafe { keel_str_byte_at(source, pos) }
+
+        // Template continuation when matching closing `}` of `${ ... }`
+        if ch == 125 && tmpl_brace_stack.len() > 0 && (tmpl_brace_stack.last() orelse -1) == brace_depth {
+            let _ = tmpl_brace_stack.pop()
+            pos += 1
+            match scan_template_chunk(file, source, len, pos, false, line_map) {
+                Ok(chunk) => {
+                    pos = chunk.next_pos
+                    if chunk.kind == TK_TMPL_MIDDLE {
+                        tmpl_brace_stack.push(brace_depth)
+                    }
+                    let tok = Token {
+                        kind: chunk.kind, newline_before: saw_nl, is_int_lit: false,
+                        offset: start as i32, text: chunk.cooked, aux_text: chunk.raw, num_val: 0.0, int_val: 0,
+                    }
+                    prev_kind = tok.kind
+                    prev_text = ""
+                    tokens.push(tok)
+                    continue
+                },
+                Err(e) => {
+                    tokens.destroy()
+                    return Err(e)
+                },
+            }
+        }
+
+        // Backtick template start
+        if ch == 96 {
+            pos += 1
+            match scan_template_chunk(file, source, len, pos, true, line_map) {
+                Ok(chunk) => {
+                    pos = chunk.next_pos
+                    if chunk.kind == TK_TMPL_HEAD {
+                        tmpl_brace_stack.push(brace_depth)
+                    }
+                    let tok = Token {
+                        kind: chunk.kind, newline_before: saw_nl, is_int_lit: false,
+                        offset: start as i32, text: chunk.cooked, aux_text: chunk.raw, num_val: 0.0, int_val: 0,
+                    }
+                    prev_kind = tok.kind
+                    prev_text = ""
+                    tokens.push(tok)
+                    continue
+                },
+                Err(e) => {
+                    tokens.destroy()
+                    return Err(e)
+                },
+            }
+        }
+
+        // Identifiers & Keywords
+        if is_ident_start(ch) {
+            pos += 1
+            while pos < len && is_ident_part(unsafe { keel_str_byte_at(source, pos) }) {
+                pos += 1
+            }
+            let ident = byte_slice_raw(source, start, pos)
+            prev_kind = TK_IDENT
+            prev_text = ident
+            tokens.push(Token {
+                kind: TK_IDENT, newline_before: saw_nl, is_int_lit: false,
+                offset: start as i32, text: ident, aux_text: "", num_val: 0.0, int_val: 0,
+            })
+            continue
+        }
+
+        // Private Identifier `#name`
+        if ch == 35 {
+            pos += 1
+            if pos >= len || !is_ident_start(unsafe { keel_str_byte_at(source, pos) }) {
+                let loc = line_map.locate(start)
+                tokens.destroy()
+                return Err(ScriptError.syntax(file, loc.line, loc.col, "Invalid private identifier"))
+            }
+            while pos < len && is_ident_part(unsafe { keel_str_byte_at(source, pos) }) {
+                pos += 1
+            }
+            let pid = byte_slice_raw(source, start, pos)
+            prev_kind = TK_PRIVATE_IDENT
+            prev_text = pid
+            tokens.push(Token {
+                kind: TK_PRIVATE_IDENT, newline_before: saw_nl, is_int_lit: false,
+                offset: start as i32, text: pid, aux_text: "", num_val: 0.0, int_val: 0,
+            })
+            continue
+        }
+
+        // String literal `'...'` or `"..."`
+        if ch == 34 || ch == 39 {
+            match scan_string_literal(file, source, len, pos, ch, line_map) {
+                Ok(sres) => {
+                    pos = sres.next_pos
+                    prev_kind = TK_STRING
+                    prev_text = ""
+                    tokens.push(Token {
+                        kind: TK_STRING, newline_before: saw_nl, is_int_lit: false,
+                        offset: start as i32, text: sres.text, aux_text: "", num_val: 0.0, int_val: 0,
+                    })
+                    continue
+                },
+                Err(e) => {
+                    tokens.destroy()
+                    return Err(e)
+                },
+            }
+        }
+
+        // Numeric literal (including `.5` leading dot)
+        if (ch >= 48 && ch <= 57) || (ch == 46 && pos + 1 < len && unsafe { keel_str_byte_at(source, pos + 1) } >= 48 && unsafe { keel_str_byte_at(source, pos + 1) } <= 57) {
+            match scan_number_literal(file, source, len, pos, saw_nl, line_map) {
+                Ok(nres) => {
+                    pos = nres.next_pos
+                    prev_kind = nres.tok.kind
+                    prev_text = ""
+                    tokens.push(nres.tok)
+                    continue
+                },
+                Err(e) => {
+                    tokens.destroy()
+                    return Err(e)
+                },
+            }
+        }
+
+        // Slash: RegExp literal `/pattern/flags` vs `/` or `/=`
+        if ch == 47 && prev_allows_regex(prev_kind, prev_text) {
+            match scan_regexp_literal(file, source, len, pos, saw_nl, line_map) {
+                Ok(rres) => {
+                    pos = rres.next_pos
+                    prev_kind = TK_REGEXP
+                    prev_text = ""
+                    tokens.push(rres.tok)
+                    continue
+                },
+                Err(e) => {
+                    tokens.destroy()
+                    return Err(e)
+                },
+            }
+        }
+
+        // Punctuators & Operators
+        let c1 = if pos + 1 < len { unsafe { keel_str_byte_at(source, pos + 1) } } else { -1 }
+        let c2 = if pos + 2 < len { unsafe { keel_str_byte_at(source, pos + 2) } } else { -1 }
+        let c3 = if pos + 3 < len { unsafe { keel_str_byte_at(source, pos + 3) } } else { -1 }
+
+        let mut kind: u16 = 0
+        let mut width: i64 = 1
+
+        if ch == 40 { kind = TK_LPAREN }
+        else if ch == 41 { kind = TK_RPAREN }
+        else if ch == 123 { kind = TK_LBRACE; brace_depth += 1 }
+        else if ch == 125 { kind = TK_RBRACE; if brace_depth > 0 { brace_depth -= 1 } }
+        else if ch == 91 { kind = TK_LBRACKET }
+        else if ch == 93 { kind = TK_RBRACKET }
+        else if ch == 59 { kind = TK_SEMI }
+        else if ch == 44 { kind = TK_COMMA }
+        else if ch == 58 { kind = TK_COLON }
+        else if ch == 126 { kind = TK_TILDE }
+        else if ch == 64 { kind = TK_AT }
+        else if ch == 46 {
+            if c1 == 46 && c2 == 46 { kind = TK_ELLIPSIS; width = 3 }
+            else { kind = TK_DOT }
+        } else if ch == 63 {
+            if c1 == 46 && !(c2 >= 48 && c2 <= 57) { kind = TK_OPT_CHAIN; width = 2 }
+            else if c1 == 63 && c2 == 61 { kind = TK_NULLISH_EQ; width = 3 }
+            else if c1 == 63 { kind = TK_NULLISH; width = 2 }
+            else { kind = TK_QUESTION }
+        } else if ch == 43 {
+            if c1 == 43 { kind = TK_INC; width = 2 }
+            else if c1 == 61 { kind = TK_PLUS_EQ; width = 2 }
+            else { kind = TK_PLUS }
+        } else if ch == 45 {
+            if c1 == 45 { kind = TK_DEC; width = 2 }
+            else if c1 == 61 { kind = TK_MINUS_EQ; width = 2 }
+            else { kind = TK_MINUS }
+        } else if ch == 42 {
+            if c1 == 42 && c2 == 61 { kind = TK_POW_EQ; width = 3 }
+            else if c1 == 42 { kind = TK_POW; width = 2 }
+            else if c1 == 61 { kind = TK_STAR_EQ; width = 2 }
+            else { kind = TK_STAR }
+        } else if ch == 47 {
+            if c1 == 61 { kind = TK_SLASH_EQ; width = 2 }
+            else { kind = TK_SLASH }
+        } else if ch == 37 {
+            if c1 == 61 { kind = TK_PERCENT_EQ; width = 2 }
+            else { kind = TK_PERCENT }
+        } else if ch == 38 {
+            if c1 == 38 && c2 == 61 { kind = TK_AND_EQ; width = 3 }
+            else if c1 == 38 { kind = TK_AND_AND; width = 2 }
+            else if c1 == 61 { kind = TK_AMP_EQ; width = 2 }
+            else { kind = TK_AMP }
+        } else if ch == 124 {
+            if c1 == 124 && c2 == 61 { kind = TK_OR_EQ; width = 3 }
+            else if c1 == 124 { kind = TK_OR_OR; width = 2 }
+            else if c1 == 61 { kind = TK_PIPE_EQ; width = 2 }
+            else { kind = TK_PIPE }
+        } else if ch == 94 {
+            if c1 == 61 { kind = TK_CARET_EQ; width = 2 }
+            else { kind = TK_CARET }
+        } else if ch == 33 {
+            if c1 == 61 && c2 == 61 { kind = TK_NE_EQ; width = 3 }
+            else if c1 == 61 { kind = TK_NE; width = 2 }
+            else { kind = TK_BANG }
+        } else if ch == 61 {
+            if c1 == 61 && c2 == 61 { kind = TK_EQ_EQ_EQ; width = 3 }
+            else if c1 == 61 { kind = TK_EQ_EQ; width = 2 }
+            else if c1 == 62 { kind = TK_ARROW; width = 2 }
+            else { kind = TK_ASSIGN }
+        } else if ch == 60 {
+            if c1 == 60 && c2 == 61 { kind = TK_SHL_EQ; width = 3 }
+            else if c1 == 60 { kind = TK_SHL; width = 2 }
+            else if c1 == 61 { kind = TK_LE; width = 2 }
+            else { kind = TK_LT }
+        } else if ch == 62 {
+            if c1 == 62 && c2 == 62 && c3 == 61 { kind = TK_SHR_EQ; width = 4 }
+            else if c1 == 62 && c2 == 62 { kind = TK_SHR; width = 3 }
+            else if c1 == 62 && c2 == 61 { kind = TK_SAR_EQ; width = 3 }
+            else if c1 == 62 { kind = TK_SAR; width = 2 }
+            else if c1 == 61 { kind = TK_GE; width = 2 }
+            else { kind = TK_GT }
+        } else {
+            let loc = line_map.locate(start)
+            tokens.destroy()
+            return Err(ScriptError.syntax(file, loc.line, loc.col, "Unexpected character in TypeScript source"))
+        }
+
+        let spelling = byte_slice_raw(source, start, start + width)
+        pos += width
+        prev_kind = kind
+        prev_text = spelling
+        tokens.push(Token {
+            kind: kind, newline_before: saw_nl, is_int_lit: false,
+            offset: start as i32, text: spelling, aux_text: "", num_val: 0.0, int_val: 0,
+        })
+    }
+
+    return Ok(tokens)
+}
+
+struct StrScanRes {
+    text: String,
+    next_pos: i64,
+}
+
+fn decode_escape(source: String, len: i64, esc_pos: i64, out_buf: i64) -> i64 {
+    let c = unsafe { keel_str_byte_at(source, esc_pos) }
+    if c == 110 { unsafe { keel_buf_push_byte(out_buf, 10) }; return esc_pos + 1 }
+    if c == 114 { unsafe { keel_buf_push_byte(out_buf, 13) }; return esc_pos + 1 }
+    if c == 116 { unsafe { keel_buf_push_byte(out_buf, 9) }; return esc_pos + 1 }
+    if c == 98  { unsafe { keel_buf_push_byte(out_buf, 8) }; return esc_pos + 1 }
+    if c == 102 { unsafe { keel_buf_push_byte(out_buf, 12) }; return esc_pos + 1 }
+    if c == 118 { unsafe { keel_buf_push_byte(out_buf, 11) }; return esc_pos + 1 }
+    if c == 48  { unsafe { keel_buf_push_byte(out_buf, 0) }; return esc_pos + 1 }
+    if c == 120 && esc_pos + 2 < len {
+        let h1 = hex_val(unsafe { keel_str_byte_at(source, esc_pos + 1) })
+        let h2 = hex_val(unsafe { keel_str_byte_at(source, esc_pos + 2) })
+        if h1 >= 0 && h2 >= 0 {
+            push_utf8_codepoint(out_buf, (h1 << 4) | h2)
+            return esc_pos + 3
+        }
+    }
+    if c == 117 && esc_pos + 1 < len {
+        if unsafe { keel_str_byte_at(source, esc_pos + 1) } == 123 {
+            let mut p = esc_pos + 2
+            let mut cp: i64 = 0
+            while p < len && unsafe { keel_str_byte_at(source, p) } != 125 {
+                let hv = hex_val(unsafe { keel_str_byte_at(source, p) })
+                if hv < 0 { break }
+                cp = (cp << 4) | hv
+                p += 1
+            }
+            if p < len && unsafe { keel_str_byte_at(source, p) } == 125 {
+                push_utf8_codepoint(out_buf, cp)
+                return p + 1
+            }
+        } else if esc_pos + 4 < len {
+            let h1 = hex_val(unsafe { keel_str_byte_at(source, esc_pos + 1) })
+            let h2 = hex_val(unsafe { keel_str_byte_at(source, esc_pos + 2) })
+            let h3 = hex_val(unsafe { keel_str_byte_at(source, esc_pos + 3) })
+            let h4 = hex_val(unsafe { keel_str_byte_at(source, esc_pos + 4) })
+            if h1 >= 0 && h2 >= 0 && h3 >= 0 && h4 >= 0 {
+                let cp = (h1 << 12) | (h2 << 8) | (h3 << 4) | h4
+                push_utf8_codepoint(out_buf, cp)
+                return esc_pos + 5
+            }
+        }
+    }
+    if c == 10 { return esc_pos + 1 }
+    unsafe { keel_buf_push_byte(out_buf, c) }
+    return esc_pos + 1
+}
+
+fn scan_string_literal(file: String, source: String, len: i64, quote_pos: i64, quote: i64, line_map: LineMap) -> Result[StrScanRes, ScriptError] {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut pos = quote_pos + 1
+    while pos < len {
+        let ch = unsafe { keel_str_byte_at(source, pos) }
+        if ch == quote {
+            return Ok(StrScanRes { text: unsafe { keel_buf_as_str(buf) } ++ "", next_pos: pos + 1 })
+        }
+        if ch == 10 || ch == 13 {
+            break
+        }
+        if ch == 92 {
+            if pos + 1 >= len { break }
+            pos = decode_escape(source, len, pos + 1, buf)
+        } else {
+            unsafe { keel_buf_push_byte(buf, ch) }
+            pos += 1
+        }
+    }
+    let loc = line_map.locate(quote_pos)
+    return Err(ScriptError.syntax(file, loc.line, loc.col, "Unterminated string literal"))
+}
+
+struct TmplChunkRes {
+    kind: u16,
+    cooked: String,
+    raw: String,
+    next_pos: i64,
+}
+
+fn scan_template_chunk(file: String, source: String, len: i64, start_pos: i64, is_head: bool, line_map: LineMap) -> Result[TmplChunkRes, ScriptError] {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut pos = start_pos
+    while pos < len {
+        let ch = unsafe { keel_str_byte_at(source, pos) }
+        if ch == 96 {
+            let raw = byte_slice_raw(source, start_pos, pos)
+            let kind = if is_head { TK_TMPL_NOSUB } else { TK_TMPL_TAIL }
+            return Ok(TmplChunkRes {
+                kind: kind,
+                cooked: unsafe { keel_buf_as_str(buf) } ++ "",
+                raw: raw,
+                next_pos: pos + 1,
+            })
+        }
+        if ch == 36 && pos + 1 < len && unsafe { keel_str_byte_at(source, pos + 1) } == 123 {
+            let raw = byte_slice_raw(source, start_pos, pos)
+            let kind = if is_head { TK_TMPL_HEAD } else { TK_TMPL_MIDDLE }
+            return Ok(TmplChunkRes {
+                kind: kind,
+                cooked: unsafe { keel_buf_as_str(buf) } ++ "",
+                raw: raw,
+                next_pos: pos + 2,
+            })
+        }
+        if ch == 92 && pos + 1 < len {
+            pos = decode_escape(source, len, pos + 1, buf)
+        } else {
+            unsafe { keel_buf_push_byte(buf, ch) }
+            pos += 1
+        }
+    }
+    let loc = line_map.locate(start_pos)
+    return Err(ScriptError.syntax(file, loc.line, loc.col, "Unterminated template literal"))
+}
+
+struct NumScanRes {
+    tok: Token,
+    next_pos: i64,
+}
+
+fn scan_number_literal(file: String, source: String, len: i64, start: i64, saw_nl: bool, line_map: LineMap) -> Result[NumScanRes, ScriptError] {
+    let clean = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(clean) } }
+    let mut pos = start
+    let c0 = unsafe { keel_str_byte_at(source, pos) }
+    let c1 = if pos + 1 < len { unsafe { keel_str_byte_at(source, pos + 1) } } else { -1 }
+
+    // Hex / Binary / Octal
+    if c0 == 48 && (c1 == 120 || c1 == 88 || c1 == 98 || c1 == 66 || c1 == 111 || c1 == 79) {
+        let radix: i64 = if c1 == 120 || c1 == 88 { 16 } else if c1 == 98 || c1 == 66 { 2 } else { 8 }
+        pos += 2
+        let mut acc: i64 = 0
+        let mut digits = 0
+        while pos < len {
+            let b = unsafe { keel_str_byte_at(source, pos) }
+            if b == 95 { pos += 1; continue }
+            let dv = hex_val(b)
+            if dv < 0 || dv >= radix { break }
+            acc = acc * radix + dv
+            digits += 1
+            pos += 1
+        }
+        if digits == 0 {
+            let loc = line_map.locate(start)
+            return Err(ScriptError.syntax(file, loc.line, loc.col, "Invalid radix numeric literal"))
+        }
+        if pos < len && unsafe { keel_str_byte_at(source, pos) } == 110 {
+            pos += 1
+            return Ok(NumScanRes {
+                tok: Token {
+                    kind: TK_BIGINT, newline_before: saw_nl, is_int_lit: true,
+                    offset: start as i32, text: byte_slice_raw(source, start, pos), aux_text: "",
+                    num_val: acc as f64, int_val: acc,
+                },
+                next_pos: pos,
+            })
+        }
+        return Ok(NumScanRes {
+            tok: Token {
+                kind: TK_NUMBER, newline_before: saw_nl, is_int_lit: true,
+                offset: start as i32, text: byte_slice_raw(source, start, pos), aux_text: "",
+                num_val: acc as f64, int_val: acc,
+            },
+            next_pos: pos,
+        })
+    }
+
+    let mut is_float = false
+    while pos < len {
+        let b = unsafe { keel_str_byte_at(source, pos) }
+        if b == 95 { pos += 1; continue }
+        if b >= 48 && b <= 57 {
+            unsafe { keel_buf_push_byte(clean, b) }
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos < len && unsafe { keel_str_byte_at(source, pos) } == 46 {
+        is_float = true
+        unsafe { keel_buf_push_byte(clean, 46) }
+        pos += 1
+        while pos < len {
+            let b = unsafe { keel_str_byte_at(source, pos) }
+            if b == 95 { pos += 1; continue }
+            if b >= 48 && b <= 57 {
+                unsafe { keel_buf_push_byte(clean, b) }
+                pos += 1
+            } else {
+                break
+            }
+        }
+    }
+    if pos < len {
+        let e = unsafe { keel_str_byte_at(source, pos) }
+        if e == 101 || e == 69 {
+            is_float = true
+            unsafe { keel_buf_push_byte(clean, e) }
+            pos += 1
+            if pos < len {
+                let sign = unsafe { keel_str_byte_at(source, pos) }
+                if sign == 43 || sign == 45 {
+                    unsafe { keel_buf_push_byte(clean, sign) }
+                    pos += 1
+                }
+            }
+            while pos < len {
+                let b = unsafe { keel_str_byte_at(source, pos) }
+                if b == 95 { pos += 1; continue }
+                if b >= 48 && b <= 57 {
+                    unsafe { keel_buf_push_byte(clean, b) }
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    let clean_str = unsafe { keel_buf_as_str(clean) } ++ ""
+    if !is_float && pos < len && unsafe { keel_str_byte_at(source, pos) } == 110 {
+        pos += 1
+        let mut bi: i64 = 0
+        let clen = unsafe { keel_str_byte_len(clean_str) }
+        let mut ci = 0
+        while ci < clen {
+            bi = bi * 10 + (unsafe { keel_str_byte_at(clean_str, ci) } - 48)
+            ci += 1
+        }
+        return Ok(NumScanRes {
+            tok: Token {
+                kind: TK_BIGINT, newline_before: saw_nl, is_int_lit: true,
+                offset: start as i32, text: clean_str, aux_text: "", num_val: bi as f64, int_val: bi,
+            },
+            next_pos: pos,
+        })
+    }
+
+    let fval = parse_f64_str(clean_str)
+    let mut ival: i64 = 0
+    let mut exact_int = false
+    if !is_float && unsafe { keel_str_byte_len(clean_str) } <= 15 {
+        let clen = unsafe { keel_str_byte_len(clean_str) }
+        let mut ci = 0
+        while ci < clen {
+            ival = ival * 10 + (unsafe { keel_str_byte_at(clean_str, ci) } - 48)
+            ci += 1
+        }
+        if ival >= -2147483648 && ival <= 2147483647 {
+            exact_int = true
+        }
+    }
+    return Ok(NumScanRes {
+        tok: Token {
+            kind: TK_NUMBER, newline_before: saw_nl, is_int_lit: exact_int,
+            offset: start as i32, text: clean_str, aux_text: "", num_val: fval, int_val: ival,
+        },
+        next_pos: pos,
+    })
+}
+
+fn scan_regexp_literal(file: String, source: String, len: i64, start: i64, saw_nl: bool, line_map: LineMap) -> Result[NumScanRes, ScriptError] {
+    let mut pos = start + 1
+    let mut in_class = false
+    while pos < len {
+        let ch = unsafe { keel_str_byte_at(source, pos) }
+        if ch == 10 || ch == 13 { break }
+        if ch == 92 {
+            pos += 2
+            continue
+        }
+        if ch == 91 { in_class = true }
+        else if ch == 93 { in_class = false }
+        else if ch == 47 && !in_class {
+            let pat = byte_slice_raw(source, start + 1, pos)
+            pos += 1
+            let flag_start = pos
+            while pos < len && is_ident_part(unsafe { keel_str_byte_at(source, pos) }) {
+                pos += 1
+            }
+            let flags = byte_slice_raw(source, flag_start, pos)
+            return Ok(NumScanRes {
+                tok: Token {
+                    kind: TK_REGEXP, newline_before: saw_nl, is_int_lit: false,
+                    offset: start as i32, text: pat, aux_text: flags, num_val: 0.0, int_val: 0,
+                },
+                next_pos: pos,
+            })
+        }
+        pos += 1
+    }
+    let loc = line_map.locate(start)
+    return Err(ScriptError.syntax(file, loc.line, loc.col, "Unterminated regular expression literal"))
+}

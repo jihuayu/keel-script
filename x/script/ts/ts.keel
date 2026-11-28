@@ -1,0 +1,139 @@
+//! x.script.ts — Zero-build Deno-style Type-Stripping TypeScript 7.0 & ECMAScript 2026 Runtime.
+
+package x.script.ts
+
+import lexer
+import type_stripper
+import ast
+import parser
+import compiler
+import builtins_ids
+import builtins_collections
+import semantics
+
+import x.script.{
+    HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits, ScriptError, ScriptModule,
+    ScriptValue, freeze_module,
+}
+import std.collections.{Vec}
+import std.err.{TrapInfo, isolate}
+import std.mem.{ArenaMgr, FrozenIsland}
+
+pub struct TsRuntime {
+    pub string_arena: ArenaMgr,
+    pub realm: Realm,
+    pub vm: RegisterVm,
+}
+
+impl TsRuntime {
+    pub fn create() -> Result[TsRuntime, ScriptError] {
+        return TsRuntime.with_limits(SandboxLimits.default_limits(), 16 * 1024 * 1024)
+    }
+
+    pub fn with_limits(limits: SandboxLimits, arena_budget_bytes: i64) -> Result[TsRuntime, ScriptError] {
+        let s_arena = ArenaMgr.create(arena_budget_bytes)
+        let init_res: Result[TsRuntime, ScriptError] = with (mem: s_arena) {
+            let realm = Realm.create(limits)
+            try install_ts_intrinsics(realm)
+            let lang: dyn LangSemantics = TsSemantics { dummy: 0 }
+            let vm = RegisterVm.create(realm, lang)
+            Ok(TsRuntime { string_arena: s_arena, realm: realm, vm: vm })
+        }
+        match init_res {
+            Ok(rt) => return Ok(rt),
+            Err(e) => {
+                s_arena.destroy()
+                return Err(e)
+            },
+        }
+    }
+
+    pub fn add_module(self, specifier: String, source: String) -> void {
+        let arena = self.string_arena
+        with (mem: arena) {
+            let _ = self.realm.module_sources.insert("" ++ specifier, "" ++ source)
+        }
+    }
+
+    pub fn register_fn(self, name: String, callback: HostCallback) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        return with (mem: arena) {
+            self.realm.register_host_fn(name, callback)
+        }
+    }
+
+    pub fn eval(self, code: String) -> Result[ScriptValue, ScriptError] {
+        return self.eval_named("<eval.ts>", code)
+    }
+
+    pub fn eval_named(self, name: String, code: String) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        return with (mem: arena) {
+            let compiled = try compile_ts_module(name, code)
+            let midx = try self.realm.register_module_owned(compiled, true)
+            self.vm.eval_module(midx)
+        }
+    }
+
+    // Evaluate and convert result to a Keel String using JS string formatting.
+    pub fn eval_to_string(self, code: String) -> Result[String, ScriptError] {
+        let arena = self.string_arena
+        let str_res: Result[String, ScriptError] = with (mem: arena) {
+            let v = try self.eval_named("<eval.ts>", code)
+            self.vm.lang.to_string_val(self.vm, v)
+        }
+        return str_res
+    }
+
+    // Execute an already-compiled cross-fiber `FrozenIsland[ScriptModule]` with zero re-parsing!
+    pub fn eval_frozen_module(self, frozen: FrozenIsland[ScriptModule]) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        return with (mem: arena) {
+            let shared_mod = frozen.root()
+            let midx = try self.realm.register_module_owned(shared_mod, false)
+            self.vm.eval_module(midx)
+        }
+    }
+
+    pub fn collect_gc(self) -> i64 {
+        let empty = Vec[ScriptValue].new()
+        defer empty.destroy()
+        return self.realm.collect_gc(empty)
+    }
+
+    pub fn destroy(self) -> void {
+        let vm = self.vm
+        let realm = self.realm
+        let arena = self.string_arena
+        vm.destroy()
+        realm.destroy()
+        arena.destroy()
+    }
+}
+
+// Compile TypeScript 7.0 / ES2026 source once into an immutable cross-fiber FrozenIsland.
+pub fn compile_frozen_ts(name: String, source: String, island_budget: i64) -> Result[FrozenIsland[ScriptModule], ScriptError] {
+    let mod_data = try compile_ts_module(name, source)
+    return Ok(freeze_module(island_budget, mod_data))
+}
+
+// Run a one-shot sandboxed TypeScript evaluation inside `std.err.isolate` with strict fuel & object limits,
+// returning a pure Keel String snapshot and releasing 100% of Realm memory before returning.
+pub fn eval_ts_sandboxed(code: String, fuel: i64, max_objects: i64) -> Result[String, String] {
+    let iso_res: Result[Result[String, String], TrapInfo] = isolate(|| -> Result[String, String] {
+        let limits = SandboxLimits { fuel: fuel, max_call_depth: 128, max_objects: max_objects }
+        let rt = TsRuntime.with_limits(limits, 4 * 1024 * 1024) catch |err| {
+            return Err(err.format())
+        }
+        defer rt.destroy()
+        let val_res = rt.eval_to_string(code)
+        return match val_res {
+            Ok(s) => Ok("" ++ s),
+            Err(err) => Err("" ++ err.format()),
+        }
+    })
+    return match iso_res {
+        Ok(inner) => inner,
+        Err(trap) => Err("RuntimeTrap: " ++ trap.message),
+    }
+}

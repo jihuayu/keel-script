@@ -1,0 +1,3611 @@
+//! TsSemantics: ECMAScript 2026 LangSemantics implementation and full standard library dispatch.
+
+package x.script.ts
+
+import builtins_collections
+import builtins_ids
+import compiler
+import x.script.{
+    ATOM_CAUSE, ATOM_CONSTRUCTOR, ATOM_DEFAULT, ATOM_DONE, ATOM_EMPTY, ATOM_ERROR,
+    ATOM_LENGTH, ATOM_MESSAGE, ATOM_NAME, ATOM_NEXT, ATOM_PROMISE, ATOM_PROTOTYPE,
+    ATOM_RAW, ATOM_RAW_JSON, ATOM_REJECT, ATOM_RESOLVE, ATOM_RETURN, ATOM_SOURCE,
+    ATOM_SUPPRESSED, ATOM_THEN, ATOM_THROW, ATOM_TO_STRING, ATOM_VALUE, ATOM_VALUE_OF,
+    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_LOOSE, BIN_EQ_STRICT,
+    BIN_GE, BIN_GT, BIN_IN, BIN_INSTANCEOF, BIN_LE, BIN_LT, BIN_MOD, BIN_MUL,
+    BIN_NE_LOOSE, BIN_NE_STRICT, BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
+    CNT_PROTO_ARRAY, CNT_PROTO_ARRAYBUFFER, CNT_PROTO_BOOLEAN, CNT_PROTO_ERROR,
+    CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_FUNCTION, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
+    CNT_PROTO_NUMBER, CNT_PROTO_OBJECT, CNT_PROTO_PROMISE, CNT_PROTO_REGEXP,
+    CNT_PROTO_SET, CNT_PROTO_STRING, CNT_PROTO_UINT8ARRAY, CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
+    EXOTIC_ARRAY, EXOTIC_ARRAY_BUFFER, EXOTIC_CLOSURE, EXOTIC_ERROR, EXOTIC_ITERATOR,
+    EXOTIC_MAP, EXOTIC_NATIVE_FN, EXOTIC_ORDINARY, EXOTIC_PROMISE, EXOTIC_PROXY,
+    EXOTIC_RAW_JSON, EXOTIC_REGEXP, EXOTIC_TYPED_ARRAY,
+    ITER_ARRAY_ENTRIES, ITER_ARRAY_KEYS, ITER_ARRAY_VALUES, ITER_GENERATOR,
+    ITER_HELPER_CONCAT, ITER_HELPER_DROP, ITER_HELPER_FILTER, ITER_HELPER_MAP, ITER_HELPER_TAKE,
+    ITER_MAP_ENTRIES, ITER_MAP_KEYS, ITER_MAP_VALUES, ITER_SET_VALUES, ITER_STRING_CHARS,
+    OBJ_EXTENSIBLE, OBJ_FROZEN, OBJ_SEALED,
+    PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED,
+    PROP_ACCESSOR, PROP_CONFIGURABLE, PROP_DEFAULT, PROP_ENUMERABLE, PROP_METHOD, PROP_WRITABLE,
+    SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE, SYM_ITERATOR,
+    SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
+    TAG_BIGINT, TAG_BOOL, TAG_EXTERNAL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_OBJECT,
+    TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED,
+    TYPED_FLOAT16, TYPED_UINT8,
+    UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
+    ClosureCell, IterStepResult, IteratorCell, LangSemantics, NativeFnCell, ProxyCell,
+    Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
+    format_f64_js, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint,
+    symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
+    utf16_slice, utf16_to_well_formed,
+}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
+import std.math.{abs_f64, ceil, cos, exp, floor, is_inf, is_nan, log, max_f64, min_f64, pow, round, sin, sqrt, tan}
+import std.text.{contains, ends_with, find_byte_offset, starts_with, to_lower, to_upper, trim, trim_end, trim_start}
+
+pub struct TsSemantics {
+    pub dummy: u8,
+}
+
+fn arg_at(args: Vec[ScriptValue], idx: i64) -> ScriptValue {
+    return args.get(idx) orelse ScriptValue.undefined()
+}
+
+fn parse_array_index(name: String) -> i64 {
+    let n = unsafe { keel_str_byte_len(name) }
+    if n == 0 || n > 10 { return -1 }
+    if n > 1 && unsafe { keel_str_byte_at(name, 0) } == 48 { return -1 }
+    let mut acc: i64 = 0
+    let mut i = 0
+    while i < n {
+        let ch = unsafe { keel_str_byte_at(name, i) }
+        if ch < 48 || ch > 57 { return -1 }
+        acc = acc * 10 + (ch - 48)
+        i += 1
+    }
+    if acc > 2147483647 { return -1 }
+    return acc
+}
+
+fn js_to_primitive(vm: RegisterVm, val: ScriptValue, prefer_string: bool) -> Result[ScriptValue, ScriptError] {
+    if !val.is_object() {
+        return Ok(val)
+    }
+    let to_prim_key = symbol_to_prop_key(SYM_TO_PRIMITIVE)
+    let exotic_prim = try vm.get_prop_fast_or_slow(val, to_prim_key, -1)
+    if !exotic_prim.is_nullish() {
+        let pargs = Vec[ScriptValue].with_capacity(1)
+        defer pargs.destroy()
+        pargs.push(ScriptValue.from_atom(vm.realm.atoms.intern(if prefer_string { "string" } else { "default" })))
+        let res = try vm.call_value(exotic_prim, val, pargs)
+        if !res.is_object() { return Ok(res) }
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "[Symbol.toPrimitive] must return a primitive value"))
+    }
+    let first_m = if prefer_string { ATOM_TO_STRING } else { ATOM_VALUE_OF }
+    let second_m = if prefer_string { ATOM_VALUE_OF } else { ATOM_TO_STRING }
+    let m1 = try vm.get_prop_fast_or_slow(val, first_m, -1)
+    if m1.is_object() {
+        let empty = Vec[ScriptValue].new()
+        let r1 = try vm.call_value(m1, val, empty)
+        empty.destroy()
+        if !r1.is_object() { return Ok(r1) }
+    }
+    let m2 = try vm.get_prop_fast_or_slow(val, second_m, -1)
+    if m2.is_object() {
+        let empty = Vec[ScriptValue].new()
+        let r2 = try vm.call_value(m2, val, empty)
+        empty.destroy()
+        if !r2.is_object() { return Ok(r2) }
+    }
+    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object Object]")))
+}
+
+pub fn js_to_number(vm: RegisterVm, val: ScriptValue) -> Result[f64, ScriptError] {
+    if val.is_int() { return Ok(val.payload as f64) }
+    if val.is_float() { return Ok(val.as_f64()) }
+    if val.is_bool() { return Ok(if val.payload != 0 { 1.0 } else { 0.0 }) }
+    if val.is_null() { return Ok(0.0) }
+    if val.is_undefined() { return Ok(0.0 / 0.0) }
+    if val.is_symbol() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot convert a Symbol value to a number"))
+    }
+    if val.is_bigint() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot convert a BigInt value to a number"))
+    }
+    if val.is_string() {
+        let s = trim(vm.realm.atoms.resolve(val.atom_id()))
+        if s == "" { return Ok(0.0) }
+        if s == "Infinity" || s == "+Infinity" { return Ok(1.0 / 0.0) }
+        if s == "-Infinity" { return Ok(-1.0 / 0.0) }
+        return Ok(parse_f64_str(s))
+    }
+    let prim = try js_to_primitive(vm, val, false)
+    return js_to_number(vm, prim)
+}
+
+fn is_callable_obj(realm: Realm, val: ScriptValue) -> bool {
+    if !val.is_object() { return false }
+    if let Some(obj) = realm.get_object(val.obj_id()) {
+        if obj.exotic_kind == EXOTIC_CLOSURE || obj.exotic_kind == EXOTIC_NATIVE_FN {
+            return true
+        }
+        if obj.exotic_kind == EXOTIC_PROXY {
+            let px = realm.proxies.iter_get(obj.exotic_idx as i64)
+            return is_callable_obj(realm, px.target)
+        }
+    }
+    return false
+}
+
+impl LangSemantics for TsSemantics {
+    pub fn lang_name(self) -> String {
+        return "typescript"
+    }
+
+    pub fn is_truthy(self, realm: Realm, val: ScriptValue) -> bool {
+        let _ = realm
+        if val.tag == TAG_UNDEFINED || val.tag == TAG_NULL { return false }
+        if val.tag == TAG_BOOL { return val.payload != 0 }
+        if val.tag == TAG_INT || val.tag == TAG_BIGINT { return val.payload != 0 }
+        if val.tag == TAG_FLOAT {
+            let d = val.as_f64()
+            return d != 0.0 && !is_nan(d)
+        }
+        if val.tag == TAG_STRING {
+            return val.atom_id() != ATOM_EMPTY && realm.atoms.resolve(val.atom_id()) != ""
+        }
+        return true
+    }
+
+    pub fn typeof_str(self, realm: Realm, val: ScriptValue) -> String {
+        if val.tag == TAG_UNDEFINED { return "undefined" }
+        if val.tag == TAG_NULL { return "object" }
+        if val.tag == TAG_BOOL { return "boolean" }
+        if val.tag == TAG_INT || val.tag == TAG_FLOAT { return "number" }
+        if val.tag == TAG_STRING { return "string" }
+        if val.tag == TAG_SYMBOL { return "symbol" }
+        if val.tag == TAG_BIGINT { return "bigint" }
+        if is_callable_obj(realm, val) { return "function" }
+        return "object"
+    }
+
+    pub fn to_string_val(self, vm: RegisterVm, val: ScriptValue) -> Result[String, ScriptError] {
+        if val.tag == TAG_STRING {
+            return Ok(vm.realm.atoms.resolve(val.atom_id()))
+        }
+        if val.tag == TAG_UNDEFINED { return Ok("undefined") }
+        if val.tag == TAG_NULL { return Ok("null") }
+        if val.tag == TAG_BOOL { return Ok(if val.payload != 0 { "true" } else { "false" }) }
+        if val.tag == TAG_INT { return Ok(fmt_i64(val.payload)) }
+        if val.tag == TAG_FLOAT { return Ok(format_f64_js(val.as_f64())) }
+        if val.tag == TAG_BIGINT { return Ok(fmt_i64(val.payload)) }
+        if val.tag == TAG_SYMBOL {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot convert a Symbol value to a string"))
+        }
+        if val.is_object() {
+            let obj = vm.realm.objects.iter_get(val.obj_id() as i64)
+            if obj.exotic_kind == EXOTIC_ARRAY {
+                return array_join_helper(vm, val.obj_id(), ",")
+            }
+            if obj.exotic_kind == EXOTIC_ERROR {
+                let ec = vm.realm.errors.iter_get(obj.exotic_idx as i64)
+                return Ok(if ec.message == "" { ec.error_name } else { ec.error_name ++ ": " ++ ec.message })
+            }
+            let prim = try js_to_primitive(vm, val, true)
+            if !prim.is_object() {
+                return self.to_string_val(vm, prim)
+            }
+        }
+        return Ok("[object Object]")
+    }
+
+    pub fn to_prop_key(self, vm: RegisterVm, val: ScriptValue) -> Result[u32, ScriptError] {
+        if val.is_symbol() {
+            return Ok(symbol_to_prop_key(val.aux))
+        }
+        if val.is_string() {
+            return Ok(val.atom_id())
+        }
+        let s = try self.to_string_val(vm, val)
+        return Ok(vm.realm.atoms.intern(s))
+    }
+
+    pub fn unary_op(self, vm: RegisterVm, op: u16, operand: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        if op == UN_NOT {
+            return Ok(ScriptValue.from_bool(!self.is_truthy(vm.realm, operand)))
+        }
+        if op == UN_VOID {
+            return Ok(ScriptValue.undefined())
+        }
+        if op == UN_TYPEOF {
+            let ts = self.typeof_str(vm.realm, operand)
+            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ts)))
+        }
+        if op == UN_NEG {
+            if operand.is_bigint() {
+                return Ok(ScriptValue.from_bigint(-operand.payload))
+            }
+            let d = try js_to_number(vm, operand)
+            return Ok(ScriptValue.from_f64(-d))
+        }
+        if op == UN_POS {
+            let d = try js_to_number(vm, operand)
+            return Ok(ScriptValue.from_f64(d))
+        }
+        if op == UN_BIT_NOT {
+            if operand.is_bigint() {
+                return Ok(ScriptValue.from_bigint(!operand.payload))
+            }
+            let d = try js_to_number(vm, operand)
+            let i32_v = ScriptValue.from_f64(d).as_i32_bitop()
+            return Ok(ScriptValue.from_i64((!i32_v) as i64))
+        }
+        return Ok(ScriptValue.undefined())
+    }
+
+    pub fn binary_op(self, vm: RegisterVm, op: u16, lhs: ScriptValue, rhs: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        if op == BIN_EQ_STRICT { return Ok(ScriptValue.from_bool(lhs.strict_eq(rhs))) }
+        if op == BIN_NE_STRICT { return Ok(ScriptValue.from_bool(!lhs.strict_eq(rhs))) }
+        if op == BIN_EQ_LOOSE { return Ok(ScriptValue.from_bool(try loose_eq(vm, lhs, rhs))) }
+        if op == BIN_NE_LOOSE { return Ok(ScriptValue.from_bool(!(try loose_eq(vm, lhs, rhs)))) }
+
+        if op == BIN_IN {
+            if !rhs.is_object() {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot use 'in' operator to search for property in non-object"))
+            }
+            let key = try self.to_prop_key(vm, lhs)
+            let found = try has_property_js(vm, rhs.obj_id(), key)
+            return Ok(ScriptValue.from_bool(found))
+        }
+        if op == BIN_INSTANCEOF {
+            return exec_instanceof(vm, lhs, rhs)
+        }
+
+        if op == BIN_ADD {
+            let lp = if lhs.is_object() { try js_to_primitive(vm, lhs, false) } else { lhs }
+            let rp = if rhs.is_object() { try js_to_primitive(vm, rhs, false) } else { rhs }
+            if lp.is_string() || rp.is_string() {
+                let ls = try self.to_string_val(vm, lp)
+                let rs = try self.to_string_val(vm, rp)
+                return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ls ++ rs)))
+            }
+            if lp.is_bigint() && rp.is_bigint() {
+                return Ok(ScriptValue.from_bigint(lp.payload + rp.payload))
+            }
+            let ln = try js_to_number(vm, lp)
+            let rn = try js_to_number(vm, rp)
+            return Ok(ScriptValue.from_f64(ln + rn))
+        }
+
+        if op == BIN_LT || op == BIN_LE || op == BIN_GT || op == BIN_GE {
+            let lp = if lhs.is_object() { try js_to_primitive(vm, lhs, false) } else { lhs }
+            let rp = if rhs.is_object() { try js_to_primitive(vm, rhs, false) } else { rhs }
+            if lp.is_string() && rp.is_string() {
+                let ls = vm.realm.atoms.resolve(lp.atom_id())
+                let rs = vm.realm.atoms.resolve(rp.atom_id())
+                let cmp = compare_strings_lex(ls, rs)
+                let res = if op == BIN_LT { cmp < 0 }
+                          else if op == BIN_LE { cmp <= 0 }
+                          else if op == BIN_GT { cmp > 0 }
+                          else { cmp >= 0 }
+                return Ok(ScriptValue.from_bool(res))
+            }
+            if lp.is_bigint() && rp.is_bigint() {
+                let res = if op == BIN_LT { lp.payload < rp.payload }
+                          else if op == BIN_LE { lp.payload <= rp.payload }
+                          else if op == BIN_GT { lp.payload > rp.payload }
+                          else { lp.payload >= rp.payload }
+                return Ok(ScriptValue.from_bool(res))
+            }
+            let ln = try js_to_number(vm, lp)
+            let rn = try js_to_number(vm, rp)
+            if is_nan(ln) || is_nan(rn) {
+                return Ok(ScriptValue.from_bool(false))
+            }
+            let res = if op == BIN_LT { ln < rn }
+                      else if op == BIN_LE { ln <= rn }
+                      else if op == BIN_GT { ln > rn }
+                      else { ln >= rn }
+            return Ok(ScriptValue.from_bool(res))
+        }
+
+        // BigInt arithmetic & bitwise
+        if lhs.is_bigint() && rhs.is_bigint() {
+            let a = lhs.payload
+            let b = rhs.payload
+            if op == BIN_SUB { return Ok(ScriptValue.from_bigint(a - b)) }
+            if op == BIN_MUL { return Ok(ScriptValue.from_bigint(a * b)) }
+            if op == BIN_DIV {
+                if b == 0 { return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Division by zero")) }
+                return Ok(ScriptValue.from_bigint(a / b))
+            }
+            if op == BIN_MOD {
+                if b == 0 { return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Division by zero")) }
+                return Ok(ScriptValue.from_bigint(a % b))
+            }
+            if op == BIN_POW {
+                if b < 0 { return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Exponent must be positive")) }
+                let mut acc: i64 = 1
+                let mut k: i64 = 0
+                while k < b { acc *= a; k += 1 }
+                return Ok(ScriptValue.from_bigint(acc))
+            }
+            if op == BIN_BIT_AND { return Ok(ScriptValue.from_bigint(a & b)) }
+            if op == BIN_BIT_OR { return Ok(ScriptValue.from_bigint(a | b)) }
+            if op == BIN_BIT_XOR { return Ok(ScriptValue.from_bigint(a ^ b)) }
+            if op == BIN_SHL { return Ok(ScriptValue.from_bigint(a << (b as u64))) }
+            if op == BIN_SAR { return Ok(ScriptValue.from_bigint(a >> (b as u64))) }
+        }
+
+        let ln = try js_to_number(vm, lhs)
+        let rn = try js_to_number(vm, rhs)
+        if op == BIN_SUB { return Ok(ScriptValue.from_f64(ln - rn)) }
+        if op == BIN_MUL { return Ok(ScriptValue.from_f64(ln * rn)) }
+        if op == BIN_DIV { return Ok(ScriptValue.from_f64(ln / rn)) }
+        if op == BIN_MOD {
+            if is_nan(ln) || is_nan(rn) || is_inf(ln) || rn == 0.0 {
+                return Ok(ScriptValue.from_f64_raw(0.0 / 0.0))
+            }
+            if is_inf(rn) { return Ok(ScriptValue.from_f64(ln)) }
+            let q = (ln / rn) as i64
+            return Ok(ScriptValue.from_f64(ln - (q as f64) * rn))
+        }
+        if op == BIN_POW { return Ok(ScriptValue.from_f64(unsafe { pow(ln, rn) })) }
+
+        let li = ScriptValue.from_f64(ln).as_i32_bitop()
+        let ri = ScriptValue.from_f64(rn).as_i32_bitop()
+        let shift = ((ri as u32) & 31)
+        if op == BIN_BIT_AND { return Ok(ScriptValue.from_i64((li & ri) as i64)) }
+        if op == BIN_BIT_OR { return Ok(ScriptValue.from_i64((li | ri) as i64)) }
+        if op == BIN_BIT_XOR { return Ok(ScriptValue.from_i64((li ^ ri) as i64)) }
+        if op == BIN_SHL { return Ok(ScriptValue.from_i64((li << shift) as i64)) }
+        if op == BIN_SAR { return Ok(ScriptValue.from_i64((li >> shift) as i64)) }
+        if op == BIN_SHR {
+            let u = (li as u32) >> shift
+            return Ok(ScriptValue.from_i64(u as i64))
+        }
+        return Ok(ScriptValue.undefined())
+    }
+
+    pub fn get_prop_slow(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError] {
+        if recv.is_nullish() {
+            let kn = if is_symbol_prop_key(key) { vm.realm.atoms.symbol_desc(key & 0x7fffffff) } else { vm.realm.atoms.resolve(key) }
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot read properties of " ++ (if recv.is_null() { "null" } else { "undefined" }) ++ " (reading '" ++ kn ++ "')"))
+        }
+
+        // Primitive auto-boxing (`"abc".length`, `"abc".slice`, `(10).toString`, `true.toString`)
+        if !recv.is_object() {
+            if recv.is_string() && key == ATOM_LENGTH {
+                let s = vm.realm.atoms.resolve(recv.atom_id())
+                let ulen = utf16_len(s, vm.realm.atoms.is_ascii(recv.atom_id()))
+                return Ok(ScriptValue.from_i64(ulen))
+            }
+            let proto_slot = if recv.is_string() { CNT_PROTO_STRING }
+                             else if recv.is_number() { CNT_PROTO_NUMBER }
+                             else if recv.is_bool() { CNT_PROTO_BOOLEAN }
+                             else { CNT_PROTO_OBJECT }
+            let pid = vm.realm.counter(proto_slot)
+            if pid >= 0 {
+                return lookup_proto_chain(vm, pid, recv, key)
+            }
+            return Ok(ScriptValue.undefined())
+        }
+
+        let oid = recv.obj_id()
+        let obj = vm.realm.objects.iter_get(oid as i64)
+
+        // Proxy `get` trap!
+        if obj.exotic_kind == EXOTIC_PROXY {
+            let px = vm.realm.proxies.iter_get(obj.exotic_idx as i64)
+            if px.revoked {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot perform 'get' on a proxy that has been revoked"))
+            }
+            let get_atom = vm.realm.atoms.intern("get")
+            let trap = try vm.get_prop_fast_or_slow(px.handler, get_atom, -1)
+            if !trap.is_nullish() {
+                let key_val = if is_symbol_prop_key(key) { ScriptValue.from_symbol(key & 0x7fffffff) } else { ScriptValue.from_atom(key) }
+                let targs = Vec[ScriptValue].with_capacity(3)
+                defer targs.destroy()
+                targs.push(px.target)
+                targs.push(key_val)
+                targs.push(recv)
+                return vm.call_value(trap, px.handler, targs)
+            }
+            return vm.get_prop_fast_or_slow(px.target, key, -1)
+        }
+
+        // Exotic virtual properties (`Array.length`, `Map/Set.size`, `ArrayBuffer.byteLength/detached/maxByteLength`, `TypedArray.length/byteLength/buffer`)
+        if obj.exotic_kind == EXOTIC_ARRAY && key == ATOM_LENGTH {
+            return Ok(ScriptValue.from_i64(obj.elements.len()))
+        }
+        if obj.exotic_kind == EXOTIC_MAP && !is_symbol_prop_key(key) && vm.realm.atoms.resolve(key) == "size" {
+            let mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
+            if !mc.is_weak {
+                return Ok(ScriptValue.from_i64(mc.live_len))
+            }
+        }
+        if obj.exotic_kind == EXOTIC_ARRAY_BUFFER && !is_symbol_prop_key(key) {
+            let kname = vm.realm.atoms.resolve(key)
+            let ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
+            if kname == "byteLength" { return Ok(ScriptValue.from_i64(if ab.detached { 0 } else { ab.bytes.len() })) }
+            if kname == "maxByteLength" { return Ok(ScriptValue.from_i64(ab.max_byte_len)) }
+            if kname == "resizable" { return Ok(ScriptValue.from_bool(ab.resizable)) }
+            if kname == "detached" { return Ok(ScriptValue.from_bool(ab.detached)) }
+        }
+        if obj.exotic_kind == EXOTIC_TYPED_ARRAY && !is_symbol_prop_key(key) {
+            let kname = vm.realm.atoms.resolve(key)
+            let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
+            let tlen = typed_array_len(vm, oid)
+            let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
+            if kname == "length" { return Ok(ScriptValue.from_i64(tlen)) }
+            if kname == "byteLength" { return Ok(ScriptValue.from_i64(tlen * esz)) }
+            if kname == "BYTES_PER_ELEMENT" { return Ok(ScriptValue.from_i64(esz)) }
+            if kname == "buffer" { return Ok(ScriptValue.from_object(tv.buffer_obj)) }
+        }
+
+        // Numeric index string on Array / TypedArray (`arr["0"]`)
+        if !is_symbol_prop_key(key) {
+            let idx = parse_array_index(vm.realm.atoms.resolve(key))
+            if idx >= 0 {
+                if obj.exotic_kind == EXOTIC_ARRAY {
+                    return Ok(obj.elements.get(idx) orelse ScriptValue.undefined())
+                }
+                if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
+                    return Ok(typed_array_read(vm, oid, idx))
+                }
+            }
+        }
+
+        // Check own property first, then walk prototype chain!
+        if let Some(prop) = vm.realm.shapes.find_prop(obj.shape_id, key) {
+            if (prop.attrs & PROP_ACCESSOR) != 0 {
+                let acc_idx = obj.slots.iter_get(prop.slot as i64).payload
+                let acc = obj.accessors.iter_get(acc_idx)
+                if acc.getter.is_undefined() { return Ok(ScriptValue.undefined()) }
+                let empty = Vec[ScriptValue].new()
+                defer empty.destroy()
+                return vm.call_value(acc.getter, recv, empty)
+            }
+            return Ok(obj.slots.iter_get(prop.slot as i64))
+        }
+
+        let proto = vm.realm.shapes.get_proto(obj.shape_id)
+        if proto >= 0 {
+            return lookup_proto_chain(vm, proto, recv, key)
+        }
+        return Ok(ScriptValue.undefined())
+    }
+
+    pub fn set_prop_slow(self, vm: RegisterVm, recv: ScriptValue, key: u32, val: ScriptValue) -> Result[void, ScriptError] {
+        if !recv.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot create property on non-object in strict mode"))
+        }
+        let oid = recv.obj_id()
+        let mut obj = vm.realm.objects.iter_get(oid as i64)
+
+        if obj.exotic_kind == EXOTIC_PROXY {
+            let px = vm.realm.proxies.iter_get(obj.exotic_idx as i64)
+            if px.revoked {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot perform 'set' on a proxy that has been revoked"))
+            }
+            let set_atom = vm.realm.atoms.intern("set")
+            let trap = try vm.get_prop_fast_or_slow(px.handler, set_atom, -1)
+            if !trap.is_nullish() {
+                let key_val = if is_symbol_prop_key(key) { ScriptValue.from_symbol(key & 0x7fffffff) } else { ScriptValue.from_atom(key) }
+                let targs = Vec[ScriptValue].with_capacity(4)
+                defer targs.destroy()
+                targs.push(px.target)
+                targs.push(key_val)
+                targs.push(val)
+                targs.push(recv)
+                let ok = try vm.call_value(trap, px.handler, targs)
+                if !self.is_truthy(vm.realm, ok) {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "'set' on proxy: trap returned falsish"))
+                }
+                return Ok(void)
+            }
+            return vm.set_prop_fast_or_slow(px.target, key, val, -1)
+        }
+
+        if obj.exotic_kind == EXOTIC_ARRAY && key == ATOM_LENGTH {
+            let new_len = (try js_to_number(vm, val)) as i64
+            if new_len < 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid array length"))
+            }
+            while obj.elements.len() > new_len {
+                let _ = obj.elements.pop()
+            }
+            while obj.elements.len() < new_len {
+                obj.elements.push(ScriptValue.undefined())
+            }
+            vm.realm.update_object(oid, obj)
+            return Ok(void)
+        }
+
+        if !is_symbol_prop_key(key) {
+            let idx = parse_array_index(vm.realm.atoms.resolve(key))
+            if idx >= 0 {
+                if obj.exotic_kind == EXOTIC_ARRAY {
+                    while obj.elements.len() <= idx {
+                        obj.elements.push(ScriptValue.undefined())
+                    }
+                    let _ = obj.elements.set(idx, val)
+                    vm.realm.update_object(oid, obj)
+                    return Ok(void)
+                }
+                if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
+                    let num = try js_to_number(vm, val)
+                    return typed_array_write(vm, oid, idx, num)
+                }
+            }
+        }
+
+        if (obj.flags & OBJ_FROZEN) != 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read only property of frozen object"))
+        }
+
+        // Own property check (including own setter!)
+        if let Some(prop) = vm.realm.shapes.find_prop(obj.shape_id, key) {
+            if (prop.attrs & PROP_ACCESSOR) != 0 {
+                let acc_idx = obj.slots.iter_get(prop.slot as i64).payload
+                let acc = obj.accessors.iter_get(acc_idx)
+                if acc.setter.is_undefined() {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot set property which has only a getter"))
+                }
+                let sargs = Vec[ScriptValue].with_capacity(1)
+                defer sargs.destroy()
+                sargs.push(val)
+                let _ = try vm.call_value(acc.setter, recv, sargs)
+                return Ok(void)
+            }
+            if (prop.attrs & PROP_WRITABLE) == 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read only property"))
+            }
+            let _ = obj.slots.set(prop.slot as i64, val)
+            return Ok(void)
+        }
+
+        // Prototype setter check!
+        let mut proto = vm.realm.shapes.get_proto(obj.shape_id)
+        while proto >= 0 {
+            let pobj = vm.realm.objects.iter_get(proto)
+            if let Some(pprop) = vm.realm.shapes.find_prop(pobj.shape_id, key) {
+                if (pprop.attrs & PROP_ACCESSOR) != 0 {
+                    let acc_idx = pobj.slots.iter_get(pprop.slot as i64).payload
+                    let acc = pobj.accessors.iter_get(acc_idx)
+                    if acc.setter.is_undefined() {
+                        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot set property which has only a getter"))
+                    }
+                    let sargs = Vec[ScriptValue].with_capacity(1)
+                    defer sargs.destroy()
+                    sargs.push(val)
+                    let _ = try vm.call_value(acc.setter, recv, sargs)
+                    return Ok(void)
+                }
+                break
+            }
+            proto = vm.realm.shapes.get_proto(pobj.shape_id)
+        }
+
+        return vm.realm.define_own_prop(oid, key, val, PROP_DEFAULT)
+    }
+
+    pub fn get_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        // Fast path: integer index on Array, TypedArray, or String!
+        if index.is_int() && index.payload >= 0 {
+            let i = index.payload
+            if recv.is_object() {
+                let obj = vm.realm.objects.iter_get(recv.obj_id() as i64)
+                if obj.exotic_kind == EXOTIC_ARRAY {
+                    if i < obj.elements.len() {
+                        return Ok(obj.elements.iter_get(i))
+                    }
+                    return Ok(ScriptValue.undefined())
+                }
+                if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
+                    return Ok(typed_array_read(vm, recv.obj_id(), i))
+                }
+            } else if recv.is_string() {
+                let s = vm.realm.atoms.resolve(recv.atom_id())
+                let asc = vm.realm.atoms.is_ascii(recv.atom_id())
+                let ulen = utf16_len(s, asc)
+                if i < ulen {
+                    let ch = utf16_slice(s, asc, i, i + 1)
+                    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ch)))
+                }
+                return Ok(ScriptValue.undefined())
+            }
+        }
+        let key = try self.to_prop_key(vm, index)
+        return vm.get_prop_fast_or_slow(recv, key, -1)
+    }
+
+    pub fn set_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+        if index.is_int() && index.payload >= 0 && recv.is_object() {
+            let oid = recv.obj_id()
+            let mut obj = vm.realm.objects.iter_get(oid as i64)
+            let i = index.payload
+            if obj.exotic_kind == EXOTIC_ARRAY {
+                while obj.elements.len() <= i {
+                    obj.elements.push(ScriptValue.undefined())
+                }
+                let _ = obj.elements.set(i, val)
+                vm.realm.update_object(oid, obj)
+                return Ok(void)
+            }
+            if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
+                let num = try js_to_number(vm, val)
+                return typed_array_write(vm, oid, i, num)
+            }
+        }
+        let key = try self.to_prop_key(vm, index)
+        return vm.set_prop_fast_or_slow(recv, key, val, -1)
+    }
+
+    pub fn delete_prop(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[bool, ScriptError] {
+        if !recv.is_object() { return Ok(true) }
+        let oid = recv.obj_id()
+        let mut obj = vm.realm.objects.iter_get(oid as i64)
+        if obj.exotic_kind == EXOTIC_PROXY {
+            let px = vm.realm.proxies.iter_get(obj.exotic_idx as i64)
+            let del_atom = vm.realm.atoms.intern("deleteProperty")
+            let trap = try vm.get_prop_fast_or_slow(px.handler, del_atom, -1)
+            if !trap.is_nullish() {
+                let targs = Vec[ScriptValue].with_capacity(2)
+                defer targs.destroy()
+                targs.push(px.target)
+                targs.push(if is_symbol_prop_key(key) { ScriptValue.from_symbol(key & 0x7fffffff) } else { ScriptValue.from_atom(key) })
+                let r = try vm.call_value(trap, px.handler, targs)
+                return Ok(self.is_truthy(vm.realm, r))
+            }
+            return self.delete_prop(vm, px.target, key)
+        }
+        if let Some(prop) = vm.realm.shapes.find_prop(obj.shape_id, key) {
+            if (prop.attrs & PROP_CONFIGURABLE) == 0 || (obj.flags & OBJ_SEALED) != 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot delete non-configurable property"))
+            }
+            let _ = obj.slots.remove(prop.slot as i64)
+            let next_shape = vm.realm.shapes.fork_remove_prop(obj.shape_id, key)
+            // Re-number sequential slots on the forked shape!
+            let mut sh = vm.realm.shapes.shapes.iter_get(next_shape as i64)
+            let mut si = 0
+            while si < sh.props.len() {
+                let mut sp = sh.props.iter_get(si)
+                sp.slot = si as u32
+                let _ = sh.props.set(si, sp)
+                si += 1
+            }
+            let _ = vm.realm.shapes.shapes.set(next_shape as i64, sh)
+            obj.shape_id = next_shape
+            vm.realm.update_object(oid, obj)
+        }
+        return Ok(true)
+    }
+
+    pub fn delete_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[bool, ScriptError] {
+        let key = try self.to_prop_key(vm, index)
+        return self.delete_prop(vm, recv, key)
+    }
+
+    pub fn get_iterator(self, vm: RegisterVm, iterable: ScriptValue, is_async: bool) -> Result[ScriptValue, ScriptError] {
+        if iterable.is_string() {
+            return alloc_iterator_obj(vm, IteratorCell {
+                kind: ITER_STRING_CHARS, done: false, index: 0, step_count: 0, limit: 0,
+                target: iterable, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
+                sources: Vec[ScriptValue].new(),
+            })
+        }
+        if !iterable.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Value is not iterable"))
+        }
+        let oid = iterable.obj_id()
+        let obj = vm.realm.objects.iter_get(oid as i64)
+        if obj.exotic_kind == EXOTIC_ITERATOR {
+            return Ok(iterable)
+        }
+        if is_async {
+            let akey = symbol_to_prop_key(SYM_ASYNC_ITERATOR)
+            let afn = try vm.get_prop_fast_or_slow(iterable, akey, -1)
+            if !afn.is_nullish() {
+                let empty = Vec[ScriptValue].new()
+                defer empty.destroy()
+                return vm.call_value(afn, iterable, empty)
+            }
+        }
+        let ikey = symbol_to_prop_key(SYM_ITERATOR)
+        let ifn = try vm.get_prop_fast_or_slow(iterable, ikey, -1)
+        if !ifn.is_nullish() {
+            let empty = Vec[ScriptValue].new()
+            defer empty.destroy()
+            return vm.call_value(ifn, iterable, empty)
+        }
+        if obj.exotic_kind == EXOTIC_ARRAY {
+            return alloc_iterator_obj(vm, IteratorCell {
+                kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
+                target: iterable, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
+                sources: Vec[ScriptValue].new(),
+            })
+        }
+        if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
+            let len = typed_array_len(vm, oid)
+            let arr_id = try vm.realm.alloc_array(len)
+            let mut aobj = vm.realm.objects.iter_get(arr_id as i64)
+            let mut i = 0
+            while i < len {
+                aobj.elements.push(typed_array_read(vm, oid, i))
+                i += 1
+            }
+            vm.realm.update_object(arr_id, aobj)
+            return alloc_iterator_obj(vm, IteratorCell {
+                kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
+                target: ScriptValue.from_object(arr_id), fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
+                sources: Vec[ScriptValue].new(),
+            })
+        }
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Object is not iterable"))
+    }
+
+    pub fn iter_next(self, vm: RegisterVm, iter_val: ScriptValue) -> Result[IterStepResult, ScriptError] {
+        if !iter_val.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator is not an object"))
+        }
+        let obj = vm.realm.objects.iter_get(iter_val.obj_id() as i64)
+        if obj.exotic_kind == EXOTIC_ITERATOR {
+            return step_exotic_iterator(vm, iter_val.obj_id())
+        }
+        // User-defined custom iterator protocol `{ next() { return { value, done }; } }`!
+        let next_fn = try vm.get_prop_fast_or_slow(iter_val, ATOM_NEXT, -1)
+        let empty = Vec[ScriptValue].new()
+        let step_obj = try vm.call_value(next_fn, iter_val, empty)
+        empty.destroy()
+        if !step_obj.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator result is not an object"))
+        }
+        let done_v = try vm.get_prop_fast_or_slow(step_obj, ATOM_DONE, -1)
+        if self.is_truthy(vm.realm, done_v) {
+            return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
+        }
+        let val_v = try vm.get_prop_fast_or_slow(step_obj, ATOM_VALUE, -1)
+        return Ok(IterStepResult { value: val_v, done: false })
+    }
+
+    pub fn make_runtime_error_val(self, vm: RegisterVm, err: ScriptError) -> Result[ScriptValue, ScriptError] {
+        let oid = try vm.realm.alloc_error(err.name, err.message, false, ScriptValue.undefined())
+        return Ok(ScriptValue.from_object(oid))
+    }
+
+    pub fn resolve_import(self, vm: RegisterVm, referrer: String, specifier: String, is_json: bool) -> Result[u32, ScriptError] {
+        let _ = referrer
+        if let Some(existing) = vm.realm.module_by_name.get(specifier) {
+            return Ok(existing as u32)
+        }
+        let src = vm.realm.module_sources.get(specifier) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot resolve module '" ++ specifier ++ "'"))
+        }
+        if is_json || ends_with(specifier, ".json") {
+            let parsed_json = try exec_json_parse(vm, src, ScriptValue.undefined())
+            let synth = try compile_ts_module(specifier, "")
+            let midx = try vm.realm.register_module_owned(synth, true)
+            let mut lm = vm.realm.modules.iter_get(midx as i64)
+            try vm.realm.define_own_prop(lm.exports_obj, ATOM_DEFAULT, parsed_json, PROP_DEFAULT)
+            lm.evaluated = true
+            let _ = vm.realm.modules.set(midx as i64, lm)
+            return Ok(midx)
+        }
+        let compiled = try compile_ts_module(specifier, src)
+        return vm.realm.register_module_owned(compiled, true)
+    }
+
+    pub fn construct_builtin(self, vm: RegisterVm, builtin_id: i64, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+        let _ = nf_cell
+        if builtin_id == BI_OBJECT_CTOR {
+            let a0 = arg_at(args, 0)
+            if a0.is_object() { return Ok(a0) }
+            return Ok(ScriptValue.from_object(try vm.realm.alloc_ordinary()))
+        }
+        if builtin_id == BI_ARRAY_CTOR {
+            if args.len() == 1 && arg_at(args, 0).is_number() {
+                let len = arg_at(args, 0).as_f64() as i64
+                if len < 0 { return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid array length")) }
+                let aid = try vm.realm.alloc_array(len)
+                let mut aobj = vm.realm.objects.iter_get(aid as i64)
+                let mut i = 0
+                while i < len { aobj.elements.push(ScriptValue.undefined()); i += 1 }
+                vm.realm.update_object(aid, aobj)
+                return Ok(ScriptValue.from_object(aid))
+            }
+            let aid = try vm.realm.alloc_array(args.len())
+            let mut aobj = vm.realm.objects.iter_get(aid as i64)
+            aobj.elements.extend(args)
+            vm.realm.update_object(aid, aobj)
+            return Ok(ScriptValue.from_object(aid))
+        }
+        if builtin_id >= BI_ERROR_CTOR && builtin_id <= BI_SYNTAX_ERROR_CTOR {
+            return construct_error_builtin(vm, builtin_id, args)
+        }
+        if builtin_id == BI_SUPPRESSED_ERROR_CTOR {
+            let err_v = arg_at(args, 0)
+            let sup_v = arg_at(args, 1)
+            let msg = if args.len() >= 3 && !arg_at(args, 2).is_undefined() { try self.to_string_val(vm, arg_at(args, 2)) } else { "" }
+            let oid = try vm.realm.alloc_suppressed_error(err_v, sup_v, msg)
+            return Ok(ScriptValue.from_object(oid))
+        }
+        if builtin_id == BI_MAP_CTOR { return alloc_map_like(vm, false, false, arg_at(args, 0)) }
+        if builtin_id == BI_WEAKMAP_CTOR { return alloc_map_like(vm, false, true, arg_at(args, 0)) }
+        if builtin_id == BI_SET_CTOR { return alloc_map_like(vm, true, false, arg_at(args, 0)) }
+        if builtin_id == BI_WEAKSET_CTOR { return alloc_map_like(vm, true, true, arg_at(args, 0)) }
+        if builtin_id == BI_PROMISE_CTOR {
+            let executor = arg_at(args, 0)
+            let pid = try vm.alloc_promise_object()
+            let res_fn = try make_promise_Capabilities_fn(vm, pid, true)
+            let rej_fn = try make_promise_Capabilities_fn(vm, pid, false)
+            let eargs = Vec[ScriptValue].with_capacity(2)
+            eargs.push(res_fn)
+            eargs.push(rej_fn)
+            let exec_res = vm.call_value(executor, ScriptValue.undefined(), eargs)
+            eargs.destroy()
+            if let Err(err) = exec_res {
+                let jerr = try vm.error_to_js_val(err)
+                try vm.settle_promise(pid, false, jerr)
+            }
+            return Ok(ScriptValue.from_object(pid))
+        }
+        if builtin_id == BI_ARRAY_BUFFER_CTOR {
+            let blen = (try js_to_number(vm, arg_at(args, 0))) as i64
+            let opts = arg_at(args, 1)
+            let mut max_len = blen
+            let mut resizable = false
+            if opts.is_object() {
+                let ml = try vm.get_prop_fast_or_slow(opts, vm.realm.atoms.intern("maxByteLength"), -1)
+                if !ml.is_undefined() {
+                    max_len = (try js_to_number(vm, ml)) as i64
+                    resizable = true
+                }
+            }
+            return Ok(ScriptValue.from_object(try alloc_array_buffer(vm, blen, max_len, resizable)))
+        }
+        if builtin_id == BI_UINT8_CTOR {
+            return alloc_typed_array(vm, TYPED_UINT8, arg_at(args, 0))
+        }
+        if builtin_id == BI_FLOAT16_CTOR {
+            return alloc_typed_array(vm, TYPED_FLOAT16, arg_at(args, 0))
+        }
+        if builtin_id == BI_REGEXP_CTOR {
+            let pat = if arg_at(args, 0).is_undefined() { "" } else { try self.to_string_val(vm, arg_at(args, 0)) }
+            let flg = if arg_at(args, 1).is_undefined() { "" } else { try self.to_string_val(vm, arg_at(args, 1)) }
+            let ridx = vm.realm.regexps.len() as u32
+            vm.realm.regexps.push(RegExpCell { pattern: pat, flags: flg })
+            let roid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_REGEXP), EXOTIC_REGEXP, ridx)
+            try vm.realm.define_own_prop(roid, ATOM_SOURCE, ScriptValue.from_atom(vm.realm.atoms.intern(pat)), 0)
+            return Ok(ScriptValue.from_object(roid))
+        }
+        if builtin_id == BI_PROXY_CTOR {
+            let target = arg_at(args, 0)
+            let handler = arg_at(args, 1)
+            if !target.is_object() || !handler.is_object() {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot create proxy with a non-object as target or handler"))
+            }
+            let pidx = vm.realm.proxies.len() as u32
+            vm.realm.proxies.push(ProxyCell { target: target, handler: handler, revoked: false })
+            let poid = try vm.realm.alloc_object_with_proto(-1, EXOTIC_PROXY, pidx)
+            return Ok(ScriptValue.from_object(poid))
+        }
+        return self.call_builtin(vm, builtin_id, ScriptValue.undefined(), args, nf_cell)
+    }
+
+    pub fn call_builtin(self, vm: RegisterVm, builtin_id: i64, this_val: ScriptValue, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+        // 1. Global functions
+        if builtin_id == BI_PARSE_INT {
+            let s = trim(try self.to_string_val(vm, arg_at(args, 0)))
+            let radix = if args.len() >= 2 && !arg_at(args, 1).is_undefined() { (try js_to_number(vm, arg_at(args, 1))) as i64 } else { 10 }
+            return Ok(exec_parse_int(s, radix))
+        }
+        if builtin_id == BI_PARSE_FLOAT {
+            let s = trim_start(try self.to_string_val(vm, arg_at(args, 0)))
+            if s == "" { return Ok(ScriptValue.from_f64_raw(0.0 / 0.0)) }
+            return Ok(ScriptValue.from_f64(parse_f64_str(s)))
+        }
+        if builtin_id == BI_IS_NAN {
+            let d = try js_to_number(vm, arg_at(args, 0))
+            return Ok(ScriptValue.from_bool(is_nan(d)))
+        }
+        if builtin_id == BI_IS_FINITE {
+            let d = try js_to_number(vm, arg_at(args, 0))
+            return Ok(ScriptValue.from_bool(!is_nan(d) && !is_inf(d)))
+        }
+        if builtin_id == BI_QUEUE_MICROTASK {
+            vm.realm.enqueue_microtask(x.script.MicrotaskJob {
+                handler: arg_at(args, 0), arg: ScriptValue.undefined(), is_rejection: false, child_promise: -1, resume_susp_obj: -1,
+            })
+            return Ok(ScriptValue.undefined())
+        }
+        if builtin_id == BI_CONSOLE_LOG {
+            return Ok(ScriptValue.undefined())
+        }
+
+        // 2. Object static & prototype methods
+        if builtin_id >= BI_OBJECT_CTOR && builtin_id <= BI_OBJECT_HAS_OWN_PROP {
+            return dispatch_object_builtin(self, vm, builtin_id, this_val, args)
+        }
+
+        // 3. Function.prototype.{call, apply, bind}
+        if builtin_id == BI_FN_CALL {
+            let recv = arg_at(args, 0)
+            let rest = Vec[ScriptValue].new()
+            defer rest.destroy()
+            let mut i = 1
+            while i < args.len() { rest.push(args.iter_get(i)); i += 1 }
+            return vm.call_value(this_val, recv, rest)
+        }
+        if builtin_id == BI_FN_APPLY {
+            let recv = arg_at(args, 0)
+            let arr = arg_at(args, 1)
+            let rest = Vec[ScriptValue].new()
+            defer rest.destroy()
+            if arr.is_object() {
+                rest.extend(vm.realm.objects.iter_get(arr.obj_id() as i64).elements)
+            }
+            return vm.call_value(this_val, recv, rest)
+        }
+        if builtin_id == BI_FN_BIND {
+            if !this_val.is_object() {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Bind must be called on a function"))
+            }
+            let tobj = vm.realm.objects.iter_get(this_val.obj_id() as i64)
+            let bthis = arg_at(args, 0)
+            if tobj.exotic_kind == EXOTIC_CLOSURE {
+                let orig = vm.realm.closures.iter_get(tobj.exotic_idx as i64)
+                let bargs = orig.bound_args.clone()
+                let mut i = 1
+                while i < args.len() { bargs.push(args.iter_get(i)); i += 1 }
+                let cidx = vm.realm.closures.len() as u32
+                vm.realm.closures.push(ClosureCell {
+                    mod_idx: orig.mod_idx, func_idx: orig.func_idx, upvals: orig.upvals.clone(),
+                    has_bound_this: true,
+                    bound_this: if orig.has_bound_this { orig.bound_this } else { bthis },
+                    bound_args: bargs, home_obj: orig.home_obj, super_ctor: orig.super_ctor,
+                })
+                let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_FUNCTION), EXOTIC_CLOSURE, cidx)
+                return Ok(ScriptValue.from_object(oid))
+            }
+            if tobj.exotic_kind == EXOTIC_NATIVE_FN {
+                let orig = vm.realm.native_fns.iter_get(tobj.exotic_idx as i64)
+                let nidx = vm.realm.native_fns.len() as u32
+                vm.realm.native_fns.push(NativeFnCell {
+                    name_atom: orig.name_atom, builtin_id: orig.builtin_id, host_idx: orig.host_idx,
+                    has_bound_recv: true, bound_recv: bthis, aux_i64: orig.aux_i64, aux_val: orig.aux_val,
+                })
+                let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, nidx)
+                return Ok(ScriptValue.from_object(oid))
+            }
+            return Ok(this_val)
+        }
+
+        // 4. Array & Array.prototype
+        if builtin_id >= BI_ARRAY_CTOR && builtin_id <= BI_ARR_ENTRIES {
+            return dispatch_array_builtin(self, vm, builtin_id, this_val, args)
+        }
+
+        // 5. String & String.prototype
+        if builtin_id >= BI_STRING_CTOR && builtin_id <= BI_STR_ITER {
+            return dispatch_string_builtin(self, vm, builtin_id, this_val, args)
+        }
+
+        // 6. Number, Boolean, BigInt, Symbol & Math (including ES2026 Math.sumPrecise)
+        if builtin_id >= BI_NUMBER_CTOR && builtin_id <= BI_MATH_SUM_PRECISE {
+            return dispatch_scalar_and_math_builtin(self, vm, builtin_id, this_val, args)
+        }
+
+        // 7. Error & ES2026 Error.isError
+        if builtin_id >= BI_ERROR_CTOR && builtin_id <= BI_ERROR_TO_STRING {
+            if builtin_id == BI_ERROR_IS_ERROR {
+                let v = arg_at(args, 0)
+                if !v.is_object() { return Ok(ScriptValue.from_bool(false)) }
+                let o = vm.realm.objects.iter_get(v.obj_id() as i64)
+                return Ok(ScriptValue.from_bool(o.exotic_kind == EXOTIC_ERROR))
+            }
+            if builtin_id == BI_ERROR_TO_STRING {
+                let s = try self.to_string_val(vm, this_val)
+                return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(s)))
+            }
+            return self.construct_builtin(vm, builtin_id, args, nf_cell)
+        }
+
+        // 8. Promise & Async helpers
+        if builtin_id >= BI_PROMISE_CTOR && builtin_id <= BI_ARRAY_FROM_ASYNC_STEP {
+            return dispatch_promise_builtin(self, vm, builtin_id, this_val, args, nf_cell)
+        }
+
+        // 9. Map, WeakMap, Set, WeakSet (including ES2025 Set Algebra & ES2026 Upsert)
+        if builtin_id >= BI_MAP_CTOR && builtin_id <= BI_SET_IS_DISJOINT_FROM {
+            return dispatch_map_set_builtin(self, vm, builtin_id, this_val, args)
+        }
+
+        // 10. ES2025 Iterator & ES2026 Iterator.concat
+        if builtin_id >= BI_ITERATOR_FROM && builtin_id <= BI_ITER_FLAT_MAP {
+            return dispatch_iterator_builtin(self, vm, builtin_id, this_val, args)
+        }
+
+        // 11. Binary Data (ArrayBuffer, Uint8Array Hex/Base64, Float16Array)
+        if builtin_id >= BI_ARRAY_BUFFER_CTOR && builtin_id <= BI_TYPED_SET {
+            return dispatch_binary_builtin(self, vm, builtin_id, this_val, args)
+        }
+
+        // 12. JSON, RegExp, Proxy & Reflect
+        if builtin_id == BI_JSON_PARSE {
+            let text = try self.to_string_val(vm, arg_at(args, 0))
+            let reviver = if args.len() >= 2 && is_callable_obj(vm.realm, arg_at(args, 1)) { arg_at(args, 1) } else { ScriptValue.undefined() }
+            return exec_json_parse(vm, text, reviver)
+        }
+        if builtin_id == BI_JSON_STRINGIFY {
+            return exec_json_stringify(vm, arg_at(args, 0), arg_at(args, 1))
+        }
+        if builtin_id == BI_JSON_RAW_JSON {
+            let raw_s = try self.to_string_val(vm, arg_at(args, 0))
+            return exec_json_raw_json(vm, raw_s)
+        }
+        if builtin_id == BI_JSON_IS_RAW_JSON {
+            let v = arg_at(args, 0)
+            if !v.is_object() { return Ok(ScriptValue.from_bool(false)) }
+            return Ok(ScriptValue.from_bool(vm.realm.objects.iter_get(v.obj_id() as i64).exotic_kind == EXOTIC_RAW_JSON))
+        }
+        if builtin_id == BI_REGEXP_CTOR {
+            return self.construct_builtin(vm, BI_REGEXP_CTOR, args, nf_cell)
+        }
+        if builtin_id == BI_REGEXP_ESCAPE {
+            if !arg_at(args, 0).is_string() {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "RegExp.escape requires a string argument"))
+            }
+            return Ok(exec_regexp_escape(vm, vm.realm.atoms.resolve(arg_at(args, 0).atom_id())))
+        }
+        if builtin_id == BI_REGEXP_TEST || builtin_id == BI_REGEXP_EXEC {
+            if !this_val.is_object() {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "RegExp method requires a RegExp receiver"))
+            }
+            let robj = vm.realm.objects.iter_get(this_val.obj_id() as i64)
+            let rc = vm.realm.regexps.iter_get(robj.exotic_idx as i64)
+            let subj = try self.to_string_val(vm, arg_at(args, 0))
+            let matched = exec_regexp_match_first(rc.pattern, subj)
+            if builtin_id == BI_REGEXP_TEST {
+                return Ok(ScriptValue.from_bool(match matched { Some(_) => true, None => false }))
+            }
+            if let Some(m) = matched {
+                let aid = try vm.realm.alloc_array(1)
+                let mut aobj = vm.realm.objects.iter_get(aid as i64)
+                aobj.elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(m.text)))
+                vm.realm.update_object(aid, aobj)
+                try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("index"), ScriptValue.from_i64(m.start), PROP_DEFAULT)
+                return Ok(ScriptValue.from_object(aid))
+            }
+            return Ok(ScriptValue.null())
+        }
+        if builtin_id == BI_PROXY_REVOCABLE {
+            let proxy_val = try self.construct_builtin(vm, BI_PROXY_CTOR, args, nf_cell)
+            let rev_fn = try vm.realm.alloc_native_fn("revoke", BI_PROXY_REVOKE_FN, -1)
+            let rev_obj = vm.realm.objects.iter_get(rev_fn as i64)
+            let mut rnf = vm.realm.native_fns.iter_get(rev_obj.exotic_idx as i64)
+            rnf.aux_val = proxy_val
+            let _ = vm.realm.native_fns.set(rev_obj.exotic_idx as i64, rnf)
+            let out_id = try vm.realm.alloc_ordinary()
+            try vm.realm.define_own_prop(out_id, vm.realm.atoms.intern("proxy"), proxy_val, PROP_DEFAULT)
+            try vm.realm.define_own_prop(out_id, vm.realm.atoms.intern("revoke"), ScriptValue.from_object(rev_fn), PROP_DEFAULT)
+            return Ok(ScriptValue.from_object(out_id))
+        }
+        if builtin_id == BI_PROXY_REVOKE_FN {
+            let pval = nf_cell.aux_val
+            if pval.is_object() {
+                let pobj = vm.realm.objects.iter_get(pval.obj_id() as i64)
+                if pobj.exotic_kind == EXOTIC_PROXY {
+                    let mut px = vm.realm.proxies.iter_get(pobj.exotic_idx as i64)
+                    px.revoked = true
+                    let _ = vm.realm.proxies.set(pobj.exotic_idx as i64, px)
+                }
+            }
+            return Ok(ScriptValue.undefined())
+        }
+        if builtin_id >= BI_REFLECT_GET && builtin_id <= BI_REFLECT_SET_PROTO {
+            return dispatch_reflect_builtin(self, vm, builtin_id, args)
+        }
+
+        return Ok(ScriptValue.undefined())
+    }
+}
+
+// ============================================================================
+// Helper Semantics & Prototype Dispatchers
+// ============================================================================
+
+fn compare_strings_lex(a: String, b: String) -> i64 {
+    let alen = unsafe { keel_str_byte_len(a) }
+    let blen = unsafe { keel_str_byte_len(b) }
+    let min_l = if alen < blen { alen } else { blen }
+    let mut i = 0
+    while i < min_l {
+        let ba = unsafe { keel_str_byte_at(a, i) }
+        let bb = unsafe { keel_str_byte_at(b, i) }
+        if ba != bb {
+            return if ba < bb { -1 } else { 1 }
+        }
+        i += 1
+    }
+    if alen == blen { return 0 }
+    return if alen < blen { -1 } else { 1 }
+}
+
+fn loose_eq(vm: RegisterVm, a: ScriptValue, b: ScriptValue) -> Result[bool, ScriptError] {
+    if a.tag == b.tag || (a.is_number() && b.is_number()) {
+        return Ok(a.strict_eq(b))
+    }
+    if a.is_nullish() && b.is_nullish() {
+        return Ok(true)
+    }
+    if a.is_number() && b.is_string() {
+        return Ok(a.as_f64() == (try js_to_number(vm, b)))
+    }
+    if a.is_string() && b.is_number() {
+        return Ok((try js_to_number(vm, a)) == b.as_f64())
+    }
+    if a.is_bool() {
+        return loose_eq(vm, ScriptValue.from_i64(a.payload), b)
+    }
+    if b.is_bool() {
+        return loose_eq(vm, a, ScriptValue.from_i64(b.payload))
+    }
+    if (a.is_string() || a.is_number() || a.is_symbol() || a.is_bigint()) && b.is_object() {
+        let bp = try js_to_primitive(vm, b, false)
+        return loose_eq(vm, a, bp)
+    }
+    if a.is_object() && (b.is_string() || b.is_number() || b.is_symbol() || b.is_bigint()) {
+        let ap = try js_to_primitive(vm, a, false)
+        return loose_eq(vm, ap, b)
+    }
+    return Ok(false)
+}
+
+fn has_property_js(vm: RegisterVm, oid: u32, key: u32) -> Result[bool, ScriptError] {
+    let obj = vm.realm.objects.iter_get(oid as i64)
+    if obj.exotic_kind == EXOTIC_PROXY {
+        let px = vm.realm.proxies.iter_get(obj.exotic_idx as i64)
+        if px.revoked {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot perform 'has' on a proxy that has been revoked"))
+        }
+        let has_atom = vm.realm.atoms.intern("has")
+        let trap = try vm.get_prop_fast_or_slow(px.handler, has_atom, -1)
+        if !trap.is_nullish() {
+            let targs = Vec[ScriptValue].with_capacity(2)
+            defer targs.destroy()
+            targs.push(px.target)
+            targs.push(if is_symbol_prop_key(key) { ScriptValue.from_symbol(key & 0x7fffffff) } else { ScriptValue.from_atom(key) })
+            let r = try vm.call_value(trap, px.handler, targs)
+            return Ok(vm.lang.is_truthy(vm.realm, r))
+        }
+        if px.target.is_object() {
+            return has_property_js(vm, px.target.obj_id(), key)
+        }
+        return Ok(false)
+    }
+    if obj.exotic_kind == EXOTIC_ARRAY {
+        if key == ATOM_LENGTH { return Ok(true) }
+        if !is_symbol_prop_key(key) {
+            let idx = parse_array_index(vm.realm.atoms.resolve(key))
+            if idx >= 0 && idx < obj.elements.len() { return Ok(true) }
+        }
+    }
+    let mut cur: i64 = oid as i64
+    while cur >= 0 {
+        let cobj = vm.realm.objects.iter_get(cur)
+        if let Some(_) = vm.realm.shapes.find_prop(cobj.shape_id, key) {
+            return Ok(true)
+        }
+        cur = vm.realm.shapes.get_proto(cobj.shape_id)
+    }
+    return Ok(false)
+}
+
+fn exec_instanceof(vm: RegisterVm, lhs: ScriptValue, rhs: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    if !rhs.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Right-hand side of 'instanceof' is not an object"))
+    }
+    let inst_fn = try vm.get_prop_fast_or_slow(rhs, symbol_to_prop_key(SYM_HAS_INSTANCE), -1)
+    if !inst_fn.is_nullish() {
+        let iargs = Vec[ScriptValue].with_capacity(1)
+        defer iargs.destroy()
+        iargs.push(lhs)
+        let r = try vm.call_value(inst_fn, rhs, iargs)
+        return Ok(ScriptValue.from_bool(vm.lang.is_truthy(vm.realm, r)))
+    }
+    if !lhs.is_object() {
+        return Ok(ScriptValue.from_bool(false))
+    }
+    let target_proto_v = try vm.get_prop_fast_or_slow(rhs, ATOM_PROTOTYPE, -1)
+    if !target_proto_v.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Function has non-object prototype in instanceof check"))
+    }
+    let target_id = target_proto_v.obj_id() as i64
+    let mut cur = vm.realm.shapes.get_proto(vm.realm.objects.iter_get(lhs.obj_id() as i64).shape_id)
+    while cur >= 0 {
+        if cur == target_id {
+            return Ok(ScriptValue.from_bool(true))
+        }
+        cur = vm.realm.shapes.get_proto(vm.realm.objects.iter_get(cur).shape_id)
+    }
+    return Ok(ScriptValue.from_bool(false))
+}
+
+fn lookup_proto_chain(vm: RegisterVm, start_proto: i64, orig_recv: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError] {
+    let mut cur = start_proto
+    while cur >= 0 {
+        let pobj = vm.realm.objects.iter_get(cur)
+        // Check virtual getters defined as accessors on prototypes!
+        if let Some(prop) = vm.realm.shapes.find_prop(pobj.shape_id, key) {
+            if (prop.attrs & PROP_ACCESSOR) != 0 {
+                let acc_idx = pobj.slots.iter_get(prop.slot as i64).payload
+                let acc = pobj.accessors.iter_get(acc_idx)
+                if acc.getter.is_undefined() { return Ok(ScriptValue.undefined()) }
+                let empty = Vec[ScriptValue].new()
+                defer empty.destroy()
+                return vm.call_value(acc.getter, orig_recv, empty)
+            }
+            return Ok(pobj.slots.iter_get(prop.slot as i64))
+        }
+        cur = vm.realm.shapes.get_proto(pobj.shape_id)
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn exec_parse_int(s: String, mut radix: i64) -> ScriptValue {
+    let len = unsafe { keel_str_byte_len(s) }
+    if len == 0 { return ScriptValue.from_f64_raw(0.0 / 0.0) }
+    let mut pos = 0
+    let mut sign: i64 = 1
+    let c0 = unsafe { keel_str_byte_at(s, 0) }
+    if c0 == 45 { sign = -1; pos += 1 }
+    else if c0 == 43 { pos += 1 }
+    if (radix == 0 || radix == 16) && pos + 1 < len && unsafe { keel_str_byte_at(s, pos) } == 48 {
+        let x = unsafe { keel_str_byte_at(s, pos + 1) }
+        if x == 120 || x == 88 {
+            radix = 16
+            pos += 2
+        }
+    }
+    if radix == 0 { radix = 10 }
+    if radix < 2 || radix > 36 { return ScriptValue.from_f64_raw(0.0 / 0.0) }
+
+    let mut acc = 0.0
+    let mut count = 0
+    while pos < len {
+        let b = unsafe { keel_str_byte_at(s, pos) }
+        let d = if b >= 48 && b <= 57 { b - 48 }
+                else if b >= 65 && b <= 90 { b - 55 }
+                else if b >= 97 && b <= 122 { b - 87 }
+                else { -1 }
+        if d < 0 || d >= radix { break }
+        acc = acc * (radix as f64) + (d as f64)
+        count += 1
+        pos += 1
+    }
+    if count == 0 { return ScriptValue.from_f64_raw(0.0 / 0.0) }
+    return ScriptValue.from_f64(acc * (sign as f64))
+}
+
+fn construct_error_builtin(vm: RegisterVm, builtin_id: i64, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let ename = if builtin_id == BI_TYPE_ERROR_CTOR { "TypeError" }
+                else if builtin_id == BI_REF_ERROR_CTOR { "ReferenceError" }
+                else if builtin_id == BI_RANGE_ERROR_CTOR { "RangeError" }
+                else if builtin_id == BI_SYNTAX_ERROR_CTOR { "SyntaxError" }
+                else { "Error" }
+    let msg = if args.len() >= 1 && !arg_at(args, 0).is_undefined() {
+        try vm.lang.to_string_val(vm, arg_at(args, 0))
+    } else {
+        ""
+    }
+    let mut has_cause = false
+    let mut cause = ScriptValue.undefined()
+    if args.len() >= 2 && arg_at(args, 1).is_object() {
+        let opts = arg_at(args, 1)
+        if try has_property_js(vm, opts.obj_id(), ATOM_CAUSE) {
+            has_cause = true
+            cause = try vm.get_prop_fast_or_slow(opts, ATOM_CAUSE, -1)
+        }
+    }
+    let oid = try vm.realm.alloc_error(ename, msg, has_cause, cause)
+    return Ok(ScriptValue.from_object(oid))
+}
+
+fn array_join_helper(vm: RegisterVm, arr_oid: u32, sep: String) -> Result[String, ScriptError] {
+    let elems = vm.realm.objects.iter_get(arr_oid as i64).elements.clone()
+    defer elems.destroy()
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut i = 0
+    while i < elems.len() {
+        if i > 0 { unsafe { keel_buf_push_str(buf, sep) } }
+        let v = elems.iter_get(i)
+        if !v.is_nullish() {
+            let s = try vm.lang.to_string_val(vm, v)
+            unsafe { keel_buf_push_str(buf, s) }
+        }
+        i += 1
+    }
+    return Ok(unsafe { keel_buf_as_str(buf) } ++ "")
+}
+
+fn dispatch_object_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let a0 = arg_at(args, 0)
+    if bid == BI_OBJECT_CTOR {
+        if a0.is_object() { return Ok(a0) }
+        return Ok(ScriptValue.from_object(try vm.realm.alloc_ordinary()))
+    }
+    if bid == BI_OBJECT_IS {
+        return Ok(ScriptValue.from_bool(a0.same_value(arg_at(args, 1))))
+    }
+    if bid == BI_OBJECT_HAS_OWN {
+        if !a0.is_object() { return Ok(ScriptValue.from_bool(false)) }
+        let key = try sem.to_prop_key(vm, arg_at(args, 1))
+        let obj = vm.realm.objects.iter_get(a0.obj_id() as i64)
+        if obj.exotic_kind == EXOTIC_ARRAY && !is_symbol_prop_key(key) {
+            let idx = parse_array_index(vm.realm.atoms.resolve(key))
+            if idx >= 0 && idx < obj.elements.len() { return Ok(ScriptValue.from_bool(true)) }
+        }
+        return Ok(ScriptValue.from_bool(match vm.realm.shapes.find_prop(obj.shape_id, key) { Some(_) => true, None => false }))
+    }
+    if bid == BI_OBJECT_HAS_OWN_PROP {
+        if !this_val.is_object() { return Ok(ScriptValue.from_bool(false)) }
+        let key = try sem.to_prop_key(vm, a0)
+        let obj = vm.realm.objects.iter_get(this_val.obj_id() as i64)
+        return Ok(ScriptValue.from_bool(match vm.realm.shapes.find_prop(obj.shape_id, key) { Some(_) => true, None => false }))
+    }
+    if bid == BI_OBJECT_TO_STRING {
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object Object]")))
+    }
+    if bid == BI_OBJECT_KEYS || bid == BI_OBJECT_VALUES || bid == BI_OBJECT_ENTRIES {
+        let out_id = try vm.realm.alloc_array(4)
+        if a0.is_object() {
+            let obj = vm.realm.objects.iter_get(a0.obj_id() as i64)
+            if obj.exotic_kind == EXOTIC_ARRAY {
+                let mut i = 0
+                while i < obj.elements.len() {
+                    let k_v = ScriptValue.from_atom(vm.realm.atoms.intern(fmt_i64(i)))
+                    let v_v = obj.elements.iter_get(i)
+                    try push_kv_mode(vm, out_id, bid, k_v, v_v)
+                    i += 1
+                }
+            }
+            let shape = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64)
+            let mut i = 0
+            while i < shape.props.len() {
+                let p = shape.props.iter_get(i)
+                if (p.attrs & PROP_ENUMERABLE) != 0 && !is_symbol_prop_key(p.key) {
+                    let k_v = ScriptValue.from_atom(p.key)
+                    let v_v = try vm.get_prop_fast_or_slow(a0, p.key, -1)
+                    try push_kv_mode(vm, out_id, bid, k_v, v_v)
+                }
+                i += 1
+            }
+        }
+        return Ok(ScriptValue.from_object(out_id))
+    }
+    if bid == BI_OBJECT_FROM_ENTRIES {
+        let oid = try vm.realm.alloc_ordinary()
+        let iter_v = try sem.get_iterator(vm, a0, false)
+        while true {
+            let step = try sem.iter_next(vm, iter_v)
+            if step.done { break }
+            let k = try sem.get_elem(vm, step.value, ScriptValue.from_i64(0))
+            let v = try sem.get_elem(vm, step.value, ScriptValue.from_i64(1))
+            let pk = try sem.to_prop_key(vm, k)
+            try vm.realm.define_own_prop(oid, pk, v, PROP_DEFAULT)
+        }
+        return Ok(ScriptValue.from_object(oid))
+    }
+    if bid == BI_OBJECT_ASSIGN {
+        if !a0.is_object() { return Ok(a0) }
+        let dst = a0.obj_id()
+        let mut ai = 1
+        while ai < args.len() {
+            let src = args.iter_get(ai)
+            if src.is_object() {
+                let sobj = vm.realm.objects.iter_get(src.obj_id() as i64)
+                let shape = vm.realm.shapes.shapes.iter_get(sobj.shape_id as i64)
+                let mut pi = 0
+                while pi < shape.props.len() {
+                    let p = shape.props.iter_get(pi)
+                    if (p.attrs & PROP_ENUMERABLE) != 0 {
+                        let pv = try vm.get_prop_fast_or_slow(src, p.key, -1)
+                        try vm.set_prop_fast_or_slow(a0, p.key, pv, -1)
+                    }
+                    pi += 1
+                }
+                let _ = dst
+            }
+            ai += 1
+        }
+        return Ok(a0)
+    }
+    if bid == BI_OBJECT_CREATE {
+        let proto = if a0.is_null() { -1 } else if a0.is_object() { a0.obj_id() as i64 } else { vm.realm.counter(CNT_PROTO_OBJECT) }
+        return Ok(ScriptValue.from_object(try vm.realm.alloc_object_with_proto(proto, EXOTIC_ORDINARY, 0)))
+    }
+    if bid == BI_OBJECT_GET_PROTO {
+        if !a0.is_object() { return Ok(ScriptValue.null()) }
+        let p = vm.realm.shapes.get_proto(vm.realm.objects.iter_get(a0.obj_id() as i64).shape_id)
+        return Ok(if p < 0 { ScriptValue.null() } else { ScriptValue.from_object(p as u32) })
+    }
+    if bid == BI_OBJECT_SET_PROTO {
+        if a0.is_object() {
+            let p1 = arg_at(args, 1)
+            let new_p = if p1.is_null() { -1 } else if p1.is_object() { p1.obj_id() as i64 } else { -1 }
+            let mut obj = vm.realm.objects.iter_get(a0.obj_id() as i64)
+            obj.shape_id = vm.realm.shapes.fork_with_proto(obj.shape_id, new_p)
+            vm.realm.update_object(a0.obj_id(), obj)
+        }
+        return Ok(a0)
+    }
+    if bid == BI_OBJECT_FREEZE || bid == BI_OBJECT_SEAL || bid == BI_OBJECT_PREVENT_EXT {
+        if a0.is_object() {
+            let mut obj = vm.realm.objects.iter_get(a0.obj_id() as i64)
+            obj.flags = if bid == BI_OBJECT_FREEZE { OBJ_FROZEN | OBJ_SEALED }
+                        else if bid == BI_OBJECT_SEAL { OBJ_SEALED }
+                        else { 0 }
+            vm.realm.update_object(a0.obj_id(), obj)
+        }
+        return Ok(a0)
+    }
+    if bid == BI_OBJECT_IS_FROZEN {
+        if !a0.is_object() { return Ok(ScriptValue.from_bool(true)) }
+        return Ok(ScriptValue.from_bool((vm.realm.objects.iter_get(a0.obj_id() as i64).flags & OBJ_FROZEN) != 0))
+    }
+    if bid == BI_OBJECT_IS_SEALED {
+        if !a0.is_object() { return Ok(ScriptValue.from_bool(true)) }
+        return Ok(ScriptValue.from_bool((vm.realm.objects.iter_get(a0.obj_id() as i64).flags & OBJ_SEALED) != 0))
+    }
+    if bid == BI_OBJECT_IS_EXTENSIBLE {
+        if !a0.is_object() { return Ok(ScriptValue.from_bool(false)) }
+        return Ok(ScriptValue.from_bool((vm.realm.objects.iter_get(a0.obj_id() as i64).flags & OBJ_EXTENSIBLE) != 0))
+    }
+    if bid == BI_OBJECT_DEFINE_PROP {
+        if !a0.is_object() { return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Object.defineProperty called on non-object")) }
+        let pk = try sem.to_prop_key(vm, arg_at(args, 1))
+        let desc = arg_at(args, 2)
+        if desc.is_object() {
+            let get_fn = try vm.get_prop_fast_or_slow(desc, vm.realm.atoms.intern("get"), -1)
+            let set_fn = try vm.get_prop_fast_or_slow(desc, vm.realm.atoms.intern("set"), -1)
+            if !get_fn.is_undefined() || !set_fn.is_undefined() {
+                try vm.realm.define_accessor(a0.obj_id(), pk, get_fn, set_fn)
+                return Ok(a0)
+            }
+            let val = try vm.get_prop_fast_or_slow(desc, ATOM_VALUE, -1)
+            let mut attrs: u8 = 0
+            if sem.is_truthy(vm.realm, try vm.get_prop_fast_or_slow(desc, vm.realm.atoms.intern("writable"), -1)) { attrs |= PROP_WRITABLE }
+            if sem.is_truthy(vm.realm, try vm.get_prop_fast_or_slow(desc, vm.realm.atoms.intern("enumerable"), -1)) { attrs |= PROP_ENUMERABLE }
+            if sem.is_truthy(vm.realm, try vm.get_prop_fast_or_slow(desc, vm.realm.atoms.intern("configurable"), -1)) { attrs |= PROP_CONFIGURABLE }
+            try vm.realm.define_own_prop(a0.obj_id(), pk, val, attrs)
+        }
+        return Ok(a0)
+    }
+    if bid == BI_OBJECT_GROUP_BY {
+        // ES2024 `Object.groupBy(items, callbackFn)` -> null-prototype object
+        let out_id = try vm.realm.alloc_object_with_proto(-1, EXOTIC_ORDINARY, 0)
+        let out_v = ScriptValue.from_object(out_id)
+        let cb = arg_at(args, 1)
+        let iter_v = try sem.get_iterator(vm, a0, false)
+        let mut idx: i64 = 0
+        while true {
+            let step = try sem.iter_next(vm, iter_v)
+            if step.done { break }
+            let cargs = Vec[ScriptValue].with_capacity(2)
+            cargs.push(step.value)
+            cargs.push(ScriptValue.from_i64(idx))
+            let k_res = try vm.call_value(cb, ScriptValue.undefined(), cargs)
+            cargs.destroy()
+            let pk = try sem.to_prop_key(vm, k_res)
+            let mut bucket = try vm.get_prop_fast_or_slow(out_v, pk, -1)
+            if bucket.is_undefined() {
+                let bid_arr = try vm.realm.alloc_array(2)
+                bucket = ScriptValue.from_object(bid_arr)
+                try vm.realm.define_own_prop(out_id, pk, bucket, PROP_DEFAULT)
+            }
+            let mut bobj = vm.realm.objects.iter_get(bucket.obj_id() as i64)
+            bobj.elements.push(step.value)
+            vm.realm.update_object(bucket.obj_id(), bobj)
+            idx += 1
+        }
+        return Ok(out_v)
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn push_kv_mode(vm: RegisterVm, out_arr: u32, bid: i64, k: ScriptValue, v: ScriptValue) -> Result[void, ScriptError] {
+    if bid == BI_OBJECT_KEYS {
+        let mut o = vm.realm.objects.iter_get(out_arr as i64)
+        o.elements.push(k)
+        vm.realm.update_object(out_arr, o)
+    } else if bid == BI_OBJECT_VALUES {
+        let mut o = vm.realm.objects.iter_get(out_arr as i64)
+        o.elements.push(v)
+        vm.realm.update_object(out_arr, o)
+    } else {
+        let pid = try vm.realm.alloc_array(2)
+        let mut po = vm.realm.objects.iter_get(pid as i64)
+        po.elements.push(k)
+        po.elements.push(v)
+        vm.realm.update_object(pid, po)
+        let mut o = vm.realm.objects.iter_get(out_arr as i64)
+        o.elements.push(ScriptValue.from_object(pid))
+        vm.realm.update_object(out_arr, o)
+    }
+    return Ok(void)
+}
+
+fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if bid == BI_ARRAY_CTOR {
+        let dummy = NativeFnCell { name_atom: 0, builtin_id: bid, host_idx: -1, has_bound_recv: false, bound_recv: ScriptValue.undefined(), aux_i64: 0, aux_val: ScriptValue.undefined() }
+        return sem.construct_builtin(vm, bid, args, dummy)
+    }
+    if bid == BI_ARRAY_IS_ARRAY {
+        let a0 = arg_at(args, 0)
+        if !a0.is_object() { return Ok(ScriptValue.from_bool(false)) }
+        return Ok(ScriptValue.from_bool(vm.realm.objects.iter_get(a0.obj_id() as i64).exotic_kind == EXOTIC_ARRAY))
+    }
+    if bid == BI_ARRAY_OF {
+        let aid = try vm.realm.alloc_array(args.len())
+        let mut aobj = vm.realm.objects.iter_get(aid as i64)
+        aobj.elements.extend(args)
+        vm.realm.update_object(aid, aobj)
+        return Ok(ScriptValue.from_object(aid))
+    }
+    if bid == BI_ARRAY_FROM {
+        let src = arg_at(args, 0)
+        let map_fn = arg_at(args, 1)
+        let has_map = is_callable_obj(vm.realm, map_fn)
+        let this_arg = arg_at(args, 2)
+        let out_id = try vm.realm.alloc_array(4)
+        let iter_res = sem.get_iterator(vm, src, false)
+        match iter_res {
+            Ok(iter_v) => {
+                let mut idx: i64 = 0
+                while true {
+                    let step = try sem.iter_next(vm, iter_v)
+                    if step.done { break }
+                    let mut item = step.value
+                    if has_map {
+                        let margs = Vec[ScriptValue].with_capacity(2)
+                        margs.push(item)
+                        margs.push(ScriptValue.from_i64(idx))
+                        item = try vm.call_value(map_fn, this_arg, margs)
+                        margs.destroy()
+                    }
+                    let mut o = vm.realm.objects.iter_get(out_id as i64)
+                    o.elements.push(item)
+                    vm.realm.update_object(out_id, o)
+                    idx += 1
+                }
+            },
+            Err(_) => {
+                let len_v = try vm.get_prop_fast_or_slow(src, ATOM_LENGTH, -1)
+                let len = (try js_to_number(vm, len_v)) as i64
+                let mut idx: i64 = 0
+                while idx < len {
+                    let mut item = try sem.get_elem(vm, src, ScriptValue.from_i64(idx))
+                    if has_map {
+                        let margs = Vec[ScriptValue].with_capacity(2)
+                        margs.push(item)
+                        margs.push(ScriptValue.from_i64(idx))
+                        item = try vm.call_value(map_fn, this_arg, margs)
+                        margs.destroy()
+                    }
+                    let mut o = vm.realm.objects.iter_get(out_id as i64)
+                    o.elements.push(item)
+                    vm.realm.update_object(out_id, o)
+                    idx += 1
+                }
+            },
+        }
+        return Ok(ScriptValue.from_object(out_id))
+    }
+    if bid == BI_ARRAY_FROM_ASYNC {
+        return exec_array_from_async(sem, vm, arg_at(args, 0), arg_at(args, 1), arg_at(args, 2))
+    }
+
+    if !this_val.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Array method called on non-object"))
+    }
+    let oid = this_val.obj_id()
+    if bid == BI_ARR_VALUES {
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
+            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+        })
+    }
+    if bid == BI_ARR_KEYS {
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: ITER_ARRAY_KEYS, done: false, index: 0, step_count: 0, limit: 0,
+            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+        })
+    }
+    if bid == BI_ARR_ENTRIES {
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: ITER_ARRAY_ENTRIES, done: false, index: 0, step_count: 0, limit: 0,
+            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+        })
+    }
+
+    let mut obj = vm.realm.objects.iter_get(oid as i64)
+    let len = obj.elements.len()
+
+    if bid == BI_ARR_PUSH {
+        obj.elements.extend(args)
+        let nlen = obj.elements.len()
+        vm.realm.update_object(oid, obj)
+        return Ok(ScriptValue.from_i64(nlen))
+    }
+    if bid == BI_ARR_POP {
+        let v = obj.elements.pop() orelse ScriptValue.undefined()
+        vm.realm.update_object(oid, obj)
+        return Ok(v)
+    }
+    if bid == BI_ARR_SHIFT {
+        let v = obj.elements.remove(0) orelse ScriptValue.undefined()
+        vm.realm.update_object(oid, obj)
+        return Ok(v)
+    }
+    if bid == BI_ARR_UNSHIFT {
+        let next = Vec[ScriptValue].with_capacity(args.len() + len)
+        next.extend(args)
+        next.extend(obj.elements)
+        let old = obj.elements
+        old.destroy()
+        obj.elements = next
+        let nlen = obj.elements.len()
+        vm.realm.update_object(oid, obj)
+        return Ok(ScriptValue.from_i64(nlen))
+    }
+    if bid == BI_ARR_AT {
+        let mut idx = (try js_to_number(vm, arg_at(args, 0))) as i64
+        if idx < 0 { idx = len + idx }
+        if idx < 0 || idx >= len { return Ok(ScriptValue.undefined()) }
+        return Ok(obj.elements.iter_get(idx))
+    }
+    if bid == BI_ARR_WITH {
+        // ES2023 `arr.with(index, value)` non-mutating copy!
+        let mut idx = (try js_to_number(vm, arg_at(args, 0))) as i64
+        if idx < 0 { idx = len + idx }
+        if idx < 0 || idx >= len {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid index in Array.prototype.with"))
+        }
+        let cloned = obj.elements.clone()
+        let _ = cloned.set(idx, arg_at(args, 1))
+        let out_id = try vm.realm.alloc_array(0)
+        let mut o = vm.realm.objects.iter_get(out_id as i64)
+        let empty_old = o.elements
+        empty_old.destroy()
+        o.elements = cloned
+        vm.realm.update_object(out_id, o)
+        return Ok(ScriptValue.from_object(out_id))
+    }
+    if bid == BI_ARR_SLICE {
+        let mut s = if arg_at(args, 0).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
+        let mut e = if arg_at(args, 1).is_undefined() { len } else { (try js_to_number(vm, arg_at(args, 1))) as i64 }
+        if s < 0 { s = if len + s < 0 { 0 } else { len + s } }
+        if s > len { s = len }
+        if e < 0 { e = if len + e < 0 { 0 } else { len + e } }
+        if e > len { e = len }
+        let out_id = try vm.realm.alloc_array(if e > s { e - s } else { 0 })
+        let mut o = vm.realm.objects.iter_get(out_id as i64)
+        let mut i = s
+        while i < e {
+            o.elements.push(obj.elements.iter_get(i))
+            i += 1
+        }
+        vm.realm.update_object(out_id, o)
+        return Ok(ScriptValue.from_object(out_id))
+    }
+    if bid == BI_ARR_SPLICE || bid == BI_ARR_TO_SPLICED {
+        let is_copy = bid == BI_ARR_TO_SPLICED
+        let src = obj.elements
+        let mut start = if args.len() == 0 { len } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
+        if start < 0 { start = if len + start < 0 { 0 } else { len + start } }
+        if start > len { start = len }
+        let mut del_cnt = if args.len() == 0 { 0 } else if args.len() == 1 { len - start } else { (try js_to_number(vm, arg_at(args, 1))) as i64 }
+        if del_cnt < 0 { del_cnt = 0 }
+        if del_cnt > len - start { del_cnt = len - start }
+
+        let updated = Vec[ScriptValue].with_capacity(len - del_cnt + (if args.len() > 2 { args.len() - 2 } else { 0 }))
+        let removed = Vec[ScriptValue].with_capacity(del_cnt)
+        let mut i = 0
+        while i < start { updated.push(src.iter_get(i)); i += 1 }
+        while i < start + del_cnt { removed.push(src.iter_get(i)); i += 1 }
+        let mut ins = 2
+        while ins < args.len() { updated.push(args.iter_get(ins)); ins += 1 }
+        while i < len { updated.push(src.iter_get(i)); i += 1 }
+
+        if is_copy {
+            removed.destroy()
+            let out_id = try vm.realm.alloc_array(0)
+            let mut o = vm.realm.objects.iter_get(out_id as i64)
+            let eold = o.elements
+            eold.destroy()
+            o.elements = updated
+            vm.realm.update_object(out_id, o)
+            return Ok(ScriptValue.from_object(out_id))
+        }
+        let old_elems = obj.elements
+        old_elems.destroy()
+        obj.elements = updated
+        vm.realm.update_object(oid, obj)
+        let rem_id = try vm.realm.alloc_array(0)
+        let mut ro = vm.realm.objects.iter_get(rem_id as i64)
+        let reold = ro.elements
+        reold.destroy()
+        ro.elements = removed
+        vm.realm.update_object(rem_id, ro)
+        return Ok(ScriptValue.from_object(rem_id))
+    }
+    if bid == BI_ARR_CONCAT {
+        let out_id = try vm.realm.alloc_array(len + args.len())
+        let mut o = vm.realm.objects.iter_get(out_id as i64)
+        o.elements.extend(obj.elements)
+        let mut ai = 0
+        while ai < args.len() {
+            let v = args.iter_get(ai)
+            if v.is_object() && vm.realm.objects.iter_get(v.obj_id() as i64).exotic_kind == EXOTIC_ARRAY {
+                o.elements.extend(vm.realm.objects.iter_get(v.obj_id() as i64).elements)
+            } else {
+                o.elements.push(v)
+            }
+            ai += 1
+        }
+        vm.realm.update_object(out_id, o)
+        return Ok(ScriptValue.from_object(out_id))
+    }
+    if bid == BI_ARR_JOIN {
+        let sep = if arg_at(args, 0).is_undefined() { "," } else { try sem.to_string_val(vm, arg_at(args, 0)) }
+        let joined = try array_join_helper(vm, oid, sep)
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(joined)))
+    }
+    if bid == BI_ARR_INDEX_OF || bid == BI_ARR_INCLUDES {
+        let needle = arg_at(args, 0)
+        let mut from = if args.len() >= 2 { (try js_to_number(vm, arg_at(args, 1))) as i64 } else { 0 }
+        if from < 0 { from = if len + from < 0 { 0 } else { len + from } }
+        let mut i = from
+        while i < len {
+            let item = obj.elements.iter_get(i)
+            let eq = if bid == BI_ARR_INCLUDES { item.same_value_zero(needle) } else { item.strict_eq(needle) }
+            if eq {
+                return Ok(if bid == BI_ARR_INCLUDES { ScriptValue.from_bool(true) } else { ScriptValue.from_i64(i) })
+            }
+            i += 1
+        }
+        return Ok(if bid == BI_ARR_INCLUDES { ScriptValue.from_bool(false) } else { ScriptValue.from_i64(-1) })
+    }
+    if bid == BI_ARR_LAST_INDEX_OF {
+        let needle = arg_at(args, 0)
+        let mut i = if args.len() >= 2 { (try js_to_number(vm, arg_at(args, 1))) as i64 } else { len - 1 }
+        if i < 0 { i = len + i }
+        if i >= len { i = len - 1 }
+        while i >= 0 {
+            if obj.elements.iter_get(i).strict_eq(needle) {
+                return Ok(ScriptValue.from_i64(i))
+            }
+            i -= 1
+        }
+        return Ok(ScriptValue.from_i64(-1))
+    }
+    if bid == BI_ARR_REVERSE || bid == BI_ARR_TO_REVERSED {
+        if bid == BI_ARR_REVERSE {
+            obj.elements.reverse()
+            return Ok(this_val)
+        }
+        let cloned = obj.elements.clone()
+        cloned.reverse()
+        let out_id = try vm.realm.alloc_array(0)
+        let mut o = vm.realm.objects.iter_get(out_id as i64)
+        let eold = o.elements
+        eold.destroy()
+        o.elements = cloned
+        vm.realm.update_object(out_id, o)
+        return Ok(ScriptValue.from_object(out_id))
+    }
+    if bid == BI_ARR_SORT || bid == BI_ARR_TO_SORTED {
+        let cmp_fn = arg_at(args, 0)
+        let has_cmp = is_callable_obj(vm.realm, cmp_fn)
+        let work = obj.elements.clone()
+        // Insertion sort so custom JS comparator functions can execute VM bytecode and propagate exceptions!
+        let mut i = 1
+        while i < work.len() {
+            let key_v = work.iter_get(i)
+            let mut j = i - 1
+            while j >= 0 {
+                let left_v = work.iter_get(j)
+                let order = if has_cmp {
+                    let cargs = Vec[ScriptValue].with_capacity(2)
+                    cargs.push(left_v)
+                    cargs.push(key_v)
+                    let r = vm.call_value(cmp_fn, ScriptValue.undefined(), cargs)
+                    cargs.destroy()
+                    match r {
+                        Ok(cv) => try js_to_number(vm, cv),
+                        Err(e) => { work.destroy(); return Err(e) },
+                    }
+                } else {
+                    let ls = match sem.to_string_val(vm, left_v) { Ok(s) => s, Err(e) => { work.destroy(); return Err(e) } }
+                    let rs = match sem.to_string_val(vm, key_v) { Ok(s) => s, Err(e) => { work.destroy(); return Err(e) } }
+                    compare_strings_lex(ls, rs) as f64
+                }
+                if order > 0.0 {
+                    let _ = work.set(j + 1, left_v)
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            let _ = work.set(j + 1, key_v)
+            i += 1
+        }
+        if bid == BI_ARR_SORT {
+            let mut cur_obj = vm.realm.objects.iter_get(oid as i64)
+            let old = cur_obj.elements
+            old.destroy()
+            cur_obj.elements = work
+            vm.realm.update_object(oid, cur_obj)
+            return Ok(this_val)
+        }
+        let out_id = try vm.realm.alloc_array(0)
+        let mut o = vm.realm.objects.iter_get(out_id as i64)
+        let eold = o.elements
+        eold.destroy()
+        o.elements = work
+        vm.realm.update_object(out_id, o)
+        return Ok(ScriptValue.from_object(out_id))
+    }
+    if bid == BI_ARR_FILL {
+        let fill_v = arg_at(args, 0)
+        let mut s = if arg_at(args, 1).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 1))) as i64 }
+        let mut e = if arg_at(args, 2).is_undefined() { len } else { (try js_to_number(vm, arg_at(args, 2))) as i64 }
+        if s < 0 { s = if len + s < 0 { 0 } else { len + s } }
+        if e < 0 { e = if len + e < 0 { 0 } else { len + e } }
+        if e > len { e = len }
+        let mut i = s
+        while i < e { let _ = obj.elements.set(i, fill_v); i += 1 }
+        return Ok(this_val)
+    }
+    if bid == BI_ARR_FLAT {
+        let depth = if arg_at(args, 0).is_undefined() { 1 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
+        let out_id = try vm.realm.alloc_array(len)
+        flatten_into(vm, out_id, obj.elements, depth)
+        return Ok(ScriptValue.from_object(out_id))
+    }
+
+    // Higher-order Array methods (`forEach`, `map`, `filter`, `reduce`, `reduceRight`, `some`, `every`, `find`, `findIndex`, `findLast`, `findLastIndex`, `flatMap`)
+    let cb = arg_at(args, 0)
+    let this_arg = arg_at(args, 1)
+    let snap = obj.elements.clone()
+    defer snap.destroy()
+
+    if bid == BI_ARR_REDUCE || bid == BI_ARR_REDUCE_RIGHT {
+        let is_right = bid == BI_ARR_REDUCE_RIGHT
+        let mut acc = ScriptValue.undefined()
+        let mut i: i64 = if is_right { snap.len() - 1 } else { 0 }
+        if args.len() >= 2 {
+            acc = arg_at(args, 1)
+        } else {
+            if snap.len() == 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Reduce of empty array with no initial value"))
+            }
+            acc = snap.iter_get(i)
+            i = if is_right { i - 1 } else { i + 1 }
+        }
+        while if is_right { i >= 0 } else { i < snap.len() } {
+            let cargs = Vec[ScriptValue].with_capacity(4)
+            cargs.push(acc)
+            cargs.push(snap.iter_get(i))
+            cargs.push(ScriptValue.from_i64(i))
+            cargs.push(this_val)
+            acc = try vm.call_value(cb, ScriptValue.undefined(), cargs)
+            cargs.destroy()
+            i = if is_right { i - 1 } else { i + 1 }
+        }
+        return Ok(acc)
+    }
+
+    if bid == BI_ARR_FIND_LAST || bid == BI_ARR_FIND_LAST_INDEX {
+        let mut i = snap.len() - 1
+        while i >= 0 {
+            let item = snap.iter_get(i)
+            let cargs = Vec[ScriptValue].with_capacity(3)
+            cargs.push(item)
+            cargs.push(ScriptValue.from_i64(i))
+            cargs.push(this_val)
+            let ok = try vm.call_value(cb, this_arg, cargs)
+            cargs.destroy()
+            if sem.is_truthy(vm.realm, ok) {
+                return Ok(if bid == BI_ARR_FIND_LAST { item } else { ScriptValue.from_i64(i) })
+            }
+            i -= 1
+        }
+        return Ok(if bid == BI_ARR_FIND_LAST { ScriptValue.undefined() } else { ScriptValue.from_i64(-1) })
+    }
+
+    let out_arr = if bid == BI_ARR_MAP || bid == BI_ARR_FILTER || bid == BI_ARR_FLAT_MAP {
+        try vm.realm.alloc_array(snap.len())
+    } else {
+        0
+    }
+
+    let mut i = 0
+    while i < snap.len() {
+        let item = snap.iter_get(i)
+        let cargs = Vec[ScriptValue].with_capacity(3)
+        cargs.push(item)
+        cargs.push(ScriptValue.from_i64(i))
+        cargs.push(this_val)
+        let r = try vm.call_value(cb, this_arg, cargs)
+        cargs.destroy()
+
+        if bid == BI_ARR_MAP {
+            let mut o = vm.realm.objects.iter_get(out_arr as i64)
+            o.elements.push(r)
+            vm.realm.update_object(out_arr, o)
+        } else if bid == BI_ARR_FILTER {
+            if sem.is_truthy(vm.realm, r) {
+                let mut o = vm.realm.objects.iter_get(out_arr as i64)
+                o.elements.push(item)
+                vm.realm.update_object(out_arr, o)
+            }
+        } else if bid == BI_ARR_FLAT_MAP {
+            let mut o = vm.realm.objects.iter_get(out_arr as i64)
+            if r.is_object() && vm.realm.objects.iter_get(r.obj_id() as i64).exotic_kind == EXOTIC_ARRAY {
+                o.elements.extend(vm.realm.objects.iter_get(r.obj_id() as i64).elements)
+            } else {
+                o.elements.push(r)
+            }
+            vm.realm.update_object(out_arr, o)
+        } else if bid == BI_ARR_SOME {
+            if sem.is_truthy(vm.realm, r) { return Ok(ScriptValue.from_bool(true)) }
+        } else if bid == BI_ARR_EVERY {
+            if !sem.is_truthy(vm.realm, r) { return Ok(ScriptValue.from_bool(false)) }
+        } else if bid == BI_ARR_FIND {
+            if sem.is_truthy(vm.realm, r) { return Ok(item) }
+        } else if bid == BI_ARR_FIND_INDEX {
+            if sem.is_truthy(vm.realm, r) { return Ok(ScriptValue.from_i64(i)) }
+        }
+        i += 1
+    }
+    if bid == BI_ARR_MAP || bid == BI_ARR_FILTER || bid == BI_ARR_FLAT_MAP {
+        return Ok(ScriptValue.from_object(out_arr))
+    }
+    if bid == BI_ARR_SOME { return Ok(ScriptValue.from_bool(false)) }
+    if bid == BI_ARR_EVERY { return Ok(ScriptValue.from_bool(true)) }
+    if bid == BI_ARR_FIND_INDEX { return Ok(ScriptValue.from_i64(-1)) }
+    return Ok(ScriptValue.undefined())
+}
+
+fn flatten_into(vm: RegisterVm, out_id: u32, elems: Vec[ScriptValue], depth: i64) -> void {
+    let mut i = 0
+    while i < elems.len() {
+        let v = elems.iter_get(i)
+        if depth > 0 && v.is_object() && vm.realm.objects.iter_get(v.obj_id() as i64).exotic_kind == EXOTIC_ARRAY {
+            let sub = vm.realm.objects.iter_get(v.obj_id() as i64).elements.clone()
+            flatten_into(vm, out_id, sub, depth - 1)
+            sub.destroy()
+        } else {
+            let mut o = vm.realm.objects.iter_get(out_id as i64)
+            o.elements.push(v)
+            vm.realm.update_object(out_id, o)
+        }
+        i += 1
+    }
+}
+
+// ES2026 `Array.fromAsync(asyncItems, mapfn?, thisArg?)`
+fn exec_array_from_async(sem: TsSemantics, vm: RegisterVm, items: ScriptValue, map_fn: ScriptValue, this_arg: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    let out_promise = try vm.alloc_promise_object()
+    let out_arr = try vm.realm.alloc_array(4)
+    let has_map = is_callable_obj(vm.realm, map_fn)
+
+    // Check async iterator first (`[Symbol.asyncIterator]`), else sync iterator whose values may be Promises!
+    let akey = symbol_to_prop_key(SYM_ASYNC_ITERATOR)
+    let afn = if items.is_object() { try vm.get_prop_fast_or_slow(items, akey, -1) } else { ScriptValue.undefined() }
+    if !afn.is_nullish() {
+        let empty = Vec[ScriptValue].new()
+        let aiter = match vm.call_value(afn, items, empty) {
+            Ok(it) => it,
+            Err(e) => {
+                empty.destroy()
+                let je = try vm.error_to_js_val(e)
+                try vm.settle_promise(out_promise, false, je)
+                return Ok(ScriptValue.from_object(out_promise))
+            },
+        }
+        empty.destroy()
+        try step_array_from_async_iter(vm, aiter, out_arr, out_promise, map_fn, has_map, this_arg, 0)
+        return Ok(ScriptValue.from_object(out_promise))
+    }
+
+    let iter_res = sem.get_iterator(vm, items, false)
+    match iter_res {
+        Ok(siter) => {
+            try step_array_from_sync_iter_of_promises(sem, vm, siter, out_arr, out_promise, map_fn, has_map, this_arg, 0)
+        },
+        Err(e) => {
+            let je = try vm.error_to_js_val(e)
+            try vm.settle_promise(out_promise, false, je)
+        },
+    }
+    return Ok(ScriptValue.from_object(out_promise))
+}
+
+fn step_array_from_async_iter(vm: RegisterVm, aiter: ScriptValue, out_arr: u32, out_promise: u32, map_fn: ScriptValue, has_map: bool, this_arg: ScriptValue, idx: i64) -> Result[void, ScriptError] {
+    let next_fn = try vm.get_prop_fast_or_slow(aiter, ATOM_NEXT, -1)
+    let empty = Vec[ScriptValue].new()
+    let step_p = try vm.call_value(next_fn, aiter, empty)
+    empty.destroy()
+    let pid = try vm.wrap_into_promise(step_p)
+
+    // Store continuation state in a helper object attached to `BI_ARRAY_FROM_ASYNC_STEP`
+    let st_oid = try vm.realm.alloc_ordinary()
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("mode"), ScriptValue.from_i64(1), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("iter"), aiter, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("arr"), ScriptValue.from_object(out_arr), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("prom"), ScriptValue.from_object(out_promise), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("map"), if has_map { map_fn } else { ScriptValue.undefined() }, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("thisArg"), this_arg, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("idx"), ScriptValue.from_i64(idx), PROP_DEFAULT)
+
+    let cb_fn = try make_aux_native_fn(vm, BI_ARRAY_FROM_ASYNC_STEP, 0, ScriptValue.from_object(st_oid))
+    let rej_fn = try make_promise_Capabilities_fn(vm, out_promise, false)
+    vm.attach_promise_reaction(pid, cb_fn, rej_fn, -1, -1)
+    return Ok(void)
+}
+
+fn step_array_from_sync_iter_of_promises(sem: TsSemantics, vm: RegisterVm, siter: ScriptValue, out_arr: u32, out_promise: u32, map_fn: ScriptValue, has_map: bool, this_arg: ScriptValue, idx: i64) -> Result[void, ScriptError] {
+    let step = try sem.iter_next(vm, siter)
+    if step.done {
+        try vm.settle_promise(out_promise, true, ScriptValue.from_object(out_arr))
+        return Ok(void)
+    }
+    let pid = try vm.wrap_into_promise(step.value)
+    let st_oid = try vm.realm.alloc_ordinary()
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("mode"), ScriptValue.from_i64(2), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("iter"), siter, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("arr"), ScriptValue.from_object(out_arr), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("prom"), ScriptValue.from_object(out_promise), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("map"), if has_map { map_fn } else { ScriptValue.undefined() }, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("thisArg"), this_arg, PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("idx"), ScriptValue.from_i64(idx), PROP_DEFAULT)
+
+    let cb_fn = try make_aux_native_fn(vm, BI_ARRAY_FROM_ASYNC_STEP, 0, ScriptValue.from_object(st_oid))
+    let rej_fn = try make_promise_Capabilities_fn(vm, out_promise, false)
+    vm.attach_promise_reaction(pid, cb_fn, rej_fn, -1, -1)
+    return Ok(void)
+}
+
+fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if bid == BI_STRING_CTOR {
+        if args.len() == 0 { return Ok(ScriptValue.from_atom(ATOM_EMPTY)) }
+        let a0 = arg_at(args, 0)
+        if a0.is_symbol() {
+            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("Symbol(" ++ vm.realm.atoms.symbol_desc(a0.aux) ++ ")")))
+        }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(try sem.to_string_val(vm, a0))))
+    }
+    if bid == BI_STRING_FROM_CHAR_CODE || bid == BI_STRING_FROM_CODE_POINT {
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        let mut i = 0
+        while i < args.len() {
+            let cp = (try js_to_number(vm, args.iter_get(i))) as i64
+            push_utf8_codepoint(buf, if bid == BI_STRING_FROM_CHAR_CODE { cp & 0xffff } else { cp })
+            i += 1
+        }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } ++ "")))
+    }
+    if bid == BI_STRING_RAW {
+        let tmpl = arg_at(args, 0)
+        let raw_arr = try vm.get_prop_fast_or_slow(tmpl, ATOM_RAW, -1)
+        let rlen = (try js_to_number(vm, try vm.get_prop_fast_or_slow(raw_arr, ATOM_LENGTH, -1))) as i64
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        let mut i: i64 = 0
+        while i < rlen {
+            let seg = try sem.to_string_val(vm, try sem.get_elem(vm, raw_arr, ScriptValue.from_i64(i)))
+            unsafe { keel_buf_push_str(buf, seg) }
+            if i + 1 < rlen && i + 1 < args.len() {
+                let sub = try sem.to_string_val(vm, args.iter_get(i + 1))
+                unsafe { keel_buf_push_str(buf, sub) }
+            }
+            i += 1
+        }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } ++ "")))
+    }
+
+    let s = try sem.to_string_val(vm, this_val)
+    let sid = vm.realm.atoms.intern(s)
+    let asc = vm.realm.atoms.is_ascii(sid)
+    let ulen = utf16_len(s, asc)
+
+    if bid == BI_STR_ITER {
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: ITER_STRING_CHARS, done: false, index: 0, step_count: 0, limit: 0,
+            target: ScriptValue.from_atom(sid), fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+        })
+    }
+    if bid == BI_STR_IS_WELL_FORMED {
+        return Ok(ScriptValue.from_bool(utf16_is_well_formed(s, asc)))
+    }
+    if bid == BI_STR_TO_WELL_FORMED {
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(utf16_to_well_formed(s, asc))))
+    }
+    if bid == BI_STR_CHAR_AT || bid == BI_STR_AT {
+        let mut idx = if arg_at(args, 0).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
+        if bid == BI_STR_AT && idx < 0 { idx = ulen + idx }
+        if idx < 0 || idx >= ulen {
+            return Ok(if bid == BI_STR_AT { ScriptValue.undefined() } else { ScriptValue.from_atom(ATOM_EMPTY) })
+        }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(utf16_slice(s, asc, idx, idx + 1))))
+    }
+    if bid == BI_STR_CHAR_CODE_AT || bid == BI_STR_CODE_POINT_AT {
+        let idx = if arg_at(args, 0).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
+        let cu = utf16_code_unit_at(s, asc, idx)
+        if cu < 0 {
+            return Ok(if bid == BI_STR_CODE_POINT_AT { ScriptValue.undefined() } else { ScriptValue.from_f64_raw(0.0 / 0.0) })
+        }
+        if bid == BI_STR_CODE_POINT_AT && cu >= 0xd800 && cu <= 0xdbff && idx + 1 < ulen {
+            let lo = utf16_code_unit_at(s, asc, idx + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                return Ok(ScriptValue.from_i64(0x10000 + ((cu - 0xd800) << 10) + (lo - 0xdc00)))
+            }
+        }
+        return Ok(ScriptValue.from_i64(cu))
+    }
+    if bid == BI_STR_SLICE || bid == BI_STR_SUBSTRING {
+        let mut st = if arg_at(args, 0).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
+        let mut en = if arg_at(args, 1).is_undefined() { ulen } else { (try js_to_number(vm, arg_at(args, 1))) as i64 }
+        if bid == BI_STR_SLICE {
+            if st < 0 { st = if ulen + st < 0 { 0 } else { ulen + st } }
+            if en < 0 { en = if ulen + en < 0 { 0 } else { ulen + en } }
+        } else {
+            if st < 0 { st = 0 }
+            if en < 0 { en = 0 }
+            if st > en { let tmp = st; st = en; en = tmp }
+        }
+        if st > ulen { st = ulen }
+        if en > ulen { en = ulen }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(utf16_slice(s, asc, st, en))))
+    }
+    if bid == BI_STR_INDEX_OF {
+        let needle = try sem.to_string_val(vm, arg_at(args, 0))
+        let start = if args.len() >= 2 { (try js_to_number(vm, arg_at(args, 1))) as i64 } else { 0 }
+        let clamped = if start < 0 { 0 } else { start }
+        return match find_byte_offset(s, needle, clamped) {
+            Some(off) => Ok(ScriptValue.from_i64(off)),
+            None => Ok(ScriptValue.from_i64(-1)),
+        }
+    }
+    if bid == BI_STR_INCLUDES {
+        let needle = try sem.to_string_val(vm, arg_at(args, 0))
+        return Ok(ScriptValue.from_bool(contains(s, needle)))
+    }
+    if bid == BI_STR_STARTS_WITH {
+        let needle = try sem.to_string_val(vm, arg_at(args, 0))
+        return Ok(ScriptValue.from_bool(starts_with(s, needle)))
+    }
+    if bid == BI_STR_ENDS_WITH {
+        let needle = try sem.to_string_val(vm, arg_at(args, 0))
+        return Ok(ScriptValue.from_bool(ends_with(s, needle)))
+    }
+    if bid == BI_STR_TRIM { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(trim(s)))) }
+    if bid == BI_STR_TRIM_START { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(trim_start(s)))) }
+    if bid == BI_STR_TRIM_END { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(trim_end(s)))) }
+    if bid == BI_STR_TO_LOWER { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(to_lower(s)))) }
+    if bid == BI_STR_TO_UPPER { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(to_upper(s)))) }
+    if bid == BI_STR_REPEAT {
+        let cnt = (try js_to_number(vm, arg_at(args, 0))) as i64
+        if cnt < 0 { return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat")) }
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        let mut i = 0
+        while i < cnt { unsafe { keel_buf_push_str(buf, s) }; i += 1 }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } ++ "")))
+    }
+    if bid == BI_STR_PAD_START || bid == BI_STR_PAD_END {
+        let target_len = (try js_to_number(vm, arg_at(args, 0))) as i64
+        if target_len <= ulen { return Ok(ScriptValue.from_atom(sid)) }
+        let pad_s = if arg_at(args, 1).is_undefined() { " " } else { try sem.to_string_val(vm, arg_at(args, 1)) }
+        let pad_ul = utf16_len(pad_s, vm.realm.atoms.is_ascii(vm.realm.atoms.intern(pad_s)))
+        if pad_ul == 0 { return Ok(ScriptValue.from_atom(sid)) }
+        let needed = target_len - ulen
+        let mut fill = ""
+        while utf16_len(fill, false) < needed {
+            fill = fill ++ pad_s
+        }
+        fill = utf16_slice(fill, false, 0, needed)
+        let res = if bid == BI_STR_PAD_START { fill ++ s } else { s ++ fill }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(res)))
+    }
+    if bid == BI_STR_SPLIT {
+        let out_id = try vm.realm.alloc_array(4)
+        if arg_at(args, 0).is_undefined() {
+            let mut o = vm.realm.objects.iter_get(out_id as i64)
+            o.elements.push(ScriptValue.from_atom(sid))
+            vm.realm.update_object(out_id, o)
+            return Ok(ScriptValue.from_object(out_id))
+        }
+        let sep = try sem.to_string_val(vm, arg_at(args, 0))
+        let slen = unsafe { keel_str_byte_len(s) }
+        let sep_len = unsafe { keel_str_byte_len(sep) }
+        let mut o = vm.realm.objects.iter_get(out_id as i64)
+        if sep_len == 0 {
+            let mut i = 0
+            while i < ulen {
+                o.elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(utf16_slice(s, asc, i, i + 1))))
+                i += 1
+            }
+            vm.realm.update_object(out_id, o)
+            return Ok(ScriptValue.from_object(out_id))
+        }
+        let mut cur = 0
+        while cur <= slen {
+            match find_byte_offset(s, sep, cur) {
+                Some(found) => {
+                    o.elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(byte_slice_raw(s, cur, found))))
+                    cur = found + sep_len
+                },
+                None => {
+                    o.elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(byte_slice_raw(s, cur, slen))))
+                    break
+                },
+            }
+        }
+        vm.realm.update_object(out_id, o)
+        return Ok(ScriptValue.from_object(out_id))
+    }
+    if bid == BI_STR_REPLACE || bid == BI_STR_REPLACE_ALL {
+        let search = try sem.to_string_val(vm, arg_at(args, 0))
+        let rep = try sem.to_string_val(vm, arg_at(args, 1))
+        let slen = unsafe { keel_str_byte_len(s) }
+        let nlen = unsafe { keel_str_byte_len(search) }
+        if nlen == 0 {
+            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(rep ++ s)))
+        }
+        if bid == BI_STR_REPLACE {
+            if let Some(off) = find_byte_offset(s, search, 0) {
+                let out = byte_slice_raw(s, 0, off) ++ rep ++ byte_slice_raw(s, off + nlen, slen)
+                return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+            }
+            return Ok(ScriptValue.from_atom(sid))
+        }
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        let mut cur = 0
+        while cur <= slen {
+            match find_byte_offset(s, search, cur) {
+                Some(off) => {
+                    unsafe {
+                        keel_buf_push_str(buf, byte_slice_raw(s, cur, off))
+                        keel_buf_push_str(buf, rep)
+                    }
+                    cur = off + nlen
+                },
+                None => {
+                    unsafe { keel_buf_push_str(buf, byte_slice_raw(s, cur, slen)) }
+                    break
+                },
+            }
+        }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } ++ "")))
+    }
+    if bid == BI_STR_MATCH {
+        let a0 = arg_at(args, 0)
+        let pat = if a0.is_object() && vm.realm.objects.iter_get(a0.obj_id() as i64).exotic_kind == EXOTIC_REGEXP {
+            vm.realm.regexps.iter_get(vm.realm.objects.iter_get(a0.obj_id() as i64).exotic_idx as i64).pattern
+        } else {
+            try sem.to_string_val(vm, a0)
+        }
+        if let Some(m) = exec_regexp_match_first(pat, s) {
+            let aid = try vm.realm.alloc_array(1)
+            let mut ao = vm.realm.objects.iter_get(aid as i64)
+            ao.elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(m.text)))
+            vm.realm.update_object(aid, ao)
+            return Ok(ScriptValue.from_object(aid))
+        }
+        return Ok(ScriptValue.null())
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn dispatch_scalar_and_math_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let a0 = arg_at(args, 0)
+    if bid == BI_NUMBER_CTOR {
+        if args.len() == 0 { return Ok(ScriptValue.from_i64(0)) }
+        return Ok(ScriptValue.from_f64(try js_to_number(vm, a0)))
+    }
+    if bid == BI_NUM_IS_NAN {
+        return Ok(ScriptValue.from_bool(a0.is_number() && is_nan(a0.as_f64())))
+    }
+    if bid == BI_NUM_IS_FINITE {
+        return Ok(ScriptValue.from_bool(a0.is_number() && !is_nan(a0.as_f64()) && !is_inf(a0.as_f64())))
+    }
+    if bid == BI_NUM_IS_INTEGER {
+        if !a0.is_number() { return Ok(ScriptValue.from_bool(false)) }
+        let d = a0.as_f64()
+        if is_nan(d) || is_inf(d) { return Ok(ScriptValue.from_bool(false)) }
+        return Ok(ScriptValue.from_bool((unsafe { floor(d) }) == d))
+    }
+    if bid == BI_NUM_IS_SAFE_INT {
+        if !a0.is_number() { return Ok(ScriptValue.from_bool(false)) }
+        let d = a0.as_f64()
+        if is_nan(d) || is_inf(d) || (unsafe { floor(d) }) != d { return Ok(ScriptValue.from_bool(false)) }
+        return Ok(ScriptValue.from_bool(abs_f64(d) <= 9007199254740991.0))
+    }
+    if bid == BI_NUM_TO_STRING {
+        let radix = if args.len() >= 1 && !a0.is_undefined() { (try js_to_number(vm, a0)) as i64 } else { 10 }
+        let d = try js_to_number(vm, this_val)
+        if radix == 10 || is_nan(d) || is_inf(d) {
+            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(format_f64_js(d))))
+        }
+        if radix < 2 || radix > 36 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "toString() radix must be between 2 and 36"))
+        }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(format_int_radix(d as i64, radix))))
+    }
+    if bid == BI_BOOLEAN_CTOR {
+        return Ok(ScriptValue.from_bool(sem.is_truthy(vm.realm, a0)))
+    }
+    if bid == BI_BIGINT_CTOR {
+        if a0.is_bigint() { return Ok(a0) }
+        if a0.is_int() { return Ok(ScriptValue.from_bigint(a0.payload)) }
+        if a0.is_bool() { return Ok(ScriptValue.from_bigint(a0.payload)) }
+        if a0.is_string() {
+            let s = trim(vm.realm.atoms.resolve(a0.atom_id()))
+            let v = parse_f64_str(s) as i64
+            return Ok(ScriptValue.from_bigint(v))
+        }
+        return Ok(ScriptValue.from_bigint(a0.as_f64() as i64))
+    }
+    if bid == BI_SYMBOL_CTOR {
+        let desc = if a0.is_undefined() { "" } else { try sem.to_string_val(vm, a0) }
+        return Ok(ScriptValue.from_symbol(vm.realm.atoms.new_symbol(desc)))
+    }
+    if bid == BI_SYMBOL_FOR {
+        let key = try sem.to_string_val(vm, a0)
+        return Ok(ScriptValue.from_symbol(vm.realm.atoms.symbol_for(key)))
+    }
+    if bid == BI_SYMBOL_KEY_FOR {
+        if !a0.is_symbol() { return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Symbol.keyFor requires a symbol")) }
+        if let Some(k) = vm.realm.atoms.symbol_key_for(a0.aux) {
+            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(k)))
+        }
+        return Ok(ScriptValue.undefined())
+    }
+
+    // Math
+    if bid == BI_MATH_SUM_PRECISE {
+        return exec_math_sum_precise(vm, a0)
+    }
+    if bid == BI_MATH_MIN {
+        let mut best = 1.0 / 0.0
+        let mut i = 0
+        while i < args.len() {
+            let v = try js_to_number(vm, args.iter_get(i))
+            best = min_f64(best, v)
+            i += 1
+        }
+        return Ok(ScriptValue.from_f64(best))
+    }
+    if bid == BI_MATH_MAX {
+        let mut best = -1.0 / 0.0
+        let mut i = 0
+        while i < args.len() {
+            let v = try js_to_number(vm, args.iter_get(i))
+            best = max_f64(best, v)
+            i += 1
+        }
+        return Ok(ScriptValue.from_f64(best))
+    }
+    let n = try js_to_number(vm, a0)
+    if bid == BI_MATH_ABS { return Ok(ScriptValue.from_f64(abs_f64(n))) }
+    if bid == BI_MATH_FLOOR { return Ok(ScriptValue.from_f64(unsafe { floor(n) })) }
+    if bid == BI_MATH_CEIL { return Ok(ScriptValue.from_f64(unsafe { ceil(n) })) }
+    if bid == BI_MATH_ROUND { return Ok(ScriptValue.from_f64(unsafe { round(n) })) }
+    if bid == BI_MATH_TRUNC { return Ok(ScriptValue.from_f64(if is_nan(n) || is_inf(n) { n } else { (n as i64) as f64 })) }
+    if bid == BI_MATH_SQRT { return Ok(ScriptValue.from_f64(unsafe { sqrt(n) })) }
+    if bid == BI_MATH_POW { return Ok(ScriptValue.from_f64(unsafe { pow(n, try js_to_number(vm, arg_at(args, 1))) })) }
+    if bid == BI_MATH_SIN { return Ok(ScriptValue.from_f64(unsafe { sin(n) })) }
+    if bid == BI_MATH_COS { return Ok(ScriptValue.from_f64(unsafe { cos(n) })) }
+    if bid == BI_MATH_TAN { return Ok(ScriptValue.from_f64(unsafe { tan(n) })) }
+    if bid == BI_MATH_EXP { return Ok(ScriptValue.from_f64(unsafe { exp(n) })) }
+    if bid == BI_MATH_LOG { return Ok(ScriptValue.from_f64(unsafe { log(n) })) }
+    if bid == BI_MATH_SIGN {
+        if is_nan(n) || n == 0.0 { return Ok(ScriptValue.from_f64(n)) }
+        return Ok(ScriptValue.from_i64(if n < 0.0 { -1 } else { 1 }))
+    }
+    if bid == BI_MATH_IMUL {
+        let x = ScriptValue.from_f64(n).as_i32_bitop()
+        let y = ScriptValue.from_f64(try js_to_number(vm, arg_at(args, 1))).as_i32_bitop()
+        return Ok(ScriptValue.from_i64(x.wrapping_mul(y) as i64))
+    }
+    if bid == BI_MATH_CLZ32 {
+        let mut x = ScriptValue.from_f64(n).as_i32_bitop() as u32
+        if x == 0 { return Ok(ScriptValue.from_i64(32)) }
+        let mut c: i64 = 0
+        while (x & 0x80000000) == 0 { c += 1; x = x << 1 }
+        return Ok(ScriptValue.from_i64(c))
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn format_int_radix(val: i64, radix: i64) -> String {
+    if val == 0 { return "0" }
+    let neg = val < 0
+    let mut mag: u64 = if neg { (-(val + 1)) as u64 + 1 } else { val as u64 }
+    let chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let rev = Vec[i64].new()
+    defer rev.destroy()
+    while mag != 0 {
+        let d = (mag % (radix as u64)) as i64
+        rev.push(unsafe { keel_str_byte_at(chars, d) })
+        mag /= radix as u64
+    }
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    if neg { unsafe { keel_buf_push_byte(buf, 45) } }
+    let mut i = rev.len() - 1
+    while i >= 0 {
+        unsafe { keel_buf_push_byte(buf, rev.iter_get(i)) }
+        i -= 1
+    }
+    return unsafe { keel_buf_as_str(buf) } ++ ""
+}
+
+fn make_promise_Capabilities_fn(vm: RegisterVm, promise_oid: u32, is_resolve: bool) -> Result[ScriptValue, ScriptError] {
+    return make_aux_native_fn(vm, if is_resolve { BI_PROMISE_RESOLVE_FN } else { BI_PROMISE_REJECT_FN }, promise_oid as i64, ScriptValue.undefined())
+}
+
+fn make_aux_native_fn(vm: RegisterVm, bid: i64, aux_i64: i64, aux_val: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    let fn_oid = try vm.realm.alloc_native_fn("", bid, -1)
+    let fobj = vm.realm.objects.iter_get(fn_oid as i64)
+    let mut nf = vm.realm.native_fns.iter_get(fobj.exotic_idx as i64)
+    nf.aux_i64 = aux_i64
+    nf.aux_val = aux_val
+    let _ = vm.realm.native_fns.set(fobj.exotic_idx as i64, nf)
+    return Ok(ScriptValue.from_object(fn_oid))
+}
+
+fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+    if bid == BI_PROMISE_CTOR {
+        return sem.construct_builtin(vm, bid, args, nf_cell)
+    }
+    if bid == BI_PROMISE_RESOLVE_FN {
+        try vm.settle_promise(nf_cell.aux_i64 as u32, true, arg_at(args, 0))
+        return Ok(ScriptValue.undefined())
+    }
+    if bid == BI_PROMISE_REJECT_FN {
+        try vm.settle_promise(nf_cell.aux_i64 as u32, false, arg_at(args, 0))
+        return Ok(ScriptValue.undefined())
+    }
+    if bid == BI_PROMISE_RESOLVE {
+        return Ok(ScriptValue.from_object(try vm.wrap_into_promise(arg_at(args, 0))))
+    }
+    if bid == BI_PROMISE_REJECT {
+        let pid = try vm.alloc_promise_object()
+        try vm.settle_promise(pid, false, arg_at(args, 0))
+        return Ok(ScriptValue.from_object(pid))
+    }
+    if bid == BI_PROMISE_WITH_RESOLVERS {
+        // ES2024 `Promise.withResolvers()`
+        let pid = try vm.alloc_promise_object()
+        let res_fn = try make_promise_Capabilities_fn(vm, pid, true)
+        let rej_fn = try make_promise_Capabilities_fn(vm, pid, false)
+        let out_id = try vm.realm.alloc_ordinary()
+        try vm.realm.define_own_prop(out_id, ATOM_PROMISE, ScriptValue.from_object(pid), PROP_DEFAULT)
+        try vm.realm.define_own_prop(out_id, ATOM_RESOLVE, res_fn, PROP_DEFAULT)
+        try vm.realm.define_own_prop(out_id, ATOM_REJECT, rej_fn, PROP_DEFAULT)
+        return Ok(ScriptValue.from_object(out_id))
+    }
+    if bid == BI_PROMISE_TRY {
+        // ES2025 `Promise.try(fn, ...args)`
+        let pid = try vm.alloc_promise_object()
+        let cb = arg_at(args, 0)
+        let rest = Vec[ScriptValue].new()
+        let mut i = 1
+        while i < args.len() { rest.push(args.iter_get(i)); i += 1 }
+        let call_res = vm.call_value(cb, ScriptValue.undefined(), rest)
+        rest.destroy()
+        match call_res {
+            Ok(val) => { try vm.settle_promise(pid, true, val) },
+            Err(err) => {
+                if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                    return Err(err)
+                }
+                let jerr = try vm.error_to_js_val(err)
+                try vm.settle_promise(pid, false, jerr)
+            },
+        }
+        return Ok(ScriptValue.from_object(pid))
+    }
+    if bid == BI_PROMISE_THEN || bid == BI_PROMISE_CATCH || bid == BI_PROMISE_FINALLY {
+        if !this_val.is_object() || vm.realm.objects.iter_get(this_val.obj_id() as i64).exotic_kind != EXOTIC_PROMISE {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Promise method called on non-Promise"))
+        }
+        let child_id = try vm.alloc_promise_object()
+        if bid == BI_PROMISE_THEN {
+            let on_f = if is_callable_obj(vm.realm, arg_at(args, 0)) { arg_at(args, 0) } else { ScriptValue.undefined() }
+            let on_r = if is_callable_obj(vm.realm, arg_at(args, 1)) { arg_at(args, 1) } else { ScriptValue.undefined() }
+            vm.attach_promise_reaction(this_val.obj_id(), on_f, on_r, child_id as i64, -1)
+        } else if bid == BI_PROMISE_CATCH {
+            let on_r = if is_callable_obj(vm.realm, arg_at(args, 0)) { arg_at(args, 0) } else { ScriptValue.undefined() }
+            vm.attach_promise_reaction(this_val.obj_id(), ScriptValue.undefined(), on_r, child_id as i64, -1)
+        } else {
+            let on_fin = arg_at(args, 0)
+            let ok_wrap = try make_aux_native_fn(vm, BI_PROMISE_FINALLY_OK_FN, 0, on_fin)
+            let err_wrap = try make_aux_native_fn(vm, BI_PROMISE_FINALLY_ERR_FN, 0, on_fin)
+            vm.attach_promise_reaction(this_val.obj_id(), ok_wrap, err_wrap, child_id as i64, -1)
+        }
+        return Ok(ScriptValue.from_object(child_id))
+    }
+    if bid == BI_PROMISE_FINALLY_OK_FN || bid == BI_PROMISE_FINALLY_ERR_FN {
+        let on_fin = nf_cell.aux_val
+        if is_callable_obj(vm.realm, on_fin) {
+            let empty = Vec[ScriptValue].new()
+            let _ = try vm.call_value(on_fin, ScriptValue.undefined(), empty)
+            empty.destroy()
+        }
+        if bid == BI_PROMISE_FINALLY_ERR_FN {
+            return Err(vm.error_from_js_val(arg_at(args, 0)))
+        }
+        return Ok(arg_at(args, 0))
+    }
+    if bid == BI_PROMISE_ALL || bid == BI_PROMISE_ALL_SETTLED || bid == BI_PROMISE_RACE || bid == BI_PROMISE_ANY {
+        let pid = try vm.alloc_promise_object()
+        let items = Vec[ScriptValue].new()
+        let iter_res = sem.get_iterator(vm, arg_at(args, 0), false)
+        match iter_res {
+            Ok(it) => {
+                while true {
+                    match sem.iter_next(vm, it) {
+                        Ok(step) => {
+                            if step.done { break }
+                            items.push(step.value)
+                        },
+                        Err(e) => {
+                            items.destroy()
+                            let je = try vm.error_to_js_val(e)
+                            try vm.settle_promise(pid, false, je)
+                            return Ok(ScriptValue.from_object(pid))
+                        },
+                    }
+                }
+            },
+            Err(e) => {
+                items.destroy()
+                let je = try vm.error_to_js_val(e)
+                try vm.settle_promise(pid, false, je)
+                return Ok(ScriptValue.from_object(pid))
+            },
+        }
+        defer items.destroy()
+
+        if bid == BI_PROMISE_RACE {
+            let mut i = 0
+            while i < items.len() {
+                let sub_p = try vm.wrap_into_promise(items.iter_get(i))
+                let res_fn = try make_promise_Capabilities_fn(vm, pid, true)
+                let rej_fn = try make_promise_Capabilities_fn(vm, pid, false)
+                vm.attach_promise_reaction(sub_p, res_fn, rej_fn, -1, -1)
+                i += 1
+            }
+            return Ok(ScriptValue.from_object(pid))
+        }
+
+        if items.len() == 0 {
+            if bid == BI_PROMISE_ANY {
+                let agg_err = try vm.realm.alloc_error("AggregateError", "All promises were rejected", false, ScriptValue.undefined())
+                try vm.settle_promise(pid, false, ScriptValue.from_object(agg_err))
+            } else {
+                let empty_arr = try vm.realm.alloc_array(0)
+                try vm.settle_promise(pid, true, ScriptValue.from_object(empty_arr))
+            }
+            return Ok(ScriptValue.from_object(pid))
+        }
+
+        let res_arr = try vm.realm.alloc_array(items.len())
+        let mut rao = vm.realm.objects.iter_get(res_arr as i64)
+        let mut k = 0
+        while k < items.len() { rao.elements.push(ScriptValue.undefined()); k += 1 }
+        vm.realm.update_object(res_arr, rao)
+
+        let st_oid = try vm.realm.alloc_ordinary()
+        try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("remaining"), ScriptValue.from_i64(items.len()), PROP_DEFAULT)
+        try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("arr"), ScriptValue.from_object(res_arr), PROP_DEFAULT)
+        try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("prom"), ScriptValue.from_object(pid), PROP_DEFAULT)
+        try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("mode"), ScriptValue.from_i64(bid), PROP_DEFAULT)
+
+        k = 0
+        while k < items.len() {
+            let sub_p = try vm.wrap_into_promise(items.iter_get(k))
+            if bid == BI_PROMISE_ALL {
+                let on_ok = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k, ScriptValue.from_object(st_oid))
+                let on_rej = try make_promise_Capabilities_fn(vm, pid, false)
+                vm.attach_promise_reaction(sub_p, on_ok, on_rej, -1, -1)
+            } else if bid == BI_PROMISE_ALL_SETTLED {
+                let on_ok = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k * 2, ScriptValue.from_object(st_oid))
+                let on_rej = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k * 2 + 1, ScriptValue.from_object(st_oid))
+                vm.attach_promise_reaction(sub_p, on_ok, on_rej, -1, -1)
+            } else {
+                let on_ok = try make_promise_Capabilities_fn(vm, pid, true)
+                let on_rej = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k, ScriptValue.from_object(st_oid))
+                vm.attach_promise_reaction(sub_p, on_ok, on_rej, -1, -1)
+            }
+            k += 1
+        }
+        return Ok(ScriptValue.from_object(pid))
+    }
+    if bid == BI_PROMISE_ALL_ELEM_FN {
+        let st = nf_cell.aux_val
+        let mode = (try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("mode"), -1)).payload
+        let arr_v = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("arr"), -1)
+        let prom_v = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("prom"), -1)
+        let rem_atom = vm.realm.atoms.intern("remaining")
+        let rem = (try vm.get_prop_fast_or_slow(st, rem_atom, -1)).payload - 1
+        try vm.set_prop_fast_or_slow(st, rem_atom, ScriptValue.from_i64(rem), -1)
+
+        if mode == BI_PROMISE_ALL_SETTLED {
+            let idx = nf_cell.aux_i64 / 2
+            let is_rej = (nf_cell.aux_i64 % 2) != 0
+            let entry_id = try vm.realm.alloc_ordinary()
+            try vm.realm.define_own_prop(entry_id, vm.realm.atoms.intern("status"), ScriptValue.from_atom(vm.realm.atoms.intern(if is_rej { "rejected" } else { "fulfilled" })), PROP_DEFAULT)
+            try vm.realm.define_own_prop(entry_id, vm.realm.atoms.intern(if is_rej { "reason" } else { "value" }), arg_at(args, 0), PROP_DEFAULT)
+            let mut ao = vm.realm.objects.iter_get(arr_v.obj_id() as i64)
+            let _ = ao.elements.set(idx, ScriptValue.from_object(entry_id))
+            vm.realm.update_object(arr_v.obj_id(), ao)
+            if rem == 0 {
+                try vm.settle_promise(prom_v.obj_id(), true, arr_v)
+            }
+        } else if mode == BI_PROMISE_ANY {
+            let mut ao = vm.realm.objects.iter_get(arr_v.obj_id() as i64)
+            let _ = ao.elements.set(nf_cell.aux_i64, arg_at(args, 0))
+            vm.realm.update_object(arr_v.obj_id(), ao)
+            if rem == 0 {
+                let agg_err = try vm.realm.alloc_error("AggregateError", "All promises were rejected", false, ScriptValue.undefined())
+                try vm.realm.define_own_prop(agg_err, vm.realm.atoms.intern("errors"), arr_v, PROP_DEFAULT)
+                try vm.settle_promise(prom_v.obj_id(), false, ScriptValue.from_object(agg_err))
+            }
+        } else {
+            let mut ao = vm.realm.objects.iter_get(arr_v.obj_id() as i64)
+            let _ = ao.elements.set(nf_cell.aux_i64, arg_at(args, 0))
+            vm.realm.update_object(arr_v.obj_id(), ao)
+            if rem == 0 {
+                try vm.settle_promise(prom_v.obj_id(), true, arr_v)
+            }
+        }
+        return Ok(ScriptValue.undefined())
+    }
+    if bid == BI_ARRAY_FROM_ASYNC_STEP {
+        let st = nf_cell.aux_val
+        let mode = (try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("mode"), -1)).payload
+        let iter_v = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("iter"), -1)
+        let arr_v = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("arr"), -1)
+        let prom_v = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("prom"), -1)
+        let map_fn = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("map"), -1)
+        let this_arg = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("thisArg"), -1)
+        let idx = (try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("idx"), -1)).payload
+        let has_map = !map_fn.is_undefined()
+
+        let mut item = arg_at(args, 0)
+        if mode == 1 {
+            let done_v = try vm.get_prop_fast_or_slow(item, ATOM_DONE, -1)
+            if sem.is_truthy(vm.realm, done_v) {
+                try vm.settle_promise(prom_v.obj_id(), true, arr_v)
+                return Ok(ScriptValue.undefined())
+            }
+            item = try vm.get_prop_fast_or_slow(item, ATOM_VALUE, -1)
+        }
+        if has_map {
+            let margs = Vec[ScriptValue].with_capacity(2)
+            margs.push(item)
+            margs.push(ScriptValue.from_i64(idx))
+            let mres = vm.call_value(map_fn, this_arg, margs)
+            margs.destroy()
+            match mres {
+                Ok(mv) => { item = mv },
+                Err(e) => {
+                    let je = try vm.error_to_js_val(e)
+                    try vm.settle_promise(prom_v.obj_id(), false, je)
+                    return Ok(ScriptValue.undefined())
+                },
+            }
+        }
+        let mut ao = vm.realm.objects.iter_get(arr_v.obj_id() as i64)
+        ao.elements.push(item)
+        vm.realm.update_object(arr_v.obj_id(), ao)
+
+        if mode == 1 {
+            try step_array_from_async_iter(vm, iter_v, arr_v.obj_id(), prom_v.obj_id(), map_fn, has_map, this_arg, idx + 1)
+        } else {
+            try step_array_from_sync_iter_of_promises(sem, vm, iter_v, arr_v.obj_id(), prom_v.obj_id(), map_fn, has_map, this_arg, idx + 1)
+        }
+        return Ok(ScriptValue.undefined())
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn dispatch_map_set_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if bid == BI_MAP_GROUP_BY {
+        // ES2024 `Map.groupBy(items, callbackFn)`
+        let out_map = try alloc_map_like(vm, false, false, ScriptValue.undefined())
+        let moid = out_map.obj_id()
+        let cb = arg_at(args, 1)
+        let iter_v = try sem.get_iterator(vm, arg_at(args, 0), false)
+        let mut idx: i64 = 0
+        while true {
+            let step = try sem.iter_next(vm, iter_v)
+            if step.done { break }
+            let cargs = Vec[ScriptValue].with_capacity(2)
+            cargs.push(step.value)
+            cargs.push(ScriptValue.from_i64(idx))
+            let k = try vm.call_value(cb, ScriptValue.undefined(), cargs)
+            cargs.destroy()
+            let mut bucket = (try map_cell_get(vm, moid, k)) orelse ScriptValue.undefined()
+            if bucket.is_undefined() {
+                bucket = ScriptValue.from_object(try vm.realm.alloc_array(2))
+                try map_cell_put(vm, moid, k, bucket)
+            }
+            let mut bo = vm.realm.objects.iter_get(bucket.obj_id() as i64)
+            bo.elements.push(step.value)
+            vm.realm.update_object(bucket.obj_id(), bo)
+            idx += 1
+        }
+        return Ok(out_map)
+    }
+
+    if bid >= BI_SET_UNION && bid <= BI_SET_IS_DISJOINT_FROM {
+        return exec_set_algebra(vm, bid, this_val, arg_at(args, 0))
+    }
+
+    if !this_val.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Map/Set method called on non-object"))
+    }
+    let oid = this_val.obj_id()
+    let a0 = arg_at(args, 0)
+    if bid == BI_MAP_GET {
+        return Ok((try map_cell_get(vm, oid, a0)) orelse ScriptValue.undefined())
+    }
+    if bid == BI_MAP_SET {
+        try map_cell_put(vm, oid, a0, arg_at(args, 1))
+        return Ok(this_val)
+    }
+    if bid == BI_SET_ADD {
+        try map_cell_put(vm, oid, a0, a0)
+        return Ok(this_val)
+    }
+    if bid == BI_MAP_HAS || bid == BI_SET_HAS {
+        return Ok(ScriptValue.from_bool(match try map_cell_get(vm, oid, a0) { Some(_) => true, None => false }))
+    }
+    if bid == BI_MAP_DELETE || bid == BI_SET_DELETE {
+        return Ok(ScriptValue.from_bool(try map_cell_delete(vm, oid, a0)))
+    }
+    if bid == BI_MAP_CLEAR || bid == BI_SET_CLEAR {
+        let obj = vm.realm.objects.iter_get(oid as i64)
+        let mut mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
+        mc.entries.clear()
+        mc.live_len = 0
+        let _ = vm.realm.maps.set(obj.exotic_idx as i64, mc)
+        return Ok(ScriptValue.undefined())
+    }
+    // ES2026 `Map.prototype.getOrInsert` & `getOrInsertComputed` (also shared with WeakMap!)
+    if bid == BI_MAP_GET_OR_INSERT {
+        if let Some(existing) = try map_cell_get(vm, oid, a0) {
+            return Ok(existing)
+        }
+        let def_v = arg_at(args, 1)
+        try map_cell_put(vm, oid, a0, def_v)
+        return Ok(def_v)
+    }
+    if bid == BI_MAP_GET_OR_INSERT_COMPUTED {
+        if let Some(existing) = try map_cell_get(vm, oid, a0) {
+            return Ok(existing)
+        }
+        let cb = arg_at(args, 1)
+        if !is_callable_obj(vm.realm, cb) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Map.prototype.getOrInsertComputed requires a callback function"))
+        }
+        let cargs = Vec[ScriptValue].with_capacity(1)
+        cargs.push(a0)
+        let computed = try vm.call_value(cb, ScriptValue.undefined(), cargs)
+        cargs.destroy()
+        try map_cell_put(vm, oid, a0, computed)
+        return Ok(computed)
+    }
+    if bid == BI_MAP_KEYS || bid == BI_MAP_VALUES || bid == BI_MAP_ENTRIES || bid == BI_SET_VALUES || bid == BI_SET_ENTRIES {
+        let ikind = if bid == BI_MAP_KEYS { ITER_MAP_KEYS }
+                    else if bid == BI_MAP_VALUES { ITER_MAP_VALUES }
+                    else if bid == BI_SET_VALUES { ITER_SET_VALUES }
+                    else { ITER_MAP_ENTRIES }
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: ikind, done: false, index: 0, step_count: 0, limit: 0,
+            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+        })
+    }
+    if bid == BI_MAP_FOR_EACH || bid == BI_SET_FOR_EACH {
+        let cb = a0
+        let this_arg = arg_at(args, 1)
+        let obj = vm.realm.objects.iter_get(oid as i64)
+        let mut i = 0
+        while i < vm.realm.maps.iter_get(obj.exotic_idx as i64).entries.len() {
+            let p = vm.realm.maps.iter_get(obj.exotic_idx as i64).entries.iter_get(i)
+            if p.alive {
+                let cargs = Vec[ScriptValue].with_capacity(3)
+                cargs.push(if bid == BI_SET_FOR_EACH { p.key } else { p.val })
+                cargs.push(p.key)
+                cargs.push(this_val)
+                let _ = try vm.call_value(cb, this_arg, cargs)
+                cargs.destroy()
+            }
+            i += 1
+        }
+        return Ok(ScriptValue.undefined())
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if bid == BI_ITERATOR_FROM {
+        return sem.get_iterator(vm, arg_at(args, 0), false)
+    }
+    if bid == BI_ITERATOR_CONCAT {
+        // ES2026 `Iterator.concat(...items)`
+        let srcs = args.clone()
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: ITER_HELPER_CONCAT, done: false, index: 0, step_count: 0, limit: 0,
+            target: ScriptValue.undefined(), fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: srcs,
+        })
+    }
+    if bid == BI_ITER_SELF {
+        return Ok(this_val)
+    }
+    if bid == BI_ITER_NEXT || bid == BI_ITER_RETURN || bid == BI_ITER_THROW {
+        if !this_val.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator method called on non-object"))
+        }
+        let obj = vm.realm.objects.iter_get(this_val.obj_id() as i64)
+        let step = if obj.exotic_kind == EXOTIC_ITERATOR && vm.realm.iterators.iter_get(obj.exotic_idx as i64).kind == ITER_GENERATOR {
+            let susp_v = vm.realm.iterators.iter_get(obj.exotic_idx as i64).target
+            let mode: u8 = if bid == BI_ITER_NEXT { 0 } else if bid == BI_ITER_RETURN { 1 } else { 2 }
+            try vm.step_generator(susp_v.obj_id(), arg_at(args, 0), mode)
+        } else if bid == BI_ITER_NEXT {
+            try sem.iter_next(vm, this_val)
+        } else if bid == BI_ITER_RETURN {
+            IterStepResult { value: arg_at(args, 0), done: true }
+        } else {
+            return Err(vm.error_from_js_val(arg_at(args, 0)))
+        }
+        let res_oid = try vm.realm.alloc_ordinary()
+        try vm.realm.define_own_prop(res_oid, ATOM_VALUE, step.value, PROP_DEFAULT)
+        try vm.realm.define_own_prop(res_oid, ATOM_DONE, ScriptValue.from_bool(step.done), PROP_DEFAULT)
+        return Ok(ScriptValue.from_object(res_oid))
+    }
+
+    // ES2025 Lazy Iterator Helper methods on `%Iterator.prototype%`
+    if bid == BI_ITER_MAP || bid == BI_ITER_FILTER {
+        let cb = arg_at(args, 0)
+        if !is_callable_obj(vm.realm, cb) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator helper requires a callback function"))
+        }
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: if bid == BI_ITER_MAP { ITER_HELPER_MAP } else { ITER_HELPER_FILTER },
+            done: false, index: 0, step_count: 0, limit: 0,
+            target: this_val, fn_val: cb, inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+        })
+    }
+    if bid == BI_ITER_TAKE || bid == BI_ITER_DROP {
+        let lim_f = try js_to_number(vm, arg_at(args, 0))
+        if is_nan(lim_f) || lim_f < 0.0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Iterator limit must be non-negative"))
+        }
+        let lim = if is_inf(lim_f) { 9223372036854775807 } else { lim_f as i64 }
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: if bid == BI_ITER_TAKE { ITER_HELPER_TAKE } else { ITER_HELPER_DROP },
+            done: false, index: 0, step_count: 0, limit: lim,
+            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+        })
+    }
+    if bid == BI_ITER_FLAT_MAP {
+        // Materialize lazy flatMap into an iterator over flattened results
+        let cb = arg_at(args, 0)
+        let out_id = try vm.realm.alloc_array(8)
+        let mut idx: i64 = 0
+        while true {
+            let step = try sem.iter_next(vm, this_val)
+            if step.done { break }
+            let cargs = Vec[ScriptValue].with_capacity(2)
+            cargs.push(step.value)
+            cargs.push(ScriptValue.from_i64(idx))
+            let sub = try vm.call_value(cb, ScriptValue.undefined(), cargs)
+            cargs.destroy()
+            let sub_it = try sem.get_iterator(vm, sub, false)
+            while true {
+                let s2 = try sem.iter_next(vm, sub_it)
+                if s2.done { break }
+                let mut o = vm.realm.objects.iter_get(out_id as i64)
+                o.elements.push(s2.value)
+                vm.realm.update_object(out_id, o)
+            }
+            idx += 1
+        }
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
+            target: ScriptValue.from_object(out_id), fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+        })
+    }
+    if bid == BI_ITER_TO_ARRAY {
+        let out_id = try vm.realm.alloc_array(8)
+        while true {
+            let step = try sem.iter_next(vm, this_val)
+            if step.done { break }
+            let mut o = vm.realm.objects.iter_get(out_id as i64)
+            o.elements.push(step.value)
+            vm.realm.update_object(out_id, o)
+        }
+        return Ok(ScriptValue.from_object(out_id))
+    }
+    if bid == BI_ITER_REDUCE {
+        let cb = arg_at(args, 0)
+        let mut acc = ScriptValue.undefined()
+        let mut idx: i64 = 0
+        if args.len() >= 2 {
+            acc = arg_at(args, 1)
+        } else {
+            let first = try sem.iter_next(vm, this_val)
+            if first.done {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Reduce of empty iterator with no initial value"))
+            }
+            acc = first.value
+            idx = 1
+        }
+        while true {
+            let step = try sem.iter_next(vm, this_val)
+            if step.done { break }
+            let cargs = Vec[ScriptValue].with_capacity(2)
+            cargs.push(acc)
+            cargs.push(step.value)
+            acc = try vm.call_value(cb, ScriptValue.undefined(), cargs)
+            cargs.destroy()
+            idx += 1
+        }
+        return Ok(acc)
+    }
+    let cb = arg_at(args, 0)
+    let mut idx: i64 = 0
+    while true {
+        let step = try sem.iter_next(vm, this_val)
+        if step.done { break }
+        let cargs = Vec[ScriptValue].with_capacity(2)
+        cargs.push(step.value)
+        cargs.push(ScriptValue.from_i64(idx))
+        let r = try vm.call_value(cb, ScriptValue.undefined(), cargs)
+        cargs.destroy()
+        if bid == BI_ITER_SOME && sem.is_truthy(vm.realm, r) { return Ok(ScriptValue.from_bool(true)) }
+        if bid == BI_ITER_EVERY && !sem.is_truthy(vm.realm, r) { return Ok(ScriptValue.from_bool(false)) }
+        if bid == BI_ITER_FIND && sem.is_truthy(vm.realm, r) { return Ok(step.value) }
+        idx += 1
+    }
+    if bid == BI_ITER_SOME { return Ok(ScriptValue.from_bool(false)) }
+    if bid == BI_ITER_EVERY { return Ok(ScriptValue.from_bool(true)) }
+    return Ok(ScriptValue.undefined())
+}
+
+fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if bid == BI_UINT8_FROM_HEX {
+        let hs = try sem.to_string_val(vm, arg_at(args, 0))
+        return uint8_from_hex(vm, hs)
+    }
+    if bid == BI_UINT8_FROM_BASE64 {
+        let bs = try sem.to_string_val(vm, arg_at(args, 0))
+        let opts = arg_at(args, 1)
+        let mut url_safe = false
+        if opts.is_object() {
+            let alpha = try vm.get_prop_fast_or_slow(opts, vm.realm.atoms.intern("alphabet"), -1)
+            if alpha.is_string() && vm.realm.atoms.resolve(alpha.atom_id()) == "base64url" {
+                url_safe = true
+            }
+        }
+        return uint8_from_base64(vm, bs, url_safe)
+    }
+    if !this_val.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Binary method called on non-object"))
+    }
+    let oid = this_val.obj_id()
+    let obj = vm.realm.objects.iter_get(oid as i64)
+
+    if bid == BI_UINT8_TO_HEX {
+        return uint8_to_hex(vm, oid)
+    }
+    if bid == BI_UINT8_TO_BASE64 {
+        let opts = arg_at(args, 0)
+        let mut url_safe = false
+        let mut omit_pad = false
+        if opts.is_object() {
+            let alpha = try vm.get_prop_fast_or_slow(opts, vm.realm.atoms.intern("alphabet"), -1)
+            if alpha.is_string() && vm.realm.atoms.resolve(alpha.atom_id()) == "base64url" {
+                url_safe = true
+            }
+            let op = try vm.get_prop_fast_or_slow(opts, vm.realm.atoms.intern("omitPadding"), -1)
+            if sem.is_truthy(vm.realm, op) {
+                omit_pad = true
+            }
+        }
+        return uint8_to_base64(vm, oid, url_safe, omit_pad)
+    }
+    if bid == BI_AB_RESIZE {
+        let mut ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
+        if !ab.resizable || ab.detached {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "ArrayBuffer is not resizable or is detached"))
+        }
+        let new_len = (try js_to_number(vm, arg_at(args, 0))) as i64
+        if new_len < 0 || new_len > ab.max_byte_len {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid ArrayBuffer resize length"))
+        }
+        while ab.bytes.len() > new_len { let _ = ab.bytes.pop() }
+        while ab.bytes.len() < new_len { ab.bytes.push(0) }
+        let _ = vm.realm.buffers.set(obj.exotic_idx as i64, ab)
+        return Ok(ScriptValue.undefined())
+    }
+    if bid == BI_AB_TRANSFER {
+        // ES2024 `ArrayBuffer.prototype.transfer(newByteLength?)`
+        let mut ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
+        if ab.detached {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot transfer a detached ArrayBuffer"))
+        }
+        let target_len = if arg_at(args, 0).is_undefined() { ab.bytes.len() } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
+        let new_buf_id = try alloc_array_buffer(vm, target_len, if ab.resizable && ab.max_byte_len > target_len { ab.max_byte_len } else { target_len }, ab.resizable)
+        let nb_obj = vm.realm.objects.iter_get(new_buf_id as i64)
+        let dst_ab = vm.realm.buffers.iter_get(nb_obj.exotic_idx as i64)
+        let copy_n = if ab.bytes.len() < target_len { ab.bytes.len() } else { target_len }
+        let mut i = 0
+        while i < copy_n {
+            let _ = dst_ab.bytes.set(i, ab.bytes.iter_get(i))
+            i += 1
+        }
+        ab.bytes.clear()
+        ab.detached = true
+        let _ = vm.realm.buffers.set(obj.exotic_idx as i64, ab)
+        return Ok(ScriptValue.from_object(new_buf_id))
+    }
+    if bid == BI_AB_SLICE {
+        let ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
+        let blen = ab.bytes.len()
+        let mut s = if arg_at(args, 0).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
+        let mut e = if arg_at(args, 1).is_undefined() { blen } else { (try js_to_number(vm, arg_at(args, 1))) as i64 }
+        if s < 0 { s = if blen + s < 0 { 0 } else { blen + s } }
+        if e < 0 { e = if blen + e < 0 { 0 } else { blen + e } }
+        if e > blen { e = blen }
+        let cnt = if e > s { e - s } else { 0 }
+        let new_id = try alloc_array_buffer(vm, cnt, cnt, false)
+        let dst = vm.realm.buffers.iter_get(vm.realm.objects.iter_get(new_id as i64).exotic_idx as i64)
+        let mut i = 0
+        while i < cnt {
+            let _ = dst.bytes.set(i, ab.bytes.iter_get(s + i))
+            i += 1
+        }
+        return Ok(ScriptValue.from_object(new_id))
+    }
+    if bid == BI_TYPED_SET {
+        let src = arg_at(args, 0)
+        let offset = if arg_at(args, 1).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 1))) as i64 }
+        let iter_v = try sem.get_iterator(vm, src, false)
+        let mut i = offset
+        while true {
+            let step = try sem.iter_next(vm, iter_v)
+            if step.done { break }
+            try typed_array_write(vm, oid, i, try js_to_number(vm, step.value))
+            i += 1
+        }
+        return Ok(ScriptValue.undefined())
+    }
+    if bid == BI_TYPED_SLICE {
+        let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
+        let len = typed_array_len(vm, oid)
+        let mut s = if arg_at(args, 0).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
+        let mut e = if arg_at(args, 1).is_undefined() { len } else { (try js_to_number(vm, arg_at(args, 1))) as i64 }
+        if s < 0 { s = if len + s < 0 { 0 } else { len + s } }
+        if e < 0 { e = if len + e < 0 { 0 } else { len + e } }
+        if e > len { e = len }
+        let cnt = if e > s { e - s } else { 0 }
+        let out_v = try alloc_typed_array(vm, tv.kind, ScriptValue.from_i64(cnt))
+        let out_oid = out_v.obj_id()
+        let mut i = 0
+        while i < cnt {
+            try typed_array_write(vm, out_oid, i, typed_array_read(vm, oid, s + i).as_f64())
+            i += 1
+        }
+        return Ok(out_v)
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn dispatch_reflect_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let target = arg_at(args, 0)
+    if bid == BI_REFLECT_GET {
+        let pk = try sem.to_prop_key(vm, arg_at(args, 1))
+        return vm.get_prop_fast_or_slow(target, pk, -1)
+    }
+    if bid == BI_REFLECT_SET {
+        let pk = try sem.to_prop_key(vm, arg_at(args, 1))
+        match vm.set_prop_fast_or_slow(target, pk, arg_at(args, 2), -1) {
+            Ok(_) => return Ok(ScriptValue.from_bool(true)),
+            Err(_) => return Ok(ScriptValue.from_bool(false)),
+        }
+    }
+    if bid == BI_REFLECT_HAS {
+        if !target.is_object() { return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Reflect.has target is not an object")) }
+        let pk = try sem.to_prop_key(vm, arg_at(args, 1))
+        return Ok(ScriptValue.from_bool(try has_property_js(vm, target.obj_id(), pk)))
+    }
+    if bid == BI_REFLECT_DELETE_PROP {
+        let pk = try sem.to_prop_key(vm, arg_at(args, 1))
+        match sem.delete_prop(vm, target, pk) {
+            Ok(ok) => return Ok(ScriptValue.from_bool(ok)),
+            Err(_) => return Ok(ScriptValue.from_bool(false)),
+        }
+    }
+    if bid == BI_REFLECT_OWN_KEYS {
+        let out_id = try vm.realm.alloc_array(4)
+        if target.is_object() {
+            let obj = vm.realm.objects.iter_get(target.obj_id() as i64)
+            let shape = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64)
+            let mut o = vm.realm.objects.iter_get(out_id as i64)
+            let mut i = 0
+            while i < shape.props.len() {
+                let p = shape.props.iter_get(i)
+                o.elements.push(if is_symbol_prop_key(p.key) { ScriptValue.from_symbol(p.key & 0x7fffffff) } else { ScriptValue.from_atom(p.key) })
+                i += 1
+            }
+            vm.realm.update_object(out_id, o)
+        }
+        return Ok(ScriptValue.from_object(out_id))
+    }
+    if bid == BI_REFLECT_APPLY {
+        let arr = arg_at(args, 2)
+        let call_args = Vec[ScriptValue].new()
+        defer call_args.destroy()
+        if arr.is_object() {
+            call_args.extend(vm.realm.objects.iter_get(arr.obj_id() as i64).elements)
+        }
+        return vm.call_value(target, arg_at(args, 1), call_args)
+    }
+    if bid == BI_REFLECT_CONSTRUCT {
+        let arr = arg_at(args, 1)
+        let new_target = if args.len() >= 3 && arg_at(args, 2).is_object() { arg_at(args, 2) } else { target }
+        let call_args = Vec[ScriptValue].new()
+        defer call_args.destroy()
+        if arr.is_object() {
+            call_args.extend(vm.realm.objects.iter_get(arr.obj_id() as i64).elements)
+        }
+        return vm.construct_value(target, call_args, new_target)
+    }
+    if bid == BI_REFLECT_GET_PROTO {
+        return dispatch_object_builtin(sem, vm, BI_OBJECT_GET_PROTO, ScriptValue.undefined(), args)
+    }
+    if bid == BI_REFLECT_SET_PROTO {
+        let _ = try dispatch_object_builtin(sem, vm, BI_OBJECT_SET_PROTO, ScriptValue.undefined(), args)
+        return Ok(ScriptValue.from_bool(true))
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+// ============================================================================
+// Bootstrap & Install Complete ES2026 Intrinsic Prototypes and Globals
+// ============================================================================
+
+fn put_method(realm: Realm, holder: u32, name: String, bid: i64) -> Result[void, ScriptError] {
+    let fn_oid = try realm.alloc_native_fn(name, bid, -1)
+    return realm.define_own_prop(holder, realm.atoms.intern(name), ScriptValue.from_object(fn_oid), PROP_METHOD)
+}
+
+fn put_sym_method(realm: Realm, holder: u32, sym_id: u32, name: String, bid: i64) -> Result[void, ScriptError] {
+    let fn_oid = try realm.alloc_native_fn(name, bid, -1)
+    return realm.define_own_prop(holder, symbol_to_prop_key(sym_id), ScriptValue.from_object(fn_oid), PROP_METHOD)
+}
+
+pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
+    // 1. Root prototypes (`Object.prototype`, `Function.prototype`, `%Iterator.prototype%`)
+    let obj_proto = try realm.alloc_object_with_proto(-1, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_OBJECT, obj_proto as i64)
+    let fn_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_FUNCTION, fn_proto as i64)
+
+    let iter_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_ITERATOR, iter_proto as i64)
+    let arr_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_ARRAY, arr_proto as i64)
+    let str_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_STRING, str_proto as i64)
+    let num_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_NUMBER, num_proto as i64)
+    let bool_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_BOOLEAN, bool_proto as i64)
+    let prom_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_PROMISE, prom_proto as i64)
+    let map_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_MAP, map_proto as i64)
+    let set_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_SET, set_proto as i64)
+    let wmap_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_WEAKMAP, wmap_proto as i64)
+    let wset_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_WEAKSET, wset_proto as i64)
+    let err_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_ERROR, err_proto as i64)
+    let ab_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_ARRAYBUFFER, ab_proto as i64)
+    let u8_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_UINT8ARRAY, u8_proto as i64)
+    let f16_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_FLOAT16ARRAY, f16_proto as i64)
+    let rx_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_REGEXP, rx_proto as i64)
+
+    // Object & Object.prototype
+    try put_method(realm, obj_proto, "toString", BI_OBJECT_TO_STRING)
+    try put_method(realm, obj_proto, "hasOwnProperty", BI_OBJECT_HAS_OWN_PROP)
+    let obj_ctor = try realm.alloc_native_fn("Object", BI_OBJECT_CTOR, -1)
+    try realm.define_own_prop(obj_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(obj_proto), 0)
+    try put_method(realm, obj_ctor, "keys", BI_OBJECT_KEYS)
+    try put_method(realm, obj_ctor, "values", BI_OBJECT_VALUES)
+    try put_method(realm, obj_ctor, "entries", BI_OBJECT_ENTRIES)
+    try put_method(realm, obj_ctor, "fromEntries", BI_OBJECT_FROM_ENTRIES)
+    try put_method(realm, obj_ctor, "assign", BI_OBJECT_ASSIGN)
+    try put_method(realm, obj_ctor, "create", BI_OBJECT_CREATE)
+    try put_method(realm, obj_ctor, "getPrototypeOf", BI_OBJECT_GET_PROTO)
+    try put_method(realm, obj_ctor, "setPrototypeOf", BI_OBJECT_SET_PROTO)
+    try put_method(realm, obj_ctor, "freeze", BI_OBJECT_FREEZE)
+    try put_method(realm, obj_ctor, "isFrozen", BI_OBJECT_IS_FROZEN)
+    try put_method(realm, obj_ctor, "seal", BI_OBJECT_SEAL)
+    try put_method(realm, obj_ctor, "isSealed", BI_OBJECT_IS_SEALED)
+    try put_method(realm, obj_ctor, "preventExtensions", BI_OBJECT_PREVENT_EXT)
+    try put_method(realm, obj_ctor, "isExtensible", BI_OBJECT_IS_EXTENSIBLE)
+    try put_method(realm, obj_ctor, "is", BI_OBJECT_IS)
+    try put_method(realm, obj_ctor, "hasOwn", BI_OBJECT_HAS_OWN)
+    try put_method(realm, obj_ctor, "groupBy", BI_OBJECT_GROUP_BY)
+    try put_method(realm, obj_ctor, "defineProperty", BI_OBJECT_DEFINE_PROP)
+    realm.set_global("Object", ScriptValue.from_object(obj_ctor), false)
+
+    // Function.prototype
+    try put_method(realm, fn_proto, "call", BI_FN_CALL)
+    try put_method(realm, fn_proto, "apply", BI_FN_APPLY)
+    try put_method(realm, fn_proto, "bind", BI_FN_BIND)
+
+    // ES2025 Global `Iterator` + ES2026 `Iterator.concat`
+    try put_method(realm, iter_proto, "next", BI_ITER_NEXT)
+    try put_method(realm, iter_proto, "return", BI_ITER_RETURN)
+    try put_method(realm, iter_proto, "throw", BI_ITER_THROW)
+    try put_method(realm, iter_proto, "map", BI_ITER_MAP)
+    try put_method(realm, iter_proto, "filter", BI_ITER_FILTER)
+    try put_method(realm, iter_proto, "take", BI_ITER_TAKE)
+    try put_method(realm, iter_proto, "drop", BI_ITER_DROP)
+    try put_method(realm, iter_proto, "flatMap", BI_ITER_FLAT_MAP)
+    try put_method(realm, iter_proto, "toArray", BI_ITER_TO_ARRAY)
+    try put_method(realm, iter_proto, "reduce", BI_ITER_REDUCE)
+    try put_method(realm, iter_proto, "forEach", BI_ITER_FOR_EACH)
+    try put_method(realm, iter_proto, "some", BI_ITER_SOME)
+    try put_method(realm, iter_proto, "every", BI_ITER_EVERY)
+    try put_method(realm, iter_proto, "find", BI_ITER_FIND)
+    try put_sym_method(realm, iter_proto, SYM_ITERATOR, "[Symbol.iterator]", BI_ITER_SELF)
+    let iter_ctor = try realm.alloc_native_fn("Iterator", BI_ITERATOR_FROM, -1)
+    try realm.define_own_prop(iter_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(iter_proto), 0)
+    try put_method(realm, iter_ctor, "from", BI_ITERATOR_FROM)
+    try put_method(realm, iter_ctor, "concat", BI_ITERATOR_CONCAT)
+    realm.set_global("Iterator", ScriptValue.from_object(iter_ctor), false)
+
+    // Array & Array.prototype (including ES2023 by-copy & ES2026 fromAsync)
+    try put_method(realm, arr_proto, "push", BI_ARR_PUSH)
+    try put_method(realm, arr_proto, "pop", BI_ARR_POP)
+    try put_method(realm, arr_proto, "shift", BI_ARR_SHIFT)
+    try put_method(realm, arr_proto, "unshift", BI_ARR_UNSHIFT)
+    try put_method(realm, arr_proto, "slice", BI_ARR_SLICE)
+    try put_method(realm, arr_proto, "splice", BI_ARR_SPLICE)
+    try put_method(realm, arr_proto, "concat", BI_ARR_CONCAT)
+    try put_method(realm, arr_proto, "join", BI_ARR_JOIN)
+    try put_method(realm, arr_proto, "indexOf", BI_ARR_INDEX_OF)
+    try put_method(realm, arr_proto, "lastIndexOf", BI_ARR_LAST_INDEX_OF)
+    try put_method(realm, arr_proto, "includes", BI_ARR_INCLUDES)
+    try put_method(realm, arr_proto, "forEach", BI_ARR_FOR_EACH)
+    try put_method(realm, arr_proto, "map", BI_ARR_MAP)
+    try put_method(realm, arr_proto, "filter", BI_ARR_FILTER)
+    try put_method(realm, arr_proto, "reduce", BI_ARR_REDUCE)
+    try put_method(realm, arr_proto, "reduceRight", BI_ARR_REDUCE_RIGHT)
+    try put_method(realm, arr_proto, "some", BI_ARR_SOME)
+    try put_method(realm, arr_proto, "every", BI_ARR_EVERY)
+    try put_method(realm, arr_proto, "find", BI_ARR_FIND)
+    try put_method(realm, arr_proto, "findIndex", BI_ARR_FIND_INDEX)
+    try put_method(realm, arr_proto, "findLast", BI_ARR_FIND_LAST)
+    try put_method(realm, arr_proto, "findLastIndex", BI_ARR_FIND_LAST_INDEX)
+    try put_method(realm, arr_proto, "at", BI_ARR_AT)
+    try put_method(realm, arr_proto, "flat", BI_ARR_FLAT)
+    try put_method(realm, arr_proto, "flatMap", BI_ARR_FLAT_MAP)
+    try put_method(realm, arr_proto, "fill", BI_ARR_FILL)
+    try put_method(realm, arr_proto, "reverse", BI_ARR_REVERSE)
+    try put_method(realm, arr_proto, "sort", BI_ARR_SORT)
+    try put_method(realm, arr_proto, "toReversed", BI_ARR_TO_REVERSED)
+    try put_method(realm, arr_proto, "toSorted", BI_ARR_TO_SORTED)
+    try put_method(realm, arr_proto, "toSpliced", BI_ARR_TO_SPLICED)
+    try put_method(realm, arr_proto, "with", BI_ARR_WITH)
+    try put_method(realm, arr_proto, "values", BI_ARR_VALUES)
+    try put_method(realm, arr_proto, "keys", BI_ARR_KEYS)
+    try put_method(realm, arr_proto, "entries", BI_ARR_ENTRIES)
+    try put_sym_method(realm, arr_proto, SYM_ITERATOR, "values", BI_ARR_VALUES)
+    let arr_ctor = try realm.alloc_native_fn("Array", BI_ARRAY_CTOR, -1)
+    try realm.define_own_prop(arr_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(arr_proto), 0)
+    try put_method(realm, arr_ctor, "isArray", BI_ARRAY_IS_ARRAY)
+    try put_method(realm, arr_ctor, "from", BI_ARRAY_FROM)
+    try put_method(realm, arr_ctor, "of", BI_ARRAY_OF)
+    try put_method(realm, arr_ctor, "fromAsync", BI_ARRAY_FROM_ASYNC)
+    realm.set_global("Array", ScriptValue.from_object(arr_ctor), false)
+
+    // String & String.prototype
+    try put_method(realm, str_proto, "charAt", BI_STR_CHAR_AT)
+    try put_method(realm, str_proto, "charCodeAt", BI_STR_CHAR_CODE_AT)
+    try put_method(realm, str_proto, "codePointAt", BI_STR_CODE_POINT_AT)
+    try put_method(realm, str_proto, "at", BI_STR_AT)
+    try put_method(realm, str_proto, "slice", BI_STR_SLICE)
+    try put_method(realm, str_proto, "substring", BI_STR_SUBSTRING)
+    try put_method(realm, str_proto, "indexOf", BI_STR_INDEX_OF)
+    try put_method(realm, str_proto, "includes", BI_STR_INCLUDES)
+    try put_method(realm, str_proto, "startsWith", BI_STR_STARTS_WITH)
+    try put_method(realm, str_proto, "endsWith", BI_STR_ENDS_WITH)
+    try put_method(realm, str_proto, "trim", BI_STR_TRIM)
+    try put_method(realm, str_proto, "trimStart", BI_STR_TRIM_START)
+    try put_method(realm, str_proto, "trimEnd", BI_STR_TRIM_END)
+    try put_method(realm, str_proto, "toLowerCase", BI_STR_TO_LOWER)
+    try put_method(realm, str_proto, "toUpperCase", BI_STR_TO_UPPER)
+    try put_method(realm, str_proto, "repeat", BI_STR_REPEAT)
+    try put_method(realm, str_proto, "padStart", BI_STR_PAD_START)
+    try put_method(realm, str_proto, "padEnd", BI_STR_PAD_END)
+    try put_method(realm, str_proto, "split", BI_STR_SPLIT)
+    try put_method(realm, str_proto, "replace", BI_STR_REPLACE)
+    try put_method(realm, str_proto, "replaceAll", BI_STR_REPLACE_ALL)
+    try put_method(realm, str_proto, "match", BI_STR_MATCH)
+    try put_method(realm, str_proto, "isWellFormed", BI_STR_IS_WELL_FORMED)
+    try put_method(realm, str_proto, "toWellFormed", BI_STR_TO_WELL_FORMED)
+    try put_sym_method(realm, str_proto, SYM_ITERATOR, "[Symbol.iterator]", BI_STR_ITER)
+    let str_ctor = try realm.alloc_native_fn("String", BI_STRING_CTOR, -1)
+    try realm.define_own_prop(str_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(str_proto), 0)
+    try put_method(realm, str_ctor, "fromCharCode", BI_STRING_FROM_CHAR_CODE)
+    try put_method(realm, str_ctor, "fromCodePoint", BI_STRING_FROM_CODE_POINT)
+    try put_method(realm, str_ctor, "raw", BI_STRING_RAW)
+    realm.set_global("String", ScriptValue.from_object(str_ctor), false)
+
+    // Number, Boolean, BigInt & Symbol
+    try put_method(realm, num_proto, "toString", BI_NUM_TO_STRING)
+    let num_ctor = try realm.alloc_native_fn("Number", BI_NUMBER_CTOR, -1)
+    try realm.define_own_prop(num_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(num_proto), 0)
+    try put_method(realm, num_ctor, "isNaN", BI_NUM_IS_NAN)
+    try put_method(realm, num_ctor, "isFinite", BI_NUM_IS_FINITE)
+    try put_method(realm, num_ctor, "isInteger", BI_NUM_IS_INTEGER)
+    try put_method(realm, num_ctor, "isSafeInteger", BI_NUM_IS_SAFE_INT)
+    try put_method(realm, num_ctor, "parseInt", BI_PARSE_INT)
+    try put_method(realm, num_ctor, "parseFloat", BI_PARSE_FLOAT)
+    try realm.define_own_prop(num_ctor, realm.atoms.intern("MAX_SAFE_INTEGER"), ScriptValue.from_f64(9007199254740991.0), 0)
+    try realm.define_own_prop(num_ctor, realm.atoms.intern("MIN_SAFE_INTEGER"), ScriptValue.from_f64(-9007199254740991.0), 0)
+    try realm.define_own_prop(num_ctor, realm.atoms.intern("EPSILON"), ScriptValue.from_f64(2.220446049250313e-16), 0)
+    try realm.define_own_prop(num_ctor, realm.atoms.intern("NaN"), ScriptValue.from_f64_raw(0.0 / 0.0), 0)
+    try realm.define_own_prop(num_ctor, realm.atoms.intern("POSITIVE_INFINITY"), ScriptValue.from_f64_raw(1.0 / 0.0), 0)
+    try realm.define_own_prop(num_ctor, realm.atoms.intern("NEGATIVE_INFINITY"), ScriptValue.from_f64_raw(-1.0 / 0.0), 0)
+    realm.set_global("Number", ScriptValue.from_object(num_ctor), false)
+    realm.set_global("NaN", ScriptValue.from_f64_raw(0.0 / 0.0), true)
+    realm.set_global("Infinity", ScriptValue.from_f64_raw(1.0 / 0.0), true)
+
+    let bool_ctor = try realm.alloc_native_fn("Boolean", BI_BOOLEAN_CTOR, -1)
+    try realm.define_own_prop(bool_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(bool_proto), 0)
+    realm.set_global("Boolean", ScriptValue.from_object(bool_ctor), false)
+
+    let bi_ctor = try realm.alloc_native_fn("BigInt", BI_BIGINT_CTOR, -1)
+    realm.set_global("BigInt", ScriptValue.from_object(bi_ctor), false)
+
+    let sym_ctor = try realm.alloc_native_fn("Symbol", BI_SYMBOL_CTOR, -1)
+    try put_method(realm, sym_ctor, "for", BI_SYMBOL_FOR)
+    try put_method(realm, sym_ctor, "keyFor", BI_SYMBOL_KEY_FOR)
+    try realm.define_own_prop(sym_ctor, realm.atoms.intern("iterator"), ScriptValue.from_symbol(SYM_ITERATOR), 0)
+    try realm.define_own_prop(sym_ctor, realm.atoms.intern("asyncIterator"), ScriptValue.from_symbol(SYM_ASYNC_ITERATOR), 0)
+    try realm.define_own_prop(sym_ctor, realm.atoms.intern("dispose"), ScriptValue.from_symbol(SYM_DISPOSE), 0)
+    try realm.define_own_prop(sym_ctor, realm.atoms.intern("asyncDispose"), ScriptValue.from_symbol(SYM_ASYNC_DISPOSE), 0)
+    try realm.define_own_prop(sym_ctor, realm.atoms.intern("toStringTag"), ScriptValue.from_symbol(SYM_TO_STRING_TAG), 0)
+    try realm.define_own_prop(sym_ctor, realm.atoms.intern("hasInstance"), ScriptValue.from_symbol(SYM_HAS_INSTANCE), 0)
+    try realm.define_own_prop(sym_ctor, realm.atoms.intern("toPrimitive"), ScriptValue.from_symbol(SYM_TO_PRIMITIVE), 0)
+    realm.set_global("Symbol", ScriptValue.from_object(sym_ctor), false)
+
+    // Math (including ES2026 Math.sumPrecise)
+    let math_obj = try realm.alloc_ordinary()
+    try realm.define_own_prop(math_obj, realm.atoms.intern("PI"), ScriptValue.from_f64(3.14159265358979323846), 0)
+    try realm.define_own_prop(math_obj, realm.atoms.intern("E"), ScriptValue.from_f64(2.71828182845904523536), 0)
+    try put_method(realm, math_obj, "abs", BI_MATH_ABS)
+    try put_method(realm, math_obj, "min", BI_MATH_MIN)
+    try put_method(realm, math_obj, "max", BI_MATH_MAX)
+    try put_method(realm, math_obj, "floor", BI_MATH_FLOOR)
+    try put_method(realm, math_obj, "ceil", BI_MATH_CEIL)
+    try put_method(realm, math_obj, "round", BI_MATH_ROUND)
+    try put_method(realm, math_obj, "trunc", BI_MATH_TRUNC)
+    try put_method(realm, math_obj, "sqrt", BI_MATH_SQRT)
+    try put_method(realm, math_obj, "pow", BI_MATH_POW)
+    try put_method(realm, math_obj, "sin", BI_MATH_SIN)
+    try put_method(realm, math_obj, "cos", BI_MATH_COS)
+    try put_method(realm, math_obj, "tan", BI_MATH_TAN)
+    try put_method(realm, math_obj, "exp", BI_MATH_EXP)
+    try put_method(realm, math_obj, "log", BI_MATH_LOG)
+    try put_method(realm, math_obj, "sign", BI_MATH_SIGN)
+    try put_method(realm, math_obj, "imul", BI_MATH_IMUL)
+    try put_method(realm, math_obj, "clz32", BI_MATH_CLZ32)
+    try put_method(realm, math_obj, "sumPrecise", BI_MATH_SUM_PRECISE)
+    realm.set_global("Math", ScriptValue.from_object(math_obj), false)
+
+    // Error family & ES2026 Error.isError + SuppressedError
+    try put_method(realm, err_proto, "toString", BI_ERROR_TO_STRING)
+    let err_ctor = try realm.alloc_native_fn("Error", BI_ERROR_CTOR, -1)
+    try realm.define_own_prop(err_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    try put_method(realm, err_ctor, "isError", BI_ERROR_IS_ERROR)
+    realm.set_global("Error", ScriptValue.from_object(err_ctor), false)
+
+    let te_ctor = try realm.alloc_native_fn("TypeError", BI_TYPE_ERROR_CTOR, -1)
+    try realm.define_own_prop(te_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    realm.set_global("TypeError", ScriptValue.from_object(te_ctor), false)
+
+    let re_ctor = try realm.alloc_native_fn("ReferenceError", BI_REF_ERROR_CTOR, -1)
+    try realm.define_own_prop(re_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    realm.set_global("ReferenceError", ScriptValue.from_object(re_ctor), false)
+
+    let rge_ctor = try realm.alloc_native_fn("RangeError", BI_RANGE_ERROR_CTOR, -1)
+    try realm.define_own_prop(rge_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    realm.set_global("RangeError", ScriptValue.from_object(rge_ctor), false)
+
+    let se_ctor = try realm.alloc_native_fn("SyntaxError", BI_SYNTAX_ERROR_CTOR, -1)
+    try realm.define_own_prop(se_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    realm.set_global("SyntaxError", ScriptValue.from_object(se_ctor), false)
+
+    let sup_ctor = try realm.alloc_native_fn("SuppressedError", BI_SUPPRESSED_ERROR_CTOR, -1)
+    try realm.define_own_prop(sup_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    realm.set_global("SuppressedError", ScriptValue.from_object(sup_ctor), false)
+
+    // Promise (including ES2024 withResolvers & ES2025 Promise.try)
+    try put_method(realm, prom_proto, "then", BI_PROMISE_THEN)
+    try put_method(realm, prom_proto, "catch", BI_PROMISE_CATCH)
+    try put_method(realm, prom_proto, "finally", BI_PROMISE_FINALLY)
+    let prom_ctor = try realm.alloc_native_fn("Promise", BI_PROMISE_CTOR, -1)
+    try realm.define_own_prop(prom_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(prom_proto), 0)
+    try put_method(realm, prom_ctor, "resolve", BI_PROMISE_RESOLVE)
+    try put_method(realm, prom_ctor, "reject", BI_PROMISE_REJECT)
+    try put_method(realm, prom_ctor, "all", BI_PROMISE_ALL)
+    try put_method(realm, prom_ctor, "race", BI_PROMISE_RACE)
+    try put_method(realm, prom_ctor, "allSettled", BI_PROMISE_ALL_SETTLED)
+    try put_method(realm, prom_ctor, "any", BI_PROMISE_ANY)
+    try put_method(realm, prom_ctor, "withResolvers", BI_PROMISE_WITH_RESOLVERS)
+    try put_method(realm, prom_ctor, "try", BI_PROMISE_TRY)
+    realm.set_global("Promise", ScriptValue.from_object(prom_ctor), false)
+
+    // Map & WeakMap (including ES2024 groupBy & ES2026 getOrInsert / getOrInsertComputed)
+    try put_method(realm, map_proto, "get", BI_MAP_GET)
+    try put_method(realm, map_proto, "set", BI_MAP_SET)
+    try put_method(realm, map_proto, "has", BI_MAP_HAS)
+    try put_method(realm, map_proto, "delete", BI_MAP_DELETE)
+    try put_method(realm, map_proto, "clear", BI_MAP_CLEAR)
+    try put_method(realm, map_proto, "keys", BI_MAP_KEYS)
+    try put_method(realm, map_proto, "values", BI_MAP_VALUES)
+    try put_method(realm, map_proto, "entries", BI_MAP_ENTRIES)
+    try put_method(realm, map_proto, "forEach", BI_MAP_FOR_EACH)
+    try put_method(realm, map_proto, "getOrInsert", BI_MAP_GET_OR_INSERT)
+    try put_method(realm, map_proto, "getOrInsertComputed", BI_MAP_GET_OR_INSERT_COMPUTED)
+    try put_sym_method(realm, map_proto, SYM_ITERATOR, "entries", BI_MAP_ENTRIES)
+    let map_ctor = try realm.alloc_native_fn("Map", BI_MAP_CTOR, -1)
+    try realm.define_own_prop(map_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(map_proto), 0)
+    try put_method(realm, map_ctor, "groupBy", BI_MAP_GROUP_BY)
+    realm.set_global("Map", ScriptValue.from_object(map_ctor), false)
+
+    try put_method(realm, wmap_proto, "get", BI_MAP_GET)
+    try put_method(realm, wmap_proto, "set", BI_MAP_SET)
+    try put_method(realm, wmap_proto, "has", BI_MAP_HAS)
+    try put_method(realm, wmap_proto, "delete", BI_MAP_DELETE)
+    try put_method(realm, wmap_proto, "getOrInsert", BI_MAP_GET_OR_INSERT)
+    try put_method(realm, wmap_proto, "getOrInsertComputed", BI_MAP_GET_OR_INSERT_COMPUTED)
+    let wmap_ctor = try realm.alloc_native_fn("WeakMap", BI_WEAKMAP_CTOR, -1)
+    try realm.define_own_prop(wmap_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(wmap_proto), 0)
+    realm.set_global("WeakMap", ScriptValue.from_object(wmap_ctor), false)
+
+    // Set & WeakSet (including ES2025 7 Set Algebra methods)
+    try put_method(realm, set_proto, "add", BI_SET_ADD)
+    try put_method(realm, set_proto, "has", BI_SET_HAS)
+    try put_method(realm, set_proto, "delete", BI_SET_DELETE)
+    try put_method(realm, set_proto, "clear", BI_SET_CLEAR)
+    try put_method(realm, set_proto, "values", BI_SET_VALUES)
+    try put_method(realm, set_proto, "keys", BI_SET_VALUES)
+    try put_method(realm, set_proto, "entries", BI_SET_ENTRIES)
+    try put_method(realm, set_proto, "forEach", BI_SET_FOR_EACH)
+    try put_method(realm, set_proto, "union", BI_SET_UNION)
+    try put_method(realm, set_proto, "intersection", BI_SET_INTERSECTION)
+    try put_method(realm, set_proto, "difference", BI_SET_DIFFERENCE)
+    try put_method(realm, set_proto, "symmetricDifference", BI_SET_SYM_DIFFERENCE)
+    try put_method(realm, set_proto, "isSubsetOf", BI_SET_IS_SUBSET_OF)
+    try put_method(realm, set_proto, "isSupersetOf", BI_SET_IS_SUPERSET_OF)
+    try put_method(realm, set_proto, "isDisjointFrom", BI_SET_IS_DISJOINT_FROM)
+    try put_sym_method(realm, set_proto, SYM_ITERATOR, "values", BI_SET_VALUES)
+    let set_ctor = try realm.alloc_native_fn("Set", BI_SET_CTOR, -1)
+    try realm.define_own_prop(set_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(set_proto), 0)
+    realm.set_global("Set", ScriptValue.from_object(set_ctor), false)
+
+    try put_method(realm, wset_proto, "add", BI_SET_ADD)
+    try put_method(realm, wset_proto, "has", BI_SET_HAS)
+    try put_method(realm, wset_proto, "delete", BI_SET_DELETE)
+    let wset_ctor = try realm.alloc_native_fn("WeakSet", BI_WEAKSET_CTOR, -1)
+    try realm.define_own_prop(wset_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(wset_proto), 0)
+    realm.set_global("WeakSet", ScriptValue.from_object(wset_ctor), false)
+
+    // ArrayBuffer, Uint8Array (ES2026 Hex/Base64), Float16Array (ES2025)
+    try put_method(realm, ab_proto, "slice", BI_AB_SLICE)
+    try put_method(realm, ab_proto, "resize", BI_AB_RESIZE)
+    try put_method(realm, ab_proto, "transfer", BI_AB_TRANSFER)
+    let ab_ctor = try realm.alloc_native_fn("ArrayBuffer", BI_ARRAY_BUFFER_CTOR, -1)
+    try realm.define_own_prop(ab_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(ab_proto), 0)
+    realm.set_global("ArrayBuffer", ScriptValue.from_object(ab_ctor), false)
+
+    try put_method(realm, u8_proto, "toHex", BI_UINT8_TO_HEX)
+    try put_method(realm, u8_proto, "toBase64", BI_UINT8_TO_BASE64)
+    try put_method(realm, u8_proto, "slice", BI_TYPED_SLICE)
+    try put_method(realm, u8_proto, "set", BI_TYPED_SET)
+    let u8_ctor = try realm.alloc_native_fn("Uint8Array", BI_UINT8_CTOR, -1)
+    try realm.define_own_prop(u8_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(u8_proto), 0)
+    try put_method(realm, u8_ctor, "fromHex", BI_UINT8_FROM_HEX)
+    try put_method(realm, u8_ctor, "fromBase64", BI_UINT8_FROM_BASE64)
+    realm.set_global("Uint8Array", ScriptValue.from_object(u8_ctor), false)
+
+    try put_method(realm, f16_proto, "slice", BI_TYPED_SLICE)
+    try put_method(realm, f16_proto, "set", BI_TYPED_SET)
+    let f16_ctor = try realm.alloc_native_fn("Float16Array", BI_FLOAT16_CTOR, -1)
+    try realm.define_own_prop(f16_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(f16_proto), 0)
+    realm.set_global("Float16Array", ScriptValue.from_object(f16_ctor), false)
+
+    // JSON (with ES2026 rawJSON & isRawJSON), RegExp (with ES2025 escape), Proxy & Reflect
+    let json_obj = try realm.alloc_ordinary()
+    try put_method(realm, json_obj, "parse", BI_JSON_PARSE)
+    try put_method(realm, json_obj, "stringify", BI_JSON_STRINGIFY)
+    try put_method(realm, json_obj, "rawJSON", BI_JSON_RAW_JSON)
+    try put_method(realm, json_obj, "isRawJSON", BI_JSON_IS_RAW_JSON)
+    realm.set_global("JSON", ScriptValue.from_object(json_obj), false)
+
+    try put_method(realm, rx_proto, "test", BI_REGEXP_TEST)
+    try put_method(realm, rx_proto, "exec", BI_REGEXP_EXEC)
+    let rx_ctor = try realm.alloc_native_fn("RegExp", BI_REGEXP_CTOR, -1)
+    try realm.define_own_prop(rx_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(rx_proto), 0)
+    try put_method(realm, rx_ctor, "escape", BI_REGEXP_ESCAPE)
+    realm.set_global("RegExp", ScriptValue.from_object(rx_ctor), false)
+
+    let proxy_ctor = try realm.alloc_native_fn("Proxy", BI_PROXY_CTOR, -1)
+    try put_method(realm, proxy_ctor, "revocable", BI_PROXY_REVOCABLE)
+    realm.set_global("Proxy", ScriptValue.from_object(proxy_ctor), false)
+
+    let reflect_obj = try realm.alloc_ordinary()
+    try put_method(realm, reflect_obj, "get", BI_REFLECT_GET)
+    try put_method(realm, reflect_obj, "set", BI_REFLECT_SET)
+    try put_method(realm, reflect_obj, "has", BI_REFLECT_HAS)
+    try put_method(realm, reflect_obj, "deleteProperty", BI_REFLECT_DELETE_PROP)
+    try put_method(realm, reflect_obj, "ownKeys", BI_REFLECT_OWN_KEYS)
+    try put_method(realm, reflect_obj, "apply", BI_REFLECT_APPLY)
+    try put_method(realm, reflect_obj, "construct", BI_REFLECT_CONSTRUCT)
+    try put_method(realm, reflect_obj, "getPrototypeOf", BI_REFLECT_GET_PROTO)
+    try put_method(realm, reflect_obj, "setPrototypeOf", BI_REFLECT_SET_PROTO)
+    realm.set_global("Reflect", ScriptValue.from_object(reflect_obj), false)
+
+    // Global functions (`parseInt`, `parseFloat`, `isNaN`, `isFinite`, `queueMicrotask`, `console`, `globalThis`)
+    realm.set_global("parseInt", ScriptValue.from_object(try realm.alloc_native_fn("parseInt", BI_PARSE_INT, -1)), false)
+    realm.set_global("parseFloat", ScriptValue.from_object(try realm.alloc_native_fn("parseFloat", BI_PARSE_FLOAT, -1)), false)
+    realm.set_global("isNaN", ScriptValue.from_object(try realm.alloc_native_fn("isNaN", BI_IS_NAN, -1)), false)
+    realm.set_global("isFinite", ScriptValue.from_object(try realm.alloc_native_fn("isFinite", BI_IS_FINITE, -1)), false)
+    realm.set_global("queueMicrotask", ScriptValue.from_object(try realm.alloc_native_fn("queueMicrotask", BI_QUEUE_MICROTASK, -1)), false)
+
+    let console_obj = try realm.alloc_ordinary()
+    try put_method(realm, console_obj, "log", BI_CONSOLE_LOG)
+    try put_method(realm, console_obj, "error", BI_CONSOLE_LOG)
+    try put_method(realm, console_obj, "warn", BI_CONSOLE_LOG)
+    realm.set_global("console", ScriptValue.from_object(console_obj), false)
+
+    return Ok(void)
+}

@@ -1,0 +1,390 @@
+//! Interned Atom & Symbol tables plus dual-mode UTF-8 / UTF-16 string indexing.
+
+package x.script
+
+import std.collections.{HashMap, Vec}
+import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_str_byte_at, keel_str_byte_len}
+
+// Pre-seeded well-known Atom IDs shared across script realms.
+pub const ATOM_EMPTY: u32 = 0
+pub const ATOM_LENGTH: u32 = 1
+pub const ATOM_PROTOTYPE: u32 = 2
+pub const ATOM_CONSTRUCTOR: u32 = 3
+pub const ATOM_NAME: u32 = 4
+pub const ATOM_MESSAGE: u32 = 5
+pub const ATOM_CAUSE: u32 = 6
+pub const ATOM_STACK: u32 = 7
+pub const ATOM_NEXT: u32 = 8
+pub const ATOM_VALUE: u32 = 9
+pub const ATOM_DONE: u32 = 10
+pub const ATOM_RETURN: u32 = 11
+pub const ATOM_THROW: u32 = 12
+pub const ATOM_THEN: u32 = 13
+pub const ATOM_CATCH: u32 = 14
+pub const ATOM_FINALLY: u32 = 15
+pub const ATOM_TO_STRING: u32 = 16
+pub const ATOM_VALUE_OF: u32 = 17
+pub const ATOM_SOURCE: u32 = 18
+pub const ATOM_RAW_JSON: u32 = 19
+pub const ATOM_ERROR: u32 = 20
+pub const ATOM_SUPPRESSED: u32 = 21
+pub const ATOM_PROMISE: u32 = 22
+pub const ATOM_RESOLVE: u32 = 23
+pub const ATOM_REJECT: u32 = 24
+pub const ATOM_DEFAULT: u32 = 25
+pub const ATOM_RAW: u32 = 26
+
+// Pre-seeded well-known Symbol IDs (stored in high symbol namespace).
+pub const SYM_ITERATOR: u32 = 1
+pub const SYM_ASYNC_ITERATOR: u32 = 2
+pub const SYM_DISPOSE: u32 = 3
+pub const SYM_ASYNC_DISPOSE: u32 = 4
+pub const SYM_TO_STRING_TAG: u32 = 5
+pub const SYM_HAS_INSTANCE: u32 = 6
+pub const SYM_TO_PRIMITIVE: u32 = 7
+
+// Encode a Symbol ID as a property-table key distinct from normal Atom IDs.
+pub const PROP_KEY_SYMBOL_BIT: u32 = 0x80000000
+
+pub fn symbol_to_prop_key(sym_id: u32) -> u32 {
+    return PROP_KEY_SYMBOL_BIT | sym_id
+}
+
+pub fn is_symbol_prop_key(key: u32) -> bool {
+    return (key & PROP_KEY_SYMBOL_BIT) != 0
+}
+
+pub fn check_is_ascii(s: String) -> bool {
+    let n = unsafe { keel_str_byte_len(s) }
+    let mut i = 0
+    while i < n {
+        if unsafe { keel_str_byte_at(s, i) } >= 128 {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub struct AtomTable {
+    pub strings: Vec[String],
+    pub ascii_flags: Vec[u8],
+    pub map: HashMap[String, i64],
+    pub sym_descriptions: Vec[String],
+    pub global_sym_map: HashMap[String, i64],
+}
+
+impl AtomTable {
+    pub fn create() -> AtomTable {
+        let t = AtomTable {
+            strings: Vec[String].with_capacity(64),
+            ascii_flags: Vec[u8].with_capacity(64),
+            map: HashMap[String, i64].with_capacity(64),
+            sym_descriptions: Vec[String].with_capacity(16),
+            global_sym_map: HashMap[String, i64].with_capacity(16),
+        }
+        // Seed exact well-known Atom IDs 0..26.
+        let _ = t.intern("")
+        let _ = t.intern("length")
+        let _ = t.intern("prototype")
+        let _ = t.intern("constructor")
+        let _ = t.intern("name")
+        let _ = t.intern("message")
+        let _ = t.intern("cause")
+        let _ = t.intern("stack")
+        let _ = t.intern("next")
+        let _ = t.intern("value")
+        let _ = t.intern("done")
+        let _ = t.intern("return")
+        let _ = t.intern("throw")
+        let _ = t.intern("then")
+        let _ = t.intern("catch")
+        let _ = t.intern("finally")
+        let _ = t.intern("toString")
+        let _ = t.intern("valueOf")
+        let _ = t.intern("source")
+        let _ = t.intern("rawJSON")
+        let _ = t.intern("error")
+        let _ = t.intern("suppressed")
+        let _ = t.intern("promise")
+        let _ = t.intern("resolve")
+        let _ = t.intern("reject")
+        let _ = t.intern("default")
+        let _ = t.intern("raw")
+
+        // Seed well-known Symbols 0..7 (index 0 unused).
+        t.sym_descriptions.push("")
+        t.sym_descriptions.push("Symbol.iterator")
+        t.sym_descriptions.push("Symbol.asyncIterator")
+        t.sym_descriptions.push("Symbol.dispose")
+        t.sym_descriptions.push("Symbol.asyncDispose")
+        t.sym_descriptions.push("Symbol.toStringTag")
+        t.sym_descriptions.push("Symbol.hasInstance")
+        t.sym_descriptions.push("Symbol.toPrimitive")
+        return t
+    }
+
+    pub fn intern(self, text: String) -> u32 {
+        if let Some(existing) = self.map.get(text) {
+            return existing as u32
+        }
+        let id = self.strings.len()
+        self.strings.push(text)
+        self.ascii_flags.push(if check_is_ascii(text) { 1 } else { 0 })
+        let _ = self.map.insert(text, id)
+        return id as u32
+    }
+
+    pub fn resolve(self, atom_id: u32) -> String {
+        return self.strings.get(atom_id as i64) orelse ""
+    }
+
+    pub fn is_ascii(self, atom_id: u32) -> bool {
+        return (self.ascii_flags.get(atom_id as i64) orelse 0) != 0
+    }
+
+    pub fn new_symbol(self, desc: String) -> u32 {
+        let id = self.sym_descriptions.len() as u32
+        self.sym_descriptions.push(desc)
+        return id
+    }
+
+    pub fn symbol_for(self, key: String) -> u32 {
+        if let Some(existing) = self.global_sym_map.get(key) {
+            return existing as u32
+        }
+        let id = self.new_symbol(key)
+        let _ = self.global_sym_map.insert(key, id as i64)
+        return id
+    }
+
+    pub fn symbol_key_for(self, sym_id: u32) -> Option[String] {
+        let keys = self.global_sym_map.keys()
+        defer keys.destroy()
+        let mut i = 0
+        while i < keys.len() {
+            let k = keys.iter_get(i)
+            if (self.global_sym_map.get(k) orelse -1) == (sym_id as i64) {
+                return Some(k)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    pub fn symbol_desc(self, sym_id: u32) -> String {
+        return self.sym_descriptions.get(sym_id as i64) orelse ""
+    }
+
+    pub fn clone_from(self, other: AtomTable) -> void {
+        let mut i = self.strings.len()
+        while i < other.strings.len() {
+            let _ = self.intern(other.strings.iter_get(i))
+            i += 1
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let strings = self.strings
+        let ascii_flags = self.ascii_flags
+        let map = self.map
+        let sym_descriptions = self.sym_descriptions
+        let global_sym_map = self.global_sym_map
+        strings.destroy()
+        ascii_flags.destroy()
+        map.destroy()
+        sym_descriptions.destroy()
+        global_sym_map.destroy()
+    }
+}
+
+// Decode one UTF-8 scalar at `pos`, returning `(codepoint, byte_width)`.
+// Lone UTF-16 surrogates encoded in WTF-8 (`0xED 0xA0..0xBF 0x80..0xBF`) are preserved
+// so ES2024 `String.prototype.isWellFormed()` / `toWellFormed()` work accurately.
+pub struct Utf8Step {
+    pub code: i64,
+    pub width: i64,
+}
+
+pub fn utf8_next(s: String, pos: i64, total: i64) -> Utf8Step {
+    let b0 = unsafe { keel_str_byte_at(s, pos) }
+    if b0 < 0x80 {
+        return Utf8Step { code: b0, width: 1 }
+    }
+    if (b0 & 0xe0) == 0xc0 && pos + 1 < total {
+        let b1 = unsafe { keel_str_byte_at(s, pos + 1) }
+        let cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
+        return Utf8Step { code: cp, width: 2 }
+    }
+    if (b0 & 0xf0) == 0xe0 && pos + 2 < total {
+        let b1 = unsafe { keel_str_byte_at(s, pos + 1) }
+        let b2 = unsafe { keel_str_byte_at(s, pos + 2) }
+        let cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
+        return Utf8Step { code: cp, width: 3 }
+    }
+    if (b0 & 0xf8) == 0xf0 && pos + 3 < total {
+        let b1 = unsafe { keel_str_byte_at(s, pos + 1) }
+        let b2 = unsafe { keel_str_byte_at(s, pos + 2) }
+        let b3 = unsafe { keel_str_byte_at(s, pos + 3) }
+        let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
+        return Utf8Step { code: cp, width: 4 }
+    }
+    return Utf8Step { code: 0xfffd, width: 1 }
+}
+
+pub fn push_utf8_codepoint(buf: i64, cp: i64) -> void {
+    if cp <= 0x7f {
+        unsafe { keel_buf_push_byte(buf, cp) }
+    } else if cp <= 0x7ff {
+        unsafe {
+            keel_buf_push_byte(buf, 0xc0 | (cp >> 6))
+            keel_buf_push_byte(buf, 0x80 | (cp & 0x3f))
+        }
+    } else if cp <= 0xffff {
+        unsafe {
+            keel_buf_push_byte(buf, 0xe0 | (cp >> 12))
+            keel_buf_push_byte(buf, 0x80 | ((cp >> 6) & 0x3f))
+            keel_buf_push_byte(buf, 0x80 | (cp & 0x3f))
+        }
+    } else {
+        unsafe {
+            keel_buf_push_byte(buf, 0xf0 | (cp >> 18))
+            keel_buf_push_byte(buf, 0x80 | ((cp >> 12) & 0x3f))
+            keel_buf_push_byte(buf, 0x80 | ((cp >> 6) & 0x3f))
+            keel_buf_push_byte(buf, 0x80 | (cp & 0x3f))
+        }
+    }
+}
+
+pub fn utf16_len(s: String, ascii_fast: bool) -> i64 {
+    let n = unsafe { keel_str_byte_len(s) }
+    if ascii_fast {
+        return n
+    }
+    let mut pos = 0
+    let mut units = 0
+    while pos < n {
+        let step = utf8_next(s, pos, n)
+        units += if step.code > 0xffff { 2 } else { 1 }
+        pos += step.width
+    }
+    return units
+}
+
+pub fn utf16_code_unit_at(s: String, ascii_fast: bool, target_unit: i64) -> i64 {
+    if target_unit < 0 { return -1 }
+    let n = unsafe { keel_str_byte_len(s) }
+    if ascii_fast {
+        if target_unit >= n { return -1 }
+        return unsafe { keel_str_byte_at(s, target_unit) }
+    }
+    let mut pos = 0
+    let mut unit = 0
+    while pos < n {
+        let step = utf8_next(s, pos, n)
+        if step.code > 0xffff {
+            let adj = step.code - 0x10000
+            let hi = 0xd800 + (adj >> 10)
+            let lo = 0xdc00 + (adj & 0x3ff)
+            if unit == target_unit { return hi }
+            if unit + 1 == target_unit { return lo }
+            unit += 2
+        } else {
+            if unit == target_unit { return step.code }
+            unit += 1
+        }
+        pos += step.width
+    }
+    return -1
+}
+
+pub fn utf16_slice(s: String, ascii_fast: bool, start_unit: i64, end_unit: i64) -> String {
+    if start_unit >= end_unit { return "" }
+    if ascii_fast {
+        return byte_slice_raw(s, start_unit, end_unit)
+    }
+    let n = unsafe { keel_str_byte_len(s) }
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut pos = 0
+    let mut unit = 0
+    while pos < n && unit < end_unit {
+        let step = utf8_next(s, pos, n)
+        if step.code > 0xffff {
+            let adj = step.code - 0x10000
+            let hi = 0xd800 + (adj >> 10)
+            let lo = 0xdc00 + (adj & 0x3ff)
+            if unit >= start_unit && unit + 1 < end_unit {
+                push_utf8_codepoint(buf, step.code)
+            } else {
+                if unit >= start_unit && unit < end_unit {
+                    push_utf8_codepoint(buf, hi)
+                }
+                if unit + 1 >= start_unit && unit + 1 < end_unit {
+                    push_utf8_codepoint(buf, lo)
+                }
+            }
+            unit += 2
+        } else {
+            if unit >= start_unit {
+                push_utf8_codepoint(buf, step.code)
+            }
+            unit += 1
+        }
+        pos += step.width
+    }
+    return unsafe { keel_buf_as_str(buf) } ++ ""
+}
+
+// ES2024 String.prototype.isWellFormed(): checks for lone UTF-16 surrogates.
+pub fn utf16_is_well_formed(s: String, ascii_fast: bool) -> bool {
+    if ascii_fast { return true }
+    let n = unsafe { keel_str_byte_len(s) }
+    let mut pos = 0
+    while pos < n {
+        let step = utf8_next(s, pos, n)
+        if step.code >= 0xd800 && step.code <= 0xdfff {
+            if step.code >= 0xdc00 { return false }
+            if pos + step.width >= n { return false }
+            let next = utf8_next(s, pos + step.width, n)
+            if next.code < 0xdc00 || next.code > 0xdfff {
+                return false
+            }
+            pos += step.width + next.width
+        } else {
+            pos += step.width
+        }
+    }
+    return true
+}
+
+// ES2024 String.prototype.toWellFormed(): replaces lone UTF-16 surrogates with U+FFFD.
+pub fn utf16_to_well_formed(s: String, ascii_fast: bool) -> String {
+    if utf16_is_well_formed(s, ascii_fast) {
+        return s
+    }
+    let n = unsafe { keel_str_byte_len(s) }
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut pos = 0
+    while pos < n {
+        let step = utf8_next(s, pos, n)
+        if step.code >= 0xd800 && step.code <= 0xdfff {
+            if step.code <= 0xdbff && pos + step.width < n {
+                let next = utf8_next(s, pos + step.width, n)
+                if next.code >= 0xdc00 && next.code <= 0xdfff {
+                    let combined = 0x10000 + ((step.code - 0xd800) << 10) + (next.code - 0xdc00)
+                    push_utf8_codepoint(buf, combined)
+                    pos += step.width + next.width
+                    continue
+                }
+            }
+            push_utf8_codepoint(buf, 0xfffd)
+            pos += step.width
+        } else {
+            push_utf8_codepoint(buf, step.code)
+            pos += step.width
+        }
+    }
+    return unsafe { keel_buf_as_str(buf) } ++ ""
+}
