@@ -49,6 +49,14 @@ test('the schema accepts a lexical capture, branches, a loop and fixed/open arit
     verifyModule(module);
 });
 
+test('the public verifier validates indexed constants without calling input methods', () => {
+    const module = sample();
+    module.constants.forEach = () => assert.fail('the verifier called an input method');
+    assert.doesNotThrow(() => verifyModule(module));
+    module.constants[4] = ['unsupported', ''];
+    assert.throws(() => verifyModule(module), { message: 'constant' });
+});
+
 test('a write on scope exit can initialize the next local in the same register', () => {
     const module = sample();
     const fn = module.functions[0];

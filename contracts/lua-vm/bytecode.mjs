@@ -278,7 +278,7 @@ function analysisSize(regs, instructions, locals, upvalues) {
     return instructions * (1 + regs + locals + upvalues);
 }
 
-export function verifyModule(module) {
+function verifySnapshot(module) {
     requireRule(fields(module, moduleFields) && module.format === 'lua-vm/0.5.0',
         'module schema');
     requireRule(list(module.constants) && list(module.functions) && module.functions.length > 0,
@@ -350,8 +350,12 @@ export function copyVerifiedModule(input) {
         return fn;
     });
 
-    verifyModule(module);
+    verifySnapshot(module);
     return module;
+}
+
+export function verifyModule(module) {
+    copyVerifiedModule(module);
 }
 
 export function receiveResults(values, count) {
