@@ -13,6 +13,10 @@ cd "$ROOT_DIR"
 
 echo "==> Running x.script & x.script.ts acceptance suite"
 "$KEELC" run tests/fixtures/x_script_demo.keel
+"$KEELC" run tests/fixtures/x_script_security_stress.keel
+"$KEELC" run examples/rule_engine_host/main.keel
 
 echo "==> Running x.script & x.script.ts acceptance suite (--sanitize=mem)"
 "$KEELC" run --sanitize=mem tests/fixtures/x_script_demo.keel
+"$KEELC" run --sanitize=mem tests/fixtures/x_script_security_stress.keel
+"$KEELC" run --sanitize=mem examples/rule_engine_host/main.keel
