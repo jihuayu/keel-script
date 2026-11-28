@@ -72,6 +72,16 @@ pub struct CleanupRecord {
     pub held_value: i64,
     pub held_object: Option[ObjectId],
     pub token: Option[ObjectId],
+    managed: bool,
+}
+
+impl CleanupRecord {
+    pub fn managed_cell_id(self) -> Option[i64] {
+        if self.managed {
+            return Some(self.held_value)
+        }
+        return None
+    }
 }
 
 pub type CleanupCallback = fn(WeakLiveness, CleanupRecord) -> void
@@ -79,7 +89,7 @@ pub type CleanupCallback = fn(WeakLiveness, CleanupRecord) -> void
 pub struct CleanupLifecycle {
     pub enter: fn() -> bool,
     pub leave: fn(ObjectId) -> void,
-    /// Notify the host of a canceled held-value ID before VM cells are pruned.
+    /// Notify the host of a canceled managed cell ID before VM cells are pruned.
     /// The hook updates host state without calling back into the heap.
     pub cancel: fn(i64) -> void,
     pub release: fn(ObjectId) -> void,
@@ -118,6 +128,7 @@ pub struct CleanupCell {
     pub held_object: Option[ObjectId],
     pub token: Option[ObjectId],
     pub state: CleanupState,
+    managed: bool,
 }
 
 struct CleanupSchedule {
@@ -718,11 +729,37 @@ impl WeakLiveness {
         held_object: Option[ObjectId],
         token: Option[ObjectId],
     ) -> bool {
+        return self.register_cleanup_cell(registry, target, held_value, held_object, token, false)
+    }
+
+    /// Register a host-owned cell identified by a registry-local ID.
+    pub fn register_managed_cell(self,
+        registry: ObjectId,
+        target: ObjectId,
+        cell_id: i64,
+        held_object: Option[ObjectId],
+        token: Option[ObjectId],
+    ) -> bool {
+        return self.register_cleanup_cell(registry, target, cell_id, held_object, token, true)
+    }
+
+    fn register_cleanup_cell(self,
+        registry: ObjectId,
+        target: ObjectId,
+        held_value: i64,
+        held_object: Option[ObjectId],
+        token: Option[ObjectId],
+        managed: bool,
+    ) -> bool {
         if !self.is_alive(registry) || !self.is_alive(target) {
             return false
         }
-        if self.objects.iter_get(registry.index).kind != ObjectKind.FinalizationRegistry {
+        let slot = self.objects.iter_get(registry.index)
+        if slot.kind != ObjectKind.FinalizationRegistry {
             return false
+        }
+        if managed {
+            let _ = slot.cleanup_lifecycle orelse { return false }
         }
         if let Some(held) = held_object {
             if !self.is_alive(held) {
@@ -744,6 +781,7 @@ impl WeakLiveness {
             held_object: held_object,
             token: token,
             state: CleanupState.Pending,
+            managed: managed,
         })
         return true
     }
@@ -798,7 +836,7 @@ impl WeakLiveness {
         let mut canceled = cell
         canceled.state = CleanupState.Canceled
         let _ = self.cleanup_cells.set(index, canceled)
-        if self.is_alive(cell.registry) {
+        if cell.managed && self.is_alive(cell.registry) {
             if let Some(lifecycle) = self.objects.iter_get(cell.registry.index).cleanup_lifecycle {
                 lifecycle.cancel(cell.held_value)
             }
@@ -929,6 +967,7 @@ impl WeakLiveness {
                 held_value: cell.held_value,
                 held_object: cell.held_object,
                 token: cell.token,
+                managed: cell.managed,
             }
             if let Some(held) = cell.held_object {
                 self.callback_roots.push(held)

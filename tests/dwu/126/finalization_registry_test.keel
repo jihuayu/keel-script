@@ -424,6 +424,46 @@ test "VM unregister removes pending and queued builtin cells" {
     assert_eq(registry.delivered_count(), 0)
 }
 
+test "raw VM held values cannot cancel or deliver a builtin cell with the same ID" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let seen = Vec[i64].new()
+    defer seen.destroy()
+    let registry = registry_ok(heap, FinalizationRegistry.with_callback(heap, |entry: CleanupEntry| -> void {
+        seen.push(held_integer(entry))
+    },
+    ), "mixed VM and builtin registry",
+    )
+    defer registry.destroy()
+    let raw_token = heap.new_object()
+    assert_msg(heap.register(registry.handle(), heap.new_object(), 0, Some(raw_token)),
+        "register raw cell with the first builtin cell's ID as its held value",
+    )
+    assert_msg(
+        heap.register(registry.handle(), heap.new_object(), 0, None),
+        "register second raw cell",
+    )
+    register_ok(registry, WeakValue.object(heap.new_object()), WeakValue.integer(42), None,
+        "register first builtin cell",
+    )
+
+    assert_eq(heap.unregister(raw_token), 1)
+    assert_eq(heap.cleanup_cell_count(), 2)
+    assert_eq(registry.pending_count(), 1)
+    assert_eq(registry.canceled_count(), 0)
+
+    let _ = heap.collect_garbage()
+    assert_eq(heap.cleanup_some(registry.handle(), 1), 1)
+    assert_eq(seen.len(), 0)
+    assert_eq(registry.queued_count(), 1)
+    assert_eq(registry.drain(), 1)
+    assert_eq(seen.len(), 1)
+    assert_eq(seen.iter_get(0), 42)
+    assert_eq(registry.delivered_count(), 1)
+    assert_eq(registry.cell_count(), 0)
+    assert_eq(heap.cleanup_cell_count(), 0)
+}
+
 test "foreign unregister tokens cannot cancel matching local slots" {
     let heap = WeakLiveness.new()
     defer heap.destroy()

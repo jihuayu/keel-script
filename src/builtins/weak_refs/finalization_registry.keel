@@ -128,7 +128,8 @@ impl FinalizationState {
     }
 
     fn deliver(self, record: CleanupRecord, callback: FinalizationCallback) -> void {
-        let index = self.find_cell(record.held_value)
+        let cell_id = record.managed_cell_id() orelse { return }
+        let index = self.find_cell(cell_id)
         if index < 0 {
             return
         }
@@ -299,21 +300,13 @@ impl FinalizationRegistry {
 
         let cell_id = self.state.counter(COUNTER_NEXT_CELL_ID)
         self.state.set_counter(COUNTER_NEXT_CELL_ID, cell_id + 1)
-        let registered = match held_object {
-            Some(held) => self.state.heap.register_with_object(
-                self.object,
-                target_object,
-                cell_id,
-                Some(held),
-                token_object,
-            ),
-            None => self.state.heap.register(
-                self.object,
-                target_object,
-                cell_id,
-                token_object,
-            ),
-        }
+        let registered = self.state.heap.register_managed_cell(
+            self.object,
+            target_object,
+            cell_id,
+            held_object,
+            token_object,
+        )
         if !registered {
             return Err(WeakRefsError.type_error("FinalizationRegistry registration failed"))
         }
