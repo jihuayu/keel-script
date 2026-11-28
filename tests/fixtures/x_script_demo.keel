@@ -572,13 +572,27 @@ fn modules() -> Result[void, ScriptError] {
 
     rt.add_module("./pending-reject.ts", "await badGate.promise;")
     rt.add_module("./blocked.ts", "import './pending-reject.ts'; moduleLog.push('must not run');")
-    let _ = try rt.eval("import './blocked.ts'; moduleLog.push('must not run either');")
+    let blocked = try rt.eval("import './blocked.ts'; moduleLog.push('must not run either');")
+    rt.realm.set_global("blockedEvaluation", blocked, true)
     let _ = try rt.eval("badGate.reject(new Error('dependency rejected'));")
+    match rt.eval("await blockedEvaluation;") {
+        Err(err) => assert_msg(err.message == "dependency rejected", "the original pending evaluation rejects with the dependency error"),
+        Ok(_) => assert_msg(false, "the original pending evaluation must reject"),
+    }
     match rt.eval("import './blocked.ts'; moduleLog.push('must still not run');") {
         Err(err) => assert_msg(err.message == "dependency rejected", "async dependency rejection reaches subsequent importers"),
         Ok(_) => assert_msg(false, "a rejected dependency must reject its importer"),
     }
     assert_msg(try rt.eval_to_string("moduleLog.join(',');") == "start,dependency,importer,second importer,root", "dependency rejection prevents importer bodies from running")
+
+    let _ = try rt.eval("moduleLog.length = 0; const cycleGate = Promise.withResolvers();")
+    rt.add_module("./async-cycle-a.ts", "import './async-cycle-b.ts'; moduleLog.push('start a'); await cycleGate.promise; moduleLog.push('finish a');")
+    rt.add_module("./async-cycle-b.ts", "import './async-cycle-a.ts'; moduleLog.push('b');")
+    let _ = try rt.eval("import './async-cycle-a.ts'; moduleLog.push('from a');")
+    let _ = try rt.eval("import './async-cycle-b.ts'; moduleLog.push('from b');")
+    assert_msg(try rt.eval_to_string("moduleLog.join(',');") == "b,start a", "importers of either cyclic module wait on top-level await")
+    let _ = try rt.eval("cycleGate.resolve();")
+    assert_msg(try rt.eval_to_string("moduleLog.join(',');") == "b,start a,finish a,from a,from b", "completing the cycle releases its importers")
     return Ok(void)
 }
 

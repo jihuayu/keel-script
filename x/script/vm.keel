@@ -233,33 +233,72 @@ impl RegisterVm {
     pub fn eval_module(self, mod_idx: u32) -> Result[ScriptValue, ScriptError] {
         try self.link_module(mod_idx)
         try self.instantiate_linked_module(mod_idx)
-        let result = try self.evaluate_linked_module(mod_idx)
+        let stack = Vec[u32].new()
+        defer stack.destroy()
+        let result = self.evaluate_linked_module(mod_idx, stack) catch |err| {
+            while let Some(member_idx) = stack.pop() {
+                let mut member = self.realm.modules.iter_get(member_idx as i64)
+                member.failure = Some(err)
+                member.evaluation_index = -1
+                member.pending_dependencies = 0
+                let _ = self.realm.modules.set(member_idx as i64, member)
+            }
+            return Err(err)
+        }
         let roots = self.realm.pinned_roots
         roots.push(result)
         defer { let _ = roots.pop() }
         try self.drain_microtasks()
         let lm = self.realm.modules.iter_get(mod_idx as i64)
         if let Some(err) = lm.failure { return Err(err) }
-        if lm.evaluation_promise >= 0 {
-            let promise = self.promise_cell(lm.evaluation_promise as u32)
+        let evaluation_promise = self.module_dependency_promise(lm)
+        if evaluation_promise >= 0 {
+            let promise = self.promise_cell(evaluation_promise as u32)
             if promise.state == PROMISE_REJECTED { return Err(self.error_from_js_val(promise.result)) }
-            if promise.state == PROMISE_FULFILLED { return Ok(promise.result) }
+            if promise.state == PROMISE_FULFILLED {
+                return Ok(if lm.cycle_root < 0 || lm.cycle_root == (mod_idx as i64) { promise.result }
+                          else { ScriptValue.from_object(lm.exports_obj) })
+            }
         }
         return Ok(result)
     }
 
-    fn evaluate_linked_module(self, mod_idx: u32) -> Result[ScriptValue, ScriptError] {
+    fn evaluate_linked_module(self, mod_idx: u32, stack: Vec[u32]) -> Result[ScriptValue, ScriptError] {
         let mut lm = self.realm.modules.iter_get(mod_idx as i64)
         if let Some(err) = lm.failure { return Err(err) }
         if lm.evaluated {
-            if lm.evaluation_promise >= 0 { return Ok(ScriptValue.from_object(lm.evaluation_promise as u32)) }
+            let promise = self.module_dependency_promise(lm)
+            if promise >= 0 { return Ok(ScriptValue.from_object(promise as u32)) }
             return Ok(ScriptValue.from_object(lm.exports_obj))
         }
         lm.evaluated = true
+        lm.evaluation_index = stack.len()
+        lm.evaluation_ancestor = lm.evaluation_index
+        stack.push(mod_idx)
         let _ = self.realm.modules.set(mod_idx as i64, lm)
-        let result = self.execute_module(mod_idx, lm)
-        if let Err(err) = result { self.fail_module(mod_idx, err) }
-        return result
+        let result = try self.execute_module(mod_idx, lm, stack)
+
+        lm = self.realm.modules.iter_get(mod_idx as i64)
+        if lm.evaluation_ancestor == lm.evaluation_index {
+            // A DFS component shares its root's evaluation promise. During
+            // traversal, dependencies inside the component wait on their own
+            // forward edges, leaving back edges free to break the cycle.
+            while let Some(member_idx) = stack.pop() {
+                let mut member = self.realm.modules.iter_get(member_idx as i64)
+                member.evaluation_index = -1
+                member.cycle_root = mod_idx as i64
+                let _ = self.realm.modules.set(member_idx as i64, member)
+                if member_idx == mod_idx { break }
+            }
+        }
+        return Ok(result)
+    }
+
+    fn module_dependency_promise(self, module: LoadedModule) -> i64 {
+        if module.cycle_root >= 0 {
+            return self.realm.modules.iter_get(module.cycle_root).evaluation_promise
+        }
+        return module.evaluation_promise
     }
 
     fn instantiate_linked_module(self, mod_idx: u32) -> Result[void, ScriptError] {
@@ -317,16 +356,20 @@ impl RegisterVm {
         return self.realm.promises.iter_get(obj.exotic_idx as i64)
     }
 
-    fn execute_module(self, mod_idx: u32, mut lm: LoadedModule) -> Result[ScriptValue, ScriptError] {
+    fn execute_module(self, mod_idx: u32, mut lm: LoadedModule, stack: Vec[u32]) -> Result[ScriptValue, ScriptError] {
         let pending = Vec[u32].new()
         defer pending.destroy()
         let mut i = 0
         while i < lm.dependencies.len() {
             let dep_idx = lm.dependencies.iter_get(i)
-            let _ = try self.evaluate_linked_module(dep_idx)
+            let _ = try self.evaluate_linked_module(dep_idx, stack)
             let dep = self.realm.modules.iter_get(dep_idx as i64)
-            if dep.evaluation_promise >= 0 {
-                let id = dep.evaluation_promise as u32
+            if dep.evaluation_index >= 0 && dep.evaluation_ancestor < lm.evaluation_ancestor {
+                lm.evaluation_ancestor = dep.evaluation_ancestor
+            }
+            let evaluation_promise = self.module_dependency_promise(dep)
+            if evaluation_promise >= 0 {
+                let id = evaluation_promise as u32
                 let promise = self.promise_cell(id)
                 if promise.state == PROMISE_REJECTED { return Err(self.error_from_js_val(promise.result)) }
                 if promise.state == PROMISE_PENDING { pending.push(id) }
@@ -352,8 +395,8 @@ impl RegisterVm {
         let result = try self.run_module_body(mod_idx, lm)
         if lm.module.funcs.iter_get(lm.module.entry_func as i64).is_async {
             lm.evaluation_promise = result.obj_id() as i64
-            let _ = self.realm.modules.set(mod_idx as i64, lm)
         }
+        let _ = self.realm.modules.set(mod_idx as i64, lm)
         return Ok(result)
     }
 
