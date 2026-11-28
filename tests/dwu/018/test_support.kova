@@ -19,12 +19,55 @@ import bytecode.wire_format.wire_format.{
     decode_bytecode_with_policy,
 }
 
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_alloc_total() -> i64
+extern "c" fn kovar_rt_audit_oom_arm(fail_after: i64) -> void
+extern "c" fn kovar_rt_audit_oom_disarm() -> void
+extern "c" fn kovar_rt_audit_oom_hits() -> i64
+
 pub const FIXTURE_KC_PATH: String = "tests/fixtures/golden_basic.kbc"
 pub const FIXTURE_HEX_PATH: String = "tests/fixtures/golden_basic.hex"
 pub const FIXTURE_BYTES: i64 = 464
 pub const SOURCE_TEXT: String = "fn main() { return 42 }\n"
 pub const SOURCE_URI: String = "file:///tests/dwu/018/golden/main.kov"
 pub const SOURCE_SHA256: String = "494ee380a05346da4070e7bf4e31f0f00955235bbd4dce37657bf4847e328ae5"
+
+pub struct LeakAudit {
+    bytes: i64,
+    handles: i64,
+}
+
+impl LeakAudit {
+    pub fn read() -> LeakAudit {
+        return LeakAudit {
+            bytes: unsafe { kovar_rt_audit_live_bytes() },
+            handles: unsafe { kovar_rt_audit_live_handles() },
+        }
+    }
+
+    pub fn unchanged(self, label: String) -> void {
+        let after = LeakAudit.read()
+        assert_msg(after.bytes == self.bytes, label ++ ": live byte delta")
+        assert_msg(after.handles == self.handles, label ++ ": live handle delta")
+    }
+}
+
+pub fn allocation_count() -> i64 {
+    return unsafe { kovar_rt_audit_alloc_total() }
+}
+
+pub fn arm_allocation_failure(fail_after: i64) -> void {
+    unsafe { kovar_rt_audit_oom_arm(fail_after) }
+}
+
+pub fn disarm_allocation_failure() -> void {
+    unsafe { kovar_rt_audit_oom_disarm() }
+}
+
+pub fn allocation_failure_hit() -> bool {
+    return unsafe { kovar_rt_audit_oom_hits() } != 0
+}
 
 pub fn golden_limits() -> ResourceLimits {
     return ResourceLimits {
@@ -371,4 +414,129 @@ pub fn first_padding_offset(input: ByteBuffer) -> i64 {
         index += 1
     }
     return -1
+}
+
+fn push_u8(output: ByteBuffer, value: u8) -> void {
+    output.push_byte(value) catch |_| {
+        assert_msg(false, "append layout byte")
+    }
+}
+
+fn push_u16(output: ByteBuffer, value: u16) -> void {
+    let mut offset = 0
+    while offset < 2 {
+        push_u8(output, ((value >> ((offset * 8) as u16)) & 255) as u8)
+        offset += 1
+    }
+}
+
+fn push_u32(output: ByteBuffer, value: u32) -> void {
+    let mut offset = 0
+    while offset < 4 {
+        push_u8(output, ((value >> ((offset * 8) as u32)) & 255) as u8)
+        offset += 1
+    }
+}
+
+fn push_u64(output: ByteBuffer, value: u64) -> void {
+    let mut offset = 0
+    while offset < 8 {
+        push_u8(output, ((value >> ((offset * 8) as u64)) & 255) as u8)
+        offset += 1
+    }
+}
+
+fn align_up(value: i64) -> i64 {
+    let remainder = value % 8
+    return if remainder == 0 { value } else { value + 8 - remainder }
+}
+
+fn append_range(output: ByteBuffer, input: ByteBuffer, start: i64, size: i64) -> void {
+    let part = input.slice(start, start + size) catch |_| {
+        assert_msg(false, "slice repackaged section")
+        return
+    }
+    defer part.destroy()
+    output.append_bytes(part) catch |_| {
+        assert_msg(false, "append repackaged section")
+    }
+}
+
+fn pad_layout(output: ByteBuffer, target: i64) -> void {
+    while output.len() < target {
+        push_u8(output, 0)
+    }
+}
+
+// Rebuild a KBC1 file from prefixes of each fixture section. The caller can
+// shorten a section to exercise decoder failures after earlier sections load.
+pub fn repackage(
+    input: ByteBuffer,
+    source_size: i64,
+    limits_size: i64,
+    constants_size: i64,
+    functions_size: i64,
+    code_size: i64,
+) -> ByteBuffer {
+    let source_offset: i64 = 152
+    let limits_offset = align_up(source_offset + source_size)
+    let constants_offset = align_up(limits_offset + limits_size)
+    let functions_offset = align_up(constants_offset + constants_size)
+    let code_offset = align_up(functions_offset + functions_size)
+    let file_size = align_up(code_offset + code_size)
+    let output = ByteBuffer.with_capacity(file_size) catch |_| {
+        assert_msg(false, "allocate repackaged fixture")
+        return clone_bytes(input)
+    }
+
+    push_u8(output, 0x4b)
+    push_u8(output, 0x42)
+    push_u8(output, 0x43)
+    push_u8(output, 0x31)
+    push_u16(output, 1)
+    push_u16(output, 0)
+    push_u32(output, 0)
+    push_u16(output, 5)
+    push_u16(output, 24)
+    push_u32(output, file_size as u32)
+    push_u32(output, 32)
+    push_u32(output, 152)
+    push_u32(output, 0)
+
+    let sizes = Vec[i64].with_capacity(5)
+    sizes.push(source_size)
+    sizes.push(limits_size)
+    sizes.push(constants_size)
+    sizes.push(functions_size)
+    sizes.push(code_size)
+    let offsets = Vec[i64].with_capacity(5)
+    offsets.push(source_offset)
+    offsets.push(limits_offset)
+    offsets.push(constants_offset)
+    offsets.push(functions_offset)
+    offsets.push(code_offset)
+    let mut index = 0
+    while index < 5 {
+        push_u16(output, (index + 1) as u16)
+        push_u16(output, 0)
+        push_u32(output, offsets.iter_get(index) as u32)
+        push_u32(output, sizes.iter_get(index) as u32)
+        push_u32(output, 0)
+        push_u64(output, 0)
+        index += 1
+    }
+    sizes.destroy()
+    offsets.destroy()
+
+    append_range(output, input, section_offset(input, 0), source_size)
+    pad_layout(output, limits_offset)
+    append_range(output, input, section_offset(input, 1), limits_size)
+    pad_layout(output, constants_offset)
+    append_range(output, input, section_offset(input, 2), constants_size)
+    pad_layout(output, functions_offset)
+    append_range(output, input, section_offset(input, 3), functions_size)
+    pad_layout(output, code_offset)
+    append_range(output, input, section_offset(input, 4), code_size)
+    pad_layout(output, file_size)
+    return output
 }

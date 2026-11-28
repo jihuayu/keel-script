@@ -218,6 +218,47 @@ fn test_truncation_rejection() -> void {
     println("truncation rejection ok")
 }
 
+fn test_decoder_cleanup_on_truncation() -> void {
+    let fixture = load_fixture() catch |_| {
+        assert_msg(false, "load fixture for cleanup truncation")
+        return
+    }
+    defer fixture.destroy()
+
+    let header = truncated(fixture, 32)
+    let short_header = with_u32(header, 16, 32)
+    header.destroy()
+    expect_decode_error_code(
+        short_header,
+        "truncation after section allocation",
+        "truncated",
+    )
+    short_header.destroy()
+
+    let short_constants = repackage(fixture, 81, 32, 5, 0, 0)
+    let one_constant = with_u32(short_constants, section_offset(short_constants, 2), 1)
+    short_constants.destroy()
+    let short_functions = repackage(fixture, 81, 32, 35, 54, 80)
+
+    let audit = LeakAudit.read()
+    expect_decode_error_code(
+        one_constant,
+        "truncation after constant allocation",
+        "truncated",
+    )
+    expect_decode_error_code(
+        short_functions,
+        "truncation after first function code",
+        "truncated",
+    )
+    audit.unchanged("decoder cleanup truncation")
+
+    one_constant.destroy()
+    short_functions.destroy()
+
+    println("decoder cleanup truncation ok")
+}
+
 fn test_corruption_rejection() -> void {
     let fixture = load_fixture() catch |_| {
         assert_msg(false, "load fixture for corruption")
@@ -466,6 +507,7 @@ fn main() -> i64 {
     test_round_trip()
     test_golden_fixture()
     test_truncation_rejection()
+    test_decoder_cleanup_on_truncation()
     test_corruption_rejection()
     test_declared_limits()
     test_encoder_validation()

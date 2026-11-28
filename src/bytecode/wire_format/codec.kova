@@ -785,6 +785,7 @@ fn read_layout(input: ByteBuffer, policy: DecodePolicy) -> Result[WireLayout, Wi
     }
 
     let sections = Vec[SectionEntry].with_capacity(SECTION_COUNT)
+    errdefer sections.destroy()
     let mut previous_end = PAYLOAD_OFFSET
     let mut index = 0
     while index < SECTION_COUNT {
@@ -795,57 +796,37 @@ fn read_layout(input: ByteBuffer, policy: DecodePolicy) -> Result[WireLayout, Wi
         let reserved32 = try reader.read_u32()
         let reserved = try reader.read_u64()
         if kind != (index + 1) as u16 || flags != 0 || reserved32 != 0 || reserved != 0 {
-            sections.destroy()
             return Err(WireError.InvalidDirectory)
         }
         if offset % SECTION_ALIGNMENT != 0 {
-            sections.destroy()
             return Err(WireError.SectionMisaligned)
         }
         if offset < PAYLOAD_OFFSET || offset > file_size || size > file_size - offset {
-            sections.destroy()
             return Err(WireError.SectionOutOfBounds)
         }
         if offset < previous_end {
-            sections.destroy()
             return Err(WireError.SectionOverlap)
         }
-        let expected = align8(previous_end) catch |error| {
-            sections.destroy()
-            return Err(error)
-        }
+        let expected = try align8(previous_end)
         if offset != expected {
-            sections.destroy()
             return Err(WireError.InvalidDirectory)
         }
-        ensure_zero(input, previous_end, expected) catch |error| {
-            sections.destroy()
-            return Err(error)
-        }
+        try ensure_zero(input, previous_end, expected)
         sections.push(SectionEntry { kind: kind, offset: offset, size: size })
         previous_end = offset + size
         index += 1
     }
     if reader.position != PAYLOAD_OFFSET {
-        sections.destroy()
         return Err(WireError.InvalidDirectory)
     }
-    let final_size = align8(previous_end) catch |error| {
-        sections.destroy()
-        return Err(error)
-    }
+    let final_size = try align8(previous_end)
     if final_size > file_size {
-        sections.destroy()
         return Err(WireError.SectionOutOfBounds)
     }
     if final_size < file_size {
-        sections.destroy()
         return Err(WireError.TrailingGarbage)
     }
-    ensure_zero(input, previous_end, final_size) catch |error| {
-        sections.destroy()
-        return Err(error)
-    }
+    try ensure_zero(input, previous_end, final_size)
     return Ok(WireLayout { sections: sections })
 }
 
@@ -930,6 +911,7 @@ fn decode_constants(
         return Err(WireError.Truncated)
     }
     let constants = Vec[Constant].with_capacity(count)
+    errdefer constants.destroy()
     let mut index = 0
     while index < count {
         let tag = try reader.read_u8()
@@ -948,29 +930,22 @@ fn decode_constants(
             let exponent = bits & 0x7ff0000000000000
             let mantissa = bits & 0x000fffffffffffff
             if exponent == 0x7ff0000000000000 && mantissa != 0 && bits != CANONICAL_NAN_BITS {
-                constants.destroy()
                 return Err(WireError.InvalidFloat)
             }
             constants.push(Constant.Float(bits_to_f64(bits)))
         } else if tag == CONST_STRING {
             let length = (try reader.read_u32()) as i64
             if length > policy.max_string_bytes || length > MAX_CONSTANT_STRING_BYTES {
-                constants.destroy()
                 return Err(WireError.LimitExceeded)
             }
-            let text = reader.read_string(length, length) catch |error| {
-                constants.destroy()
-                return Err(error)
-            }
+            let text = try reader.read_string(length, length)
             constants.push(Constant.Text(text))
         } else {
-            constants.destroy()
             return Err(WireError.InvalidConstant)
         }
         index += 1
     }
     if reader.remaining() != 0 {
-        constants.destroy()
         return Err(WireError.InvalidConstant)
     }
     return Ok(constants)
@@ -1014,28 +989,22 @@ fn decode_functions(
     }
 
     let functions = Vec[WireFunction].with_capacity(count)
+    errdefer destroy_functions(functions)
     let mut function_index = 0
     while function_index < count {
         let name_length = (try descriptors.read_u32()) as i64
         if name_length == 0 {
-            destroy_functions(functions)
             return Err(WireError.InvalidFunction)
         }
         if name_length > MAX_NAME_BYTES || name_length > policy.max_string_bytes {
-            destroy_functions(functions)
             return Err(WireError.LimitExceeded)
         }
-        let name = descriptors.read_string(name_length, name_length) catch |error| {
-            destroy_functions(functions)
-            return Err(error)
-        }
+        let name = try descriptors.read_string(name_length, name_length)
         if !valid_name(name) {
-            destroy_functions(functions)
             return Err(WireError.InvalidFunction)
         }
         let flags = try descriptors.read_u16()
         if (try descriptors.read_u16()) != 0 {
-            destroy_functions(functions)
             return Err(WireError.InvalidFunction)
         }
         let param_count = try descriptors.read_u32()
@@ -1045,54 +1014,28 @@ fn decode_functions(
         let instruction_count = (try descriptors.read_u32()) as i64
 
         if max_stack > limits.max_stack || local_count > limits.max_locals {
-            destroy_functions(functions)
             return Err(WireError.LimitExceeded)
         }
         if instruction_count > policy.max_instructions ||
         instruction_count > limits.max_instructions as i64 {
-            destroy_functions(functions)
             return Err(WireError.LimitExceeded)
         }
         if code_offset % INSTRUCTION_WIRE_SIZE != 0 ||
         code_reader.position - code_entry.offset != code_offset ||
         instruction_count > code_reader.remaining() / INSTRUCTION_WIRE_SIZE {
-            destroy_functions(functions)
             return Err(WireError.InvalidCode)
         }
 
         let instructions = Vec[Instruction].with_capacity(instruction_count)
+        errdefer instructions.destroy()
         let mut instruction_index = 0
         while instruction_index < instruction_count {
-            let opcode = code_reader.read_u8() catch |error| {
-                instructions.destroy()
-                destroy_functions(functions)
-                return Err(error)
-            }
-            let instruction_flags = code_reader.read_u8() catch |error| {
-                instructions.destroy()
-                destroy_functions(functions)
-                return Err(error)
-            }
-            let a = code_reader.read_u16() catch |error| {
-                instructions.destroy()
-                destroy_functions(functions)
-                return Err(error)
-            }
-            let b = code_reader.read_u16() catch |error| {
-                instructions.destroy()
-                destroy_functions(functions)
-                return Err(error)
-            }
-            let c = code_reader.read_u16() catch |error| {
-                instructions.destroy()
-                destroy_functions(functions)
-                return Err(error)
-            }
-            let imm = code_reader.read_i64() catch |error| {
-                instructions.destroy()
-                destroy_functions(functions)
-                return Err(error)
-            }
+            let opcode = try code_reader.read_u8()
+            let instruction_flags = try code_reader.read_u8()
+            let a = try code_reader.read_u16()
+            let b = try code_reader.read_u16()
+            let c = try code_reader.read_u16()
+            let imm = try code_reader.read_i64()
             instructions.push(Instruction {
                 opcode: opcode,
                 flags: instruction_flags,
@@ -1114,11 +1057,9 @@ fn decode_functions(
         function_index += 1
     }
     if descriptors.remaining() != 0 {
-        destroy_functions(functions)
         return Err(WireError.InvalidFunction)
     }
     if code_reader.remaining() != 0 {
-        destroy_functions(functions)
         return Err(WireError.InvalidCode)
     }
     return Ok(functions)
@@ -1158,19 +1099,15 @@ pub fn decode_bytecode_with_policy(
         layout.sections.iter_get(2),
         limits,
         policy,
-    ) catch |error| {
-        return Err(error)
-    }
+    ) catch |error| { return Err(error) }
+    errdefer constants.destroy()
     let functions = decode_functions(
         input,
         layout.sections.iter_get(3),
         layout.sections.iter_get(4),
         limits,
         policy,
-    ) catch |error| {
-        constants.destroy()
-        return Err(error)
-    }
+    ) catch |error| { return Err(error) }
     return Ok(BytecodeModule {
         source: source,
         limits: limits,
