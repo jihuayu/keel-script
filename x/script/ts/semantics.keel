@@ -2398,12 +2398,16 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         } else {
             unsafe { floor(count_number) }
         }
-        if count_integer < 0.0 || count_integer > 9007199254740991.0 {
+        if count_integer < 0.0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
+        }
+        let s_bytes = unsafe { keel_str_byte_len(s) }
+        if count_integer == 0.0 || s_bytes == 0 { return Ok(ScriptValue.from_atom(ATOM_EMPTY)) }
+        if count_integer > 9007199254740991.0 {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
         }
         let cnt = count_integer as i64
-        if cnt == 0 || unsafe { keel_str_byte_len(s) } == 0 { return Ok(ScriptValue.from_atom(ATOM_EMPTY)) }
-        let result_bytes = (unsafe { keel_str_byte_len(s) }).checked_mul(cnt) orelse {
+        let result_bytes = s_bytes.checked_mul(cnt) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
         try vm.realm.reserve_arena_bytes(result_bytes)
