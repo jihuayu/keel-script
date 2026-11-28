@@ -782,6 +782,7 @@ impl LangSemantics for TsSemantics {
             let mut namespace = vm.realm.objects.iter_get(lm.exports_obj as i64)
             namespace.flags = 0
             vm.realm.update_object(lm.exports_obj, namespace)
+            lm.instantiated = true
             lm.evaluated = true
             let _ = vm.realm.modules.set(midx as i64, lm)
             return Ok(midx)

@@ -52,6 +52,11 @@ struct LoopCtx {
     continue_jumps: Vec[i64],
 }
 
+struct ProgramEntries {
+    instantiate: u32,
+    body: u32,
+}
+
 struct FuncState {
     name_atom: u32,
     param_count: u16,
@@ -496,7 +501,7 @@ impl ModuleCompiler {
         }
     }
 
-    pub fn compile_program(self) -> Result[u32, ScriptError] {
+    fn compile_program(self) -> Result[ProgramEntries, ScriptError] {
         // Record static ESM imports into ScriptModule.imports
         let mut ii = 0
         while ii < self.ast.imports.len() {
@@ -512,35 +517,13 @@ impl ModuleCompiler {
         }
 
         let is_tla = self.ast.has_top_level_await.iter_get(0) != 0
-        let entry_name = self.atoms.intern("<module>")
-        self.active_frames.push(FuncState {
-            name_atom: entry_name,
-            param_count: 0,
-            next_reg: 0,
-            max_reg: 0,
-            scope_depth: 0,
-            dispose_depth: 0,
-            try_depth: 0,
-            is_top_level: true,
-            is_arrow: false,
-            is_async: is_tla,
-            is_generator: false,
-            is_constructor: false,
-            is_derived_ctor: false,
-            self_fn_reg: -1,
-            init_fields_fn_reg: -1,
-            code: Vec[Instr].new(),
-            locals: Vec[LocalVar].new(),
-            upvals: Vec[UpvalDesc].new(),
-            upval_names: Vec[String].new(),
-            upval_consts: Vec[u8].new(),
-            loops: Vec[LoopCtx].new(),
-        })
+        self.push_program_frame("<instantiate>", false)
+        try self.hoist_stmts(self.ast.root_stmts, true)
+        let instantiate = self.finish_active_func()
 
+        self.push_program_frame("<module>", is_tla)
         let comp_reg = self.alloc_reg()
         let _ = self.emit(OP_LOAD_UNDEF, comp_reg, 0, 0, 0, 0)
-
-        try self.hoist_stmts(self.ast.root_stmts, true)
 
         let mut i = 0
         while i < self.ast.root_stmts.len() {
@@ -560,7 +543,34 @@ impl ModuleCompiler {
             let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, 0, 0)
         }
         let _ = self.emit(OP_RETURN, comp_reg, 0, 0, 0, 0)
-        return Ok(self.finish_active_func())
+        return Ok(ProgramEntries { instantiate: instantiate, body: self.finish_active_func() })
+    }
+
+    fn push_program_frame(self, name: String, is_async: bool) -> void {
+        let entry_name = self.atoms.intern(name)
+        self.active_frames.push(FuncState {
+            name_atom: entry_name,
+            param_count: 0,
+            next_reg: 0,
+            max_reg: 0,
+            scope_depth: 0,
+            dispose_depth: 0,
+            try_depth: 0,
+            is_top_level: true,
+            is_arrow: false,
+            is_async: is_async,
+            is_generator: false,
+            is_constructor: false,
+            is_derived_ctor: false,
+            self_fn_reg: -1,
+            init_fields_fn_reg: -1,
+            code: Vec[Instr].new(),
+            locals: Vec[LocalVar].new(),
+            upvals: Vec[UpvalDesc].new(),
+            upval_names: Vec[String].new(),
+            upval_consts: Vec[u8].new(),
+            loops: Vec[LoopCtx].new(),
+        })
     }
 
     fn finish_active_func(self) -> u32 {
@@ -2838,6 +2848,7 @@ fn evacuate_compiled_module(raw: ScriptModule) -> ScriptModule {
         exports: out_exports,
         is_module: raw.is_module,
         line_map: out_lmap,
+        instantiate_func: raw.instantiate_func,
         entry_func: raw.entry_func,
         total_ic_slots: raw.total_ic_slots,
     }
@@ -2870,7 +2881,7 @@ pub fn compile_ts_module(file: String, source: String) -> Result[ScriptModule, S
             priv_scopes: Vec[Vec[PrivEntry]].new(),
             counters: ctrs,
         }
-        let entry = try mc.compile_program()
+        let entries = try mc.compile_program()
         Ok(ScriptModule {
             name: file,
             atoms: mc.atoms,
@@ -2880,7 +2891,8 @@ pub fn compile_ts_module(file: String, source: String) -> Result[ScriptModule, S
             exports: mc.exports,
             is_module: ast.is_module.iter_get(0) != 0,
             line_map: lmap,
-            entry_func: entry,
+            instantiate_func: Some(entries.instantiate),
+            entry_func: entries.body,
             total_ic_slots: mc.counters.iter_get(0) as u32,
         })
     }

@@ -545,6 +545,13 @@ fn modules() -> Result[void, ScriptError] {
         Ok(_) => assert_msg(false, "ambiguous named import must fail"),
     }
     assert_msg(try rt.eval_to_string("import { count } from './state.ts'; count;") == "1", "module stays live after a link failure")
+    rt.add_module("./cycle-a.ts",
+        "import { duringCycle } from './cycle-b.ts'; export var marker = 1; export let lexical = 2;\n" ++
+        "export function hoisted() { let tdz; try { lexical; } catch (e) { tdz = e.name; }\n" ++
+        "    return marker === undefined && tdz === 'ReferenceError' ? 42 : -1; }\n" ++
+        "export const answer = duringCycle;")
+    rt.add_module("./cycle-b.ts", "import * as a from './cycle-a.ts'; export const duringCycle = a.hoisted();")
+    assert_msg(try rt.eval_to_string("import { answer } from './cycle-a.ts'; answer;") == "42", "cyclic imports can call hoisted functions before the exporting body runs")
     return Ok(void)
 }
 

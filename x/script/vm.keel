@@ -232,6 +232,7 @@ impl RegisterVm {
 
     pub fn eval_module(self, mod_idx: u32) -> Result[ScriptValue, ScriptError] {
         try self.link_module(mod_idx)
+        try self.instantiate_linked_module(mod_idx)
         return self.evaluate_linked_module(mod_idx)
     }
 
@@ -246,7 +247,18 @@ impl RegisterVm {
         return result
     }
 
-    fn execute_module(self, mod_idx: u32, lm: LoadedModule) -> Result[ScriptValue, ScriptError] {
+    fn instantiate_linked_module(self, mod_idx: u32) -> Result[void, ScriptError] {
+        let mut lm = self.realm.modules.iter_get(mod_idx as i64)
+        if let Some(err) = lm.failure { return Err(err) }
+        if lm.instantiated { return Ok(void) }
+        lm.instantiated = true
+        let _ = self.realm.modules.set(mod_idx as i64, lm)
+        let result = self.instantiate_module(mod_idx, lm)
+        if let Err(err) = result { self.fail_module(mod_idx, err) }
+        return result
+    }
+
+    fn instantiate_module(self, mod_idx: u32, lm: LoadedModule) -> Result[void, ScriptError] {
         let sources = lm.import_links.values()
         defer sources.destroy()
         let mut i = 0
@@ -265,12 +277,34 @@ impl RegisterVm {
         let mut namespace = self.realm.objects.iter_get(lm.exports_obj as i64)
         namespace.flags = 0
         self.realm.update_object(lm.exports_obj, namespace)
+        if lm.isolated { try self.run_module_initializer(mod_idx, lm.module) }
         i = 0
+        while i < lm.dependencies.len() {
+            try self.instantiate_linked_module(lm.dependencies.iter_get(i))
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    fn run_module_initializer(self, mod_idx: u32, module: ScriptModule) -> Result[void, ScriptError] {
+        if let Some(init_func) = module.instantiate_func {
+            let upvals = Vec[u32].new()
+            defer upvals.destroy()
+            let args = Vec[ScriptValue].new()
+            defer args.destroy()
+            let _ = try self.run_sync_frame(mod_idx, init_func, ScriptValue.undefined(), args, upvals)
+        }
+        return Ok(void)
+    }
+
+    fn execute_module(self, mod_idx: u32, lm: LoadedModule) -> Result[ScriptValue, ScriptError] {
+        let mut i = 0
         while i < lm.dependencies.len() {
             let _ = try self.evaluate_linked_module(lm.dependencies.iter_get(i))
             i += 1
         }
 
+        if !lm.isolated { try self.run_module_initializer(mod_idx, lm.module) }
         let empty_upvals = Vec[u32].new()
         let empty_args = Vec[ScriptValue].new()
         defer empty_args.destroy()
