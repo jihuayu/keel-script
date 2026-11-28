@@ -693,6 +693,36 @@ test "legacy named backreferences use captures anywhere in the pattern" {
     )
 }
 
+test "group names and named references combine escaped surrogate pairs in every mode" {
+    for flags in ["", "u", "v"] {
+        for source in [
+            "(?<\\uD801\\uDC00>a)\\k<𐐀>",
+            "\\k<\\uD801\\uDC00>(?<\\u{10400}>a)",
+            "(?<a\\uD835\\uDFCE>a)\\k<a𝟎>",
+        ] {
+            let parsed = parse_pattern(source, flags) catch |error| {
+                assert_msg(false, source ++ ": " ++ error.format())
+                return
+            }
+            assert_eq(parsed.named_groups, 1)
+        }
+        for source in [
+            "(?<\\uD801\\u0041>a)",
+            "(?<\\u{D801}\\uDC00>a)",
+            "(?<\\uD835\\uDFCE>a)",
+            "(?<𐐀>a)\\k<\\uD801>",
+        ] {
+            expect_pattern_error(source, flags, GateErrorKind.InvalidNamedCapture, source)
+        }
+        expect_pattern_error(
+            "(?<\\uD801\\uDC00>a)(?<𐐀>b)",
+            flags,
+            GateErrorKind.DuplicateNamedCapture,
+            "literal and escaped forms of the same group name",
+        )
+    }
+}
+
 test "legacy classes leave braces after identity escapes in the class body" {
     let sources = ["[\\p{]", "[\\P{]", "[\\u{]", "[\\q{]"]
     for source in sources {

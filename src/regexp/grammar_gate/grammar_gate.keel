@@ -481,6 +481,27 @@ fn gg_hex_value(code: i64) -> i64 {
     return -1
 }
 
+fn combine_escaped_surrogate(source: String, pos: i64, lead: i64) -> i64 {
+    if lead < 0xd800 || lead > 0xdbff ||
+    byte_at(source, pos) != 92 || byte_at(source, pos + 1) != 117 {
+        return lead
+    }
+    let mut trail = 0
+    let mut index = 2
+    while index < 6 {
+        let digit = gg_hex_value(byte_at(source, pos + index))
+        if digit < 0 {
+            return lead
+        }
+        trail = (trail << 4) | digit
+        index += 1
+    }
+    if trail < 0xdc00 || trail > 0xdfff {
+        return lead
+    }
+    return 0x10000 + ((lead - 0xd800) << 10) + (trail - 0xdc00)
+}
+
 fn decimal_digit(code: i64) -> bool {
     return code >= 48 && code <= 57
 }
@@ -1083,21 +1104,14 @@ impl GrammarClassParser {
             return Ok(value)
         }
         let value = try self.read_hex(4)
-        if self.mode.is_unicode() && value >= 0xd800 && value <= 0xdbff &&
-        self.peek() == 92 && self.peek_next() == 117 {
-            let saved = self.pos
-            self.advance(2)
-            match self.read_hex(4) {
-                Ok(trail) => {
-                    if trail >= 0xdc00 && trail <= 0xdfff {
-                        return Ok(0x10000 + ((value - 0xd800) << 10) + (trail - 0xdc00))
-                    }
-                },
-                Err(_) => {},
-            }
-            self.pos = saved
+        if !self.mode.is_unicode() {
+            return Ok(value)
         }
-        return Ok(value)
+        let code = combine_escaped_surrogate(self.source, self.pos, value)
+        if code != value {
+            self.advance(6)
+        }
+        return Ok(code)
     }
 
     fn make_atom(self, set: ClassSet, single: i64, is_single: bool) -> GrammarClassAtom {
@@ -1813,7 +1827,15 @@ impl PatternParser {
             self.advance(1)
             return Ok(value)
         }
-        return self.read_hex_digits(4)
+        let value = try self.read_hex_digits(4)
+        if !unicode {
+            return Ok(value)
+        }
+        let code = combine_escaped_surrogate(self.source, self.pos, value)
+        if code != value {
+            self.advance(6)
+        }
+        return Ok(code)
     }
 
     fn parse_modifiers(mut self) -> Result[void, GateError] {
