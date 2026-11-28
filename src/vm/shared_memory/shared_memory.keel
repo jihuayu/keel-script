@@ -1542,6 +1542,7 @@ impl SharedWaiter {
         return canceled
     }
 
+    // Call once after all operations on the waiter and any copies have finished.
     pub fn destroy(self) -> void {
         let _ = self.cancel()
         let completion = self.completion

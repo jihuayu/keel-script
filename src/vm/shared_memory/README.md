@@ -53,12 +53,32 @@ cancellation. A negative timeout waits indefinitely, zero means an immediate
 deadline, and a positive value is a relative nanosecond timeout.
 
 `wait_async` returns `AsyncWait.Pending(waiter)` without blocking. Use
-`waiter.poll()`, `waiter.wait()`, or `waiter.cancel()`. Notify and timeout
-claim the same registered waiter under the queue lock, so a late notify cannot
-resurrect a timed-out entry. `notify(offset, count)` returns the exact number
-of claimed waiters. Concurrent polls of one waiter share one backing reference
-and retire it exactly once. Cancellation checks the deadline under the queue
-lock, so it cannot overwrite an elapsed timeout. Timeout trace events record
-the stable waiter ID rather than the monotonic deadline, keeping identical
-timed schedules hash-comparable.
+`waiter.poll()`, `waiter.wait()`, or `waiter.cancel()`. Call `waiter.destroy()`
+once, after all operations on the waiter and any copies have finished. Polling
+or waiting for a terminal outcome, or canceling, releases the waiter's backing
+reference once its in-flight operations finish. `destroy()` cancels any pending
+wait and frees the waiter's completion and state.
+
+```keel
+let block = try SharedBlock.create_exact(4)
+defer {
+    let _ = block.release(1)
+}
+let view = block.buffer(1)
+
+match try view.wait_async(0, 0, -1) {
+    AsyncWait.Pending(waiter) => {
+        defer waiter.destroy()
+        let _ = try view.notify(0, 1)
+        assert_msg(waiter.poll() == WaitOutcome.Notified, "expected notification")
+    },
+    _ => assert_msg(false, "expected a pending waiter"),
+}
+```
+
+Notify and timeout claim the same registered waiter under the queue lock, so a
+late notify cannot resurrect a timed-out entry. `notify(offset, count)` returns
+the exact number of claimed waiters. Cancellation checks the deadline under the
+queue lock, so it cannot overwrite an elapsed timeout. Timeout trace events use
+stable waiter IDs to keep identical timed schedules hash-comparable.
 
