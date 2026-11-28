@@ -142,6 +142,21 @@ fn case_string_repeat_bomb() -> Result[void, ScriptError] {
     )
 }
 
+fn case_padding_linear() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.with_limits(limits(1000000, 32, 4096), 16 * 1024 * 1024)
+    defer rt.destroy()
+    let started = monotonic_now_ns()
+    let result = try rt.eval_to_string(
+        "'a'.padStart(1000001, 'xy').length + ':' + " ++
+        "'a'.padEnd(1000001, '😀').length + ':' + " ++
+        "'a'.padStart(5, 'xy') + ':' + 'a'.padEnd(5, 'xy');"
+    )
+    let elapsed = monotonic_now_ns() - started
+    assert_msg(result == "1000001:1000001:xyxya:axyxy", "padding must preserve exact UTF-16 lengths")
+    assert_msg(elapsed < 2000000000, "padding must complete in linear time")
+    return Ok(void)
+}
+
 fn case_arraybuffer_bomb() -> Result[void, ScriptError] {
     return expect_exhaustion(
         "new ArrayBuffer(1024 * 1024 * 1024);",
@@ -423,6 +438,8 @@ fn run() -> Result[void, ScriptError] {
     try case_string_doubling()
     baseline.unchanged()
     try case_string_repeat_bomb()
+    baseline.unchanged()
+    try case_padding_linear()
     baseline.unchanged()
     try case_arraybuffer_bomb()
     baseline.unchanged()

@@ -3,7 +3,7 @@
 package x.script
 
 import std.collections.{HashMap, Vec}
-import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_str_byte_at, keel_str_byte_len}
+import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
 
 // Pre-seeded well-known Atom IDs shared across script realms.
 pub const ATOM_EMPTY: u32 = 0
@@ -269,6 +269,57 @@ pub fn utf16_len(s: String, ascii_fast: bool) -> i64 {
         pos += step.width
     }
     return units
+}
+
+// Byte length of the first `end_unit` UTF-16 code units. A non-BMP scalar
+// split by the boundary contributes its high surrogate as three WTF-8 bytes.
+pub fn utf16_prefix_byte_len(s: String, ascii_fast: bool, end_unit: i64) -> i64 {
+    if end_unit <= 0 { return 0 }
+    let n = unsafe { keel_str_byte_len(s) }
+    if ascii_fast {
+        return if end_unit < n { end_unit } else { n }
+    }
+    let mut pos = 0
+    let mut units = 0
+    let mut bytes = 0
+    while pos < n && units < end_unit {
+        let step = utf8_next(s, pos, n)
+        if step.code > 0xffff && units + 1 == end_unit {
+            bytes += 3
+            units += 1
+        } else {
+            bytes += step.width
+            units += if step.code > 0xffff { 2 } else { 1 }
+        }
+        pos += step.width
+    }
+    return bytes
+}
+
+pub fn push_utf16_prefix(buf: i64, s: String, ascii_fast: bool, end_unit: i64) -> void {
+    if end_unit <= 0 { return }
+    if ascii_fast {
+        unsafe { keel_buf_push_str(buf, byte_slice_raw(s, 0, end_unit)) }
+        return
+    }
+    let n = unsafe { keel_str_byte_len(s) }
+    let mut pos = 0
+    let mut units = 0
+    while pos < n && units < end_unit {
+        let step = utf8_next(s, pos, n)
+        if step.code > 0xffff {
+            if units + 1 == end_unit {
+                push_utf8_codepoint(buf, 0xd800 + ((step.code - 0x10000) >> 10))
+                return
+            }
+            push_utf8_codepoint(buf, step.code)
+            units += 2
+        } else {
+            push_utf8_codepoint(buf, step.code)
+            units += 1
+        }
+        pos += step.width
+    }
 }
 
 pub fn utf16_code_unit_at(s: String, ascii_fast: bool, target_unit: i64) -> i64 {

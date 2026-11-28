@@ -35,9 +35,9 @@ import x.script.{
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
     ClosureCell, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
-    is_symbol_prop_key, parse_f64_str, push_utf8_codepoint,
+    is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
-    utf16_slice, utf16_to_well_formed,
+    utf16_prefix_byte_len, utf16_slice, utf16_to_well_formed,
 }
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
@@ -2408,21 +2408,34 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let target_len = (try js_to_number(vm, arg_at(args, 0))) as i64
         if target_len <= ulen { return Ok(ScriptValue.from_atom(sid)) }
         let pad_s = if arg_at(args, 1).is_undefined() { " " } else { try sem.to_string_val(vm, arg_at(args, 1)) }
-        let pad_ul = utf16_len(pad_s, vm.realm.atoms.is_ascii(vm.realm.atoms.intern(pad_s)))
+        let pad_asc = vm.realm.atoms.is_ascii(vm.realm.atoms.intern(pad_s))
+        let pad_ul = utf16_len(pad_s, pad_asc)
         if pad_ul == 0 { return Ok(ScriptValue.from_atom(sid)) }
-        let budget_bytes = target_len.checked_mul(4) orelse {
+        let needed = target_len - ulen
+        let full_cycles = needed / pad_ul
+        let remainder_units = needed % pad_ul
+        let full_bytes = (unsafe { keel_str_byte_len(pad_s) }).checked_mul(full_cycles) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
-        try vm.realm.reserve_arena_bytes(budget_bytes)
-        try vm.realm.consume_fuel(1 + target_len / 16)
-        let needed = target_len - ulen
-        let mut fill = ""
-        while utf16_len(fill, false) < needed {
-            fill = fill ++ pad_s
+        let fill_bytes = full_bytes.checked_add(utf16_prefix_byte_len(pad_s, pad_asc, remainder_units)) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
-        fill = utf16_slice(fill, false, 0, needed)
-        let res = if bid == BI_STR_PAD_START { fill ++ s } else { s ++ fill }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(res)))
+        let result_bytes = fill_bytes.checked_add(unsafe { keel_str_byte_len(s) }) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
+        }
+        try vm.realm.reserve_arena_bytes(result_bytes)
+        try vm.realm.consume_fuel(1 + result_bytes / 16)
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        if bid == BI_STR_PAD_END { unsafe { keel_buf_push_str(buf, s) } }
+        let mut cycle = 0
+        while cycle < full_cycles {
+            unsafe { keel_buf_push_str(buf, pad_s) }
+            cycle += 1
+        }
+        push_utf16_prefix(buf, pad_s, pad_asc, remainder_units)
+        if bid == BI_STR_PAD_START { unsafe { keel_buf_push_str(buf, s) } }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { keel_buf_as_str(buf) } ++ "")))
     }
     if bid == BI_STR_SPLIT {
         let out_id = try vm.realm.alloc_array(4)
