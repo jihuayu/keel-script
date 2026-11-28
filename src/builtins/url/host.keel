@@ -1,0 +1,540 @@
+//! WHATWG host parsing: domains, IPv4, IPv6, and opaque hosts.
+
+package builtins.url
+
+import std.collections.{Vec}
+
+import url_encoding.{
+    EncodeSet, ascii_lower, ascii_lower_text, byte_slice, find_byte, hex_value, is_digit,
+    is_hex, label_to_ascii, percent_decode_lenient, percent_encode, prefix_at, push_byte,
+    push_scalar, push_text, scalar_at, snapshot, text_byte, text_len,
+}
+
+pub fn is_special_scheme(scheme: String) -> bool {
+    return scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" ||
+    scheme == "ftp" || scheme == "file"
+}
+
+pub fn default_port(scheme: String) -> Option[i64] {
+    if scheme == "http" || scheme == "ws" {
+        return Some(80)
+    }
+    if scheme == "https" || scheme == "wss" {
+        return Some(443)
+    }
+    if scheme == "ftp" {
+        return Some(21)
+    }
+    return None
+}
+
+pub fn host_is_ipv6(host: String) -> bool {
+    return text_len(host) >= 2 && text_byte(host, 0) == 91 &&
+    text_byte(host, text_len(host) - 1) == 93
+}
+
+fn forbidden_host_code(code: i64) -> bool {
+    return code == 0 || code == 9 || code == 10 || code == 13 || code == 32 || code == 35 ||
+    code == 47 || code == 58 || code == 60 || code == 62 || code == 63 || code == 64 ||
+    code == 91 || code == 92 || code == 93 || code == 94 || code == 124
+}
+
+fn forbidden_domain_code(code: i64) -> bool {
+    return forbidden_host_code(code) || code <= 0x1f || code == 0x25 || code == 0x7f ||
+    code == 0xfffd || (code >= 0xd800 && code <= 0xdfff) ||
+    (code >= 0x200b && code <= 0x200d) || code == 0x2060 || code == 0xfeff ||
+    (code >= 0x1f000 && code <= 0x1faff) || (code >= 0x2600 && code <= 0x27bf)
+}
+
+pub fn parse_opaque_host(raw: String) -> Result[String, String] {
+    let mut index = 0
+    while index < text_len(raw) {
+        let step = scalar_at(raw, index)
+        if forbidden_host_code(step.code) || step.code <= 0x1f || step.code == 0x7f {
+            return Err("invalid opaque host")
+        }
+        index += step.width
+    }
+    return Ok(percent_encode(raw, EncodeSet.C0))
+}
+
+fn map_domain_input(raw: String) -> String {
+    let buffer = new_buffer()
+    defer free_buffer(buffer)
+    let mut index = 0
+    while index < text_len(raw) {
+        let step = scalar_at(raw, index)
+        if step.code == 0x3002 || step.code == 0xff0e || step.code == 0xff61 {
+            push_byte(buffer, 46)
+        } else if step.code == 0x00ad {
+            let _ = step.code
+        } else if step.code >= 0xff01 && step.code <= 0xff5e {
+            push_scalar(buffer, step.code - 0xfee0)
+        } else if step.code == 0x212a {
+            push_byte(buffer, 107)
+        } else if step.code == 0x212b {
+            push_scalar(buffer, 0xe5)
+        } else {
+            let mut cursor = 0
+            while cursor < step.width {
+                push_byte(buffer, text_byte(raw, index + cursor))
+                cursor += 1
+            }
+        }
+        index += step.width
+    }
+    return snapshot(buffer)
+}
+
+pub fn domain_to_ascii(raw: String) -> Result[String, String] {
+    let mapped = map_domain_input(raw)
+    let buffer = new_buffer()
+    defer free_buffer(buffer)
+    let mut start = 0
+    while start <= text_len(mapped) {
+        let dot = find_byte(mapped, 46, start)
+        let end = if dot < 0 { text_len(mapped) } else { dot }
+        let label = byte_slice(mapped, start, end)
+        let mut cursor = 0
+        while cursor < text_len(label) {
+            let step = scalar_at(label, cursor)
+            if forbidden_domain_code(step.code) {
+                return Err("invalid domain code point")
+            }
+            cursor += step.width
+        }
+        let ascii = try label_to_ascii(label)
+        if start > 0 {
+            push_byte(buffer, 46)
+        }
+        push_text(buffer, ascii)
+        if dot < 0 {
+            break
+        }
+        start = dot + 1
+    }
+    let domain = snapshot(buffer)
+    if text_len(domain) > 253 {
+        return Err("domain exceeds 253 bytes")
+    }
+    return Ok(domain)
+}
+
+fn parse_ipv4_number(part: String) -> Result[i64, String] {
+    if part == "" {
+        return Err("empty IPv4 part")
+    }
+    let mut index = 0
+    let mut base = 10
+    if text_len(part) >= 2 && text_byte(part, 0) == 48 &&
+    (text_byte(part, 1) == 120 || text_byte(part, 1) == 88) {
+        base = 16
+        index = 2
+    } else if text_len(part) >= 2 && text_byte(part, 0) == 48 {
+        base = 8
+        index = 1
+    }
+    let mut value = 0
+    while index < text_len(part) {
+        let byte = text_byte(part, index)
+        let digit = if base == 16 {
+            if !is_hex(byte) {
+                return Err("invalid hexadecimal IPv4 part")
+            }
+            hex_value(byte)
+        } else {
+            if !is_digit(byte) {
+                return Err("invalid IPv4 part")
+            }
+            let value = byte - 48
+            if value >= base {
+                return Err("invalid octal IPv4 part")
+            }
+            value
+        }
+        value = value * base + digit
+        if value > 0xffffffff {
+            return Err("IPv4 number overflow")
+        }
+        index += 1
+    }
+    return Ok(value)
+}
+
+pub fn host_ends_in_number(host: String) -> bool {
+    let mut pieces = Vec[String].create()
+    defer pieces.destroy()
+    let mut start = 0
+    while start <= text_len(host) {
+        let dot = find_byte(host, 46, start)
+        let end = if dot < 0 { text_len(host) } else { dot }
+        pieces.push(byte_slice(host, start, end))
+        if dot < 0 {
+            break
+        }
+        start = dot + 1
+    }
+    if pieces.len() == 0 {
+        return false
+    }
+    if pieces.len() > 1 && pieces.iter_get(pieces.len() - 1) == "" {
+        let _ = pieces.pop()
+    }
+    if pieces.len() == 0 {
+        return false
+    }
+    let last = pieces.iter_get(pieces.len() - 1)
+    if last == "" {
+        return false
+    }
+    if text_len(last) >= 2 && text_byte(last, 0) == 48 &&
+    (text_byte(last, 1) == 120 || text_byte(last, 1) == 88) {
+        let mut index = 2
+        while index < text_len(last) {
+            if !is_hex(text_byte(last, index)) {
+                return false
+            }
+            index += 1
+        }
+        return true
+    }
+    let mut index = 0
+    while index < text_len(last) {
+        if !is_digit(text_byte(last, index)) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn serialize_ipv4(value: i64) -> String {
+    let buffer = new_buffer()
+    defer free_buffer(buffer)
+    let parts = [24, 16, 8, 0]
+    let digits = "0123456789"
+    let mut index = 0
+    while index < 4 {
+        if index > 0 {
+            push_byte(buffer, 46)
+        }
+        let part = (value >> parts[index]) & 255
+        if part >= 100 {
+            push_byte(buffer, text_byte(digits, part / 100))
+        }
+        if part >= 10 {
+            push_byte(buffer, text_byte(digits, (part / 10) % 10))
+        }
+        push_byte(buffer, text_byte(digits, part % 10))
+        index += 1
+    }
+    return snapshot(buffer)
+}
+
+pub fn parse_ipv4(host: String) -> Result[String, String] {
+    let pieces = Vec[String].create()
+    defer pieces.destroy()
+    let mut start = 0
+    while start <= text_len(host) {
+        let dot = find_byte(host, 46, start)
+        let end = if dot < 0 { text_len(host) } else { dot }
+        pieces.push(byte_slice(host, start, end))
+        if dot < 0 {
+            break
+        }
+        start = dot + 1
+    }
+    if pieces.len() > 1 && pieces.iter_get(pieces.len() - 1) == "" {
+        let _ = pieces.pop()
+    }
+    if pieces.len() == 0 || pieces.len() > 4 {
+        return Err("IPv4 address must have one to four parts")
+    }
+    let mut numbers = Vec[i64].with_capacity(pieces.len())
+    defer numbers.destroy()
+    let mut index = 0
+    while index < pieces.len() {
+        let number = try parse_ipv4_number(pieces.iter_get(index))
+        if index + 1 < pieces.len() && number > 255 {
+            return Err("IPv4 part exceeds 255")
+        }
+        numbers.push(number)
+        index += 1
+    }
+    let last_index = numbers.len() - 1
+    let last = numbers.iter_get(last_index)
+    let mut limit = 1
+    let mut shifts = 5 - numbers.len()
+    while shifts > 0 {
+        limit *= 256
+        shifts -= 1
+    }
+    if last >= limit {
+        return Err("IPv4 address exceeds its final-part range")
+    }
+    let mut value = last
+    index = 0
+    while index < last_index {
+        value += numbers.iter_get(index) << (8 * (3 - index))
+        index += 1
+    }
+    return Ok(serialize_ipv4(value))
+}
+
+fn parse_hex_group(text: String) -> Option[i64] {
+    if text_len(text) == 0 || text_len(text) > 4 {
+        return None
+    }
+    let mut value = 0
+    let mut index = 0
+    while index < text_len(text) {
+        let byte = text_byte(text, index)
+        if !is_hex(byte) {
+            return None
+        }
+        value = value * 16 + hex_value(byte)
+        index += 1
+    }
+    return Some(value)
+}
+
+fn parse_embedded_ipv4(text: String) -> Option[i64] {
+    let pieces = Vec[String].create()
+    defer pieces.destroy()
+    let mut start = 0
+    while start <= text_len(text) {
+        let dot = find_byte(text, 46, start)
+        let end = if dot < 0 { text_len(text) } else { dot }
+        pieces.push(byte_slice(text, start, end))
+        if dot < 0 {
+            break
+        }
+        start = dot + 1
+    }
+    if pieces.len() != 4 {
+        return None
+    }
+    let mut value = 0
+    let mut index = 0
+    while index < 4 {
+        let part = pieces.iter_get(index)
+        if text_len(part) == 0 || text_len(part) > 3 {
+            return None
+        }
+        let mut number = 0
+        let mut cursor = 0
+        while cursor < text_len(part) {
+            let byte = text_byte(part, cursor)
+            if !is_digit(byte) {
+                return None
+            }
+            number = number * 10 + byte - 48
+            cursor += 1
+        }
+        if number > 255 {
+            return None
+        }
+        value = value * 256 + number
+        index += 1
+    }
+    return Some(value)
+}
+
+fn append_ipv6_segment(
+    text: String,
+    start: i64,
+    end: i64,
+    groups: Vec[i64],
+    last_segment: bool,
+) -> bool {
+    if start >= end {
+        return false
+    }
+    let piece = byte_slice(text, start, end)
+    if find_byte(piece, 46, 0) >= 0 {
+        if !last_segment {
+            return false
+        }
+        let ipv4 = parse_embedded_ipv4(piece) orelse { return false }
+        groups.push((ipv4 >> 16) & 0xffff)
+        groups.push(ipv4 & 0xffff)
+        return true
+    }
+    let group = parse_hex_group(piece) orelse { return false }
+    groups.push(group)
+    return true
+}
+
+fn parse_ipv6_segments(text: String, groups: Vec[i64]) -> bool {
+    if text == "" {
+        return true
+    }
+    let mut start = 0
+    while start <= text_len(text) {
+        let colon = find_byte(text, 58, start)
+        let end = if colon < 0 { text_len(text) } else { colon }
+        if !append_ipv6_segment(text, start, end, groups, colon < 0) {
+            return false
+        }
+        if colon < 0 {
+            break
+        }
+        start = colon + 1
+        if start == text_len(text) {
+            return false
+        }
+    }
+    return true
+}
+
+fn ipv6_join(groups: Vec[i64], start: i64, end: i64) -> String {
+    let buffer = new_buffer()
+    defer free_buffer(buffer)
+    let digits = "0123456789abcdef"
+    let mut index = start
+    let mut first = true
+    while index < end {
+        if !first {
+            push_byte(buffer, 58)
+        }
+        let group = groups.iter_get(index)
+        let mut shift = 12
+        let mut started = false
+        while shift >= 0 {
+            let digit = (group >> shift) & 15
+            if digit != 0 || started || shift == 0 {
+                push_byte(buffer, text_byte(digits, digit))
+                started = true
+            }
+            shift -= 4
+        }
+        first = false
+        index += 1
+    }
+    return snapshot(buffer)
+}
+
+fn serialize_ipv6(groups: Vec[i64]) -> String {
+    let mut best_start = -1
+    let mut best_len = 0
+    let mut index = 0
+    while index < groups.len() {
+        if groups.iter_get(index) == 0 {
+            let start = index
+            while index < groups.len() && groups.iter_get(index) == 0 {
+                index += 1
+            }
+            let length = index - start
+            if length >= 2 && length > best_len {
+                best_start = start
+                best_len = length
+            }
+        } else {
+            index += 1
+        }
+    }
+    if best_start < 0 {
+        return ipv6_join(groups, 0, groups.len())
+    }
+    let prefix = ipv6_join(groups, 0, best_start)
+    let suffix = ipv6_join(groups, best_start + best_len, groups.len())
+    return prefix ++ "::" ++ suffix
+}
+
+pub fn parse_ipv6(raw: String) -> Result[String, String] {
+    if raw == "" {
+        return Err("empty IPv6 address")
+    }
+    let mut double = -1
+    let mut cursor = 0
+    while cursor + 1 < text_len(raw) {
+        if text_byte(raw, cursor) == 58 && text_byte(raw, cursor + 1) == 58 {
+            if double >= 0 {
+                return Err("multiple IPv6 compression markers")
+            }
+            double = cursor
+            cursor += 2
+        } else {
+            cursor += 1
+        }
+    }
+    let groups = Vec[i64].with_capacity(8)
+    defer groups.destroy()
+    if double < 0 {
+        if !parse_ipv6_segments(raw, groups) || groups.len() != 8 {
+            return Err("IPv6 address must contain eight groups")
+        }
+        return Ok(serialize_ipv6(groups))
+    }
+    let left = byte_slice(raw, 0, double)
+    let right = byte_slice(raw, double + 2, text_len(raw))
+    let left_groups = Vec[i64].with_capacity(8)
+    defer left_groups.destroy()
+    let right_groups = Vec[i64].with_capacity(8)
+    defer right_groups.destroy()
+    if !parse_ipv6_segments(left, left_groups) {
+        return Err("invalid IPv6 left half")
+    }
+    if !parse_ipv6_segments(right, right_groups) {
+        return Err("invalid IPv6 right half")
+    }
+    let left_count = left_groups.len()
+    let right_count = right_groups.len()
+    if left_count + right_count >= 8 {
+        return Err("IPv6 compression must replace at least one group")
+    }
+    let compressed = 8 - left_count - right_count
+    let mut index = 0
+    while index < left_count {
+        groups.push(left_groups.iter_get(index))
+        index += 1
+    }
+    index = 0
+    while index < compressed {
+        groups.push(0)
+        index += 1
+    }
+    index = 0
+    while index < right_count {
+        groups.push(right_groups.iter_get(index))
+        index += 1
+    }
+    return Ok(serialize_ipv6(groups))
+}
+
+pub fn parse_special_host(raw: String) -> Result[String, String] {
+    if raw == "" {
+        return Err("empty host")
+    }
+    if text_byte(raw, 0) == 91 {
+        if text_byte(raw, text_len(raw) - 1) != 93 {
+            return Err("unclosed IPv6 host")
+        }
+        let address = try parse_ipv6(byte_slice(raw, 1, text_len(raw) - 1))
+        return Ok("[" ++ address ++ "]")
+    }
+    if find_byte(raw, 91, 0) >= 0 || find_byte(raw, 93, 0) >= 0 ||
+    find_byte(raw, 58, 0) >= 0 {
+        return Err("invalid host delimiter")
+    }
+    let decoded = percent_decode_lenient(raw, false)
+    let domain = try domain_to_ascii(decoded)
+    if host_ends_in_number(domain) {
+        return parse_ipv4(domain)
+    }
+    return Ok(domain)
+}
+
+pub fn parse_host(raw: String, special: bool) -> Result[String, String] {
+    if special {
+        return parse_special_host(raw)
+    }
+    if text_byte(raw, 0) == 91 {
+        if text_byte(raw, text_len(raw) - 1) != 93 {
+            return Err("unclosed IPv6 host")
+        }
+        let address = try parse_ipv6(byte_slice(raw, 1, text_len(raw) - 1))
+        return Ok("[" ++ address ++ "]")
+    }
+    return parse_opaque_host(raw)
+}

@@ -1,0 +1,1096 @@
+//! WHATWG URL parsing, relative resolution, serialization, and setters.
+
+package builtins.url
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+
+import host.{
+    default_port, host_is_ipv6, is_special_scheme, parse_host, parse_ipv6,
+}
+import search_params.{SearchParam, URLSearchParams}
+import url_encoding.{
+    EncodeSet, ascii_lower, ascii_lower_text, byte_slice, contains_text, find_byte, find_last_byte,
+    free_buffer, is_digit, is_valid_scheme, new_buffer, normalize_url_input, percent_encode,
+    prefix_at, push_byte, push_text, scheme_before_colon, snapshot, text_byte, text_len,
+}
+
+pub enum UrlErrorKind {
+    EmptyInput,
+    MissingBase,
+    InvalidBase,
+    InvalidScheme,
+    InvalidUrl,
+    InvalidPort,
+    InvalidHost,
+    InvalidIpv4,
+    InvalidIpv6,
+    InvalidCredentials,
+    InvalidFileUrl,
+}
+
+pub struct UrlError {
+    pub kind: UrlErrorKind,
+    pub message: String,
+}
+
+impl UrlError {
+    pub fn code(self) -> String {
+        return match self.kind {
+            UrlErrorKind.EmptyInput => "empty_input",
+            UrlErrorKind.MissingBase => "missing_base",
+            UrlErrorKind.InvalidBase => "invalid_base",
+            UrlErrorKind.InvalidScheme => "invalid_scheme",
+            UrlErrorKind.InvalidUrl => "invalid_url",
+            UrlErrorKind.InvalidPort => "invalid_port",
+            UrlErrorKind.InvalidHost => "invalid_host",
+            UrlErrorKind.InvalidIpv4 => "invalid_ipv4",
+            UrlErrorKind.InvalidIpv6 => "invalid_ipv6",
+            UrlErrorKind.InvalidCredentials => "invalid_credentials",
+            UrlErrorKind.InvalidFileUrl => "invalid_file_url",
+        }
+    }
+
+    pub fn format(self) -> String {
+        return self.code() ++ ": " ++ self.message
+    }
+
+    // The web constructor maps these failures to TypeError.
+    pub fn is_type_error(self) -> bool {
+        return true
+    }
+}
+
+pub struct Url {
+    pub scheme: String,
+    pub username: String,
+    pub password: String,
+    pub host: String,
+    pub port: Option[i64],
+    pub path: String,
+    pub fragment: Option[String],
+    special: bool,
+    has_authority: bool,
+    has_password: bool,
+    has_query: bool,
+    opaque_path: bool,
+    raw_query: String,
+    params: URLSearchParams,
+    query_baseline: String,
+}
+
+pub type URL = Url
+
+struct Authority {
+    username: String,
+    password: String,
+    has_password: bool,
+    host: String,
+    port: Option[i64],
+    port_specified: bool,
+}
+
+struct UrlTail {
+    path: String,
+    query: Option[String],
+    fragment: Option[String],
+}
+
+fn make_error(kind: UrlErrorKind, message: String) -> UrlError {
+    return UrlError { kind: kind, message: message }
+}
+
+fn parse_port_text(raw: String) -> Result[Option[i64], UrlError] {
+    if raw == "" {
+        return Ok(None)
+    }
+    let mut value = 0
+    let mut index = 0
+    while index < text_len(raw) {
+        let byte = text_byte(raw, index)
+        if !is_digit(byte) {
+            return Err(make_error(UrlErrorKind.InvalidPort, "port must contain only ASCII digits"))
+        }
+        value = value * 10 + byte - 48
+        if value > 65535 {
+            return Err(make_error(UrlErrorKind.InvalidPort, "port exceeds 65535"))
+        }
+        index += 1
+    }
+    return Ok(Some(value))
+}
+
+fn split_host_port(raw: String) -> (String, Option[String]) {
+    if text_len(raw) > 0 && text_byte(raw, 0) == 91 {
+        let close = find_byte(raw, 93, 1)
+        if close < 0 {
+            return (raw, None)
+        }
+        if close + 1 >= text_len(raw) {
+            return (raw, None)
+        }
+        if text_byte(raw, close + 1) != 58 {
+            return (raw, None)
+        }
+        return (byte_slice(raw, 0, close + 1), Some(byte_slice(raw, close + 2, text_len(raw))))
+    }
+    let colon = find_last_byte(raw, 58, 0, text_len(raw))
+    if colon < 0 {
+        return (raw, None)
+    }
+    return (byte_slice(raw, 0, colon), Some(byte_slice(raw, colon + 1, text_len(raw))))
+}
+
+fn host_error(raw: String, message: String) -> UrlError {
+    if text_len(raw) > 0 && text_byte(raw, 0) == 91 {
+        return make_error(UrlErrorKind.InvalidIpv6, message)
+    }
+    if contains_text(message, "IPv6") {
+        return make_error(UrlErrorKind.InvalidIpv6, message)
+    }
+    if contains_text(message, "IPv4") {
+        return make_error(UrlErrorKind.InvalidIpv4, message)
+    }
+    return make_error(UrlErrorKind.InvalidHost, message)
+}
+
+fn parse_authority(
+    raw: String,
+    special: bool,
+    scheme: String,
+    reject_credentials: bool,
+    reject_port: bool,
+) -> Result[Authority, UrlError] {
+    let at = find_last_byte(raw, 64, 0, text_len(raw))
+    let mut username = ""
+    let mut password = ""
+    let mut has_password = false
+    let mut host_start = 0
+    if at >= 0 {
+        if reject_credentials {
+            return Err(make_error(UrlErrorKind.InvalidCredentials, "credentials are not allowed"))
+        }
+        let userinfo = byte_slice(raw, 0, at)
+        let colon = find_byte(userinfo, 58, 0)
+        if colon >= 0 {
+            username = percent_encode(byte_slice(userinfo, 0, colon), EncodeSet.Userinfo)
+            password = percent_encode(
+                byte_slice(userinfo, colon + 1, text_len(userinfo)),
+                EncodeSet.Userinfo,
+            )
+            has_password = password != ""
+        } else {
+            username = percent_encode(userinfo, EncodeSet.Userinfo)
+        }
+        host_start = at + 1
+    }
+    let host_and_port = byte_slice(raw, host_start, text_len(raw))
+    let parts = split_host_port(host_and_port)
+    let host_raw = parts.0
+    let port_text = parts.1
+    if reject_port && port_text != None {
+        return Err(make_error(UrlErrorKind.InvalidPort, "file URLs cannot contain a port"))
+    }
+    if special && host_raw == "" {
+        return Err(make_error(UrlErrorKind.InvalidHost, "special URL requires a host"))
+    }
+    if host_raw == "" && port_text != None {
+        return Err(make_error(UrlErrorKind.InvalidHost, "empty host cannot carry a port"))
+    }
+    let parsed_host = parse_host(host_raw, special) catch |message| {
+        return Err(host_error(host_raw, message))
+    }
+    let mut port: Option[i64] = None
+    if port_text != None {
+        port = try parse_port_text(port_text orelse "")
+    }
+    if port != None && port == default_port(scheme) {
+        port = None
+    }
+    return Ok(Authority {
+        username: username,
+        password: password,
+        has_password: has_password,
+        host: parsed_host,
+        port: port,
+        port_specified: port_text != None,
+    })
+}
+
+fn is_double_dot_segment(segment: String) -> bool {
+    if segment == ".." {
+        return true
+    }
+    if text_len(segment) == 4 && text_byte(segment, 0) == 46 &&
+    percent_dot_at(segment, 1) {
+        return true
+    }
+    if text_len(segment) == 4 && text_byte(segment, 3) == 46 &&
+    percent_dot_at(segment, 0) {
+        return true
+    }
+    return text_len(segment) == 6 && percent_dot_at(segment, 0) &&
+    percent_dot_at(segment, 3)
+}
+
+fn percent_dot_at(segment: String, start: i64) -> bool {
+    return start + 2 < text_len(segment) && text_byte(segment, start) == 37 &&
+    ascii_lower(text_byte(segment, start + 1)) == 50 &&
+    ascii_lower(text_byte(segment, start + 2)) == 101
+}
+
+fn replace_backslashes(text: String) -> String {
+    let buffer = new_buffer()
+    defer free_buffer(buffer)
+    let mut index = 0
+    while index < text_len(text) {
+        let byte = text_byte(text, index)
+        push_byte(buffer, if byte == 92 { 47 } else { byte })
+        index += 1
+    }
+    return snapshot(buffer)
+}
+
+fn normalize_path(
+    raw: String,
+    ensure_leading_slash: bool,
+    backslashes_are_slashes: bool,
+) -> String {
+    let mut path = if backslashes_are_slashes { replace_backslashes(raw) } else { raw }
+    if path == "" && ensure_leading_slash {
+        return "/"
+    }
+    if ensure_leading_slash && !prefix_at(path, 0, "/") {
+        path = "/" ++ path
+    }
+    if path == "/" {
+        return path
+    }
+    let absolute = text_len(path) > 0 && text_byte(path, 0) == 47
+    let pieces = Vec[String].create()
+    defer pieces.destroy()
+    let mut start = 0
+    while start <= text_len(path) {
+        let slash = find_byte(path, 47, start)
+        let end = if slash < 0 { text_len(path) } else { slash }
+        pieces.push(byte_slice(path, start, end))
+        if slash < 0 {
+            break
+        }
+        start = slash + 1
+    }
+    let output = Vec[String].with_capacity(pieces.len())
+    defer output.destroy()
+    let first = if absolute { 1 } else { 0 }
+    let mut index = first
+    while index < pieces.len() {
+        let piece = pieces.iter_get(index)
+        if is_single_dot(piece) {
+            if index + 1 == pieces.len() {
+                output.push("")
+            }
+        } else if is_double_dot_segment(piece) {
+            if output.len() > 0 {
+                let _ = output.pop()
+            }
+            if index + 1 == pieces.len() {
+                output.push("")
+            }
+        } else {
+            output.push(piece)
+        }
+        index += 1
+    }
+    let buffer = new_buffer()
+    defer free_buffer(buffer)
+    if absolute {
+        push_byte(buffer, 47)
+    }
+    index = 0
+    while index < output.len() {
+        if index > 0 {
+            push_byte(buffer, 47)
+        }
+        push_text(buffer, output.iter_get(index))
+        index += 1
+    }
+    let normalized = snapshot(buffer)
+    if absolute && normalized == "" {
+        return "/"
+    }
+    return normalized
+}
+
+fn is_single_dot(segment: String) -> bool {
+    if segment == "." {
+        return true
+    }
+    return text_len(segment) == 3 && percent_dot_at(segment, 0)
+}
+
+fn split_tail(text: String, start: i64) -> UrlTail {
+    let size = text_len(text)
+    let mut path_end = size
+    let mut fragment: Option[String] = None
+    let hash = find_byte(text, 35, start)
+    if hash >= 0 {
+        fragment = Some(byte_slice(text, hash + 1, size))
+        path_end = hash
+    }
+    let mut query: Option[String] = None
+    let question = find_byte(text, 63, start)
+    if question >= 0 && question < path_end {
+        query = Some(byte_slice(text, question + 1, path_end))
+        path_end = question
+    }
+    return UrlTail {
+        path: byte_slice(text, start, path_end),
+        query: query,
+        fragment: fragment,
+    }
+}
+
+fn encode_path(path: String, special: bool, opaque: bool) -> String {
+    if opaque {
+        return percent_encode(path, EncodeSet.C0)
+    }
+    let replaced = if special { replace_backslashes(path) } else { path }
+    return percent_encode(replaced, EncodeSet.Path)
+}
+
+fn encode_query(query: String, special: bool) -> String {
+    return percent_encode(query, if special { EncodeSet.SpecialQuery } else { EncodeSet.Query })
+}
+
+fn encode_fragment(fragment: String) -> String {
+    return percent_encode(fragment, EncodeSet.Fragment)
+}
+
+fn url_from_parts(
+    scheme: String,
+    special: bool,
+    has_authority: bool,
+    opaque_path: bool,
+    authority: Authority,
+    tail: UrlTail,
+) -> Url {
+    let mut path = encode_path(tail.path, special, opaque_path)
+    if special {
+        path = normalize_path(path, true, true)
+    } else if !opaque_path && prefix_at(path, 0, "/") {
+        path = normalize_path(path, true, false)
+    }
+    let query = tail.query orelse ""
+    let encoded_query = encode_query(query, special)
+    let params = URLSearchParams.parse(encoded_query)
+    let baseline = params.to_string()
+    return Url {
+        scheme: scheme,
+        username: authority.username,
+        password: authority.password,
+        host: authority.host,
+        port: authority.port,
+        path: path,
+        fragment: match tail.fragment {
+            Some(value) => Some(encode_fragment(value)),
+            None => None,
+        },
+        special: special,
+        has_authority: has_authority,
+        has_password: authority.has_password,
+        has_query: tail.query != None,
+        opaque_path: opaque_path,
+        raw_query: encoded_query,
+        params: params,
+        query_baseline: baseline,
+    }
+}
+
+fn empty_authority() -> Authority {
+    return Authority {
+        username: "",
+        password: "",
+        has_password: false,
+        host: "",
+        port: None,
+        port_specified: false,
+    }
+}
+
+fn parse_authority_url(
+    text: String,
+    scheme: String,
+    authority_start: i64,
+) -> Result[Url, UrlError] {
+    let special = is_special_scheme(scheme)
+    let mut authority_end = authority_start
+    while authority_end < text_len(text) {
+        let byte = text_byte(text, authority_end)
+        if byte == 47 || byte == 63 || byte == 35 || (special && byte == 92) {
+            break
+        }
+        authority_end += 1
+    }
+    let authority = try parse_authority(
+        byte_slice(text, authority_start, authority_end),
+        special,
+        scheme,
+        false,
+        false,
+    )
+    let tail = split_tail(text, authority_end)
+    return Ok(url_from_parts(scheme, special, true, false, authority, tail))
+}
+
+fn file_path_fix(path: String) -> String {
+    if text_len(path) >= 3 && text_byte(path, 0) == 47 && is_alpha_byte(text_byte(path, 1)) &&
+    text_byte(path, 2) == 124 {
+        return byte_slice(path, 0, 2) ++ ":" ++ byte_slice(path, 3, text_len(path))
+    }
+    return path
+}
+
+fn is_alpha_byte(byte: i64) -> bool {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+fn is_windows_drive_path(path: String) -> bool {
+    return text_len(path) >= 3 && text_byte(path, 0) == 47 && is_alpha_byte(text_byte(path, 1)) &&
+    (text_byte(path, 2) == 58 || text_byte(path, 2) == 124)
+}
+
+fn parse_file_url(text: String, colon: i64) -> Result[Url, UrlError] {
+    let mut run_start = colon + 1
+    while run_start < text_len(text) &&
+    (text_byte(text, run_start) == 47 || text_byte(text, run_start) == 92) {
+        run_start += 1
+    }
+    let slash_count = run_start - colon - 1
+    let mut authority = empty_authority()
+    let mut path_start = colon + 1
+    if slash_count >= 2 {
+        let authority_start = colon + 3
+        let mut authority_end = authority_start
+        while authority_end < text_len(text) {
+            let byte = text_byte(text, authority_end)
+            if byte == 47 || byte == 63 || byte == 35 || byte == 92 {
+                break
+            }
+            authority_end += 1
+        }
+        let authority_raw = byte_slice(text, authority_start, authority_end)
+        if authority_raw != "" {
+            authority = try parse_authority(
+                authority_raw,
+                true,
+                "file",
+                true,
+                true,
+            )
+            if ascii_lower_text(authority.host) == "localhost" {
+                authority.host = ""
+            }
+        }
+        path_start = authority_end
+    } else if slash_count == 1 {
+        path_start = colon + 1
+    }
+    let tail = split_tail(text, path_start)
+    let fixed_path = file_path_fix(encode_path(tail.path, true, false))
+    let normalized = normalize_path(fixed_path, true, true)
+    let query = tail.query orelse ""
+    let encoded_query = encode_query(query, true)
+    let params = URLSearchParams.parse(encoded_query)
+    return Ok(Url {
+        scheme: "file",
+        username: "",
+        password: "",
+        host: authority.host,
+        port: None,
+        path: normalized,
+        fragment: match tail.fragment {
+            Some(value) => Some(encode_fragment(value)),
+            None => None,
+        },
+        special: true,
+        has_authority: true,
+        has_password: false,
+        has_query: tail.query != None,
+        opaque_path: false,
+        raw_query: encoded_query,
+        params: params,
+        query_baseline: params.to_string(),
+    })
+}
+
+fn parse_absolute(text: String) -> Result[Url, UrlError] {
+    if text == "" {
+        return Err(make_error(UrlErrorKind.EmptyInput, "URL input is empty"))
+    }
+    let colon = scheme_before_colon(text)
+    if colon <= 0 {
+        if find_byte(text, 58, 0) >= 0 {
+            return Err(make_error(UrlErrorKind.InvalidScheme, "invalid URL scheme"))
+        }
+        return Err(make_error(UrlErrorKind.MissingBase, "relative URL requires a base"))
+    }
+    let scheme = ascii_lower_text(byte_slice(text, 0, colon))
+    if scheme == "file" {
+        return parse_file_url(text, colon)
+    }
+    let special = is_special_scheme(scheme)
+    let rest = colon + 1
+    if special {
+        let mut authority_start = rest
+        while authority_start < text_len(text) &&
+        (text_byte(text, authority_start) == 47 || text_byte(text, authority_start) == 92) {
+            authority_start += 1
+        }
+        return parse_authority_url(text, scheme, authority_start)
+    }
+    if prefix_at(text, rest, "//") {
+        return parse_authority_url(text, scheme, rest + 2)
+    }
+    let tail = split_tail(text, rest)
+    let opaque = !prefix_at(tail.path, 0, "/")
+    let mut path = encode_path(tail.path, false, opaque)
+    if !opaque {
+        path = normalize_path(path, true, false)
+    }
+    let query = tail.query orelse ""
+    let encoded_query = encode_query(query, false)
+    let params = URLSearchParams.parse(encoded_query)
+    return Ok(Url {
+        scheme: scheme,
+        username: "",
+        password: "",
+        host: "",
+        port: None,
+        path: path,
+        fragment: match tail.fragment {
+            Some(value) => Some(encode_fragment(value)),
+            None => None,
+        },
+        special: false,
+        has_authority: false,
+        has_password: false,
+        has_query: tail.query != None,
+        opaque_path: opaque,
+        raw_query: encoded_query,
+        params: params,
+        query_baseline: params.to_string(),
+    })
+}
+
+fn authority_prefix(url: Url) -> String {
+    if !url.has_authority {
+        return ""
+    }
+    return "//" ++ url.authority()
+}
+
+fn without_fragment(url: Url) -> String {
+    return url.scheme ++ ":" ++ authority_prefix(url) ++ url.path ++ url.search_serialized()
+}
+
+fn merge_relative_path(base: Url, reference: String) -> String {
+    let mut relative = reference
+    if base.special {
+        relative = replace_backslashes(relative)
+    }
+    if prefix_at(relative, 0, "/") {
+        return base.scheme ++ ":" ++ authority_prefix(base) ++ relative
+    }
+    let mut prefix = "/"
+    if base.path != "" {
+        let slash = find_last_byte(base.path, 47, 0, text_len(base.path))
+        prefix = if slash >= 0 {
+            byte_slice(base.path, 0, slash + 1)
+        } else {
+            "/"
+        }
+    }
+    return base.scheme ++ ":" ++ authority_prefix(base) ++ prefix ++ relative
+}
+
+fn resolve_relative(reference: String, base: Url) -> Result[Url, UrlError] {
+    if base.opaque_path {
+        if prefix_at(reference, 0, "#") {
+            return parse_absolute(without_fragment(base) ++ reference)
+        }
+        return Err(make_error(
+            UrlErrorKind.InvalidUrl,
+            "cannot resolve a relative URL against an opaque base",
+        ))
+    }
+    if reference == "" {
+        return parse_absolute(without_fragment(base))
+    }
+    if prefix_at(reference, 0, "#") {
+        return parse_absolute(without_fragment(base) ++ reference)
+    }
+    if prefix_at(reference, 0, "?") {
+        return parse_absolute(base.scheme ++ ":" ++ authority_prefix(base) ++ base.path ++ reference)
+    }
+    if prefix_at(reference, 0, "//") ||
+    (base.special && prefix_at(reference, 0, "\\\\")) {
+        return parse_absolute(base.scheme ++ ":" ++ reference)
+    }
+    if prefix_at(reference, 0, "/") || (base.special && prefix_at(reference, 0, "\\")) {
+        return parse_absolute(base.scheme ++ ":" ++ authority_prefix(base) ++ reference)
+    }
+    return parse_absolute(merge_relative_path(base, reference))
+}
+
+impl Url {
+    pub fn parse(input: String) -> Result[Url, UrlError] {
+        let normalized = normalize_url_input(input)
+        if normalized == "" {
+            return Err(make_error(UrlErrorKind.EmptyInput, "URL input is empty"))
+        }
+        return parse_absolute(normalized)
+    }
+
+    pub fn parse_with_base(input: String, base: String) -> Result[Url, UrlError] {
+        let normalized_base = normalize_url_input(base)
+        let parsed_base = parse_absolute(normalized_base) catch |error| {
+            return Err(make_error(UrlErrorKind.InvalidBase, error.format()))
+        }
+        let normalized = normalize_url_input(input)
+        let colon = scheme_before_colon(normalized)
+        if colon > 0 {
+            let scheme = ascii_lower_text(byte_slice(normalized, 0, colon))
+            if scheme == parsed_base.scheme && parsed_base.special {
+                let rest = byte_slice(normalized, colon + 1, text_len(normalized))
+                return resolve_relative(rest, parsed_base)
+            }
+            return parse_absolute(normalized)
+        }
+        return resolve_relative(normalized, parsed_base)
+    }
+
+    pub fn protocol(self) -> String {
+        return self.scheme ++ ":"
+    }
+
+    pub fn hostname(self) -> String {
+        return self.host
+    }
+
+    pub fn port_text(self) -> String {
+        return match self.port {
+            Some(port) => fmt_i64(port),
+            None => "",
+        }
+    }
+
+    pub fn host_text(self) -> String {
+        let port = self.port_text()
+        if port == "" {
+            return self.host
+        }
+        return self.host ++ ":" ++ port
+    }
+
+    pub fn pathname(self) -> String {
+        return self.path
+    }
+
+    pub fn search(self) -> String {
+        let current = self.params.to_string()
+        if current != self.query_baseline {
+            if current == "" {
+                return ""
+            }
+            return "?" ++ current
+        }
+        if self.has_query && self.raw_query != "" {
+            return "?" ++ self.raw_query
+        }
+        return ""
+    }
+
+    fn search_serialized(self) -> String {
+        let current = self.params.to_string()
+        if current != self.query_baseline {
+            if current == "" {
+                return ""
+            }
+            return "?" ++ current
+        }
+        if self.has_query {
+            return "?" ++ self.raw_query
+        }
+        return ""
+    }
+
+    pub fn hash(self) -> String {
+        return match self.fragment {
+            Some(value) => {
+                if value == "" {
+                    return ""
+                }
+                return "#" ++ value
+            },
+            None => "",
+        }
+    }
+
+    fn hash_serialized(self) -> String {
+        return match self.fragment {
+            Some(value) => "#" ++ value,
+            None => "",
+        }
+    }
+
+    pub fn authority(self) -> String {
+        let buffer = new_buffer()
+        defer free_buffer(buffer)
+        if self.username != "" || self.has_password {
+            push_text(buffer, self.username)
+            if self.has_password {
+                push_byte(buffer, 58)
+                push_text(buffer, self.password)
+            }
+            push_byte(buffer, 64)
+        }
+        push_text(buffer, self.host)
+        if self.port != None {
+            push_byte(buffer, 58)
+            push_text(buffer, self.port_text())
+        }
+        return snapshot(buffer)
+    }
+
+    pub fn origin(self) -> String {
+        if !self.special || self.scheme == "file" || self.host == "" {
+            return "null"
+        }
+        return self.scheme ++ "://" ++ self.host_text()
+    }
+
+    pub fn href(self) -> String {
+        let buffer = new_buffer()
+        defer free_buffer(buffer)
+        push_text(buffer, self.scheme)
+        push_byte(buffer, 58)
+        if self.has_authority {
+            push_text(buffer, "//")
+            push_text(buffer, self.authority())
+        }
+        push_text(buffer, self.path)
+        push_text(buffer, self.search_serialized())
+        push_text(buffer, self.hash_serialized())
+        return snapshot(buffer)
+    }
+
+    pub fn to_string(self) -> String {
+        return self.href()
+    }
+
+    pub fn to_json(self) -> String {
+        return self.href()
+    }
+
+    pub fn get_href(self) -> String {
+        return self.href()
+    }
+
+    pub fn get_origin(self) -> String {
+        return self.origin()
+    }
+
+    pub fn get_protocol(self) -> String {
+        return self.protocol()
+    }
+
+    pub fn get_host(self) -> String {
+        return self.host_text()
+    }
+
+    pub fn get_hostname(self) -> String {
+        return self.hostname()
+    }
+
+    pub fn get_port(self) -> String {
+        return self.port_text()
+    }
+
+    pub fn get_pathname(self) -> String {
+        return self.pathname()
+    }
+
+    pub fn get_search(self) -> String {
+        return self.search()
+    }
+
+    pub fn get_hash(self) -> String {
+        return self.hash()
+    }
+
+    pub fn search_params(self) -> URLSearchParams {
+        return self.params
+    }
+
+    pub fn get_search_params(self) -> URLSearchParams {
+        return self.search_params()
+    }
+
+    pub fn has_query_flag(self) -> bool {
+        return self.has_query || self.params.to_string() != self.query_baseline
+    }
+
+    pub fn set_href(mut self, value: String) -> bool {
+        let parsed = Url.parse(value) catch |_| {
+            return false
+        }
+        self.copy_from(parsed)
+        return true
+    }
+
+    pub fn set_protocol(mut self, value: String) -> bool {
+        let raw = if text_len(value) > 0 && text_byte(value, text_len(value) - 1) == 58 {
+            byte_slice(value, 0, text_len(value) - 1)
+        } else {
+            value
+        }
+        if !is_valid_scheme(raw) {
+            return false
+        }
+        let next = ascii_lower_text(raw)
+        if next == self.scheme {
+            return true
+        }
+        if !is_special_scheme(next) {
+            if !self.special {
+                self.scheme = next
+                return true
+            }
+            return false
+        }
+        if !self.special {
+            return false
+        }
+        if next == "file" {
+            if self.scheme == "file" {
+                return true
+            }
+            if self.username != "" || self.has_password || self.port != None {
+                return false
+            }
+            self.scheme = "file"
+            return true
+        }
+        if self.scheme == "file" {
+            if self.host == "" || is_windows_drive_path(self.path) {
+                return false
+            }
+            self.scheme = next
+            if self.port != None && self.port == default_port(next) {
+                self.port = None
+            }
+            return true
+        }
+        self.scheme = next
+        if self.port != None && self.port == default_port(next) {
+            self.port = None
+        }
+        return true
+    }
+
+    pub fn set_username(mut self, value: String) -> bool {
+        if !self.has_authority || self.scheme == "file" {
+            return false
+        }
+        self.username = percent_encode(value, EncodeSet.Userinfo)
+        return true
+    }
+
+    pub fn set_password(mut self, value: String) -> bool {
+        if !self.has_authority || self.scheme == "file" {
+            return false
+        }
+        if value == "" {
+            self.password = ""
+            self.has_password = false
+        } else {
+            self.password = percent_encode(value, EncodeSet.Userinfo)
+            self.has_password = true
+        }
+        return true
+    }
+
+    pub fn set_host(mut self, value: String) -> bool {
+        if !self.has_authority {
+            if self.opaque_path || self.special {
+                return false
+            }
+        }
+        let parts = split_host_port(value)
+        let port_text = parts.1 orelse ""
+        if parts.0 == "" && self.port != None {
+            return false
+        }
+        if parts.0 == "" && parts.1 != None {
+            return false
+        }
+        if self.scheme == "file" && parts.1 != None && port_text != "" {
+            return false
+        }
+        if parts.0 == "" && self.special && self.scheme != "file" {
+            return false
+        }
+        let parsed = if parts.0 == "" {
+            ""
+        } else {
+            let special_host = if self.scheme == "file" { true } else { self.special }
+            parse_host(parts.0, special_host) catch |_| {
+                return false
+            }
+        }
+        let mut updated_port = self.port
+        if parts.1 != None {
+            if port_text != "" {
+                updated_port = parse_port_text(port_text) catch |_| {
+                    return false
+                }
+            }
+        }
+        self.host = if self.scheme == "file" && ascii_lower_text(parsed) == "localhost" {
+            ""
+        } else {
+            parsed
+        }
+        self.has_authority = true
+        if updated_port != None && updated_port == default_port(self.scheme) {
+            updated_port = None
+        }
+        self.port = updated_port
+        return true
+    }
+
+    pub fn set_hostname(mut self, value: String) -> bool {
+        if !self.has_authority {
+            if self.opaque_path || self.special {
+                return false
+            }
+        }
+        if value == "" && self.port != None {
+            return false
+        }
+        if find_byte(value, 58, 0) >= 0 && ! (text_byte(value, 0) == 91) {
+            return false
+        }
+        if value == "" && self.special && self.scheme != "file" {
+            return false
+        }
+        let parsed = if value == "" {
+            ""
+        } else {
+            let special_host = if self.scheme == "file" { true } else { self.special }
+            parse_host(value, special_host) catch |_| {
+                return false
+            }
+        }
+        self.host = if self.scheme == "file" && ascii_lower_text(parsed) == "localhost" {
+            ""
+        } else {
+            parsed
+        }
+        self.has_authority = true
+        return true
+    }
+
+    pub fn set_port(mut self, value: String) -> bool {
+        if !self.has_authority || self.scheme == "file" {
+            return false
+        }
+        if value == "" {
+            self.port = None
+            return true
+        }
+        let parsed = parse_port_text(value) catch |_| {
+            return false
+        }
+        if parsed != None && parsed == default_port(self.scheme) {
+            self.port = None
+        } else {
+            self.port = parsed
+        }
+        return true
+    }
+
+    pub fn set_pathname(mut self, value: String) -> bool {
+        if self.opaque_path {
+            return false
+        }
+        let encoded = encode_path(value, self.special, false)
+        if encoded == "" && self.has_authority && !self.special {
+            self.path = ""
+            return true
+        }
+        self.path = normalize_path(encoded, true, self.special)
+        if self.path == "" {
+            self.path = "/"
+        }
+        return true
+    }
+
+    pub fn set_search(mut self, value: String) -> bool {
+        let had_question = text_len(value) > 0 && text_byte(value, 0) == 63
+        let raw = if had_question {
+            byte_slice(value, 1, text_len(value))
+        } else {
+            value
+        }
+        if raw == "" && !had_question {
+            self.has_query = false
+            self.raw_query = ""
+            self.params = URLSearchParams.create()
+            self.query_baseline = ""
+            return true
+        }
+        let encoded = encode_query(raw, self.special)
+        self.has_query = true
+        self.raw_query = encoded
+        self.params = URLSearchParams.parse(encoded)
+        self.query_baseline = self.params.to_string()
+        return true
+    }
+
+    pub fn set_hash(mut self, value: String) -> bool {
+        let had_hash = text_len(value) > 0 && text_byte(value, 0) == 35
+        let raw = if had_hash {
+            byte_slice(value, 1, text_len(value))
+        } else {
+            value
+        }
+        self.fragment = if raw == "" && !had_hash { None } else { Some(encode_fragment(raw)) }
+        return true
+    }
+
+    pub fn set_search_params(mut self, params: URLSearchParams) -> void {
+        self.params = params
+        self.query_baseline = params.to_string()
+        self.has_query = self.query_baseline != ""
+        self.raw_query = self.query_baseline
+    }
+
+    fn copy_from(mut self, other: Url) -> void {
+        self.scheme = other.scheme
+        self.username = other.username
+        self.password = other.password
+        self.host = other.host
+        self.port = other.port
+        self.path = other.path
+        self.fragment = other.fragment
+        self.special = other.special
+        self.has_authority = other.has_authority
+        self.has_password = other.has_password
+        self.has_query = other.has_query
+        self.opaque_path = other.opaque_path
+        self.raw_query = other.raw_query
+        self.params = other.params
+        self.query_baseline = other.query_baseline
+    }
+}

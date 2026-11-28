@@ -1,0 +1,523 @@
+//! DWU 093 vectors for the WHATWG URL and URLSearchParams builtin.
+
+package tests.dwu_093
+
+import std.collections.{Vec}
+
+import builtins.url.{
+    SearchParam, URL, URLSearchParams, Url, UrlErrorKind,
+}
+
+fn check_parse(input: String, expected: String) -> void {
+    match URL.parse(input) {
+        Ok(url) => {
+            if url.href() != expected {
+                assert_msg(false, input ++ " => " ++ url.href() ++ ", expected " ++ expected)
+            }
+        },
+        Err(error) => {
+            assert_msg(false, input ++ " unexpectedly failed: " ++ error.format())
+        },
+    }
+}
+
+fn check_base(input: String, base: String, expected: String) -> void {
+    match URL.parse_with_base(input, base) {
+        Ok(url) => {
+            if url.href() != expected {
+                assert_msg(false, input ++ " against " ++ base ++ " => " ++ url.href() ++
+                    ", expected " ++ expected,
+                )
+            }
+        },
+        Err(error) => {
+            assert_msg(false, input ++ " against " ++ base ++ " failed: " ++ error.format())
+        },
+    }
+}
+
+fn check_error(input: String, kind: UrlErrorKind) -> void {
+    match URL.parse(input) {
+        Ok(url) => {
+            assert_msg(false, input ++ " unexpectedly parsed as " ++ url.href())
+        },
+        Err(error) => {
+            if error.kind != kind {
+                assert_msg(false, input ++ " returned " ++ error.code() ++ ", expected " ++
+                    error_message(kind),
+                )
+            }
+        },
+    }
+}
+
+fn check_base_error(input: String, base: String, kind: UrlErrorKind) -> void {
+    match URL.parse_with_base(input, base) {
+        Ok(url) => {
+            assert_msg(false, input ++ " against " ++ base ++ " unexpectedly parsed as " ++
+                url.href(),
+            )
+        },
+        Err(error) => {
+            if error.kind != kind {
+                assert_msg(false, input ++ " against " ++ base ++ " returned " ++ error.code() ++
+                    ", expected " ++ error_message(kind),
+                )
+            }
+        },
+    }
+}
+
+fn error_message(kind: UrlErrorKind) -> String {
+    return match kind {
+        UrlErrorKind.EmptyInput => "empty_input",
+        UrlErrorKind.MissingBase => "missing_base",
+        UrlErrorKind.InvalidBase => "invalid_base",
+        UrlErrorKind.InvalidScheme => "invalid_scheme",
+        UrlErrorKind.InvalidUrl => "invalid_url",
+        UrlErrorKind.InvalidPort => "invalid_port",
+        UrlErrorKind.InvalidHost => "invalid_host",
+        UrlErrorKind.InvalidIpv4 => "invalid_ipv4",
+        UrlErrorKind.InvalidIpv6 => "invalid_ipv6",
+        UrlErrorKind.InvalidCredentials => "invalid_credentials",
+        UrlErrorKind.InvalidFileUrl => "invalid_file_url",
+    }
+}
+
+test "absolute special URLs serialize components" {
+    check_parse("HTTP://user:pass@[::1]:8080/a/b?x=1&y=2#top",
+        "http://user:pass@[::1]:8080/a/b?x=1&y=2#top",
+    )
+    let url = URL.parse("HTTP://user:pass@[::1]:8080/a/b?x=1&y=2#top") catch |_| {
+        assert_msg(false, "component parse")
+        return
+    }
+    assert_eq(url.scheme, "http")
+    assert_eq(url.protocol(), "http:")
+    assert_eq(url.username, "user")
+    assert_eq(url.password, "pass")
+    assert_eq(url.hostname(), "[::1]")
+    assert_eq(url.host_text(), "[::1]:8080")
+    assert_eq(url.port_text(), "8080")
+    assert_eq(url.pathname(), "/a/b")
+    assert_eq(url.search(), "?x=1&y=2")
+    assert_eq(url.hash(), "#top")
+    assert_eq(url.origin(), "http://[::1]:8080")
+    assert_eq(url.to_json(), url.href())
+    assert_eq(url.get_href(), url.href())
+    assert_eq(url.get_origin(), url.origin())
+    assert_eq(url.get_host(), url.host_text())
+    assert_eq(url.get_hostname(), url.hostname())
+    assert_eq(url.get_port(), url.port_text())
+    assert_eq(url.get_pathname(), url.pathname())
+    assert_eq(url.get_search(), url.search())
+    assert_eq(url.get_hash(), url.hash())
+}
+
+test "special schemes lower-case and remove default ports" {
+    check_parse("https://EXAMPLE.com:443/", "https://example.com/")
+    check_parse("http://example.com:80/", "http://example.com/")
+    check_parse("ftp://example.com:21/", "ftp://example.com/")
+    check_parse("ws://example.com:80/", "ws://example.com/")
+    check_parse("wss://example.com:443/", "wss://example.com/")
+    check_parse("http://example.com:00080/", "http://example.com/")
+    check_parse("http://example.com:/", "http://example.com/")
+    check_parse("http://example.com:65535/", "http://example.com:65535/")
+}
+
+test "empty query and fragment markers remain distinguishable" {
+    check_parse("http://x/?", "http://x/?")
+    check_parse("http://x/#", "http://x/#")
+    let empty_query = URL.parse("http://x/?") catch |_| {
+        assert_msg(false, "empty query parse")
+        return
+    }
+    assert_eq(empty_query.search(), "")
+    assert_eq(empty_query.href(), "http://x/?")
+    let empty_fragment = URL.parse("http://x/#") catch |_| {
+        assert_msg(false, "empty fragment parse")
+        return
+    }
+    assert_eq(empty_fragment.hash(), "")
+    assert_eq(empty_fragment.href(), "http://x/#")
+
+    let mut url = URL.parse("http://x/a") catch |_| {
+        assert_msg(false, "marker setter parse")
+        return
+    }
+    assert_eq(url.set_search("?"), true)
+    assert_eq(url.search(), "")
+    assert_eq(url.href(), "http://x/a?")
+    assert_eq(url.set_search(""), true)
+    assert_eq(url.href(), "http://x/a")
+    assert_eq(url.set_hash("#"), true)
+    assert_eq(url.hash(), "")
+    assert_eq(url.href(), "http://x/a#")
+    assert_eq(url.set_hash(""), true)
+    assert_eq(url.href(), "http://x/a")
+}
+
+test "origins follow special and opaque URL rules" {
+    let http = URL.parse("http://EXAMPLE.com:8080/a") catch |_| {
+        assert_msg(false, "http origin")
+        return
+    }
+    assert_eq(http.origin(), "http://example.com:8080")
+    let https = URL.parse("https://example.com:443/a") catch |_| {
+        assert_msg(false, "https origin")
+        return
+    }
+    assert_eq(https.origin(), "https://example.com")
+    let ws = URL.parse("ws://example.com:80/a") catch |_| {
+        assert_msg(false, "ws origin")
+        return
+    }
+    assert_eq(ws.origin(), "ws://example.com")
+    let file = URL.parse("file://host/a") catch |_| {
+        assert_msg(false, "file origin")
+        return
+    }
+    assert_eq(file.origin(), "null")
+    let opaque = URL.parse("mailto:user@example.com") catch |_| {
+        assert_msg(false, "opaque origin")
+        return
+    }
+    assert_eq(opaque.origin(), "null")
+    let non_special = URL.parse("foo://host/a") catch |_| {
+        assert_msg(false, "non-special origin")
+        return
+    }
+    assert_eq(non_special.origin(), "null")
+}
+
+test "percent encoding sets" {
+    check_parse("http://x/a b", "http://x/a%20b")
+    check_parse("http://x/a%20b", "http://x/a%20b")
+    check_parse("http://x/%zz", "http://x/%zz")
+    check_parse("http://x/?a=b c", "http://x/?a=b%20c")
+    check_parse("http://x/?a=%2f", "http://x/?a=%2f")
+    check_parse("http://x/?q='", "http://x/?q=%27")
+    check_parse("http://x/#a b", "http://x/#a%20b")
+    check_parse("http://x/#`", "http://x/#%60")
+    check_parse("mailto:a b", "mailto:a b")
+    check_parse("foo:/a b", "foo:/a%20b")
+    check_parse("foo://host/a b", "foo://host/a%20b")
+    check_parse("foo://host/?q='", "foo://host/?q='")
+}
+
+test "dot segments are normalized including percent-encoded dots" {
+    check_parse("http://x/a/b/..", "http://x/a/")
+    check_parse("http://x/a/b/.", "http://x/a/b/")
+    check_parse("http://x/a//..", "http://x/a/")
+    check_parse("http://x/a//b", "http://x/a//b")
+    check_parse("http://x/a//../b", "http://x/a/b")
+    check_parse("http://x/a/./b", "http://x/a/b")
+    check_parse("http://x/a/%2e/b", "http://x/a/b")
+    check_parse("http://x/a/%2e%2e/b", "http://x/b")
+    check_parse("http://x/..", "http://x/")
+    check_parse("http://x/.", "http://x/")
+    check_parse("http://x//", "http://x//")
+    check_parse("http://x/a/..//b", "http://x//b")
+}
+
+test "IPv4 forms canonicalize" {
+    check_parse("http://127.1/", "http://127.0.0.1/")
+    check_parse("http://0177.0.0.1/", "http://127.0.0.1/")
+    check_parse("http://0x7f.1/", "http://127.0.0.1/")
+    check_parse("http://2130706433/", "http://127.0.0.1/")
+    check_parse("http://0x/", "http://0.0.0.0/")
+}
+
+test "IPv6 forms canonicalize" {
+    check_parse("http://[::1]/", "http://[::1]/")
+    check_parse("http://[0:0:0:0:0:0:0:1]/", "http://[::1]/")
+    check_parse("http://[1:0:0:2:0:0:0:3]/", "http://[1:0:0:2::3]/")
+    check_parse("http://[::ffff:192.168.0.1]/", "http://[::ffff:c0a8:1]/")
+    check_parse("http://[2001:db8::7]/", "http://[2001:db8::7]/")
+}
+
+test "Unicode domains use IDNA ASCII labels" {
+    check_parse("http://münich.com/", "http://xn--mnich-kva.com/")
+    check_parse("http://faß.de/", "http://xn--fa-hia.de/")
+    check_parse("http://例え.テスト/", "http://xn--r8jz45g.xn--zckzah/")
+    check_parse("http://ｅｘａｍｐｌｅ.com/", "http://example.com/")
+    check_parse("http://K.com/", "http://k.com/")
+    check_parse("http://example。com/", "http://example.com/")
+    check_parse("http://exa­mple.com/", "http://example.com/")
+}
+
+test "relative resolution follows the URL base model" {
+    let base = "http://example.com/a/b/c?old=1#old"
+    check_base("", base, "http://example.com/a/b/c?old=1")
+    check_base("?", base, "http://example.com/a/b/c?")
+    check_base("?q=2", base, "http://example.com/a/b/c?q=2")
+    check_base("#", base, "http://example.com/a/b/c?old=1#")
+    check_base("#top", base, "http://example.com/a/b/c?old=1#top")
+    check_base("../d", base, "http://example.com/a/d")
+    check_base("../../d", base, "http://example.com/d")
+    check_base("../../../d", base, "http://example.com/d")
+    check_base("./d", base, "http://example.com/a/b/d")
+    check_base("d", base, "http://example.com/a/b/d")
+    check_base("/rooted", base, "http://example.com/rooted")
+    check_base("//other.com/x", base, "http://other.com/x")
+    check_base("///x", base, "http://x/")
+    check_base("\\x", base, "http://example.com/x")
+    check_base("/a/./b/../c", base, "http://example.com/a/c")
+    check_base("https://other/z", base, "https://other/z")
+    check_base("http:other", base, "http://example.com/a/b/other")
+    check_base("http:/x", base, "http://example.com/x")
+    check_base("?q=a b", base, "http://example.com/a/b/c?q=a%20b")
+    check_base("#a b", base, "http://example.com/a/b/c?old=1#a%20b")
+    check_base("%2e%2e/x", base, "http://example.com/a/x")
+}
+
+test "relative resolution across hierarchical and opaque bases" {
+    check_base("#x", "mailto:user@example.com", "mailto:user@example.com#x")
+    check_base("?q", "foo:/a/b", "foo:/a/b?q")
+    check_base("next", "foo:/a/b", "foo:/a/next")
+    check_base("/abs", "foo:/a/b", "foo:/abs")
+    check_base("//h/z", "foo:/a/b", "foo://h/z")
+    check_base("next", "foo://host", "foo://host/next")
+    check_base("?q", "foo://host", "foo://host?q")
+    check_base("#x", "foo://host", "foo://host#x")
+    check_base("next", "file:///a/b", "file:///a/next")
+}
+
+test "file URLs" {
+    check_parse("file:///tmp/x", "file:///tmp/x")
+    check_parse("file://localhost/tmp/x", "file:///tmp/x")
+    check_parse("file://host/tmp/x", "file://host/tmp/x")
+    check_parse("file:C:/x", "file:///C:/x")
+    check_parse("file:/C:/x", "file:///C:/x")
+    check_parse("file:///C|/x", "file:///C:/x")
+    check_parse("file:////x", "file:////x")
+    check_parse("file://///x", "file://///x")
+    check_parse("file://host", "file://host/")
+    check_parse("file://host?q", "file://host/?q")
+}
+
+test "invalid URLs return structured errors" {
+    check_error("", UrlErrorKind.EmptyInput)
+    check_error("relative/path", UrlErrorKind.MissingBase)
+    check_error("1http://x/", UrlErrorKind.InvalidScheme)
+    check_error("http://x:65536/", UrlErrorKind.InvalidPort)
+    check_error("http://x:abc/", UrlErrorKind.InvalidPort)
+    check_error("http://exa mple.com/", UrlErrorKind.InvalidHost)
+    check_error("http://1.2.3.4.5/", UrlErrorKind.InvalidIpv4)
+    check_error("http://[::g]/", UrlErrorKind.InvalidIpv6)
+    check_error("http://[v1.fe80]/", UrlErrorKind.InvalidIpv6)
+    check_error("http://[1:2:3:4:5:6:7:8:9]/", UrlErrorKind.InvalidIpv6)
+    check_error("http://[::1]x/", UrlErrorKind.InvalidIpv6)
+    check_error("http://256.0.0.1/", UrlErrorKind.InvalidIpv4)
+    check_error("http://09/", UrlErrorKind.InvalidIpv4)
+    check_error("http:///", UrlErrorKind.InvalidHost)
+    check_error("http://:80/", UrlErrorKind.InvalidHost)
+    check_error("foo://:80/", UrlErrorKind.InvalidHost)
+    check_error("file://host:80/x", UrlErrorKind.InvalidPort)
+    check_error("file://user@host/x", UrlErrorKind.InvalidCredentials)
+    check_base_error("x", "not a URL", UrlErrorKind.InvalidBase)
+    check_base_error("next", "mailto:user@example.com", UrlErrorKind.InvalidUrl)
+}
+
+test "credentials preserve empty components and encode separators" {
+    check_parse("http://user:@x/", "http://user@x/")
+    check_parse("http://:pass@x/", "http://:pass@x/")
+    check_parse("http://a@b@x/", "http://a%40b@x/")
+    check_parse("http://%41@x/", "http://%41@x/")
+    check_parse("http://@x/", "http://x/")
+    check_parse("http://u%20s:p%3Ass@x/", "http://u%20s:p%3Ass@x/")
+}
+
+test "URLSearchParams parsing, mutation, iteration, and encoding" {
+    let params = URLSearchParams.parse("?a=1&a=2&b=hello+world&empty=&flag&")
+    assert_eq(params.size(), 5)
+    assert_eq(params.get("a"), Some("1"))
+    assert_eq(params.get("b"), Some("hello world"))
+    assert_eq(params.get("flag"), Some(""))
+    assert_eq(params.has("a"), true)
+    assert_eq(params.has_value("a", "2"), true)
+    let first = params.at(0) orelse {
+        assert_msg(false, "first parameter")
+        return
+    }
+    assert_eq(first.name, "a")
+    assert_eq(first.value, "1")
+    let values = params.get_all("a")
+    defer values.destroy()
+    if values.len() != 2 {
+        assert_msg(false, "get_all length")
+    }
+    if values.iter_get(1) != "2" {
+        assert_msg(false, "get_all value")
+    }
+
+    params.append("a", "3")
+    params.set("b", "bye")
+    params.delete_value("a", "2")
+    assert_eq(params.size(), 5)
+    assert_eq(params.get("b"), Some("bye"))
+    let a_values = params.get_all("a")
+    defer a_values.destroy()
+    assert_eq(a_values.len(), 2)
+    assert_eq(a_values.iter_get(0), "1")
+    assert_eq(a_values.iter_get(1), "3")
+    params.delete("a")
+    assert_eq(params.has("a"), false)
+    assert_eq(params.to_string(), "b=bye&empty=&flag=")
+}
+
+test "URLSearchParams percent decoding and form encoding" {
+    let params = URLSearchParams.parse("x=%E7%8C%AB&space=a+b&star=%2A&bad=%zz")
+    assert_eq(params.get("x"), Some("猫"))
+    assert_eq(params.get("space"), Some("a b"))
+    assert_eq(params.get("star"), Some("*"))
+    assert_eq(params.get("bad"), Some("%zz"))
+    assert_eq(params.to_string(), "x=%E7%8C%AB&space=a+b&star=*&bad=%25zz")
+}
+
+test "URLSearchParams replaces malformed UTF-8 like the Encoding Standard" {
+    let ff = URLSearchParams.parse("x=%FF")
+    assert_eq(ff.get("x"), Some("�"))
+    assert_eq(ff.to_string(), "x=%EF%BF%BD")
+    let truncated = URLSearchParams.parse("x=%E2%82")
+    assert_eq(truncated.to_string(), "x=%EF%BF%BD")
+    let interrupted = URLSearchParams.parse("x=%E2%28%A1")
+    assert_eq(interrupted.get("x"), Some("�(�"))
+    assert_eq(interrupted.to_string(), "x=%EF%BF%BD%28%EF%BF%BD")
+    let overlong = URLSearchParams.parse("x=%C0%AF")
+    assert_eq(overlong.to_string(), "x=%EF%BF%BD%EF%BF%BD")
+    let surrogate = URLSearchParams.parse("x=%ED%A0%80")
+    assert_eq(surrogate.to_string(), "x=%EF%BF%BD%EF%BF%BD%EF%BF%BD")
+    let too_high = URLSearchParams.parse("x=%F4%90%80%80")
+    assert_eq(too_high.to_string(), "x=%EF%BF%BD%EF%BF%BD%EF%BF%BD%EF%BF%BD")
+}
+
+test "URLSearchParams sorting is stable and UTF-16 based" {
+    let entries = Vec[SearchParam].create()
+    defer entries.destroy()
+    entries.push(SearchParam { name: "z", value: "1" })
+    entries.push(SearchParam { name: "a", value: "2" })
+    entries.push(SearchParam { name: "a", value: "3" })
+    entries.push(SearchParam { name: "😀", value: "4" })
+    entries.push(SearchParam { name: "", value: "5" })
+    let params = URLSearchParams.from_pairs(entries)
+    params.sort()
+    assert_eq(params.to_string(), "a=2&a=3&z=1&%F0%9F%98%80=4&%EE%80%80=5")
+}
+
+test "URLSearchParams record construction and delete variants" {
+    let records = Vec[SearchParam].create()
+    defer records.destroy()
+    records.push(SearchParam { name: "x", value: "1" })
+    records.push(SearchParam { name: "x", value: "2" })
+    records.push(SearchParam { name: "y", value: "3" })
+    let params = URLSearchParams.from_records(records)
+    assert_eq(params.size(), 3)
+    assert_eq(params.has_value("x", "2"), true)
+    assert_eq(params.has_value("y", "2"), false)
+    params.delete_value("x", "1")
+    let remaining = params.get_all("x")
+    defer remaining.destroy()
+    assert_eq(remaining.len(), 1)
+    let entries = params.entries()
+    defer entries.destroy()
+    assert_eq(entries.len(), 2)
+    assert_eq(entries.iter_get(0).name, "x")
+    assert_eq(entries.iter_get(0).value, "2")
+}
+
+test "URL searchParams stays synchronized with search" {
+    let url = URL.parse("http://example.com/?a=%2f&b=2") catch |_| {
+        assert_msg(false, "sync parse")
+        return
+    }
+    assert_eq(url.search(), "?a=%2f&b=2")
+    let params = url.search_params()
+    params.append("a", "3")
+    assert_eq(url.search(), "?a=%2F&b=2&a=3")
+    params.delete("b")
+    assert_eq(url.search(), "?a=%2F&a=3")
+    params.delete("a")
+    assert_eq(url.search(), "")
+    assert_eq(url.href(), "http://example.com/")
+}
+
+test "component setters update without violating invariants" {
+    let mut url = URL.parse("http://user:pass@example.com:8080/a/b?x=1#h") catch |_| {
+        assert_msg(false, "setter parse")
+        return
+    }
+    assert_eq(url.set_pathname("/c d/../e"), true)
+    assert_eq(url.href(), "http://user:pass@example.com:8080/e?x=1#h")
+    assert_eq(url.set_search("?a=b c"), true)
+    assert_eq(url.search(), "?a=b%20c")
+    assert_eq(url.set_hash("#a b"), true)
+    assert_eq(url.hash(), "#a%20b")
+    assert_eq(url.set_host("other.com:443"), true)
+    assert_eq(url.host_text(), "other.com:443")
+    assert_eq(url.set_hostname("[::1]"), true)
+    assert_eq(url.host_text(), "[::1]:443")
+    assert_eq(url.set_port("80"), true)
+    assert_eq(url.port_text(), "")
+    assert_eq(url.set_port("65536"), false)
+    assert_eq(url.port_text(), "")
+    assert_eq(url.set_username("a b"), true)
+    assert_eq(url.username, "a%20b")
+    assert_eq(url.set_password(""), true)
+    assert_eq(url.password, "")
+    assert_eq(url.set_host("bad host"), false)
+    assert_eq(url.hostname(), "[::1]")
+}
+
+test "invalid setter values are ignored" {
+    let mut url = URL.parse("http://example.com:8080/a") catch |_| {
+        assert_msg(false, "invalid setter parse")
+        return
+    }
+    assert_eq(url.set_port("abc"), false)
+    assert_eq(url.set_host("a b"), false)
+    assert_eq(url.set_hostname("example.com:90"), false)
+    assert_eq(url.host_text(), "example.com:8080")
+    assert_eq(url.href(), "http://example.com:8080/a")
+}
+
+test "non-special and file setters preserve URL record invariants" {
+    let mut non_special = URL.parse("foo://host/a") catch |_| {
+        assert_msg(false, "non-special setter parse")
+        return
+    }
+    assert_eq(non_special.set_pathname(""), true)
+    assert_eq(non_special.href(), "foo://host")
+    assert_eq(non_special.set_pathname("c d"), true)
+    assert_eq(non_special.href(), "foo://host/c%20d")
+    assert_eq(non_special.set_host(""), true)
+    assert_eq(non_special.href(), "foo:///c%20d")
+    assert_eq(non_special.set_hostname("other.com"), true)
+    assert_eq(non_special.href(), "foo://other.com/c%20d")
+    assert_eq(non_special.set_protocol("custom"), true)
+    assert_eq(non_special.protocol(), "custom:")
+
+    let mut no_authority = URL.parse("foo:/a") catch |_| {
+        assert_msg(false, "no-authority setter parse")
+        return
+    }
+    assert_eq(no_authority.set_host("other.com:90"), true)
+    assert_eq(no_authority.href(), "foo://other.com:90/a")
+
+    let mut file = URL.parse("file://host/a") catch |_| {
+        assert_msg(false, "file setter parse")
+        return
+    }
+    assert_eq(file.set_host("other.com:"), true)
+    assert_eq(file.href(), "file://other.com/a")
+    assert_eq(file.set_host("other.com:90"), false)
+    assert_eq(file.set_protocol("http"), true)
+    assert_eq(file.href(), "http://other.com/a")
+
+    let mut drive = URL.parse("file:///C:/a") catch |_| {
+        assert_msg(false, "drive setter parse")
+        return
+    }
+    assert_eq(drive.set_protocol("http"), false)
+    assert_eq(drive.href(), "file:///C:/a")
+}

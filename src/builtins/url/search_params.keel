@@ -1,0 +1,221 @@
+//! WHATWG URLSearchParams with application/x-www-form-urlencoded handling.
+
+package builtins.url
+
+import std.collections.{Vec}
+
+import url_encoding.{
+    byte_slice, find_byte, form_decode, form_encode, free_buffer, new_buffer, push_byte,
+    push_text, snapshot, text_byte, text_len, utf16_less,
+}
+
+pub struct SearchParam {
+    pub name: String,
+    pub value: String,
+}
+
+pub struct URLSearchParams {
+    entries: Vec[SearchParam],
+}
+
+pub type UrlSearchParams = URLSearchParams
+
+impl URLSearchParams {
+    pub fn create() -> URLSearchParams {
+        return URLSearchParams { entries: Vec[SearchParam].create() }
+    }
+
+    pub fn parse(input: String) -> URLSearchParams {
+        let params = URLSearchParams.create()
+        let source = if text_len(input) > 0 && text_byte(input, 0) == 63 {
+            byte_slice(input, 1, text_len(input))
+        } else {
+            input
+        }
+        let size = text_len(source)
+        let mut start = 0
+        while start <= size {
+            let amp = find_byte(source, 38, start)
+            let end = if amp < 0 { size } else { amp }
+            if end > start {
+                let equals = find_byte(source, 61, start)
+                let separator = if equals >= 0 && equals < end { equals } else { end }
+                let name = form_decode(byte_slice(source, start, separator))
+                let value = if separator < end {
+                    form_decode(byte_slice(source, separator + 1, end))
+                } else {
+                    ""
+                }
+                params.entries.push(SearchParam { name: name, value: value })
+            }
+            if amp < 0 {
+                break
+            }
+            start = amp + 1
+        }
+        return params
+    }
+
+    pub fn from_pairs(pairs: Vec[SearchParam]) -> URLSearchParams {
+        return URLSearchParams { entries: pairs }
+    }
+
+    pub fn from_records(records: Vec[SearchParam]) -> URLSearchParams {
+        return URLSearchParams.from_pairs(records)
+    }
+
+    pub fn size(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn len(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.entries.len() == 0
+    }
+
+    pub fn at(self, index: i64) -> Option[SearchParam] {
+        return self.entries.get(index)
+    }
+
+    pub fn entries(self) -> Vec[SearchParam] {
+        return self.entries.clone()
+    }
+
+    pub fn append(self, name: String, value: String) -> void {
+        self.entries.push(SearchParam { name: name, value: value })
+    }
+
+    pub fn delete(self, name: String) -> void {
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.iter_get(index)
+            if entry.name == name {
+                let _ = self.entries.remove(index)
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    pub fn delete_value(self, name: String, value: String) -> void {
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.iter_get(index)
+            if entry.name == name && entry.value == value {
+                let _ = self.entries.remove(index)
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    pub fn get(self, name: String) -> Option[String] {
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.iter_get(index)
+            if entry.name == name {
+                return Some(entry.value)
+            }
+            index += 1
+        }
+        return None
+    }
+
+    pub fn get_all(self, name: String) -> Vec[String] {
+        let values = Vec[String].create()
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.iter_get(index)
+            if entry.name == name {
+                values.push(entry.value)
+            }
+            index += 1
+        }
+        return values
+    }
+
+    pub fn has(self, name: String) -> bool {
+        return self.get(name) != None
+    }
+
+    pub fn has_value(self, name: String, value: String) -> bool {
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.iter_get(index)
+            if entry.name == name && entry.value == value {
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn set(self, name: String, value: String) -> void {
+        let mut found = false
+        let mut index = 0
+        while index < self.entries.len() {
+            let entry = self.entries.iter_get(index)
+            if entry.name == name {
+                if !found {
+                    let _ = self.entries.set(index, SearchParam {
+                        name: entry.name,
+                        value: value,
+                    },
+                    )
+                    found = true
+                    index += 1
+                } else {
+                    let _ = self.entries.remove(index)
+                }
+            } else {
+                index += 1
+            }
+        }
+        if !found {
+            self.entries.push(SearchParam { name: name, value: value })
+        }
+    }
+
+    // Stable UTF-16 code-unit ordering, matching ECMAScript's default sort.
+    pub fn sort(self) -> void {
+        let mut index = 1
+        while index < self.entries.len() {
+            let item = self.entries.iter_get(index)
+            let mut cursor = index
+            while cursor > 0 {
+                let previous = self.entries.iter_get(cursor - 1)
+                if !utf16_less(item.name, previous.name) {
+                    break
+                }
+                let _ = self.entries.set(cursor, previous)
+                cursor -= 1
+            }
+            let _ = self.entries.set(cursor, item)
+            index += 1
+        }
+    }
+
+    pub fn to_string(self) -> String {
+        let buffer = new_buffer()
+        defer free_buffer(buffer)
+        let mut index = 0
+        while index < self.entries.len() {
+            if index > 0 {
+                push_byte(buffer, 38)
+            }
+            let entry = self.entries.iter_get(index)
+            push_text(buffer, form_encode(entry.name))
+            push_byte(buffer, 61)
+            push_text(buffer, form_encode(entry.value))
+            index += 1
+        }
+        return snapshot(buffer)
+    }
+
+    pub fn encode(self) -> String {
+        return self.to_string()
+    }
+}
