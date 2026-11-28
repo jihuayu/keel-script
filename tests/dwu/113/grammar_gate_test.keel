@@ -771,6 +771,55 @@ test "legacy classes use UTF-16 code units for literals and identity escapes" {
     }
 }
 
+test "legacy negated classes complement and match UTF-16 code units" {
+    for flags in ["", "i"] {
+        let ignore_case = flags == "i"
+        for source in ["[^😀]", "[^\\uD83D\\uDE00]"] {
+            let set = must_class(source, flags, source)
+            defer set.destroy()
+            assert_eq(set.contains_code_point(0), true)
+            assert_eq(set.contains_code_point(0xffff), true)
+            assert_eq(set.contains_code_point(0x10000), false)
+            require_code(set, RegexpMode.Legacy, ignore_case, 0xd83d, false, source)
+            require_code(set, RegexpMode.Legacy, ignore_case, 0xde00, false, source)
+            require_string(set, RegexpMode.Legacy, ignore_case, "😀", false, source)
+            require_string(set, RegexpMode.Legacy, ignore_case, "😁", true, source)
+            require_string(set, RegexpMode.Legacy, ignore_case, "A", true, source)
+        }
+        let trail = must_class("[^\\uDE00]", flags, "negated trail surrogate")
+        defer trail.destroy()
+        require_string(
+            trail,
+            RegexpMode.Legacy,
+            ignore_case,
+            "😀",
+            true,
+            "lead surrogate matches",
+        )
+    }
+
+    for source in ["[\\D]", "[\\W]", "[\\S]"] {
+        let set = must_class(source, "", source)
+        defer set.destroy()
+        assert_eq(set.contains_code_point(0xffff), true)
+        assert_eq(set.contains_code_point(0x10000), false)
+        require_string(set, RegexpMode.Legacy, false, "😀", true, source)
+    }
+}
+
+test "Unicode negated supplementary classes complement and match code points" {
+    for flags in ["u", "v"] {
+        let mode = if flags == "u" { RegexpMode.Unicode } else { RegexpMode.UnicodeSets }
+        let set = must_class("[^😀]", flags, "Unicode negated supplementary class")
+        defer set.destroy()
+        assert_eq(set.contains_code_point(0xd83d), true)
+        assert_eq(set.contains_code_point(0xde00), true)
+        assert_eq(set.contains_code_point(0x10ffff), true)
+        require_string(set, mode, false, "😀", false, "excluded supplementary code point")
+        require_string(set, mode, false, "😁", true, "included supplementary code point")
+    }
+}
+
 test "legacy ignore-case class resolution and queries use uppercase canonicalization" {
     let word = must_class("[\\w]", "i", "legacy word class")
     defer word.destroy()

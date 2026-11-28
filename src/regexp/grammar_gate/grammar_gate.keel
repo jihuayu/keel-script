@@ -26,7 +26,7 @@ import regexp.property_escape.aliases.{
     canonical_string_property,
 }
 import regexp.v_sets.codepoints.{
-    byte_at, byte_len, count, from_code_points, scalar_at, slice,
+    byte_at, byte_len, from_code_points, scalar_at, slice,
 }
 import regexp.v_sets.parser.{
     ParseError,
@@ -44,6 +44,7 @@ pub const DATASET_SHA256: String =
 "2a6f2d6a242e53bbfb7bc3a9fcf5dfcf7182cbcb798abf9465412565d64f0515"
 pub const DATASET_FNV1A64: String = "f96e7db945892f36"
 pub const MAX_PATTERN_DEPTH: i64 = 256
+const MAX_CODE_UNIT: i64 = 0xffff
 
 pub enum RegexpMode {
     Legacy,
@@ -500,6 +501,14 @@ fn combine_escaped_surrogate(source: String, pos: i64, lead: i64) -> i64 {
         return lead
     }
     return 0x10000 + ((lead - 0xd800) << 10) + (trail - 0xdc00)
+}
+
+fn high_surrogate(code: i64) -> i64 {
+    return 0xd800 + ((code - 0x10000) >> 10)
+}
+
+fn low_surrogate(code: i64) -> i64 {
+    return 0xdc00 + ((code - 0x10000) & 0x3ff)
 }
 
 fn decimal_digit(code: i64) -> bool {
@@ -1031,10 +1040,9 @@ impl GrammarClassParser {
             ))
         }
         self.advance(scalar.width)
-        if self.mode == RegexpMode.Legacy && scalar.code >= 0x10000 {
-            let value = scalar.code - 0x10000
-            self.pending_trail = 0xdc00 + (value & 0x3ff)
-            return Ok(0xd800 + (value >> 10))
+        if self.mode == RegexpMode.Legacy && scalar.code > MAX_CODE_UNIT {
+            self.pending_trail = low_surrogate(scalar.code)
+            return Ok(high_surrogate(scalar.code))
         }
         return Ok(scalar.code)
     }
@@ -1139,6 +1147,16 @@ impl GrammarClassParser {
         return Ok(self.make_atom(resolved, 0, false))
     }
 
+    fn complement_class(self, set: ClassSet, message: String) -> Result[ClassSet, GateError] {
+        if self.mode == RegexpMode.Legacy {
+            return Ok(from_range(0, MAX_CODE_UNIT).subtraction(set))
+        }
+        let inverted = set.complement() catch |_| {
+            return Err(self.fail(GateErrorKind.InvalidCharacterClass, message))
+        }
+        return Ok(inverted)
+    }
+
     fn class_escape_atom(mut self, escaped: i64) -> Result[GrammarClassAtom, GateError] {
         let base = if escaped == 100 || escaped == 68 {
             ascii_digit_class()
@@ -1150,12 +1168,7 @@ impl GrammarClassParser {
         // Legacy canonicalization preserves the ASCII word set, digit set, and whitespace.
         let folded = fold_unicode_class(base, self.ignore_case && self.mode.is_unicode())
         if escaped == 68 || escaped == 87 || escaped == 83 {
-            let complement = folded.complement() catch |_| {
-                return Err(self.fail(
-                    GateErrorKind.InvalidCharacterClass,
-                    "class escape complement failed",
-                ))
-            }
+            let complement = try self.complement_class(folded, "class escape complement failed")
             return Ok(self.make_atom(complement, 0, false))
         }
         return Ok(self.make_atom(folded, 0, false))
@@ -1383,13 +1396,7 @@ impl GrammarClassParser {
             accumulated = legacy_case_closure(accumulated)
         }
         if negated {
-            let inverted = accumulated.complement() catch |_| {
-                return Err(self.fail(
-                    GateErrorKind.InvalidCharacterClass,
-                    "character class complement failed",
-                ))
-            }
-            return Ok(inverted)
+            return self.complement_class(accumulated, "character class complement failed")
         }
         return Ok(accumulated)
     }
@@ -1517,11 +1524,18 @@ pub fn class_matches_string(
     ignore_case: bool,
     text: String,
 ) -> bool {
-    if mode != RegexpMode.UnicodeSets {
-        return count(text) == 1 &&
-        class_matches_code_point(values, mode, ignore_case, scalar_at(text, 0).code)
+    if mode == RegexpMode.UnicodeSets {
+        return values.matches_string(text, ignore_case)
     }
-    return values.matches_string(text, ignore_case)
+    let scalar = scalar_at(text, 0)
+    if scalar.width == 0 || scalar.width != byte_len(text) {
+        return false
+    }
+    if mode == RegexpMode.Legacy && scalar.code > MAX_CODE_UNIT {
+        return class_matches_code_point(values, mode, ignore_case, high_surrogate(scalar.code)) ||
+        class_matches_code_point(values, mode, ignore_case, low_surrogate(scalar.code))
+    }
+    return class_matches_code_point(values, mode, ignore_case, scalar.code)
 }
 
 fn class_end(source: String, start: i64, mode: RegexpMode) -> Result[i64, GateError] {
