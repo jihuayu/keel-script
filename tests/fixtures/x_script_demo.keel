@@ -597,6 +597,18 @@ fn iterators_collections() -> Result[void, ScriptError] {
     defer rt.destroy()
     let _ = try rt.register_fn("check", check_script)
     let _ = try rt.eval(
+        "const closeLog = [];\n" ++
+        "function iterable(fail) { return { [Symbol.iterator]() { return this; }, next() { return { value: 42, done: false }; },\n" ++
+        "    return() { closeLog.push('close'); if (fail) throw 'close error'; return {}; } }; }\n" ++
+        "function take(fail) { for (const n of iterable(fail)) { try { return n; } finally { closeLog.push('finally'); } } }\n" ++
+        "check(take(false) === 42 && closeLog.join(',') === 'finally,close', 'return closes the iterator after the inner finally');\n" ++
+        "let returnError, breakError, throwError;\n" ++
+        "try { take(true); } catch (e) { returnError = e; }\n" ++
+        "try { for (const n of iterable(true)) { break; } } catch (e) { breakError = e; }\n" ++
+        "try { for (const n of iterable(true)) { throw 'body error'; } } catch (e) { throwError = e; }\n" ++
+        "check(returnError === 'close error' && breakError === 'close error' && throwError === 'body error', 'iterator close errors follow completion precedence');\n" ++
+        "let visits = 0; for (const n of iterable(false)) { if (++visits === 1) continue; break; }\n" ++
+        "check(visits === 2 && closeLog.join(',') === 'finally,close,finally,close,close,close,close', 'break and throw close the iterator once; continue stays in the loop');\n" ++
         "let callbackCount = 0;\n" ++
         "const lazy = Iterator.concat([1, 2, 3], new Set([4, 5]))\n" ++
         "    .map(n => { callbackCount++; return n * 2; }).filter(n => n >= 4)\n" ++

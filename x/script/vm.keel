@@ -972,9 +972,33 @@ impl RegisterVm {
         return DisposeWork { target: target, after: DisposeAfter.Complete(completion), error: None, has_awaited: false }
     }
 
+    pub fn close_iterator(self, iter: ScriptValue) -> Result[void, ScriptError] {
+        if iter.is_undefined() { return Ok(void) }
+        let method = try self.get_prop_fast_or_slow(iter, ATOM_RETURN, -1)
+        if method.is_nullish() { return Ok(void) }
+        let empty = Vec[ScriptValue].new()
+        defer empty.destroy()
+        let result = try self.call_value(method, iter, empty)
+        if !result.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator return result is not an object"))
+        }
+        return Ok(void)
+    }
+
+    fn close_iterator_on_unwind(self, frame: ExecFrame, reg: u16, completion: FrameCompletion) -> Result[void, ScriptError] {
+        let roots = self.realm.pinned_roots
+        match completion {
+            FrameCompletion.Return(value) => { roots.push(value) },
+            FrameCompletion.Throw(err) => { roots.push(err.thrown) },
+            FrameCompletion.Jump(_) => { roots.push(ScriptValue.undefined()) },
+        }
+        defer { let _ = roots.pop() }
+        return self.close_iterator(self.reg_stack.iter_get(frame.base_reg + (reg as i64)))
+    }
+
     fn enter_finally(self, stack: Vec[TryEntry], handler: TryEntry, completion: FrameCompletion) -> i64 {
         stack.push(TryEntry {
-            catch_pc: -1, finally_pc: -1, catch_reg: 0, dispose_base: handler.dispose_base,
+            catch_pc: -1, finally_pc: -1, catch_reg: 0, iterator_reg: 65535, dispose_base: handler.dispose_base,
             pending: Some(completion),
         })
         return handler.finally_pc
@@ -1150,6 +1174,12 @@ impl RegisterVm {
                             if frame.try_stack.len() > try_depth {
                                 let handler = frame.try_stack.iter_get(frame.try_stack.len() - 1)
                                 let _ = frame.try_stack.pop()
+                                if handler.iterator_reg != 65535 {
+                                    if let Err(err) = self.close_iterator_on_unwind(frame, handler.iterator_reg, completion) {
+                                        pending_err = Some(err)
+                                        continue
+                                    }
+                                }
                                 if handler.finally_pc >= 0 {
                                     frame.pc = self.enter_finally(frame.try_stack, handler, completion)
                                 } else {
@@ -1170,6 +1200,14 @@ impl RegisterVm {
                     },
                     DisposeAfter.Handle(handler) => {
                         if let Some(err) = work.error {
+                            if handler.iterator_reg != 65535 {
+                                if let Err(close_err) = self.close_iterator_on_unwind(frame, handler.iterator_reg, FrameCompletion.Throw(err)) {
+                                    if close_err.kind == ScriptErrKind.FuelExhausted || close_err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                                        pending_err = Some(close_err)
+                                        continue
+                                    }
+                                }
+                            }
                             if handler.catch_pc >= 0 {
                                 let js_val = match self.error_to_js_val(err) {
                                     Ok(value) => value,
@@ -1184,6 +1222,7 @@ impl RegisterVm {
                                         catch_pc: -1,
                                         finally_pc: handler.finally_pc,
                                         catch_reg: 0,
+                                        iterator_reg: 65535,
                                         dispose_base: handler.dispose_base,
                                         pending: None,
                                     })
@@ -1810,6 +1849,11 @@ impl RegisterVm {
                     Ok(v) => { let _ = self.reg_stack.set(ra, v) },
                     Err(e) => { pending_err = Some(e) },
                 }
+            } else if op == OP_PUSH_ITER_CLOSE {
+                frame.try_stack.push(TryEntry {
+                    catch_pc: -1, finally_pc: -1, catch_reg: 0, iterator_reg: ins.a,
+                    dispose_base: frame.dispose_stack.len(), pending: None,
+                })
             } else if op == OP_PUSH_TRY {
                 let catch_pc = if ins.b == 65535 { -1 } else { ins.b as i64 }
                 let finally_pc = if ins.c == 65535 { -1 } else { ins.c as i64 }
@@ -1817,6 +1861,7 @@ impl RegisterVm {
                     catch_pc: catch_pc,
                     finally_pc: finally_pc,
                     catch_reg: ins.a,
+                    iterator_reg: 65535,
                     dispose_base: frame.dispose_stack.len(),
                     pending: None,
                 })
@@ -1863,15 +1908,8 @@ impl RegisterVm {
                     Err(e) => { pending_err = Some(e) },
                 }
             } else if op == OP_ITER_CLOSE {
-                let iter_v = self.reg_stack.iter_get(ra)
-                if iter_v.is_object() {
-                    if let Ok(ret_fn) = self.get_prop_fast_or_slow(iter_v, ATOM_RETURN, -1) {
-                        if !ret_fn.is_nullish() {
-                            let empty = Vec[ScriptValue].new()
-                            if let Err(_) = self.call_value(ret_fn, iter_v, empty) {}
-                            empty.destroy()
-                        }
-                    }
+                if let Err(err) = self.close_iterator(self.reg_stack.iter_get(ra)) {
+                    pending_err = Some(err)
                 }
             } else if op == OP_YIELD || op == OP_AWAIT {
                 let yielded = self.reg_stack.iter_get(rb)

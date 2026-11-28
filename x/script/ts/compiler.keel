@@ -22,7 +22,7 @@ import x.script.{
     OP_JUMP_IF_NULLISH, OP_JUMP_IF_TRUE, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT,
     OP_LOAD_NULL, OP_LOAD_UNDEF, OP_LOAD_UNINIT, OP_LOOP_BACKEDGE, OP_MOVE,
     OP_NEW_ARR, OP_NEW_OBJ, OP_NEW_REGEXP, OP_OBJ_SPREAD,
-    OP_PUSH_DISPOSE, OP_PUSH_TRY, OP_REST_ARGS, OP_RETURN, OP_RUN_DISPOSE,
+    OP_POP_TRY, OP_PUSH_DISPOSE, OP_PUSH_ITER_CLOSE, OP_PUSH_TRY, OP_REST_ARGS, OP_RETURN, OP_RUN_DISPOSE,
     OP_SET_ELEM, OP_SET_GLOBAL, OP_SET_HOME_OBJ, OP_SET_PRIVATE, OP_SET_PROP_IC,
     OP_SET_UPVAL, OP_SUPER_CALL, OP_SUPER_CALL_SPREAD, OP_THROW, OP_TYPEOF_GLOBAL,
     OP_UNARY, OP_YIELD,
@@ -47,7 +47,7 @@ struct LoopCtx {
     dispose_depth: i64,
     try_depth: i64,
     is_switch: bool,
-    iter_reg: i32,
+    closes_iterator: bool,
     break_jumps: Vec[i64],
     continue_jumps: Vec[i64],
 }
@@ -826,7 +826,7 @@ impl ModuleCompiler {
             return Ok(void)
         }
         if st.kind == ST_WHILE {
-            self.push_loop(st.label, -1, false)
+            self.push_loop(st.label, false, false)
             let head_pc = self.cur_pc()
             let cond_r = try self.compile_expr(st.a)
             let jexit = self.emit(OP_JUMP_IF_FALSE, cond_r, 0, 0, 0, st.offset)
@@ -839,7 +839,7 @@ impl ModuleCompiler {
             return Ok(void)
         }
         if st.kind == ST_DO_WHILE {
-            self.push_loop(st.label, -1, false)
+            self.push_loop(st.label, false, false)
             let head_pc = self.cur_pc()
             try self.compile_stmt(st.a, false)
             let cont_pc = self.cur_pc()
@@ -873,7 +873,7 @@ impl ModuleCompiler {
                     let _ = self.emit(OP_CLOSE_UPVALS, first_loop_reg as u16, 0, 0, 0, st.offset)
                 }
             }
-            self.push_loop(st.label, -1, false)
+            self.push_loop(st.label, false, false)
             let head_pc = self.cur_pc()
             let mut jexit: i64 = -1
             if st.b >= 0 {
@@ -933,7 +933,8 @@ impl ModuleCompiler {
 
             let val_reg = self.alloc_reg()
             let done_reg = self.alloc_reg()
-            self.push_loop(st.label, iter_reg as i32, false)
+            let closes_iterator = st.kind == ST_FOR_OF
+            self.push_loop(st.label, closes_iterator, false)
             let head_pc = self.cur_pc()
             let _ = self.emit(OP_ITER_NEXT, val_reg, done_reg, iter_reg, 0, st.offset)
             let jexit = self.emit(OP_JUMP_IF_TRUE, done_reg, 0, 0, 0, st.offset)
@@ -941,6 +942,12 @@ impl ModuleCompiler {
                 let awaited = self.alloc_reg()
                 let _ = self.emit(OP_AWAIT, awaited, val_reg, 0, 0, st.offset)
                 let _ = self.emit(OP_MOVE, val_reg, awaited, 0, 0, st.offset)
+            }
+
+            let outer_try_depth = self.active_frames.iter_get(self.top_idx()).try_depth
+            if closes_iterator {
+                let _ = self.emit(OP_PUSH_ITER_CLOSE, iter_reg, 0, 0, 0, st.offset)
+                self.set_try_depth(outer_try_depth + 1)
             }
 
             let prev_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
@@ -970,6 +977,10 @@ impl ModuleCompiler {
 
             self.dispose_to_depth(prev_disp, st.offset)
             self.leave_block_scope(st.offset)
+            if closes_iterator {
+                let _ = self.emit(OP_POP_TRY, 0, 0, 0, 0, st.offset)
+                self.set_try_depth(outer_try_depth)
+            }
             let _ = self.emit(OP_LOOP_BACKEDGE, 0, 0, 0, head_pc, st.offset)
             let exit_pc = self.cur_pc()
             self.patch_jump(jexit, exit_pc)
@@ -979,7 +990,7 @@ impl ModuleCompiler {
         if st.kind == ST_SWITCH {
             let disc_r = try self.compile_expr(st.a)
             let prev_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
-            self.push_loop(st.label, -1, true)
+            self.push_loop(st.label, false, true)
             self.enter_block_scope()
             let switch_stmts = Vec[i32].new()
             defer switch_stmts.destroy()
@@ -1064,16 +1075,8 @@ impl ModuleCompiler {
                 }
                 li += 1
             }
-            let mut exiting = f.loops.len() - 1
-            let last_exit = if is_brk { target_idx } else { target_idx + 1 }
-            while exiting >= last_exit {
-                let iter_reg = f.loops.iter_get(exiting).iter_reg
-                if iter_reg >= 0 {
-                    let _ = self.emit(OP_ITER_CLOSE, iter_reg as u16, 0, 0, 0, st.offset)
-                }
-                exiting -= 1
-            }
-            let jpc = self.emit(OP_JUMP_UNWIND, lctx.try_depth as u16, lctx.dispose_depth as u16, close_reg, 0, st.offset)
+            let try_depth = lctx.try_depth + (if !is_brk && lctx.closes_iterator { 1 } else { 0 })
+            let jpc = self.emit(OP_JUMP_UNWIND, try_depth as u16, lctx.dispose_depth as u16, close_reg, 0, st.offset)
             if is_brk {
                 lctx.break_jumps.push(jpc)
             } else {
@@ -1182,7 +1185,7 @@ impl ModuleCompiler {
         let _ = f.code.set(pc, ins)
     }
 
-    fn push_loop(self, label: String, iter_reg: i32, is_switch: bool) -> void {
+    fn push_loop(self, label: String, closes_iterator: bool, is_switch: bool) -> void {
         let f = self.active_frames.iter_get(self.top_idx())
         f.loops.push(LoopCtx {
             label: label,
@@ -1190,7 +1193,7 @@ impl ModuleCompiler {
             dispose_depth: f.dispose_depth,
             try_depth: f.try_depth,
             is_switch: is_switch,
-            iter_reg: iter_reg,
+            closes_iterator: closes_iterator,
             break_jumps: Vec[i64].new(),
             continue_jumps: Vec[i64].new(),
         })

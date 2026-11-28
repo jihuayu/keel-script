@@ -280,16 +280,7 @@ pub fn step_script_iterator(vm: RegisterVm, iter: ScriptValue, next: ScriptValue
 }
 
 pub fn close_iterator(vm: RegisterVm, iter: ScriptValue) -> Result[void, ScriptError] {
-    if iter.is_undefined() { return Ok(void) }
-    let method = try vm.get_prop_fast_or_slow(iter, ATOM_RETURN, -1)
-    if method.is_nullish() { return Ok(void) }
-    let empty = Vec[ScriptValue].new()
-    defer empty.destroy()
-    let result = try vm.call_value(method, iter, empty)
-    if !result.is_object() {
-        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator return result is not an object"))
-    }
-    return Ok(void)
+    return vm.close_iterator(iter)
 }
 
 pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepResult, ScriptError] {
