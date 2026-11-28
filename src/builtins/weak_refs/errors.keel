@@ -1,0 +1,31 @@
+//! Error values surfaced by the WeakRef and FinalizationRegistry builtins.
+
+package builtins.weak_refs
+
+pub enum WeakRefsErrorKind {
+    TypeError,
+}
+
+pub struct WeakRefsError {
+    pub kind: WeakRefsErrorKind,
+    pub name: String,
+    pub message: String,
+}
+
+impl WeakRefsError {
+    pub fn type_error(message: String) -> WeakRefsError {
+        return WeakRefsError {
+            kind: WeakRefsErrorKind.TypeError,
+            name: "TypeError",
+            message: message,
+        }
+    }
+
+    pub fn format(self) -> String {
+        return self.name ++ ": " ++ self.message
+    }
+
+    pub fn code(self) -> String {
+        return self.name
+    }
+}

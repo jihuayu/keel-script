@@ -1,0 +1,155 @@
+//! Value model at the builtin boundary.
+//!
+//! The VM weak-liveness driver tracks objects, not JavaScript values. This
+//! tagged value preserves enough of the ECMAScript domain to validate weak
+//! targets and to carry arbitrary held values through finalization callbacks.
+
+package builtins.weak_refs
+
+import vm.weak_liveness.{ObjectId, same_object}
+
+pub enum WeakValue {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Integer(i64),
+    Number(f64),
+    String(String),
+    Symbol(i64),
+    BigInt(i64),
+    Object(ObjectId),
+}
+
+impl WeakValue {
+    pub fn undefined() -> WeakValue {
+        return WeakValue.Undefined
+    }
+
+    pub fn null() -> WeakValue {
+        return WeakValue.Null
+    }
+
+    pub fn boolean(value: bool) -> WeakValue {
+        return WeakValue.Boolean(value)
+    }
+
+    pub fn integer(value: i64) -> WeakValue {
+        return WeakValue.Integer(value)
+    }
+
+    pub fn number(value: f64) -> WeakValue {
+        return WeakValue.Number(value)
+    }
+
+    pub fn string(value: String) -> WeakValue {
+        return WeakValue.String(value)
+    }
+
+    pub fn symbol(id: i64) -> WeakValue {
+        return WeakValue.Symbol(id)
+    }
+
+    pub fn bigint(value: i64) -> WeakValue {
+        return WeakValue.BigInt(value)
+    }
+
+    pub fn object(value: ObjectId) -> WeakValue {
+        return WeakValue.Object(value)
+    }
+
+    pub fn kind_name(self) -> String {
+        return match self {
+            WeakValue.Undefined => "undefined",
+            WeakValue.Null => "null",
+            WeakValue.Boolean(_) => "boolean",
+            WeakValue.Integer(_) => "number",
+            WeakValue.Number(_) => "number",
+            WeakValue.String(_) => "string",
+            WeakValue.Symbol(_) => "symbol",
+            WeakValue.BigInt(_) => "bigint",
+            WeakValue.Object(_) => "object",
+        }
+    }
+
+    pub fn is_object(self) -> bool {
+        return match self {
+            WeakValue.Object(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_symbol(self) -> bool {
+        return match self {
+            WeakValue.Symbol(_) => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_primitive(self) -> bool {
+        return !self.is_object()
+    }
+
+    /// WeakRef targets may be objects or unregistered symbols.
+    pub fn is_weak_ref_target(self) -> bool {
+        return match self {
+            WeakValue.Object(_) => true,
+            WeakValue.Symbol(id) => id >= 0,
+            _ => false,
+        }
+    }
+
+    pub fn object_id(self) -> Option[ObjectId] {
+        return match self {
+            WeakValue.Object(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn symbol_id(self) -> Option[i64] {
+        return match self {
+            WeakValue.Symbol(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn same_value(self, other: WeakValue) -> bool {
+        return match self {
+            WeakValue.Undefined => match other {
+                WeakValue.Undefined => true,
+                _ => false,
+            },
+            WeakValue.Null => match other {
+                WeakValue.Null => true,
+                _ => false,
+            },
+            WeakValue.Boolean(left) => match other {
+                WeakValue.Boolean(right) => left == right,
+                _ => false,
+            },
+            WeakValue.Integer(left) => match other {
+                WeakValue.Integer(right) => left == right,
+                _ => false,
+            },
+            WeakValue.Number(left) => match other {
+                WeakValue.Number(right) => left == right,
+                _ => false,
+            },
+            WeakValue.String(left) => match other {
+                WeakValue.String(right) => left == right,
+                _ => false,
+            },
+            WeakValue.Symbol(left) => match other {
+                WeakValue.Symbol(right) => left == right,
+                _ => false,
+            },
+            WeakValue.BigInt(left) => match other {
+                WeakValue.BigInt(right) => left == right,
+                _ => false,
+            },
+            WeakValue.Object(left) => match other {
+                WeakValue.Object(right) => same_object(left, right),
+                _ => false,
+            },
+        }
+    }
+}

@@ -1,0 +1,98 @@
+//! ECMAScript property metadata for the WeakRef and FinalizationRegistry
+//! builtin surfaces.
+
+package builtins.weak_refs
+
+pub const WEAK_REF_NAME: String = "WeakRef"
+pub const WEAK_REF_LENGTH: i64 = 1
+pub const WEAK_REF_PROTOTYPE_DEREF_NAME: String = "deref"
+pub const WEAK_REF_PROTOTYPE_DEREF_LENGTH: i64 = 0
+pub const WEAK_REF_TO_STRING_TAG: String = "WeakRef"
+
+pub const FINALIZATION_REGISTRY_NAME: String = "FinalizationRegistry"
+pub const FINALIZATION_REGISTRY_LENGTH: i64 = 1
+pub const FINALIZATION_REGISTRY_REGISTER_NAME: String = "register"
+pub const FINALIZATION_REGISTRY_REGISTER_LENGTH: i64 = 2
+pub const FINALIZATION_REGISTRY_UNREGISTER_NAME: String = "unregister"
+pub const FINALIZATION_REGISTRY_UNREGISTER_LENGTH: i64 = 1
+pub const FINALIZATION_REGISTRY_CLEANUP_SOME_NAME: String = "cleanupSome"
+pub const FINALIZATION_REGISTRY_CLEANUP_SOME_LENGTH: i64 = 0
+pub const FINALIZATION_REGISTRY_TO_STRING_TAG: String = "FinalizationRegistry"
+
+pub struct PropertyDescriptor {
+    pub writable: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+
+fn immutable_metadata() -> PropertyDescriptor {
+    return PropertyDescriptor {
+        writable: false,
+        enumerable: false,
+        configurable: false,
+    }
+}
+
+fn builtin_method() -> PropertyDescriptor {
+    return PropertyDescriptor {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    }
+}
+
+fn builtin_function_metadata() -> PropertyDescriptor {
+    return PropertyDescriptor {
+        writable: false,
+        enumerable: false,
+        configurable: true,
+    }
+}
+
+pub fn weak_ref_prototype_descriptor() -> PropertyDescriptor {
+    return immutable_metadata()
+}
+
+pub fn weak_ref_name_descriptor() -> PropertyDescriptor {
+    return builtin_function_metadata()
+}
+
+pub fn weak_ref_length_descriptor() -> PropertyDescriptor {
+    return builtin_function_metadata()
+}
+
+pub fn weak_ref_deref_descriptor() -> PropertyDescriptor {
+    return builtin_method()
+}
+
+pub fn weak_ref_to_string_tag_descriptor() -> PropertyDescriptor {
+    return builtin_function_metadata()
+}
+
+pub fn finalization_registry_prototype_descriptor() -> PropertyDescriptor {
+    return immutable_metadata()
+}
+
+pub fn finalization_registry_name_descriptor() -> PropertyDescriptor {
+    return builtin_function_metadata()
+}
+
+pub fn finalization_registry_length_descriptor() -> PropertyDescriptor {
+    return builtin_function_metadata()
+}
+
+pub fn finalization_registry_register_descriptor() -> PropertyDescriptor {
+    return builtin_method()
+}
+
+pub fn finalization_registry_unregister_descriptor() -> PropertyDescriptor {
+    return builtin_method()
+}
+
+pub fn finalization_registry_cleanup_some_descriptor() -> PropertyDescriptor {
+    return builtin_method()
+}
+
+pub fn finalization_registry_to_string_tag_descriptor() -> PropertyDescriptor {
+    return builtin_function_metadata()
+}

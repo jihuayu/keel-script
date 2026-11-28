@@ -1,0 +1,126 @@
+//! ECMAScript WeakRef construction and prototype semantics.
+
+package builtins.weak_refs
+
+import errors.{WeakRefsError}
+import value.{WeakValue}
+import vm.weak_liveness.{GcReport, ObjectId, ObjectKind, WeakLiveness}
+
+pub struct WeakRef {
+    heap: WeakLiveness,
+    object: ObjectId,
+    symbol_target: Option[i64],
+}
+
+impl WeakRef {
+    /// Construct a WeakRef for an object or unregistered symbol.
+    ///
+    /// Construction delegates to `WeakLiveness.new_weak_ref`, which adds an
+    /// object target to the KeepDuringJob set immediately.
+    pub fn new(heap: WeakLiveness,
+        target: WeakValue,
+    ) -> Result[WeakRef, WeakRefsError] {
+        return match target {
+            WeakValue.Object(target_object) => {
+                if !heap.is_alive(target_object) {
+                    Err(WeakRefsError.type_error(
+                        "WeakRef target must be a live object or symbol",
+                    ))
+                } else {
+                    let object = heap.new_weak_ref(target_object)
+                    if !object.is_valid() {
+                        Err(WeakRefsError.type_error("WeakRef allocation failed"))
+                    } else {
+                        let _ = heap.pin_root(object)
+                        Ok(WeakRef {
+                            heap: heap,
+                            object: object,
+                            symbol_target: None,
+                        })
+                    }
+                }
+            },
+            WeakValue.Symbol(symbol_id) => {
+                if symbol_id < 0 {
+                    Err(WeakRefsError.type_error(
+                        "WeakRef symbol target must be an unregistered symbol",
+                    ))
+                } else {
+                    let object = heap.new_object()
+                    let _ = heap.pin_root(object)
+                    Ok(WeakRef {
+                        heap: heap,
+                        object: object,
+                        symbol_target: Some(symbol_id),
+                    })
+                }
+            },
+            _ => Err(WeakRefsError.type_error(
+                "WeakRef target must be an object or symbol",
+            )),
+        }
+    }
+
+    pub fn from_object(heap: WeakLiveness,
+        target: ObjectId,
+    ) -> Result[WeakRef, WeakRefsError] {
+        return WeakRef.new(heap, WeakValue.object(target))
+    }
+
+    pub fn from_symbol(heap: WeakLiveness,
+        symbol_id: i64,
+    ) -> Result[WeakRef, WeakRefsError] {
+        return WeakRef.new(heap, WeakValue.symbol(symbol_id))
+    }
+
+    pub fn handle(self) -> ObjectId {
+        return self.object
+    }
+
+    pub fn driver(self) -> WeakLiveness {
+        return self.heap
+    }
+
+    pub fn is_alive(self) -> bool {
+        return self.heap.is_alive(self.object)
+    }
+
+    /// Dereference the weak target. Object targets stay alive through the end
+    /// of the current job, including across any number of explicit GC runs.
+    pub fn deref(self) -> Option[WeakValue] {
+        if !self.heap.is_alive(self.object) {
+            return None
+        }
+        if let Some(symbol_id) = self.symbol_target {
+            return Some(WeakValue.symbol(symbol_id))
+        }
+        return match self.heap.deref(self.object) {
+            Some(target) => Some(WeakValue.object(target)),
+            None => None,
+        }
+    }
+
+    /// Validate an untyped receiver before dispatching WeakRef.prototype.deref.
+    pub fn deref_object(heap: WeakLiveness,
+        receiver: ObjectId,
+    ) -> Result[Option[ObjectId], WeakRefsError] {
+        return match heap.kind_of(receiver) {
+            Some(ObjectKind.WeakRef) => Ok(heap.deref(receiver)),
+            _ => Err(WeakRefsError.type_error("WeakRef.prototype.deref receiver is not a WeakRef")),
+        }
+    }
+
+    pub fn collect_garbage(self) -> GcReport {
+        return self.heap.collect_garbage()
+    }
+
+    pub fn end_job(self) -> i64 {
+        return self.heap.end_job()
+    }
+
+    /// Release the builtin object's host root. The target is not rooted by this
+    /// call; a target already returned by deref remains kept until end_job().
+    pub fn destroy(self) -> void {
+        let _ = self.heap.unpin_root(self.object)
+    }
+}
