@@ -15,39 +15,66 @@ pub struct TokenCursor {
 
 impl TokenCursor {
     pub fn create(file: String, tokens: Vec[Token], line_map: LineMap) -> TokenCursor {
-        let p = Vec[i64].with_capacity(1)
+        let p = Vec[i64].with_capacity(2)
+        p.push(0)
         p.push(0)
         return TokenCursor { file: file, tokens: tokens, line_map: line_map, pos_cell: p }
     }
 
     pub fn pos(self) -> i64 { return self.pos_cell.iter_get(0) }
-    pub fn set_pos(self, idx: i64) -> void { let _ = self.pos_cell.set(0, idx) }
+    pub fn set_pos(self, idx: i64) -> void {
+        let _ = self.pos_cell.set(0, idx)
+        let _ = self.pos_cell.set(1, 0)
+    }
 
     pub fn save(self) -> ParseCheckpoint {
-        return ParseCheckpoint.save(self.pos(), 0, 0)
+        return ParseCheckpoint.save(self.pos(), 0, self.pos_cell.iter_get(1))
     }
 
     pub fn restore(self, cp: ParseCheckpoint) -> void {
         self.set_pos(cp.tok_pos)
+        let _ = self.pos_cell.set(1, cp.aux_mark)
     }
 
     pub fn peek(self) -> Token {
-        let p = self.pos()
-        if p >= self.tokens.len() {
+        let mut tok = self.token_at(self.pos())
+        let consumed = self.pos_cell.iter_get(1)
+        if consumed > 0 {
+            tok.offset += consumed as i32
+            tok.newline_before = false
+            if tok.kind == TK_SHR_EQ && consumed == 1 {
+                tok.kind = TK_SAR_EQ
+                tok.text = ">>="
+            } else if (tok.kind == TK_SHR_EQ && consumed == 2) || (tok.kind == TK_SAR_EQ && consumed == 1) {
+                tok.kind = TK_GE
+                tok.text = ">="
+            } else if tok.kind == TK_SHR && consumed == 1 {
+                tok.kind = TK_SAR
+                tok.text = ">>"
+            } else if tok.kind == TK_GE || tok.kind == TK_SAR_EQ || tok.kind == TK_SHR_EQ {
+                tok.kind = TK_ASSIGN
+                tok.text = "="
+            } else {
+                tok.kind = TK_GT
+                tok.text = ">"
+            }
+        }
+        return tok
+    }
+
+    pub fn peek_at(self, delta: i64) -> Token {
+        if delta == 0 { return self.peek() }
+        return self.token_at(self.pos() + delta)
+    }
+
+    fn token_at(self, p: i64) -> Token {
+        if p < 0 || p >= self.tokens.len() {
             return self.tokens.last() orelse Token {
                 kind: TK_EOF, newline_before: false, is_int_lit: false,
                 offset: 0, text: "", aux_text: "", num_val: 0.0, int_val: 0,
             }
         }
         return self.tokens.iter_get(p)
-    }
-
-    pub fn peek_at(self, delta: i64) -> Token {
-        let idx = self.pos() + delta
-        if idx < 0 || idx >= self.tokens.len() {
-            return self.tokens.last() orelse self.peek()
-        }
-        return self.tokens.iter_get(idx)
     }
 
     pub fn advance(self) -> Token {
@@ -118,7 +145,7 @@ impl TokenCursor {
     }
 
     // Skip balanced `< ... >` type parameter or type argument list.
-    // Handles multi-character `>>`, `>>>`, `>=` tokens inside nested generics like `Map<string, Array<number>>`.
+    // Split closing operators virtually so a failed probe can restore the original tokens.
     pub fn skip_angle_group(self) -> Result[void, ScriptError] {
         if !self.eat_kind(TK_LT) {
             return Err(self.err_here("Expected '<'"))
@@ -135,36 +162,10 @@ impl TokenCursor {
             } else if t.kind == TK_GT {
                 depth -= 1
                 let _ = self.advance()
-            } else if t.kind == TK_SAR {
-                // `>>` closes 2 nested type lists; if depth == 1, mutate current token in place to single `>`.
-                if depth >= 2 {
-                    depth -= 2
-                    let _ = self.advance()
-                } else {
-                    let mut rem = t
-                    rem.kind = TK_GT
-                    rem.text = ">"
-                    let _ = self.tokens.set(self.pos(), rem)
-                    depth = 0
-                }
-            } else if t.kind == TK_SHR {
-                // `>>>` closes up to 3 nested type lists.
-                if depth >= 3 {
-                    depth -= 3
-                    let _ = self.advance()
-                } else if depth == 2 {
-                    let mut rem = t
-                    rem.kind = TK_GT
-                    rem.text = ">"
-                    let _ = self.tokens.set(self.pos(), rem)
-                    depth = 0
-                } else {
-                    let mut rem = t
-                    rem.kind = TK_SAR
-                    rem.text = ">>"
-                    let _ = self.tokens.set(self.pos(), rem)
-                    depth = 0
-                }
+            } else if t.kind == TK_SAR || t.kind == TK_SHR || t.kind == TK_GE ||
+                      t.kind == TK_SAR_EQ || t.kind == TK_SHR_EQ {
+                depth -= 1
+                let _ = self.pos_cell.set(1, self.pos_cell.iter_get(1) + 1)
             } else if t.kind == TK_LPAREN {
                 try self.skip_balanced_delim(TK_LPAREN, TK_RPAREN)
             } else if t.kind == TK_LBRACE {

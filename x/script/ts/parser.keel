@@ -69,13 +69,20 @@ impl TsParser {
             let cp = self.cur.save()
             let _ = self.cur.advance()
             if !(self.cur.at_ident("from") && self.cur.peek_at(1).kind == TK_STRING) {
-                while !self.cur.at_kind(TK_EOF) && !self.cur.eat_semi_or_asi() {
-                    if self.cur.at_kind(TK_LBRACE) {
-                        try self.cur.skip_balanced_delim(TK_LBRACE, TK_RBRACE)
-                    } else {
-                        let _ = self.cur.advance()
-                    }
+                if self.cur.peek().kind == TK_IDENT {
+                    let _ = self.cur.advance() // default type binding
+                    let _ = self.cur.eat_kind(TK_COMMA)
                 }
+                if self.cur.at_kind(TK_LBRACE) {
+                    try self.cur.skip_balanced_delim(TK_LBRACE, TK_RBRACE)
+                } else if self.cur.eat_kind(TK_STAR) {
+                    let _ = try self.expect_contextual("as")
+                    let _ = try self.cur.expect_kind(TK_IDENT, "namespace type binding")
+                }
+                let _ = try self.expect_contextual("from")
+                let _ = try self.cur.expect_kind(TK_STRING, "module specifier")
+                let _ = try self.parse_optional_import_attributes()
+                try self.cur.expect_semi()
                 return Ok(void)
             }
             self.cur.restore(cp)
@@ -93,6 +100,7 @@ impl TsParser {
         }
 
         let pending = Vec[ImportSpecAst].new()
+        defer pending.destroy()
         if self.cur.peek().kind == TK_IDENT {
             let def_local = self.cur.advance().text
             pending.push(ImportSpecAst {
@@ -110,7 +118,7 @@ impl TsParser {
         } else if self.cur.eat_kind(TK_LBRACE) {
             while !self.cur.at_kind(TK_RBRACE) && !self.cur.at_kind(TK_EOF) {
                 let mut is_type_only = false
-                if self.cur.at_ident("type") && (self.cur.peek_at(1).kind == TK_IDENT || self.cur.peek_at(1).kind == TK_STRING) {
+                if self.is_type_only_specifier() {
                     is_type_only = true
                     let _ = self.cur.advance()
                 }
@@ -146,6 +154,20 @@ impl TsParser {
         return Ok(void)
     }
 
+    fn is_type_only_specifier(self) -> bool {
+        if !self.cur.at_ident("type") { return false }
+        let next = self.cur.peek_at(1)
+        if next.kind == TK_IDENT && next.text == "as" {
+            // `type as value` aliases the runtime name "type". `type as` and
+            // `type as as alias` refer to a type named "as".
+            let after_as = self.cur.peek_at(2)
+            return after_as.kind == TK_COMMA || after_as.kind == TK_RBRACE ||
+                (after_as.kind == TK_IDENT && after_as.text == "as" &&
+                 (self.cur.peek_at(3).kind == TK_IDENT || self.cur.peek_at(3).kind == TK_STRING))
+        }
+        return next.kind == TK_IDENT || next.kind == TK_STRING
+    }
+
     // ES2025 Import Attributes: `with { type: "json" }`
     fn parse_optional_import_attributes(self) -> Result[bool, ScriptError] {
         if !self.cur.eat_ident("with") {
@@ -178,6 +200,18 @@ impl TsParser {
                 let _ = try self.cur.expect_kind(TK_STRING, "module specifier")
                 let _ = try self.parse_optional_import_attributes()
             }
+            try self.cur.expect_semi()
+            return Ok(None)
+        }
+        if self.cur.at_ident("type") && self.cur.peek_at(1).kind == TK_STAR {
+            let _ = self.cur.advance()
+            let _ = self.cur.advance()
+            if self.cur.eat_ident("as") {
+                let _ = try self.cur.expect_kind(TK_IDENT, "namespace type export")
+            }
+            let _ = try self.expect_contextual("from")
+            let _ = try self.cur.expect_kind(TK_STRING, "module specifier")
+            let _ = try self.parse_optional_import_attributes()
             try self.cur.expect_semi()
             return Ok(None)
         }
@@ -218,7 +252,7 @@ impl TsParser {
             let specs = Vec[ExportSpec].new()
             while !self.cur.at_kind(TK_RBRACE) && !self.cur.at_kind(TK_EOF) {
                 let mut is_type = false
-                if self.cur.at_ident("type") && self.cur.peek_at(1).kind == TK_IDENT {
+                if self.is_type_only_specifier() {
                     is_type = true
                     let _ = self.cur.advance()
                 }
@@ -537,13 +571,15 @@ impl TsParser {
         return Ok(params)
     }
 
-    fn is_ts_member_modifier(self) -> bool {
-        if self.cur.peek().kind != TK_IDENT { return false }
-        let w = self.cur.peek().text
+    fn modifier_has_member_name(self) -> bool {
         let next = self.cur.peek_at(1)
-        if next.kind == TK_LPAREN || next.kind == TK_COLON || next.kind == TK_ASSIGN || next.kind == TK_SEMI || next.kind == TK_COMMA || next.kind == TK_RPAREN || next.kind == TK_QUESTION {
-            return false
-        }
+        return !next.newline_before && (next.kind == TK_IDENT || next.kind == TK_PRIVATE_IDENT ||
+            next.kind == TK_STRING || next.kind == TK_NUMBER || next.kind == TK_LBRACKET || next.kind == TK_STAR)
+    }
+
+    fn is_ts_member_modifier(self) -> bool {
+        if self.cur.peek().kind != TK_IDENT || !self.modifier_has_member_name() { return false }
+        let w = self.cur.peek().text
         return w == "public" || w == "private" || w == "protected" || w == "readonly" || w == "override" || w == "abstract" || w == "declare"
     }
 
@@ -614,7 +650,7 @@ impl TsParser {
             let mut is_static = false
             let mut is_declare_or_abstract = false
             while true {
-                if self.cur.at_ident("static") && self.cur.peek_at(1).kind != TK_LPAREN && self.cur.peek_at(1).kind != TK_COLON && self.cur.peek_at(1).kind != TK_ASSIGN {
+                if self.cur.at_ident("static") && self.modifier_has_member_name() {
                     is_static = true
                     let _ = self.cur.advance()
                 } else if self.is_ts_member_modifier() {
@@ -638,7 +674,7 @@ impl TsParser {
             }
 
             let mut is_async = false
-            if self.cur.at_ident("async") && self.cur.peek_at(1).kind != TK_LPAREN && self.cur.peek_at(1).kind != TK_COLON && self.cur.peek_at(1).kind != TK_ASSIGN && !self.cur.peek_at(1).newline_before {
+            if self.cur.at_ident("async") && self.modifier_has_member_name() {
                 is_async = true
                 let _ = self.cur.advance()
             }
@@ -1217,39 +1253,34 @@ impl TsParser {
         return self.finish_arrow_body(id_tok.offset, is_async, params, true)
     }
 
-    fn try_parse_arrow_fn(self, allow_in: bool) -> Result[Option[i32], ScriptError] {
+    fn has_arrow_head(self) -> bool {
         let cp = self.cur.save()
+        defer self.cur.restore(cp)
+        let _ = self.cur.eat_ident("async")
+        if self.cur.at_kind(TK_LT) {
+            if let Err(_) = self.cur.skip_angle_group() { return false }
+        }
+        if !self.cur.at_kind(TK_LPAREN) { return false }
+        if let Err(_) = self.cur.skip_balanced_delim(TK_LPAREN, TK_RPAREN) { return false }
+        if self.cur.eat_kind(TK_COLON) {
+            if let Err(_) = self.cur.skip_type_expr(false) { return false }
+        }
+        return !self.cur.peek().newline_before && self.cur.at_kind(TK_ARROW)
+    }
+
+    fn try_parse_arrow_fn(self, allow_in: bool) -> Result[Option[i32], ScriptError] {
+        if !self.has_arrow_head() { return Ok(None) }
         let off = self.cur.peek().offset
         let is_async = self.cur.eat_ident("async")
         if self.cur.at_kind(TK_LT) {
-            if let Err(_) = self.cur.skip_angle_group() {
-                self.cur.restore(cp)
-                return Ok(None)
-            }
+            try self.cur.skip_angle_group()
         }
-        if !self.cur.at_kind(TK_LPAREN) {
-            self.cur.restore(cp)
-            return Ok(None)
-        }
-        let params = match self.parse_param_list() {
-            Ok(p) => p,
-            Err(_) => {
-                self.cur.restore(cp)
-                return Ok(None)
-            },
-        }
+        let params = try self.parse_param_list()
         if self.cur.eat_kind(TK_COLON) {
-            if let Err(_) = self.cur.skip_type_expr(false) {
-                self.cur.restore(cp)
-                return Ok(None)
-            }
+            try self.cur.skip_type_expr(false)
         }
-        if self.cur.peek().newline_before || !self.cur.eat_kind(TK_ARROW) {
-            self.cur.restore(cp)
-            return Ok(None)
-        }
-        let arrow = try self.finish_arrow_body(off, is_async, params, allow_in)
-        return Ok(Some(arrow))
+        let _ = try self.cur.expect_kind(TK_ARROW, "'=>'")
+        return Ok(Some(try self.finish_arrow_body(off, is_async, params, allow_in)))
     }
 
     fn finish_arrow_body(self, off: i32, is_async: bool, params: Vec[FuncParam], allow_in: bool) -> Result[i32, ScriptError] {
