@@ -1,0 +1,2760 @@
+//! Fail-closed KBC1 and runtime bytecode verification.
+//!
+//! Verification is deliberately two-layered:
+//! - KBC1 bytes are preflighted and decoded by the canonical wire-format codec
+//!   before any semantic work.
+//! - Wire modules and the verifier-local `ScriptModule` mirror are normalized
+//!   into one bounded instruction model and checked for operands, references,
+//!   control flow, and register/control-stack effects.
+
+package bytecode.verifier
+
+import std.bytes.{ByteBuffer}
+import std.collections.{HashSet, Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len}
+
+import bytecode.wire_format.wire_format.{
+    BytecodeModule,
+    Constant,
+    DecodePolicy,
+    WireError,
+    decode_bytecode_with_policy,
+    valid_sha256_hex,
+    valid_uri,
+    MAX_CONSTANT_STRING_BYTES,
+    MAX_NAME_BYTES,
+}
+
+pub const HARD_MAX_FILE_BYTES: i64 = 64 * 1024 * 1024
+pub const HARD_MAX_SECTIONS: i64 = 5
+pub const HARD_MAX_CONSTANTS: i64 = 1000000
+pub const HARD_MAX_FUNCTIONS: i64 = 65535
+pub const HARD_MAX_INSTRUCTIONS: i64 = 8000000
+pub const HARD_MAX_FUNCTION_INSTRUCTIONS: i64 = 1000000
+pub const HARD_MAX_STACK: i64 = 1000000
+pub const HARD_MAX_LOCALS: i64 = 1000000
+pub const HARD_MAX_REGISTERS: i64 = 65536
+pub const HARD_MAX_UPVALUES: i64 = 65536
+pub const HARD_MAX_HANDLERS: i64 = 8000000
+pub const HARD_MAX_ATOMS: i64 = 1000000
+pub const HARD_MAX_IMPORTS: i64 = 1000000
+pub const HARD_MAX_EXPORTS: i64 = 1000000
+pub const HARD_MAX_IC_SLOTS: i64 = 65535
+pub const HARD_MAX_RECURSION: i64 = 1000000
+pub const HARD_MAX_CLOSURE_DEPTH: i64 = 65535
+
+const KBC1_HEADER_SIZE: i64 = 32
+const KBC1_DIRECTORY_OFFSET: i64 = 32
+const KBC1_DIRECTORY_ENTRY_SIZE: i64 = 24
+const KBC1_SECTION_COUNT: i64 = 5
+const KBC1_PAYLOAD_OFFSET: i64 = 152
+const KBC1_FORMAT_MAJOR: u16 = 1
+const KBC1_FORMAT_MINOR: u16 = 0
+const KBC1_MAGIC_0: u8 = 0x4b
+const KBC1_MAGIC_1: u8 = 0x42
+const KBC1_MAGIC_2: u8 = 0x43
+const KBC1_MAGIC_3: u8 = 0x31
+const NO_REGISTER: u16 = 65535
+const MAX_CONTROL_OPERAND_DEPTH: i64 = 65535
+
+// Mirrors x/script/opcode.kova. The verifier intentionally owns these numeric
+// values so it does not depend on a runtime package while checking artifacts.
+const OP_NOP: u8 = 0
+const OP_LOAD_UNDEF: u8 = 1
+const OP_LOAD_NULL: u8 = 2
+const OP_LOAD_BOOL: u8 = 3
+const OP_LOAD_INT: u8 = 4
+const OP_LOAD_CONST: u8 = 5
+const OP_LOAD_UNINIT: u8 = 6
+const OP_MOVE: u8 = 7
+const OP_JUMP: u8 = 8
+const OP_JUMP_IF_TRUE: u8 = 9
+const OP_JUMP_IF_FALSE: u8 = 10
+const OP_JUMP_IF_NULLISH: u8 = 11
+const OP_JUMP_IF_NOT_UNDEF: u8 = 12
+const OP_LOOP_BACKEDGE: u8 = 13
+const OP_CHECK_TDZ: u8 = 14
+const OP_GET_GLOBAL: u8 = 15
+const OP_SET_GLOBAL: u8 = 16
+const OP_DEF_GLOBAL: u8 = 17
+const OP_GET_UPVAL: u8 = 18
+const OP_SET_UPVAL: u8 = 19
+const OP_CLOSE_UPVALS: u8 = 20
+const OP_NEW_OBJ: u8 = 21
+const OP_NEW_ARR: u8 = 22
+const OP_ARR_PUSH: u8 = 23
+const OP_ARR_SPREAD: u8 = 24
+const OP_OBJ_SPREAD: u8 = 25
+const OP_COPY_DATA_PROPS: u8 = 26
+const OP_GET_PROP_IC: u8 = 27
+const OP_SET_PROP_IC: u8 = 28
+const OP_DEFINE_PROP: u8 = 29
+const OP_DEFINE_ACCESSOR: u8 = 30
+const OP_GET_ELEM: u8 = 31
+const OP_SET_ELEM: u8 = 32
+const OP_DELETE_PROP: u8 = 33
+const OP_DELETE_ELEM: u8 = 34
+const OP_DEF_PRIVATE: u8 = 35
+const OP_GET_PRIVATE: u8 = 36
+const OP_SET_PRIVATE: u8 = 37
+const OP_HAS_PRIVATE: u8 = 38
+const OP_CLOSURE: u8 = 39
+const OP_CLASS_EXTENDS: u8 = 40
+const OP_SET_HOME_OBJ: u8 = 41
+const OP_GET_THIS: u8 = 42
+const OP_SET_THIS: u8 = 43
+const OP_CALL: u8 = 44
+const OP_CALL_METHOD: u8 = 45
+const OP_CALL_SPREAD: u8 = 46
+const OP_CONSTRUCT: u8 = 47
+const OP_CONSTRUCT_SPREAD: u8 = 48
+const OP_SUPER_CALL: u8 = 49
+const OP_SUPER_CALL_SPREAD: u8 = 50
+const OP_GET_SUPER_PROP: u8 = 51
+const OP_RETURN: u8 = 52
+const OP_THROW: u8 = 53
+const OP_PUSH_TRY: u8 = 54
+const OP_POP_TRY: u8 = 55
+const OP_PUSH_DISPOSE: u8 = 56
+const OP_RUN_DISPOSE: u8 = 57
+const OP_GET_ITER: u8 = 58
+const OP_ITER_NEXT: u8 = 59
+const OP_ITER_CLOSE: u8 = 60
+const OP_YIELD: u8 = 61
+const OP_AWAIT: u8 = 62
+const OP_NEW_REGEXP: u8 = 63
+const OP_BINARY: u8 = 64
+const OP_UNARY: u8 = 65
+const OP_IMPORT_GET: u8 = 67
+const OP_REST_ARGS: u8 = 68
+const OP_ARR_SLICE_REST: u8 = 69
+const OP_TYPEOF_GLOBAL: u8 = 70
+const OP_JUMP_UNWIND: u8 = 71
+const OP_END_FINALLY: u8 = 72
+const OP_PUSH_ITER_CLOSE: u8 = 73
+const OP_GET_ASYNC_ITER: u8 = 74
+const OP_ITER_UNPACK: u8 = 75
+
+const BIN_ADD: u16 = 0
+const BIN_INSTANCEOF: u16 = 21
+const UN_NEG: u16 = 0
+const UN_VOID: u16 = 5
+
+pub enum VerifyErrorKind {
+    BadMagic,
+    UnsupportedVersion,
+    InvalidHeader,
+    InvalidLimits,
+    LimitExceeded,
+    Truncated,
+    TrailingGarbage,
+    InvalidConstant,
+    InvalidFunction,
+    InvalidBytecode,
+    InvalidOpcode,
+    ReservedOpcode,
+    InvalidFlags,
+    InvalidOperand,
+    InvalidJumpTarget,
+    InvalidFallthrough,
+    InvalidStackDepth,
+    StackMismatch,
+    InvalidHandler,
+    InvalidReference,
+    MissingReferenceTable,
+    InvalidUpvalue,
+    InvalidInlineCache,
+    InvalidImport,
+    InvalidExport,
+    InvalidEntryPoint,
+    ReferenceCycle,
+    OutOfMemory,
+}
+
+pub struct VerifyError {
+    pub kind: VerifyErrorKind,
+    pub message: String,
+    pub function: i64,
+    pub instruction: i64,
+    pub byte_offset: i64,
+}
+
+impl VerifyError {
+    pub fn code(self) -> String {
+        return match self.kind {
+            VerifyErrorKind.BadMagic => "bad_magic",
+            VerifyErrorKind.UnsupportedVersion => "unsupported_version",
+            VerifyErrorKind.InvalidHeader => "invalid_header",
+            VerifyErrorKind.InvalidLimits => "invalid_limits",
+            VerifyErrorKind.LimitExceeded => "limit_exceeded",
+            VerifyErrorKind.Truncated => "truncated",
+            VerifyErrorKind.TrailingGarbage => "trailing_garbage",
+            VerifyErrorKind.InvalidConstant => "invalid_constant",
+            VerifyErrorKind.InvalidFunction => "invalid_function",
+            VerifyErrorKind.InvalidBytecode => "invalid_bytecode",
+            VerifyErrorKind.InvalidOpcode => "invalid_opcode",
+            VerifyErrorKind.ReservedOpcode => "reserved_opcode",
+            VerifyErrorKind.InvalidFlags => "invalid_flags",
+            VerifyErrorKind.InvalidOperand => "invalid_operand",
+            VerifyErrorKind.InvalidJumpTarget => "invalid_jump_target",
+            VerifyErrorKind.InvalidFallthrough => "invalid_fallthrough",
+            VerifyErrorKind.InvalidStackDepth => "invalid_stack_depth",
+            VerifyErrorKind.StackMismatch => "stack_mismatch",
+            VerifyErrorKind.InvalidHandler => "invalid_handler",
+            VerifyErrorKind.InvalidReference => "invalid_reference",
+            VerifyErrorKind.MissingReferenceTable => "missing_reference_table",
+            VerifyErrorKind.InvalidUpvalue => "invalid_upvalue",
+            VerifyErrorKind.InvalidInlineCache => "invalid_inline_cache",
+            VerifyErrorKind.InvalidImport => "invalid_import",
+            VerifyErrorKind.InvalidExport => "invalid_export",
+            VerifyErrorKind.InvalidEntryPoint => "invalid_entry_point",
+            VerifyErrorKind.ReferenceCycle => "reference_cycle",
+            VerifyErrorKind.OutOfMemory => "out_of_memory",
+        }
+    }
+
+    pub fn format(self) -> String {
+        let mut location = ""
+        if self.function >= 0 {
+            location = location ++ " function " ++ fmt_i64(self.function)
+        }
+        if self.instruction >= 0 {
+            location = location ++ " instruction " ++ fmt_i64(self.instruction)
+        }
+        if self.byte_offset >= 0 {
+            location = location ++ " byte " ++ fmt_i64(self.byte_offset)
+        }
+        return self.code() ++ location ++ ": " ++ self.message
+    }
+}
+
+pub struct VerifierLimits {
+    pub max_file_bytes: i64,
+    pub max_sections: i64,
+    pub max_constants: i64,
+    pub max_functions: i64,
+    pub max_instructions: i64,
+    pub max_function_instructions: i64,
+    pub max_stack: i64,
+    pub max_locals: i64,
+    pub max_registers: i64,
+    pub max_upvalues: i64,
+    pub max_exception_handlers: i64,
+    pub max_atoms: i64,
+    pub max_imports: i64,
+    pub max_exports: i64,
+    pub max_ic_slots: i64,
+    pub max_recursion: i64,
+    pub max_closure_depth: i64,
+}
+
+impl VerifierLimits {
+    pub fn default() -> VerifierLimits {
+        return VerifierLimits.canonical()
+    }
+
+    pub fn canonical() -> VerifierLimits {
+        return VerifierLimits {
+            max_file_bytes: HARD_MAX_FILE_BYTES,
+            max_sections: HARD_MAX_SECTIONS,
+            max_constants: HARD_MAX_CONSTANTS,
+            max_functions: HARD_MAX_FUNCTIONS,
+            max_instructions: HARD_MAX_INSTRUCTIONS,
+            max_function_instructions: HARD_MAX_FUNCTION_INSTRUCTIONS,
+            max_stack: HARD_MAX_STACK,
+            max_locals: HARD_MAX_LOCALS,
+            max_registers: HARD_MAX_REGISTERS,
+            max_upvalues: HARD_MAX_UPVALUES,
+            max_exception_handlers: HARD_MAX_HANDLERS,
+            max_atoms: HARD_MAX_ATOMS,
+            max_imports: HARD_MAX_IMPORTS,
+            max_exports: HARD_MAX_EXPORTS,
+            max_ic_slots: HARD_MAX_IC_SLOTS,
+            max_recursion: HARD_MAX_RECURSION,
+            max_closure_depth: HARD_MAX_CLOSURE_DEPTH,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, VerifyError] {
+        return validate_limits(self)
+    }
+}
+
+pub struct VerifyReport {
+    pub constants: i64,
+    pub functions: i64,
+    pub instructions: i64,
+    pub upvalues: i64,
+    pub exception_handlers: i64,
+    pub closure_edges: i64,
+    pub max_frame_slots: i64,
+}
+
+pub const TAG_UNDEFINED: u8 = 0
+pub const TAG_NULL: u8 = 1
+pub const TAG_BOOL: u8 = 2
+pub const TAG_INT: u8 = 3
+pub const TAG_FLOAT: u8 = 4
+pub const TAG_STRING: u8 = 5
+pub const TAG_SYMBOL: u8 = 6
+pub const TAG_BIGINT: u8 = 7
+pub const TAG_OBJECT: u8 = 8
+pub const TAG_EXTERNAL: u8 = 9
+pub const TAG_UNINITIALIZED: u8 = 10
+
+const CANONICAL_NAN_BITS: u64 = 0x7ff8000000000000
+
+pub struct ScriptValue {
+    pub tag: u8,
+    pub flags: u8,
+    pub extra: u16,
+    pub aux: u32,
+    pub payload: i64,
+}
+
+impl ScriptValue {
+    pub fn undefined() -> ScriptValue {
+        return ScriptValue { tag: TAG_UNDEFINED, flags: 0, extra: 0, aux: 0, payload: 0 }
+    }
+
+    pub fn null() -> ScriptValue {
+        return ScriptValue { tag: TAG_NULL, flags: 0, extra: 0, aux: 0, payload: 0 }
+    }
+
+    pub fn from_bool(value: bool) -> ScriptValue {
+        return ScriptValue {
+            tag: TAG_BOOL,
+            flags: 0,
+            extra: 0,
+            aux: 0,
+            payload: if value { 1 } else { 0 },
+        }
+    }
+
+    pub fn from_int(value: i64) -> ScriptValue {
+        return ScriptValue { tag: TAG_INT, flags: 0, extra: 0, aux: 0, payload: value }
+    }
+
+    pub fn from_float_bits(bits: i64) -> ScriptValue {
+        return ScriptValue { tag: TAG_FLOAT, flags: 0, extra: 0, aux: 0, payload: bits }
+    }
+
+    pub fn from_atom(atom: u32) -> ScriptValue {
+        return ScriptValue {
+            tag: TAG_STRING,
+            flags: 0,
+            extra: 0,
+            aux: atom,
+            payload: atom as i64,
+        }
+    }
+
+    pub fn from_symbol(symbol: u32) -> ScriptValue {
+        return ScriptValue {
+            tag: TAG_SYMBOL,
+            flags: 0,
+            extra: 0,
+            aux: symbol,
+            payload: symbol as i64,
+        }
+    }
+
+    pub fn atom_id(self) -> u32 {
+        return self.aux
+    }
+}
+
+pub struct UpvalDesc {
+    pub is_local: bool,
+    pub index: u16,
+}
+
+pub struct Instr {
+    pub op: u8,
+    pub flags: u8,
+    pub a: u16,
+    pub b: u16,
+    pub c: u16,
+    pub imm: i64,
+}
+
+impl Instr {
+    pub fn make(op: u8, a: u16, b: u16, c: u16, imm: i64) -> Instr {
+        return Instr { op: op, flags: 0, a: a, b: b, c: c, imm: imm }
+    }
+}
+
+pub struct CompiledFunc {
+    pub name_atom: u32,
+    pub param_count: u16,
+    pub reg_count: u16,
+    pub is_arrow: bool,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub is_constructor: bool,
+    pub is_derived_ctor: bool,
+    pub ic_count: u32,
+    pub code: Vec[Instr],
+    pub upvals: Vec[UpvalDesc],
+}
+
+pub struct ImportBinding {
+    pub spec_atom: u32,
+    pub imported_atom: u32,
+    pub local_atom: u32,
+    pub is_json: bool,
+    pub is_namespace: bool,
+}
+
+pub struct ExportBinding {
+    pub exported_atom: u32,
+    pub local_atom: u32,
+}
+
+pub struct ScriptAtoms {
+    pub strings: Vec[String],
+    pub symbols: Vec[String],
+}
+
+impl ScriptAtoms {
+    pub fn create() -> ScriptAtoms {
+        return ScriptAtoms {
+            strings: Vec[String].new(),
+            symbols: Vec[String].new(),
+        }
+    }
+
+    pub fn intern(self, text: String) -> u32 {
+        let id = self.strings.len() as u32
+        self.strings.push(text)
+        return id
+    }
+
+    pub fn len(self) -> i64 {
+        return self.strings.len()
+    }
+
+    pub fn new_symbol(self, description: String) -> u32 {
+        let id = self.symbols.len() as u32
+        self.symbols.push(description)
+        return id
+    }
+
+    pub fn symbol_count(self) -> i64 {
+        return self.symbols.len()
+    }
+
+    pub fn destroy(self) -> void {
+        let symbols = self.symbols
+        let strings = self.strings
+        symbols.destroy()
+        strings.destroy()
+    }
+}
+
+pub struct ScriptModule {
+    pub name: String,
+    pub atoms: ScriptAtoms,
+    pub constants: Vec[ScriptValue],
+    pub funcs: Vec[CompiledFunc],
+    pub imports: Vec[ImportBinding],
+    pub exports: Vec[ExportBinding],
+    pub instantiate_func: Option[u32],
+    pub entry_func: u32,
+    pub total_ic_slots: u32,
+}
+
+impl ScriptModule {
+    pub fn destroy(self) -> void {
+        let funcs = self.funcs
+        let constants = self.constants
+        let imports = self.imports
+        let exports = self.exports
+        let atoms = self.atoms
+        let mut index = 0
+        while index < funcs.len() {
+            let function = funcs.iter_get(index)
+            let code = function.code
+            let upvals = function.upvals
+            code.destroy()
+            upvals.destroy()
+            index += 1
+        }
+        funcs.destroy()
+        constants.destroy()
+        imports.destroy()
+        exports.destroy()
+        atoms.destroy()
+    }
+}
+
+struct CheckUpvalue {
+    is_local: bool,
+    index: i64,
+}
+
+struct CheckInstruction {
+    opcode: u8,
+    flags: u8,
+    a: u16,
+    b: u16,
+    c: u16,
+    imm: i64,
+}
+
+struct CheckFunction {
+    param_count: i64,
+    local_count: i64,
+    max_stack: i64,
+    reg_count: i64,
+    code: Vec[CheckInstruction],
+    upvals: Vec[CheckUpvalue],
+}
+
+struct CheckModule {
+    atoms: i64,
+    constants: i64,
+    functions: Vec[CheckFunction],
+    entry: i64,
+    instantiate: i64,
+    total_ic_slots: i64,
+    has_script_metadata: bool,
+}
+
+struct ClosureEdge {
+    parent: i64,
+    child: i64,
+    instruction: i64,
+}
+
+fn verify_error(
+    kind: VerifyErrorKind,
+    message: String,
+    function: i64,
+    instruction: i64,
+) -> VerifyError {
+    return VerifyError {
+        kind: kind,
+        message: message,
+        function: function,
+        instruction: instruction,
+        byte_offset: -1,
+    }
+}
+
+fn wire_error(kind: VerifyErrorKind, message: String, offset: i64) -> VerifyError {
+    return VerifyError {
+        kind: kind,
+        message: message,
+        function: -1,
+        instruction: -1,
+        byte_offset: offset,
+    }
+}
+
+fn limits_error(message: String) -> VerifyError {
+    return verify_error(VerifyErrorKind.InvalidLimits, message, -1, -1)
+}
+
+fn validate_limits(limits: VerifierLimits) -> Result[void, VerifyError] {
+    if limits.max_file_bytes <= 0 || limits.max_file_bytes > HARD_MAX_FILE_BYTES {
+        return Err(limits_error("max_file_bytes must be in 1..=67108864"))
+    }
+    if limits.max_sections < 0 || limits.max_sections > HARD_MAX_SECTIONS {
+        return Err(limits_error("max_sections must be in 0..=5"))
+    }
+    if limits.max_constants < 0 || limits.max_constants > HARD_MAX_CONSTANTS {
+        return Err(limits_error("max_constants exceeds hard cap"))
+    }
+    if limits.max_functions < 0 || limits.max_functions > HARD_MAX_FUNCTIONS {
+        return Err(limits_error("max_functions exceeds hard cap"))
+    }
+    if limits.max_instructions < 0 || limits.max_instructions > HARD_MAX_INSTRUCTIONS {
+        return Err(limits_error("max_instructions exceeds hard cap"))
+    }
+    if limits.max_function_instructions <= 0 ||
+    limits.max_function_instructions > HARD_MAX_FUNCTION_INSTRUCTIONS ||
+    limits.max_function_instructions > limits.max_instructions {
+        return Err(limits_error("max_function_instructions is invalid"))
+    }
+    if limits.max_stack <= 0 || limits.max_stack > HARD_MAX_STACK {
+        return Err(limits_error("max_stack exceeds hard cap"))
+    }
+    if limits.max_locals < 0 || limits.max_locals > HARD_MAX_LOCALS {
+        return Err(limits_error("max_locals exceeds hard cap"))
+    }
+    if limits.max_registers <= 0 || limits.max_registers > HARD_MAX_REGISTERS {
+        return Err(limits_error("max_registers exceeds hard cap"))
+    }
+    if limits.max_upvalues < 0 || limits.max_upvalues > HARD_MAX_UPVALUES {
+        return Err(limits_error("max_upvalues exceeds hard cap"))
+    }
+    if limits.max_exception_handlers < 0 ||
+    limits.max_exception_handlers > HARD_MAX_HANDLERS {
+        return Err(limits_error("max_exception_handlers exceeds hard cap"))
+    }
+    if limits.max_atoms < 0 || limits.max_atoms > HARD_MAX_ATOMS {
+        return Err(limits_error("max_atoms exceeds hard cap"))
+    }
+    if limits.max_imports < 0 || limits.max_imports > HARD_MAX_IMPORTS {
+        return Err(limits_error("max_imports exceeds hard cap"))
+    }
+    if limits.max_exports < 0 || limits.max_exports > HARD_MAX_EXPORTS {
+        return Err(limits_error("max_exports exceeds hard cap"))
+    }
+    if limits.max_ic_slots < 0 || limits.max_ic_slots > HARD_MAX_IC_SLOTS {
+        return Err(limits_error("max_ic_slots exceeds hard cap"))
+    }
+    if limits.max_recursion <= 0 || limits.max_recursion > HARD_MAX_RECURSION {
+        return Err(limits_error("max_recursion exceeds hard cap"))
+    }
+    if limits.max_closure_depth < 0 || limits.max_closure_depth > HARD_MAX_CLOSURE_DEPTH {
+        return Err(limits_error("max_closure_depth exceeds hard cap"))
+    }
+    return Ok(void)
+}
+
+fn checked_add(left: i64, right: i64, function: i64, instruction: i64) -> Result[i64, VerifyError] {
+    if left < 0 || right < 0 || left > 9223372036854775807 - right {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidOperand,
+            "integer overflow in bytecode size",
+            function,
+            instruction,
+        ))
+    }
+    return Ok(left + right)
+}
+
+fn destroy_check_functions(functions: Vec[CheckFunction]) -> void {
+    let mut index = 0
+    while index < functions.len() {
+        let function = functions.iter_get(index)
+        let code = function.code
+        let upvals = function.upvals
+        code.destroy()
+        upvals.destroy()
+        index += 1
+    }
+    functions.destroy()
+}
+
+fn destroy_check_module(module: CheckModule) -> void {
+    destroy_check_functions(module.functions)
+}
+
+fn valid_function_name(name: String) -> bool {
+    let length = byte_len(name)
+    if length == 0 || length > MAX_NAME_BYTES {
+        return false
+    }
+    let mut index = 0
+    while index < length {
+        let ch = byte_at(name, index)
+        if ch == 0 || ch < 32 {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn valid_wire_constant_text(text: String) -> bool {
+    let length = byte_len(text)
+    if length > MAX_CONSTANT_STRING_BYTES {
+        return false
+    }
+    let mut index = 0
+    while index < length {
+        if byte_at(text, index) == 0 {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn load_wire_module(
+    module: BytecodeModule,
+    limits: VerifierLimits,
+) -> Result[CheckModule, VerifyError] {
+    module.limits.validate() catch |_| {
+        return Err(wire_error(
+            VerifyErrorKind.InvalidLimits,
+            "wire module declares invalid resource limits",
+            -1,
+        ))
+    }
+    if !valid_uri(module.source.uri) {
+        return Err(wire_error(VerifyErrorKind.InvalidHeader, "invalid source URI", -1))
+    }
+    if !valid_sha256_hex(module.source.sha256_hex) {
+        return Err(wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "source digest is not canonical lowercase SHA-256",
+            -1,
+        ))
+    }
+    if module.limits.max_recursion as i64 > limits.max_recursion {
+        return Err(wire_error(
+            VerifyErrorKind.LimitExceeded,
+            "wire module recursion ceiling exceeds verifier policy",
+            -1,
+        ))
+    }
+
+    if module.constants.len() > limits.max_constants {
+        return Err(wire_error(VerifyErrorKind.LimitExceeded, "constant count exceeds limit", -1))
+    }
+    let mut constant_index = 0
+    while constant_index < module.constants.len() {
+        match module.constants.iter_get(constant_index) {
+            Constant.Text(text) => {
+                if !valid_wire_constant_text(text) {
+                    return Err(wire_error(
+                        VerifyErrorKind.InvalidConstant,
+                        "constant text is oversized or contains NUL",
+                        -1,
+                    ))
+                }
+            },
+            _ => {},
+        }
+        constant_index += 1
+    }
+
+    if module.functions.len() > limits.max_functions {
+        return Err(wire_error(VerifyErrorKind.LimitExceeded, "function count exceeds limit", -1))
+    }
+    let functions = Vec[CheckFunction].with_capacity(module.functions.len())
+    errdefer destroy_check_functions(functions)
+    let mut total_instructions: i64 = 0
+    let mut function_index = 0
+    while function_index < module.functions.len() {
+        let function = module.functions.iter_get(function_index)
+        if function.flags != 0 {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidFlags,
+                "wire function flags must be zero",
+                function_index,
+                -1,
+            ))
+        }
+        if !valid_function_name(function.name) {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidFunction,
+                "wire function has an invalid name",
+                function_index,
+                -1,
+            ))
+        }
+        let param_count = function.param_count as i64
+        let local_count = function.local_count as i64
+        let max_stack = function.max_stack as i64
+        if param_count > local_count {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidFunction,
+                "parameter count exceeds declared locals",
+                function_index,
+                -1,
+            ))
+        }
+        if local_count > limits.max_locals || max_stack > limits.max_stack {
+            return Err(verify_error(
+                VerifyErrorKind.LimitExceeded,
+                "function frame declaration exceeds verifier limit",
+                function_index,
+                -1,
+            ))
+        }
+        let reg_count = checked_add(local_count, max_stack, function_index, -1) catch |error| {
+            return Err(error)
+        }
+        if reg_count <= 0 || reg_count > limits.max_registers {
+            return Err(verify_error(
+                VerifyErrorKind.LimitExceeded,
+                "function frame size exceeds register limit",
+                function_index,
+                -1,
+            ))
+        }
+        let count = function.code.len()
+        if count <= 0 {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidFallthrough,
+                "function must contain at least one terminating instruction",
+                function_index,
+                -1,
+            ))
+        }
+        if count > limits.max_function_instructions {
+            return Err(verify_error(
+                VerifyErrorKind.LimitExceeded,
+                "function instruction count exceeds limit",
+                function_index,
+                -1,
+            ))
+        }
+        total_instructions = checked_add(
+            total_instructions,
+            count,
+            function_index,
+            -1,
+        ) catch |error| {
+            return Err(error)
+        }
+        if total_instructions > limits.max_instructions {
+            return Err(wire_error(
+                VerifyErrorKind.LimitExceeded,
+                "total instruction count exceeds limit",
+                -1,
+            ))
+        }
+
+        let code = Vec[CheckInstruction].with_capacity(count)
+        errdefer code.destroy()
+        let mut instruction_index = 0
+        while instruction_index < count {
+            let instruction = function.code.iter_get(instruction_index)
+            code.push(CheckInstruction {
+                opcode: instruction.opcode,
+                flags: instruction.flags,
+                a: instruction.a,
+                b: instruction.b,
+                c: instruction.c,
+                imm: instruction.imm,
+            })
+            instruction_index += 1
+        }
+        functions.push(CheckFunction {
+            param_count: param_count,
+            local_count: local_count,
+            max_stack: max_stack,
+            reg_count: reg_count,
+            code: code,
+            upvals: Vec[CheckUpvalue].with_capacity(0),
+        })
+        function_index += 1
+    }
+
+    let entry = if functions.len() == 0 { -1 } else { 0 }
+    return Ok(CheckModule {
+        atoms: -1,
+        constants: module.constants.len(),
+        functions: functions,
+        entry: entry,
+        instantiate: -1,
+        total_ic_slots: -1,
+        has_script_metadata: false,
+    })
+}
+
+fn validate_script_constant(
+    value: ScriptValue,
+    atoms: i64,
+    symbols: i64,
+) -> Result[void, VerifyError] {
+    if value.tag == TAG_STRING {
+        if value.atom_id() as i64 >= atoms {
+            return Err(wire_error(
+                VerifyErrorKind.InvalidReference,
+                "constant references an atom outside the atom table",
+                -1,
+            ))
+        }
+        return Ok(void)
+    }
+    if value.tag == TAG_SYMBOL {
+        if value.atom_id() as i64 >= symbols {
+            return Err(wire_error(
+                VerifyErrorKind.InvalidReference,
+                "constant references a symbol outside the symbol table",
+                -1,
+            ))
+        }
+        return Ok(void)
+    }
+    if value.tag == TAG_UNDEFINED || value.tag == TAG_NULL || value.tag == TAG_INT ||
+    value.tag == TAG_FLOAT || value.tag == TAG_BIGINT {
+        if value.tag == TAG_FLOAT {
+            let bits = value.payload as u64
+            let exponent = bits & 0x7ff0000000000000
+            let mantissa = bits & 0x000fffffffffffff
+            if exponent == 0x7ff0000000000000 && mantissa != 0 &&
+            bits != CANONICAL_NAN_BITS {
+                return Err(wire_error(
+                    VerifyErrorKind.InvalidConstant,
+                    "constant contains a non-canonical NaN payload",
+                    -1,
+                ))
+            }
+        }
+        return Ok(void)
+    }
+    if value.tag == TAG_BOOL {
+        if value.payload != 0 && value.payload != 1 {
+            return Err(wire_error(
+                VerifyErrorKind.InvalidConstant,
+                "boolean constant payload must be zero or one",
+                -1,
+            ))
+        }
+        return Ok(void)
+    }
+    if value.tag == TAG_OBJECT || value.tag == TAG_EXTERNAL || value.tag == TAG_UNINITIALIZED {
+        return Err(wire_error(
+            VerifyErrorKind.InvalidConstant,
+            "runtime constants must be primitive values",
+            -1,
+        ))
+    }
+    return Err(wire_error(
+        VerifyErrorKind.InvalidConstant,
+        "runtime constant has an unknown value tag",
+        -1,
+    ))
+}
+
+fn check_atom_reference(
+    atoms: i64,
+    atom: i64,
+    function: i64,
+    instruction: i64,
+    label: String,
+) -> Result[void, VerifyError] {
+    if atoms < 0 {
+        return Err(verify_error(
+            VerifyErrorKind.MissingReferenceTable,
+            label ++ " requires an atom table absent from KBC1 v1",
+            function,
+            instruction,
+        ))
+    }
+    if atom < 0 || atom >= atoms {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidReference,
+            label ++ " atom index " ++ fmt_i64(atom) ++ " is out of range",
+            function,
+            instruction,
+        ))
+    }
+    return Ok(void)
+}
+
+fn check_atom_imm(
+    atoms: i64,
+    imm: i64,
+    function: i64,
+    instruction: i64,
+    label: String,
+) -> Result[void, VerifyError] {
+    if imm < 0 || imm > 4294967295 {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidReference,
+            label ++ " atom immediate is not a u32",
+            function,
+            instruction,
+        ))
+    }
+    return check_atom_reference(atoms, imm, function, instruction, label)
+}
+
+fn load_script_module(
+    module: ScriptModule,
+    limits: VerifierLimits,
+) -> Result[CheckModule, VerifyError] {
+    let atoms = module.atoms.strings.len()
+    let symbols = module.atoms.symbols.len()
+    if atoms > limits.max_atoms {
+        return Err(wire_error(VerifyErrorKind.LimitExceeded, "atom count exceeds limit", -1))
+    }
+    if module.constants.len() > limits.max_constants {
+        return Err(wire_error(VerifyErrorKind.LimitExceeded, "constant count exceeds limit", -1))
+    }
+    if module.funcs.len() > limits.max_functions {
+        return Err(wire_error(VerifyErrorKind.LimitExceeded, "function count exceeds limit", -1))
+    }
+    if module.imports.len() > limits.max_imports {
+        return Err(wire_error(VerifyErrorKind.LimitExceeded, "import count exceeds limit", -1))
+    }
+    if module.exports.len() > limits.max_exports {
+        return Err(wire_error(VerifyErrorKind.LimitExceeded, "export count exceeds limit", -1))
+    }
+    let total_ic_slots = module.total_ic_slots as i64
+    if total_ic_slots > limits.max_ic_slots {
+        return Err(wire_error(
+            VerifyErrorKind.LimitExceeded,
+            "inline-cache slot count exceeds limit",
+            -1,
+        ))
+    }
+
+    let mut constant_index = 0
+    while constant_index < module.constants.len() {
+        validate_script_constant(
+            module.constants.iter_get(constant_index),
+            atoms,
+            symbols,
+        ) catch |error| {
+            return Err(error)
+        }
+        constant_index += 1
+    }
+
+    let mut import_index = 0
+    while import_index < module.imports.len() {
+        let binding = module.imports.iter_get(import_index)
+        check_atom_reference(
+            atoms,
+            binding.spec_atom as i64,
+            -1,
+            -1,
+            "import specifier",
+        ) catch |error| {
+            return Err(error)
+        }
+        check_atom_reference(
+            atoms,
+            binding.imported_atom as i64,
+            -1,
+            -1,
+            "imported binding",
+        ) catch |error| {
+            return Err(error)
+        }
+        check_atom_reference(
+            atoms,
+            binding.local_atom as i64,
+            -1,
+            -1,
+            "local import binding",
+        ) catch |error| {
+            return Err(error)
+        }
+        import_index += 1
+    }
+
+    let exported = HashSet[i64].with_capacity(module.exports.len())
+    defer exported.destroy()
+    let mut export_index = 0
+    while export_index < module.exports.len() {
+        let binding = module.exports.iter_get(export_index)
+        let exported_atom = binding.exported_atom as i64
+        let local_atom = binding.local_atom as i64
+        check_atom_reference(atoms, exported_atom, -1, -1, "exported binding") catch |error| {
+            return Err(error)
+        }
+        check_atom_reference(atoms, local_atom, -1, -1, "local export binding") catch |error| {
+            return Err(error)
+        }
+        if exported_atom == 0 || local_atom == 0 {
+            return Err(wire_error(
+                VerifyErrorKind.InvalidExport,
+                "export bindings cannot use the empty atom",
+                -1,
+            ))
+        }
+        if !exported.insert(exported_atom) {
+            return Err(wire_error(
+                VerifyErrorKind.InvalidExport,
+                "duplicate exported atom " ++ fmt_i64(exported_atom),
+                -1,
+            ))
+        }
+        export_index += 1
+    }
+
+    let entry = module.entry_func as i64
+    if entry < 0 || entry >= module.funcs.len() {
+        return Err(wire_error(
+            VerifyErrorKind.InvalidEntryPoint,
+            "module entry function index is out of range",
+            -1,
+        ))
+    }
+    let mut instantiate: i64 = -1
+    if let Some(value) = module.instantiate_func {
+        instantiate = value as i64
+        if instantiate < 0 || instantiate >= module.funcs.len() {
+            return Err(wire_error(
+                VerifyErrorKind.InvalidEntryPoint,
+                "module instantiate function index is out of range",
+                -1,
+            ))
+        }
+    }
+
+    let functions = Vec[CheckFunction].with_capacity(module.funcs.len())
+    errdefer destroy_check_functions(functions)
+    let mut total_instructions: i64 = 0
+    let mut total_upvalues: i64 = 0
+    let mut function_index = 0
+    while function_index < module.funcs.len() {
+        let function = module.funcs.iter_get(function_index)
+        let param_count = function.param_count as i64
+        let reg_count = function.reg_count as i64
+        if function.name_atom as i64 >= atoms {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidReference,
+                "function name atom is out of range",
+                function_index,
+                -1,
+            ))
+        }
+        if function.is_derived_ctor && !function.is_constructor {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidFunction,
+                "derived constructor flag requires constructor flag",
+                function_index,
+                -1,
+            ))
+        }
+        if reg_count <= 0 || reg_count > limits.max_registers || reg_count > limits.max_stack {
+            return Err(verify_error(
+                VerifyErrorKind.LimitExceeded,
+                "function register count exceeds frame limit",
+                function_index,
+                -1,
+            ))
+        }
+        if param_count > reg_count {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidFunction,
+                "parameter count exceeds register count",
+                function_index,
+                -1,
+            ))
+        }
+        if function.upvals.len() > limits.max_upvalues {
+            return Err(verify_error(
+                VerifyErrorKind.LimitExceeded,
+                "upvalue count exceeds limit",
+                function_index,
+                -1,
+            ))
+        }
+        total_upvalues = checked_add(
+            total_upvalues,
+            function.upvals.len(),
+            function_index,
+            -1,
+        ) catch |error| {
+            return Err(error)
+        }
+        if total_upvalues > limits.max_instructions {
+            return Err(wire_error(
+                VerifyErrorKind.LimitExceeded,
+                "total upvalue count exceeds limit",
+                -1,
+            ))
+        }
+        if function.ic_count as i64 > total_ic_slots {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidInlineCache,
+                "function inline-cache count exceeds module table",
+                function_index,
+                -1,
+            ))
+        }
+        let count = function.code.len()
+        if count <= 0 {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidFallthrough,
+                "function must contain at least one terminating instruction",
+                function_index,
+                -1,
+            ))
+        }
+        if count > limits.max_function_instructions {
+            return Err(verify_error(
+                VerifyErrorKind.LimitExceeded,
+                "function instruction count exceeds limit",
+                function_index,
+                -1,
+            ))
+        }
+        total_instructions = checked_add(
+            total_instructions,
+            count,
+            function_index,
+            -1,
+        ) catch |error| {
+            return Err(error)
+        }
+        if total_instructions > limits.max_instructions {
+            return Err(wire_error(
+                VerifyErrorKind.LimitExceeded,
+                "total instruction count exceeds limit",
+                -1,
+            ))
+        }
+
+        let code = Vec[CheckInstruction].with_capacity(count)
+        errdefer code.destroy()
+        let mut instruction_index = 0
+        while instruction_index < count {
+            let instruction = function.code.iter_get(instruction_index)
+            code.push(CheckInstruction {
+                opcode: instruction.op,
+                flags: instruction.flags,
+                a: instruction.a,
+                b: instruction.b,
+                c: instruction.c,
+                imm: instruction.imm,
+            })
+            instruction_index += 1
+        }
+
+        let upvals = Vec[CheckUpvalue].with_capacity(function.upvals.len())
+        errdefer upvals.destroy()
+        let mut upvalue_index = 0
+        while upvalue_index < function.upvals.len() {
+            let descriptor = function.upvals.iter_get(upvalue_index)
+            upvals.push(CheckUpvalue {
+                is_local: descriptor.is_local,
+                index: descriptor.index as i64,
+            })
+            upvalue_index += 1
+        }
+
+        functions.push(CheckFunction {
+            param_count: param_count,
+            local_count: 0,
+            max_stack: reg_count,
+            reg_count: reg_count,
+            code: code,
+            upvals: upvals,
+        })
+        function_index += 1
+    }
+
+    return Ok(CheckModule {
+        atoms: atoms,
+        constants: module.constants.len(),
+        functions: functions,
+        entry: entry,
+        instantiate: instantiate,
+        total_ic_slots: total_ic_slots,
+        has_script_metadata: true,
+    })
+}
+
+fn check_register(
+    function: CheckFunction,
+    function_index: i64,
+    instruction: i64,
+    register: i64,
+) -> Result[void, VerifyError] {
+    if register < 0 || register >= function.reg_count {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidOperand,
+            "register " ++ fmt_i64(register) ++ " is outside frame size " ++
+            fmt_i64(function.reg_count),
+            function_index,
+            instruction,
+        ))
+    }
+    if register >= function.local_count {
+        let stack_slot = register - function.local_count
+        if stack_slot >= function.max_stack {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidOperand,
+                "register " ++ fmt_i64(register) ++ " exceeds declared stack depth " ++
+                fmt_i64(function.max_stack),
+                function_index,
+                instruction,
+            ))
+        }
+    }
+    return Ok(void)
+}
+
+fn check_register_range(
+    function: CheckFunction,
+    function_index: i64,
+    instruction: i64,
+    start: i64,
+    count: i64,
+) -> Result[void, VerifyError] {
+    if count < 0 || start < 0 || count > 0 && start > function.reg_count - count {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidOperand,
+            "register range starting at " ++ fmt_i64(start) ++ " with length " ++
+            fmt_i64(count) ++ " exceeds frame",
+            function_index,
+            instruction,
+        ))
+    }
+    if count == 0 {
+        return Ok(void)
+    }
+    try check_register(function, function_index, instruction, start)
+    return check_register(function, function_index, instruction, start + count - 1)
+}
+
+fn check_jump_target(
+    code_len: i64,
+    target: i64,
+    function_index: i64,
+    instruction: i64,
+) -> Result[void, VerifyError] {
+    if target < 0 || target >= code_len {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidJumpTarget,
+            "jump target " ++ fmt_i64(target) ++ " is outside [0, " ++
+            fmt_i64(code_len) ++ ")",
+            function_index,
+            instruction,
+        ))
+    }
+    return Ok(void)
+}
+
+fn check_handler_target(
+    code_len: i64,
+    target: i64,
+    function_index: i64,
+    instruction: i64,
+) -> Result[void, VerifyError] {
+    if target < 0 || target >= code_len {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidHandler,
+            "handler target " ++ fmt_i64(target) ++ " is outside [0, " ++
+            fmt_i64(code_len) ++ ")",
+            function_index,
+            instruction,
+        ))
+    }
+    return Ok(void)
+}
+
+fn check_upvalue_reference(
+    function: CheckFunction,
+    function_index: i64,
+    instruction: i64,
+    index: i64,
+) -> Result[void, VerifyError] {
+    if index < 0 || index >= function.upvals.len() {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidUpvalue,
+            "upvalue index " ++ fmt_i64(index) ++ " is out of range",
+            function_index,
+            instruction,
+        ))
+    }
+    return Ok(void)
+}
+
+fn check_constant_reference(
+    module: CheckModule,
+    function_index: i64,
+    instruction: i64,
+    index: i64,
+) -> Result[void, VerifyError] {
+    if index < 0 || index >= module.constants {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidReference,
+            "constant index " ++ fmt_i64(index) ++ " is out of range",
+            function_index,
+            instruction,
+        ))
+    }
+    return Ok(void)
+}
+
+fn check_function_reference(
+    module: CheckModule,
+    function_index: i64,
+    instruction: i64,
+    index: i64,
+) -> Result[void, VerifyError] {
+    if index < 0 || index >= module.functions.len() {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidReference,
+            "function index " ++ fmt_i64(index) ++ " is out of range",
+            function_index,
+            instruction,
+        ))
+    }
+    return Ok(void)
+}
+
+fn check_inline_cache_reference(
+    module: CheckModule,
+    function_index: i64,
+    instruction: i64,
+    slot: i64,
+) -> Result[void, VerifyError] {
+    if slot == NO_REGISTER as i64 {
+        return Ok(void)
+    }
+    if module.total_ic_slots < 0 {
+        return Err(verify_error(
+            VerifyErrorKind.MissingReferenceTable,
+            "inline-cache reference requires table metadata absent from KBC1 v1",
+            function_index,
+            instruction,
+        ))
+    }
+    if slot < 0 || slot >= module.total_ic_slots {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidInlineCache,
+            "inline-cache slot " ++ fmt_i64(slot) ++ " is out of range",
+            function_index,
+            instruction,
+        ))
+    }
+    return Ok(void)
+}
+
+fn check_closure_capture(
+    module: CheckModule,
+    parent_index: i64,
+    instruction: i64,
+    child_index: i64,
+) -> Result[void, VerifyError] {
+    let parent = module.functions.iter_get(parent_index)
+    let child = module.functions.iter_get(child_index)
+    let mut index = 0
+    while index < child.upvals.len() {
+        let descriptor = child.upvals.iter_get(index)
+        if descriptor.is_local {
+            try check_register(parent, parent_index, instruction, descriptor.index)
+        } else if descriptor.index < 0 || descriptor.index >= parent.upvals.len() {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidUpvalue,
+                "child captures parent upvalue " ++ fmt_i64(descriptor.index) ++
+                " outside parent table",
+                parent_index,
+                instruction,
+            ))
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn check_instruction(
+    module: CheckModule,
+    function: CheckFunction,
+    function_index: i64,
+    instruction_index: i64,
+    instruction: CheckInstruction,
+    edges: Vec[ClosureEdge],
+) -> Result[void, VerifyError] {
+    let opcode = instruction.opcode
+    let code_len = function.code.len()
+    if instruction.flags != 0 {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidFlags,
+            "instruction flags must be zero",
+            function_index,
+            instruction_index,
+        ))
+    }
+    if opcode == 66 || opcode == OP_IMPORT_GET {
+        return Err(verify_error(
+            VerifyErrorKind.ReservedOpcode,
+            "opcode " ++ fmt_i64(opcode as i64) ++ " is reserved",
+            function_index,
+            instruction_index,
+        ))
+    }
+    if opcode > 75 {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidOpcode,
+            "unknown opcode " ++ fmt_i64(opcode as i64),
+            function_index,
+            instruction_index,
+        ))
+    }
+
+    if opcode == OP_NOP {
+        return Ok(void)
+    }
+    if opcode == OP_LOAD_UNDEF || opcode == OP_LOAD_NULL || opcode == OP_LOAD_INT ||
+    opcode == OP_LOAD_UNINIT || opcode == OP_NEW_OBJ || opcode == OP_GET_THIS {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return Ok(void)
+    }
+    if opcode == OP_LOAD_BOOL {
+        if instruction.b > 1 {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidOperand,
+                "boolean load operand must be zero or one",
+                function_index,
+                instruction_index,
+            ))
+        }
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return Ok(void)
+    }
+    if opcode == OP_LOAD_CONST {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_constant_reference(module, function_index, instruction_index, instruction.imm)
+    }
+    if opcode == OP_MOVE {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_register(function, function_index, instruction_index, instruction.b as i64)
+    }
+    if opcode == OP_JUMP || opcode == OP_LOOP_BACKEDGE {
+        return check_jump_target(code_len, instruction.imm, function_index, instruction_index)
+    }
+    if opcode == OP_JUMP_IF_TRUE || opcode == OP_JUMP_IF_FALSE ||
+    opcode == OP_JUMP_IF_NULLISH || opcode == OP_JUMP_IF_NOT_UNDEF {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_jump_target(code_len, instruction.imm, function_index, instruction_index)
+    }
+    if opcode == OP_CHECK_TDZ || opcode == OP_SET_THIS || opcode == OP_RETURN ||
+    opcode == OP_THROW || opcode == OP_PUSH_DISPOSE || opcode == OP_ITER_CLOSE {
+        if opcode == OP_PUSH_DISPOSE && instruction.b > 1 {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidOperand,
+                "dispose mode must be zero or one",
+                function_index,
+                instruction_index,
+            ))
+        }
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return Ok(void)
+    }
+    if opcode == OP_GET_GLOBAL || opcode == OP_TYPEOF_GLOBAL {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_atom_imm(
+            module.atoms,
+            instruction.imm,
+            function_index,
+            instruction_index,
+            "global",
+        )
+    }
+    if opcode == OP_SET_GLOBAL {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_atom_imm(
+            module.atoms,
+            instruction.imm,
+            function_index,
+            instruction_index,
+            "global",
+        )
+    }
+    if opcode == OP_DEF_GLOBAL {
+        if instruction.b > 1 {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidOperand,
+                "global constant flag must be zero or one",
+                function_index,
+                instruction_index,
+            ))
+        }
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_atom_imm(
+            module.atoms,
+            instruction.imm,
+            function_index,
+            instruction_index,
+            "global",
+        )
+    }
+    if opcode == OP_GET_UPVAL {
+        if !module.has_script_metadata {
+            return Err(verify_error(
+                VerifyErrorKind.MissingReferenceTable,
+                "upvalue reference requires metadata absent from KBC1 v1",
+                function_index,
+                instruction_index,
+            ))
+        }
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_upvalue_reference(
+            function,
+            function_index,
+            instruction_index,
+            instruction.b as i64,
+        )
+    }
+    if opcode == OP_SET_UPVAL {
+        if !module.has_script_metadata {
+            return Err(verify_error(
+                VerifyErrorKind.MissingReferenceTable,
+                "upvalue reference requires metadata absent from KBC1 v1",
+                function_index,
+                instruction_index,
+            ))
+        }
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_upvalue_reference(
+            function,
+            function_index,
+            instruction_index,
+            instruction.b as i64,
+        )
+    }
+    if opcode == OP_CLOSE_UPVALS {
+        return check_register(function, function_index, instruction_index, instruction.a as i64)
+    }
+    if opcode == OP_NEW_ARR {
+        return check_register(function, function_index, instruction_index, instruction.a as i64)
+    }
+    if opcode == OP_ARR_PUSH || opcode == OP_ARR_SPREAD || opcode == OP_OBJ_SPREAD ||
+    opcode == OP_CLASS_EXTENDS || opcode == OP_SET_HOME_OBJ {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_register(function, function_index, instruction_index, instruction.b as i64)
+    }
+    if opcode == OP_COPY_DATA_PROPS || opcode == OP_DEFINE_PROP ||
+    opcode == OP_DEFINE_ACCESSOR || opcode == OP_SET_ELEM {
+        if opcode == OP_DEFINE_PROP && (instruction.imm < 0 || instruction.imm > 255) {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidOperand,
+                "property attributes must fit in one byte",
+                function_index,
+                instruction_index,
+            ))
+        }
+        if opcode == OP_DEFINE_ACCESSOR && instruction.imm != 0 && instruction.imm != 1 {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidOperand,
+                "accessor mode must be zero or one",
+                function_index,
+                instruction_index,
+            ))
+        }
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        return check_register(function, function_index, instruction_index, instruction.c as i64)
+    }
+    if opcode == OP_GET_PROP_IC || opcode == OP_SET_PROP_IC {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        try check_inline_cache_reference(
+            module,
+            function_index,
+            instruction_index,
+            instruction.c as i64,
+        )
+        return check_atom_imm(
+            module.atoms,
+            instruction.imm,
+            function_index,
+            instruction_index,
+            "property",
+        )
+    }
+    if opcode == OP_GET_ELEM {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        return check_register(function, function_index, instruction_index, instruction.c as i64)
+    }
+    if opcode == OP_DELETE_PROP {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        return check_atom_imm(
+            module.atoms,
+            instruction.imm,
+            function_index,
+            instruction_index,
+            "private/property",
+        )
+    }
+    if opcode == OP_DELETE_ELEM {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        return check_register(function, function_index, instruction_index, instruction.c as i64)
+    }
+    if opcode == OP_DEF_PRIVATE || opcode == OP_SET_PRIVATE {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        return check_atom_imm(
+            module.atoms,
+            instruction.imm,
+            function_index,
+            instruction_index,
+            "private name",
+        )
+    }
+    if opcode == OP_GET_PRIVATE || opcode == OP_HAS_PRIVATE {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        return check_atom_imm(
+            module.atoms,
+            instruction.imm,
+            function_index,
+            instruction_index,
+            "private name",
+        )
+    }
+    if opcode == OP_CLOSURE {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_function_reference(module, function_index, instruction_index, instruction.imm)
+        try check_closure_capture(module, function_index, instruction_index, instruction.imm)
+        edges.push(ClosureEdge {
+            parent: function_index,
+            child: instruction.imm,
+            instruction: instruction_index,
+        })
+        return Ok(void)
+    }
+    if opcode == OP_GET_SUPER_PROP {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        return check_atom_imm(
+            module.atoms,
+            instruction.imm,
+            function_index,
+            instruction_index,
+            "super property",
+        )
+    }
+    if opcode == OP_CALL || opcode == OP_CONSTRUCT || opcode == OP_SUPER_CALL {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_register_range(
+            function,
+            function_index,
+            instruction_index,
+            instruction.b as i64,
+            instruction.c as i64 + 1,
+        )
+    }
+    if opcode == OP_CALL_METHOD {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_register_range(
+            function,
+            function_index,
+            instruction_index,
+            instruction.b as i64,
+            instruction.c as i64 + 2,
+        )
+    }
+    if opcode == OP_CALL_SPREAD {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register_range(
+            function,
+            function_index,
+            instruction_index,
+            instruction.b as i64,
+            2,
+        )
+        return check_register(function, function_index, instruction_index, instruction.c as i64)
+    }
+    if opcode == OP_CONSTRUCT_SPREAD || opcode == OP_SUPER_CALL_SPREAD {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        return check_register(function, function_index, instruction_index, instruction.c as i64)
+    }
+    if opcode == OP_PUSH_TRY {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        if instruction.b != NO_REGISTER {
+            try check_handler_target(
+                code_len,
+                instruction.b as i64,
+                function_index,
+                instruction_index,
+            )
+        }
+        if instruction.c != NO_REGISTER {
+            try check_handler_target(
+                code_len,
+                instruction.c as i64,
+                function_index,
+                instruction_index,
+            )
+        }
+        return Ok(void)
+    }
+    if opcode == OP_POP_TRY || opcode == OP_END_FINALLY || opcode == OP_RUN_DISPOSE {
+        if opcode == OP_RUN_DISPOSE && (instruction.imm < 0 || instruction.imm > HARD_MAX_HANDLERS) {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidStackDepth,
+                "dispose target is negative or exceeds hard cap",
+                function_index,
+                instruction_index,
+            ))
+        }
+        return Ok(void)
+    }
+    if opcode == OP_JUMP_UNWIND {
+        try check_jump_target(code_len, instruction.imm, function_index, instruction_index)
+        if instruction.c != NO_REGISTER {
+            try check_register(function, function_index, instruction_index, instruction.c as i64)
+        }
+        return Ok(void)
+    }
+    if opcode == OP_GET_ITER {
+        if instruction.c > 1 {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidOperand,
+                "iterator mode must be zero or one",
+                function_index,
+                instruction_index,
+            ))
+        }
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_register(function, function_index, instruction_index, instruction.b as i64)
+    }
+    if opcode == OP_PUSH_ITER_CLOSE {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        if instruction.b != NO_REGISTER {
+            try check_register(function, function_index, instruction_index, instruction.b as i64)
+        }
+        return Ok(void)
+    }
+    if opcode == OP_GET_ASYNC_ITER {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        return check_register(function, function_index, instruction_index, instruction.c as i64)
+    }
+    if opcode == OP_ITER_NEXT || opcode == OP_ITER_UNPACK {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        return check_register(function, function_index, instruction_index, instruction.c as i64)
+    }
+    if opcode == OP_YIELD || opcode == OP_AWAIT {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_register(function, function_index, instruction_index, instruction.b as i64)
+    }
+    if opcode == OP_NEW_REGEXP {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_atom_imm(
+            module.atoms,
+            instruction.b as i64,
+            function_index,
+            instruction_index,
+            "regexp pattern",
+        )
+        return check_atom_imm(
+            module.atoms,
+            instruction.c as i64,
+            function_index,
+            instruction_index,
+            "regexp flags",
+        )
+    }
+    if opcode == OP_BINARY {
+        if instruction.imm < 0 || instruction.imm > BIN_INSTANCEOF as i64 {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidOperand,
+                "binary operator immediate is out of range",
+                function_index,
+                instruction_index,
+            ))
+        }
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        try check_register(function, function_index, instruction_index, instruction.b as i64)
+        return check_register(function, function_index, instruction_index, instruction.c as i64)
+    }
+    if opcode == OP_UNARY {
+        if instruction.imm < 0 || instruction.imm > UN_VOID as i64 ||
+        instruction.imm < UN_NEG as i64 {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidOperand,
+                "unary operator immediate is out of range",
+                function_index,
+                instruction_index,
+            ))
+        }
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        return check_register(function, function_index, instruction_index, instruction.b as i64)
+    }
+    if opcode == OP_REST_ARGS || opcode == OP_ARR_SLICE_REST {
+        try check_register(function, function_index, instruction_index, instruction.a as i64)
+        if opcode == OP_ARR_SLICE_REST {
+            return check_register(
+                function,
+                function_index,
+                instruction_index,
+                instruction.b as i64,
+            )
+        }
+        return Ok(void)
+    }
+
+    return Err(verify_error(
+        VerifyErrorKind.InvalidOpcode,
+        "opcode " ++ fmt_i64(opcode as i64) ++ " has no verifier rule",
+        function_index,
+        instruction_index,
+    ))
+}
+
+fn queue_state(
+    target: i64,
+    try_depth: i64,
+    dispose_depth: i64,
+    source: i64,
+    function_index: i64,
+    seen_try: Vec[i64],
+    seen_dispose: Vec[i64],
+    queue: Vec[i64],
+) -> Result[void, VerifyError] {
+    if seen_try.iter_get(target) < 0 {
+        let _ = seen_try.set(target, try_depth)
+        let _ = seen_dispose.set(target, dispose_depth)
+        queue.push(target)
+        return Ok(void)
+    }
+    if seen_try.iter_get(target) != try_depth ||
+    seen_dispose.iter_get(target) != dispose_depth {
+        return Err(verify_error(
+            VerifyErrorKind.StackMismatch,
+            "join at instruction " ++ fmt_i64(target) ++ " has inconsistent stack depth",
+            function_index,
+            source,
+        ))
+    }
+    return Ok(void)
+}
+
+fn check_cfg(
+    function: CheckFunction,
+    function_index: i64,
+    limits: VerifierLimits,
+) -> Result[i64, VerifyError] {
+    let code_len = function.code.len()
+    if code_len <= 0 {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidFallthrough,
+            "empty function code cannot terminate",
+            function_index,
+            -1,
+        ))
+    }
+
+    let seen_try = Vec[i64].with_capacity(code_len)
+    let seen_dispose = Vec[i64].with_capacity(code_len)
+    let mut index = 0
+    while index < code_len {
+        seen_try.push(-1)
+        seen_dispose.push(-1)
+        index += 1
+    }
+    defer seen_try.destroy()
+    defer seen_dispose.destroy()
+
+    let queue = Vec[i64].with_capacity(code_len)
+    defer queue.destroy()
+    let _ = seen_try.set(0, 0)
+    let _ = seen_dispose.set(0, 0)
+    queue.push(0)
+
+    let mut cursor = 0
+    let mut handlers: i64 = 0
+    while cursor < queue.len() {
+        let pc = queue.iter_get(cursor)
+        cursor += 1
+        let try_depth = seen_try.iter_get(pc)
+        let dispose_depth = seen_dispose.iter_get(pc)
+        let instruction = function.code.iter_get(pc)
+        let opcode = instruction.opcode
+
+        if opcode == OP_RETURN || opcode == OP_THROW {
+            continue
+        }
+        if opcode == OP_JUMP || opcode == OP_LOOP_BACKEDGE {
+            if opcode == OP_LOOP_BACKEDGE && instruction.imm > pc {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidJumpTarget,
+                    "loop backedge must not point forward",
+                    function_index,
+                    pc,
+                ))
+            }
+            try queue_state(
+                instruction.imm,
+                try_depth,
+                dispose_depth,
+                pc,
+                function_index,
+                seen_try,
+                seen_dispose,
+                queue,
+            )
+            continue
+        }
+        if opcode == OP_JUMP_IF_TRUE || opcode == OP_JUMP_IF_FALSE ||
+        opcode == OP_JUMP_IF_NULLISH || opcode == OP_JUMP_IF_NOT_UNDEF {
+            try queue_state(
+                instruction.imm,
+                try_depth,
+                dispose_depth,
+                pc,
+                function_index,
+                seen_try,
+                seen_dispose,
+                queue,
+            )
+            if pc + 1 >= code_len {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidFallthrough,
+                    "conditional branch falls off the end of the function",
+                    function_index,
+                    pc,
+                ))
+            }
+            try queue_state(
+                pc + 1,
+                try_depth,
+                dispose_depth,
+                pc,
+                function_index,
+                seen_try,
+                seen_dispose,
+                queue,
+            )
+            continue
+        }
+        if opcode == OP_JUMP_UNWIND {
+            let target_try = instruction.a as i64
+            let target_dispose = instruction.b as i64
+            if target_try > try_depth || target_dispose > dispose_depth {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidStackDepth,
+                    "unwind target deepens the control stack",
+                    function_index,
+                    pc,
+                ))
+            }
+            try queue_state(
+                instruction.imm,
+                target_try,
+                target_dispose,
+                pc,
+                function_index,
+                seen_try,
+                seen_dispose,
+                queue,
+            )
+            continue
+        }
+        if opcode == OP_PUSH_TRY {
+            handlers += 1
+            if handlers > limits.max_exception_handlers {
+                return Err(verify_error(
+                    VerifyErrorKind.LimitExceeded,
+                    "exception handler count exceeds limit",
+                    function_index,
+                    pc,
+                ))
+            }
+            let next_try = try_depth + 1
+            if next_try > MAX_CONTROL_OPERAND_DEPTH {
+                return Err(verify_error(
+                    VerifyErrorKind.LimitExceeded,
+                    "try depth is not representable by unwind operands",
+                    function_index,
+                    pc,
+                ))
+            }
+            if next_try > limits.max_exception_handlers {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidStackDepth,
+                    "try depth exceeds handler limit",
+                    function_index,
+                    pc,
+                ))
+            }
+            if pc + 1 >= code_len {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidFallthrough,
+                    "try body falls off the end of the function",
+                    function_index,
+                    pc,
+                ))
+            }
+            try queue_state(
+                pc + 1,
+                next_try,
+                dispose_depth,
+                pc,
+                function_index,
+                seen_try,
+                seen_dispose,
+                queue,
+            )
+            let has_catch = instruction.b != NO_REGISTER
+            let has_finally = instruction.c != NO_REGISTER
+            if has_catch {
+                let catch_try = if has_finally { try_depth + 1 } else { try_depth }
+                try queue_state(
+                    instruction.b as i64,
+                    catch_try,
+                    dispose_depth,
+                    pc,
+                    function_index,
+                    seen_try,
+                    seen_dispose,
+                    queue,
+                )
+            }
+            if has_finally {
+                try queue_state(
+                    instruction.c as i64,
+                    try_depth + 1,
+                    dispose_depth,
+                    pc,
+                    function_index,
+                    seen_try,
+                    seen_dispose,
+                    queue,
+                )
+            }
+            continue
+        }
+        if opcode == OP_PUSH_ITER_CLOSE {
+            handlers += 1
+            if handlers > limits.max_exception_handlers {
+                return Err(verify_error(
+                    VerifyErrorKind.LimitExceeded,
+                    "iterator close entry count exceeds limit",
+                    function_index,
+                    pc,
+                ))
+            }
+            let next_try = try_depth + 1
+            if next_try > MAX_CONTROL_OPERAND_DEPTH {
+                return Err(verify_error(
+                    VerifyErrorKind.LimitExceeded,
+                    "iterator close depth is not representable",
+                    function_index,
+                    pc,
+                ))
+            }
+            if next_try > limits.max_exception_handlers {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidStackDepth,
+                    "iterator close depth exceeds handler limit",
+                    function_index,
+                    pc,
+                ))
+            }
+            if pc + 1 >= code_len {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidFallthrough,
+                    "iterator scope falls off the end of the function",
+                    function_index,
+                    pc,
+                ))
+            }
+            try queue_state(
+                pc + 1,
+                next_try,
+                dispose_depth,
+                pc,
+                function_index,
+                seen_try,
+                seen_dispose,
+                queue,
+            )
+            continue
+        }
+        if opcode == OP_POP_TRY || opcode == OP_END_FINALLY {
+            if try_depth <= 0 {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidStackDepth,
+                    "control stack underflow",
+                    function_index,
+                    pc,
+                ))
+            }
+        }
+        if opcode == OP_PUSH_DISPOSE {
+            let next_dispose = dispose_depth + 1
+            if next_dispose > MAX_CONTROL_OPERAND_DEPTH {
+                return Err(verify_error(
+                    VerifyErrorKind.LimitExceeded,
+                    "dispose depth is not representable by unwind operands",
+                    function_index,
+                    pc,
+                ))
+            }
+            if next_dispose > limits.max_exception_handlers {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidStackDepth,
+                    "dispose depth exceeds control-stack limit",
+                    function_index,
+                    pc,
+                ))
+            }
+        }
+        if opcode == OP_RUN_DISPOSE {
+            if instruction.imm < 0 || instruction.imm > dispose_depth {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidStackDepth,
+                    "dispose target exceeds current dispose depth",
+                    function_index,
+                    pc,
+                ))
+            }
+        }
+        if pc + 1 >= code_len {
+            return Err(verify_error(
+                VerifyErrorKind.InvalidFallthrough,
+                "reachable instruction falls off the end of the function",
+                function_index,
+                pc,
+            ))
+        }
+
+        let mut next_try = try_depth
+        let mut next_dispose = dispose_depth
+        if opcode == OP_POP_TRY || opcode == OP_END_FINALLY {
+            next_try -= 1
+        }
+        if opcode == OP_PUSH_DISPOSE {
+            next_dispose += 1
+        }
+        if opcode == OP_RUN_DISPOSE {
+            next_dispose = instruction.imm
+        }
+        try queue_state(
+            pc + 1,
+            next_try,
+            next_dispose,
+            pc,
+            function_index,
+            seen_try,
+            seen_dispose,
+            queue,
+        )
+    }
+    return Ok(handlers)
+}
+
+fn is_root_function(module: CheckModule, index: i64) -> bool {
+    if index == module.entry {
+        return true
+    }
+    return module.instantiate >= 0 && index == module.instantiate
+}
+
+fn check_closure_graph(
+    module: CheckModule,
+    edges: Vec[ClosureEdge],
+    limits: VerifierLimits,
+) -> Result[i64, VerifyError] {
+    let function_count = module.functions.len()
+    let head = Vec[i64].with_capacity(function_count)
+    let indegree = Vec[i64].with_capacity(function_count)
+    let depth = Vec[i64].with_capacity(function_count)
+    let mut index = 0
+    while index < function_count {
+        head.push(-1)
+        indegree.push(0)
+        depth.push(0)
+        index += 1
+    }
+    defer head.destroy()
+    defer indegree.destroy()
+    defer depth.destroy()
+
+    let edge_next = Vec[i64].with_capacity(edges.len())
+    let edge_to = Vec[i64].with_capacity(edges.len())
+    defer edge_next.destroy()
+    defer edge_to.destroy()
+    index = 0
+    while index < edges.len() {
+        let edge = edges.iter_get(index)
+        edge_to.push(edge.child)
+        edge_next.push(head.iter_get(edge.parent))
+        let _ = head.set(edge.parent, index)
+        let _ = indegree.set(edge.child, indegree.iter_get(edge.child) + 1)
+        index += 1
+    }
+
+    if module.has_script_metadata {
+        index = 0
+        while index < function_count {
+            let function = module.functions.iter_get(index)
+            if is_root_function(module, index) {
+                if function.upvals.len() != 0 {
+                    return Err(verify_error(
+                        VerifyErrorKind.InvalidUpvalue,
+                        "entry function cannot capture upvalues",
+                        index,
+                        -1,
+                    ))
+                }
+            } else if indegree.iter_get(index) == 0 {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidReference,
+                    "non-root function has no closure reference",
+                    index,
+                    -1,
+                ))
+            }
+            index += 1
+        }
+    }
+
+    let queue = Vec[i64].with_capacity(function_count)
+    defer queue.destroy()
+    index = 0
+    while index < function_count {
+        if indegree.iter_get(index) == 0 {
+            queue.push(index)
+        }
+        index += 1
+    }
+
+    let mut cursor = 0
+    let mut processed: i64 = 0
+    let mut max_depth: i64 = 0
+    while cursor < queue.len() {
+        let parent = queue.iter_get(cursor)
+        cursor += 1
+        processed += 1
+        let mut edge_index = head.iter_get(parent)
+        while edge_index >= 0 {
+            let child = edge_to.iter_get(edge_index)
+            let candidate = depth.iter_get(parent) + 1
+            if candidate > depth.iter_get(child) {
+                let _ = depth.set(child, candidate)
+            }
+            if candidate > limits.max_closure_depth {
+                return Err(verify_error(
+                    VerifyErrorKind.LimitExceeded,
+                    "closure nesting exceeds depth limit",
+                    parent,
+                    -1,
+                ))
+            }
+            if depth.iter_get(child) > max_depth {
+                max_depth = depth.iter_get(child)
+            }
+            let remaining = indegree.iter_get(child) - 1
+            let _ = indegree.set(child, remaining)
+            if remaining == 0 {
+                queue.push(child)
+            }
+            edge_index = edge_next.iter_get(edge_index)
+        }
+    }
+
+    if processed != function_count {
+        index = 0
+        while index < function_count {
+            if indegree.iter_get(index) > 0 {
+                return Err(verify_error(
+                    VerifyErrorKind.ReferenceCycle,
+                    "closure graph contains a cycle",
+                    index,
+                    -1,
+                ))
+            }
+            index += 1
+        }
+        return Err(wire_error(
+            VerifyErrorKind.ReferenceCycle,
+            "closure graph contains a cycle",
+            -1,
+        ))
+    }
+    return Ok(max_depth)
+}
+
+fn check_module(
+    module: CheckModule,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, VerifyError] {
+    let edges = Vec[ClosureEdge].new()
+    defer edges.destroy()
+    let mut total_instructions: i64 = 0
+    let mut total_upvalues: i64 = 0
+    let mut exception_handlers: i64 = 0
+    let mut max_frame_slots: i64 = 0
+    let mut function_index = 0
+    while function_index < module.functions.len() {
+        let function = module.functions.iter_get(function_index)
+        if function.reg_count > max_frame_slots {
+            max_frame_slots = function.reg_count
+        }
+        total_upvalues += function.upvals.len()
+        total_instructions += function.code.len()
+        let mut instruction_index = 0
+        while instruction_index < function.code.len() {
+            let instruction = function.code.iter_get(instruction_index)
+            if instruction.opcode == OP_PUSH_TRY ||
+            instruction.opcode == OP_PUSH_ITER_CLOSE {
+                exception_handlers += 1
+                if exception_handlers > limits.max_exception_handlers {
+                    return Err(verify_error(
+                        VerifyErrorKind.LimitExceeded,
+                        "exception handler count exceeds limit",
+                        function_index,
+                        instruction_index,
+                    ))
+                }
+            }
+            check_instruction(
+                module,
+                function,
+                function_index,
+                instruction_index,
+                instruction,
+                edges,
+            ) catch |error| {
+                return Err(error)
+            }
+            instruction_index += 1
+        }
+        function_index += 1
+    }
+
+    try check_closure_graph(module, edges, limits)
+
+    function_index = 0
+    while function_index < module.functions.len() {
+        let _ = try check_cfg(
+            module.functions.iter_get(function_index),
+            function_index,
+            limits,
+        )
+        function_index += 1
+    }
+
+    return Ok(VerifyReport {
+        constants: module.constants,
+        functions: module.functions.len(),
+        instructions: total_instructions,
+        upvalues: total_upvalues,
+        exception_handlers: exception_handlers,
+        closure_edges: edges.len(),
+        max_frame_slots: max_frame_slots,
+    })
+}
+
+fn map_wire_error(error: WireError, offset: i64) -> VerifyError {
+    return match error {
+        WireError.BadMagic => wire_error(VerifyErrorKind.BadMagic, "bad KBC1 magic", offset),
+        WireError.UnsupportedVersion => wire_error(
+            VerifyErrorKind.UnsupportedVersion,
+            "unsupported KBC1 version",
+            offset,
+        ),
+        WireError.InvalidHeader => wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "invalid header",
+            offset,
+        ),
+        WireError.InvalidDirectory => wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "invalid section directory",
+            offset,
+        ),
+        WireError.SectionOutOfBounds => wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "section is outside the file",
+            offset,
+        ),
+        WireError.SectionOverlap => wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "overlapping sections",
+            offset,
+        ),
+        WireError.SectionMisaligned => wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "misaligned section",
+            offset,
+        ),
+        WireError.InvalidPadding => wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "non-zero section padding",
+            offset,
+        ),
+        WireError.TrailingGarbage => wire_error(
+            VerifyErrorKind.TrailingGarbage,
+            "trailing bytes after final aligned section",
+            offset,
+        ),
+        WireError.Truncated => wire_error(VerifyErrorKind.Truncated, "truncated input", offset),
+        WireError.IntegerOverflow => wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "integer overflow while decoding",
+            offset,
+        ),
+        WireError.InvalidUtf8 => wire_error(
+            VerifyErrorKind.InvalidConstant,
+            "invalid UTF-8 or embedded NUL",
+            offset,
+        ),
+        WireError.InvalidUri => wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "invalid source URI",
+            offset,
+        ),
+        WireError.InvalidConstant => wire_error(
+            VerifyErrorKind.InvalidConstant,
+            "invalid constant",
+            offset,
+        ),
+        WireError.InvalidFloat => wire_error(
+            VerifyErrorKind.InvalidConstant,
+            "invalid floating-point encoding",
+            offset,
+        ),
+        WireError.InvalidFunction => wire_error(
+            VerifyErrorKind.InvalidFunction,
+            "invalid function descriptor",
+            offset,
+        ),
+        WireError.InvalidLimits => wire_error(
+            VerifyErrorKind.InvalidLimits,
+            "invalid resource limits",
+            offset,
+        ),
+        WireError.LimitExceeded => wire_error(
+            VerifyErrorKind.LimitExceeded,
+            "wire-format limit exceeded",
+            offset,
+        ),
+        WireError.InvalidCode => wire_error(
+            VerifyErrorKind.InvalidBytecode,
+            "invalid code section",
+            offset,
+        ),
+        WireError.OutOfMemory => wire_error(
+            VerifyErrorKind.OutOfMemory,
+            "allocation failed while decoding",
+            offset,
+        ),
+    }
+}
+
+fn read_u8(input: ByteBuffer, offset: i64) -> Result[u8, VerifyError] {
+    let value = input.at(offset) orelse {
+        return Err(wire_error(VerifyErrorKind.Truncated, "truncated header", offset))
+    }
+    return Ok(value)
+}
+
+fn read_u16(input: ByteBuffer, offset: i64) -> Result[u16, VerifyError] {
+    let low = try read_u8(input, offset)
+    let high = try read_u8(input, offset + 1)
+    return Ok((low as u16) | ((high as u16) << 8))
+}
+
+fn read_u32(input: ByteBuffer, offset: i64) -> Result[u32, VerifyError] {
+    let b0 = try read_u8(input, offset)
+    let b1 = try read_u8(input, offset + 1)
+    let b2 = try read_u8(input, offset + 2)
+    let b3 = try read_u8(input, offset + 3)
+    return Ok((b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24))
+}
+
+fn preflight_wire(input: ByteBuffer, limits: VerifierLimits) -> Result[void, VerifyError] {
+    if input.len() > limits.max_file_bytes {
+        return Err(wire_error(
+            VerifyErrorKind.LimitExceeded,
+            "input exceeds max_file_bytes",
+            -1,
+        ))
+    }
+    if input.len() < KBC1_HEADER_SIZE {
+        return Err(wire_error(VerifyErrorKind.Truncated, "input is shorter than header", 0))
+    }
+    if try read_u8(input, 0) != KBC1_MAGIC_0 ||
+    try read_u8(input, 1) != KBC1_MAGIC_1 ||
+    try read_u8(input, 2) != KBC1_MAGIC_2 ||
+    try read_u8(input, 3) != KBC1_MAGIC_3 {
+        return Err(wire_error(VerifyErrorKind.BadMagic, "bad KBC1 magic", 0))
+    }
+    let major = try read_u16(input, 4)
+    let minor = try read_u16(input, 6)
+    if major != KBC1_FORMAT_MAJOR || minor != KBC1_FORMAT_MINOR {
+        return Err(wire_error(
+            VerifyErrorKind.UnsupportedVersion,
+            "expected KBC1 version 1.0",
+            4,
+        ))
+    }
+    if try read_u32(input, 8) != 0 {
+        return Err(wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "header flags must be zero",
+            8,
+        ))
+    }
+    let sections = (try read_u16(input, 12)) as i64
+    if sections > limits.max_sections {
+        return Err(wire_error(
+            VerifyErrorKind.LimitExceeded,
+            "section count exceeds limit",
+            12,
+        ))
+    }
+    if sections != KBC1_SECTION_COUNT {
+        return Err(wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "KBC1 v1 requires exactly five sections",
+            12,
+        ))
+    }
+    if (try read_u16(input, 14)) as i64 != KBC1_DIRECTORY_ENTRY_SIZE {
+        return Err(wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "directory entry size must be 24",
+            14,
+        ))
+    }
+    let declared_size = (try read_u32(input, 16)) as i64
+    if declared_size < input.len() {
+        return Err(wire_error(
+            VerifyErrorKind.TrailingGarbage,
+            "input contains bytes beyond the declared file size",
+            16,
+        ))
+    }
+    if declared_size > input.len() {
+        return Err(wire_error(
+            VerifyErrorKind.Truncated,
+            "declared file size exceeds input length",
+            16,
+        ))
+    }
+    if (try read_u32(input, 20)) as i64 != KBC1_DIRECTORY_OFFSET {
+        return Err(wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "directory offset must be 32",
+            20,
+        ))
+    }
+    if (try read_u32(input, 24)) as i64 != KBC1_PAYLOAD_OFFSET {
+        return Err(wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "payload offset must be 152",
+            24,
+        ))
+    }
+    if try read_u32(input, 28) != 0 {
+        return Err(wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "reserved header field must be zero",
+            28,
+        ))
+    }
+    return Ok(void)
+}
+
+pub fn verify_bytecode_with_limits(
+    module: BytecodeModule,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, VerifyError] {
+    try validate_limits(limits)
+    let checkable = load_wire_module(module, limits) catch |error| {
+        return Err(error)
+    }
+    defer destroy_check_module(checkable)
+    return check_module(checkable, limits)
+}
+
+pub fn verify_bytecode(module: BytecodeModule) -> Result[VerifyReport, VerifyError] {
+    return verify_bytecode_with_limits(module, VerifierLimits.canonical())
+}
+
+pub fn verify_module(module: BytecodeModule) -> Result[VerifyReport, VerifyError] {
+    return verify_bytecode(module)
+}
+
+pub fn verify_module_with_limits(
+    module: BytecodeModule,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, VerifyError] {
+    return verify_bytecode_with_limits(module, limits)
+}
+
+pub fn verify_script_module_with_limits(
+    module: ScriptModule,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, VerifyError] {
+    try validate_limits(limits)
+    let checkable = load_script_module(module, limits) catch |error| {
+        return Err(error)
+    }
+    defer destroy_check_module(checkable)
+    return check_module(checkable, limits)
+}
+
+pub fn verify_script_module(module: ScriptModule) -> Result[VerifyReport, VerifyError] {
+    return verify_script_module_with_limits(module, VerifierLimits.canonical())
+}
+
+pub fn verify_runtime_module_with_limits(
+    module: ScriptModule,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, VerifyError] {
+    return verify_script_module_with_limits(module, limits)
+}
+
+pub fn verify_runtime_module(module: ScriptModule) -> Result[VerifyReport, VerifyError] {
+    return verify_script_module(module)
+}
+
+pub fn verify_bytes_with_limits(
+    input: ByteBuffer,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, VerifyError] {
+    try validate_limits(limits)
+    try preflight_wire(input, limits)
+    let policy = DecodePolicy {
+        max_file_bytes: limits.max_file_bytes,
+        max_constants: limits.max_constants,
+        max_functions: limits.max_functions,
+        max_instructions: limits.max_instructions,
+        max_string_bytes: MAX_CONSTANT_STRING_BYTES,
+    }
+    let module = decode_bytecode_with_policy(input, policy) catch |error| {
+        return Err(map_wire_error(error, -1))
+    }
+    defer module.destroy()
+    return verify_bytecode_with_limits(module, limits)
+}
+
+pub fn verify_bytes(input: ByteBuffer) -> Result[VerifyReport, VerifyError] {
+    return verify_bytes_with_limits(input, VerifierLimits.canonical())
+}
+
+pub fn verify(input: ByteBuffer) -> Result[VerifyReport, VerifyError] {
+    return verify_bytes(input)
+}
+
+pub fn verify_with_limits(
+    input: ByteBuffer,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, VerifyError] {
+    return verify_bytes_with_limits(input, limits)
+}
+
+pub fn verify_bytes_with_source(
+    input: ByteBuffer,
+    source: ByteBuffer,
+) -> Result[VerifyReport, VerifyError] {
+    return verify_bytes_with_source_and_limits(input, source, VerifierLimits.canonical())
+}
+
+pub fn verify_bytes_with_source_and_limits(
+    input: ByteBuffer,
+    source: ByteBuffer,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, VerifyError] {
+    try validate_limits(limits)
+    try preflight_wire(input, limits)
+    let policy = DecodePolicy {
+        max_file_bytes: limits.max_file_bytes,
+        max_constants: limits.max_constants,
+        max_functions: limits.max_functions,
+        max_instructions: limits.max_instructions,
+        max_string_bytes: MAX_CONSTANT_STRING_BYTES,
+    }
+    let module = decode_bytecode_with_policy(input, policy) catch |error| {
+        return Err(map_wire_error(error, -1))
+    }
+    defer module.destroy()
+    if !module.source.matches(source) {
+        return Err(wire_error(
+            VerifyErrorKind.InvalidHeader,
+            "source checksum or length does not match",
+            -1,
+        ))
+    }
+    return verify_bytecode_with_limits(module, limits)
+}

@@ -1,0 +1,332 @@
+//! Shared builders and assertions for the DWU-118 bytecode verifier suite.
+
+package dwu.verifier_test
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.text.{repeat}
+
+import bytecode.wire_format.wire_format.{
+    BytecodeModule,
+    Constant,
+    Instruction,
+    ResourceLimits,
+    SourceIdentity,
+    WireFunction,
+}
+
+import bytecode.verifier.verifier.{
+    CompiledFunc,
+    ExportBinding,
+    ImportBinding,
+    Instr,
+    ScriptAtoms,
+    ScriptModule,
+    ScriptValue,
+    UpvalDesc,
+    VerifyReport,
+    verify_bytecode,
+    verify_bytes,
+    verify_script_module,
+}
+
+pub fn source_identity(uri: String) -> SourceIdentity {
+    return SourceIdentity {
+        uri: uri,
+        sha256_hex: repeat("0", 64),
+        source_length: 0,
+    }
+}
+
+pub fn wire_limits() -> ResourceLimits {
+    return ResourceLimits {
+        max_stack: 16,
+        max_locals: 16,
+        max_constants: 16,
+        max_instructions: 64,
+        max_recursion: 8,
+        max_memory_bytes: 1048576,
+    }
+}
+
+pub fn wire_constants() -> Vec[Constant] {
+    let constants = Vec[Constant].with_capacity(1)
+    constants.push(Constant.Int(42))
+    return constants
+}
+
+pub fn make_wire_module_with_constants(
+    code: Vec[Instruction],
+    constants: Vec[Constant],
+) -> BytecodeModule {
+    let functions = Vec[WireFunction].with_capacity(1)
+    functions.push(WireFunction.create("main", 0, 8, 8, code))
+    return BytecodeModule.create(
+        source_identity("file:///tests/dwu/118/main.kov"),
+        wire_limits(),
+        constants,
+        functions,
+    )
+}
+
+pub fn make_wire_module(code: Vec[Instruction]) -> BytecodeModule {
+    return make_wire_module_with_constants(code, wire_constants())
+}
+
+pub fn simple_wire_code() -> Vec[Instruction] {
+    let code = Vec[Instruction].with_capacity(2)
+    code.push(Instruction.make(5, 0, 0, 0, 0))
+    code.push(Instruction.make(52, 0, 0, 0, 0))
+    return code
+}
+
+pub fn expect_wire_ok(module: BytecodeModule, label: String) -> VerifyReport {
+    return match verify_bytecode(module) {
+        Ok(report) => report,
+        Err(error) => {
+            assert_msg(false, label ++ ": " ++ error.format())
+            return empty_report()
+        },
+    }
+}
+
+pub fn expect_wire_error(
+    module: BytecodeModule,
+    expected: String,
+    label: String,
+) -> void {
+    match verify_bytecode(module) {
+        Ok(_) => assert_msg(false, label ++ ": verifier accepted invalid module"),
+        Err(error) => {
+            assert_msg(
+                error.code() == expected,
+                label ++ ": got " ++ error.code() ++ ", expected " ++ expected,
+            )
+        },
+    }
+}
+
+pub fn expect_bytes_error(
+    input: ByteBuffer,
+    expected: String,
+    label: String,
+) -> void {
+    match verify_bytes(input) {
+        Ok(_) => assert_msg(false, label ++ ": verifier accepted invalid bytes"),
+        Err(error) => {
+            assert_msg(
+                error.code() == expected,
+                label ++ ": got " ++ error.code() ++ ", expected " ++ expected,
+            )
+        },
+    }
+}
+
+pub fn expect_bytes_rejected(input: ByteBuffer, label: String) -> void {
+    match verify_bytes(input) {
+        Ok(_) => assert_msg(false, label ++ ": verifier accepted invalid bytes"),
+        Err(_) => {},
+    }
+}
+
+pub fn expect_runtime_ok(module: ScriptModule, label: String) -> VerifyReport {
+    return match verify_script_module(module) {
+        Ok(report) => report,
+        Err(error) => {
+            assert_msg(false, label ++ ": " ++ error.format())
+            return empty_report()
+        },
+    }
+}
+
+pub fn expect_runtime_error(
+    module: ScriptModule,
+    expected: String,
+    label: String,
+) -> void {
+    match verify_script_module(module) {
+        Ok(_) => assert_msg(false, label ++ ": verifier accepted invalid module"),
+        Err(error) => {
+            assert_msg(
+                error.code() == expected,
+                label ++ ": got " ++ error.code() ++ ", expected " ++ expected,
+            )
+        },
+    }
+}
+
+fn empty_report() -> VerifyReport {
+    return VerifyReport {
+        constants: 0,
+        functions: 0,
+        instructions: 0,
+        upvalues: 0,
+        exception_handlers: 0,
+        closure_edges: 0,
+        max_frame_slots: 0,
+    }
+}
+
+pub fn clone_bytes(input: ByteBuffer) -> ByteBuffer {
+    return input.slice(0, input.len()) catch |_| {
+        assert_msg(false, "clone bytes")
+        return input
+    }
+}
+
+pub fn with_u8(input: ByteBuffer, index: i64, value: u8) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    copy.set(index, value) catch |_| {
+        assert_msg(false, "patch byte")
+    }
+    return copy
+}
+
+pub fn with_u16(input: ByteBuffer, index: i64, value: u16) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    let mut offset = 0
+    while offset < 2 {
+        copy.set(index + offset, ((value >> ((offset * 8) as u16)) & 255) as u8) catch |_| {
+            assert_msg(false, "patch u16")
+        }
+        offset += 1
+    }
+    return copy
+}
+
+pub fn with_u32(input: ByteBuffer, index: i64, value: u32) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    let mut offset = 0
+    while offset < 4 {
+        copy.set(index + offset, ((value >> ((offset * 8) as u32)) & 255) as u8) catch |_| {
+            assert_msg(false, "patch u32")
+        }
+        offset += 1
+    }
+    return copy
+}
+
+pub fn with_appended_byte(input: ByteBuffer, value: u8) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    copy.push_byte(value) catch |_| {
+        assert_msg(false, "append byte")
+    }
+    return copy
+}
+
+pub fn truncated(input: ByteBuffer, length: i64) -> ByteBuffer {
+    return input.slice(0, length) catch |_| {
+        assert_msg(false, "truncate bytes")
+        return clone_bytes(input)
+    }
+}
+
+pub fn read_u32_at(input: ByteBuffer, index: i64) -> u32 {
+    let b0 = input.at(index) orelse { return 0 }
+    let b1 = input.at(index + 1) orelse { return 0 }
+    let b2 = input.at(index + 2) orelse { return 0 }
+    let b3 = input.at(index + 3) orelse { return 0 }
+    return (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24)
+}
+
+pub fn runtime_atoms(names: Vec[String]) -> ScriptAtoms {
+    let atoms = ScriptAtoms.create()
+    let mut index = 0
+    while index < names.len() {
+        let _ = atoms.intern(names.iter_get(index))
+        index += 1
+    }
+    return atoms
+}
+
+pub fn empty_instructions() -> Vec[Instr] {
+    return Vec[Instr].new()
+}
+
+pub fn empty_upvalues() -> Vec[UpvalDesc] {
+    return Vec[UpvalDesc].new()
+}
+
+pub fn compiled_func(
+    name_atom: u32,
+    param_count: u16,
+    reg_count: u16,
+    code: Vec[Instr],
+) -> CompiledFunc {
+    return CompiledFunc {
+        name_atom: name_atom,
+        param_count: param_count,
+        reg_count: reg_count,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_constructor: false,
+        is_derived_ctor: false,
+        ic_count: 0,
+        code: code,
+        upvals: empty_upvalues(),
+    }
+}
+
+pub fn compiled_func_with_upvalues(
+    name_atom: u32,
+    param_count: u16,
+    reg_count: u16,
+    code: Vec[Instr],
+    upvalues: Vec[UpvalDesc],
+) -> CompiledFunc {
+    return CompiledFunc {
+        name_atom: name_atom,
+        param_count: param_count,
+        reg_count: reg_count,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_constructor: false,
+        is_derived_ctor: false,
+        ic_count: 0,
+        code: code,
+        upvals: upvalues,
+    }
+}
+
+pub fn runtime_module(
+    atoms: ScriptAtoms,
+    constants: Vec[ScriptValue],
+    funcs: Vec[CompiledFunc],
+    imports: Vec[ImportBinding],
+    exports: Vec[ExportBinding],
+    instantiate: Option[u32],
+    entry: u32,
+    total_ic_slots: u32,
+) -> ScriptModule {
+    return ScriptModule {
+        name: "<dwu-118>",
+        atoms: atoms,
+        constants: constants,
+        funcs: funcs,
+        imports: imports,
+        exports: exports,
+        instantiate_func: instantiate,
+        entry_func: entry,
+        total_ic_slots: total_ic_slots,
+    }
+}
+
+pub fn one_function_module(code: Vec[Instr], reg_count: u16) -> ScriptModule {
+    let names = Vec[String].with_capacity(1)
+    names.push("main")
+    let atoms = runtime_atoms(names)
+    let funcs = Vec[CompiledFunc].with_capacity(1)
+    funcs.push(compiled_func(0, 0, reg_count, code))
+    return runtime_module(
+        atoms,
+        Vec[ScriptValue].new(),
+        funcs,
+        Vec[ImportBinding].new(),
+        Vec[ExportBinding].new(),
+        None,
+        0,
+        0,
+    )
+}

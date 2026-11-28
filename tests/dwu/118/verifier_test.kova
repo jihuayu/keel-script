@@ -1,0 +1,1094 @@
+//! Adversarial acceptance tests for the fail-closed bytecode verifier.
+
+package dwu.verifier_test
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+import bytecode.verifier.verifier.{
+    CompiledFunc,
+    ExportBinding,
+    ImportBinding,
+    Instr,
+    ScriptValue,
+    UpvalDesc,
+    VerifierLimits,
+    verify_bytecode,
+    verify_bytecode_with_limits,
+    verify_bytes,
+    verify_bytes_with_limits,
+    verify_bytes_with_source,
+    verify_script_module_with_limits,
+}
+import bytecode.wire_format.wire_format.{
+    BytecodeModule,
+    Constant,
+    Instruction,
+    ResourceLimits,
+    SourceIdentity,
+    WireFunction,
+    encode_bytecode,
+}
+import test_support
+
+const O_LOAD_UNDEF: u8 = 1
+const O_LOAD_BOOL: u8 = 3
+const O_LOAD_CONST: u8 = 5
+const O_MOVE: u8 = 7
+const O_JUMP: u8 = 8
+const O_JUMP_IF_FALSE: u8 = 10
+const O_LOOP_BACKEDGE: u8 = 13
+const O_GET_GLOBAL: u8 = 15
+const O_GET_UPVAL: u8 = 18
+const O_GET_PROP_IC: u8 = 27
+const O_DEFINE_ACCESSOR: u8 = 30
+const O_CLOSURE: u8 = 39
+const O_CALL: u8 = 44
+const O_RETURN: u8 = 52
+const O_PUSH_TRY: u8 = 54
+const O_POP_TRY: u8 = 55
+const O_PUSH_DISPOSE: u8 = 56
+const O_RUN_DISPOSE: u8 = 57
+const O_BINARY: u8 = 64
+const O_UNARY: u8 = 65
+const O_JUMP_UNWIND: u8 = 71
+
+fn one_instr(op: u8, a: u16, b: u16, c: u16, imm: i64) -> Vec[Instr] {
+    let code = Vec[Instr].with_capacity(1)
+    code.push(Instr.make(op, a, b, c, imm))
+    return code
+}
+
+fn two_instr(
+    op0: u8,
+    a0: u16,
+    b0: u16,
+    c0: u16,
+    imm0: i64,
+    op1: u8,
+    a1: u16,
+    b1: u16,
+    c1: u16,
+    imm1: i64,
+) -> Vec[Instr] {
+    let code = Vec[Instr].with_capacity(2)
+    code.push(Instr.make(op0, a0, b0, c0, imm0))
+    code.push(Instr.make(op1, a1, b1, c1, imm1))
+    return code
+}
+
+fn reject_wire_instruction(
+    op: u8,
+    a: u16,
+    b: u16,
+    c: u16,
+    imm: i64,
+    expected: String,
+    label: String,
+) -> void {
+    let code = Vec[Instruction].with_capacity(1)
+    code.push(Instruction.make(op, a, b, c, imm))
+    let module = make_wire_module(code)
+    defer module.destroy()
+    expect_wire_error(module, expected, label)
+}
+
+fn reject_wire_cfg(
+    code: Vec[Instruction],
+    expected: String,
+    label: String,
+) -> void {
+    let module = make_wire_module(code)
+    defer module.destroy()
+    expect_wire_error(module, expected, label)
+}
+
+fn reject_runtime_instruction(
+    op: u8,
+    a: u16,
+    b: u16,
+    c: u16,
+    imm: i64,
+    reg_count: u16,
+    expected: String,
+    label: String,
+) -> void {
+    let module = one_function_module(one_instr(op, a, b, c, imm), reg_count)
+    defer module.destroy()
+    expect_runtime_error(module, expected, label)
+}
+
+fn test_valid_wire_module() -> void {
+    let module = make_wire_module(simple_wire_code())
+    defer module.destroy()
+    let report = expect_wire_ok(module, "valid wire")
+    assert_msg(report.functions == 1, "valid wire function count")
+    assert_msg(report.instructions == 2, "valid wire instruction count")
+    assert_msg(report.constants == 1, "valid wire constant count")
+
+    let encoded = encode_bytecode(module) catch |error| {
+        println("valid wire encode: " ++ error.code())
+        assert_msg(false, "valid wire encode")
+        return
+    }
+    defer encoded.destroy()
+    let bytes_report = verify_bytes(encoded) catch |error| {
+        println("valid wire bytes: " ++ error.format())
+        assert_msg(false, "valid wire bytes")
+        return
+    }
+    assert_msg(bytes_report.instructions == 2, "valid wire byte report")
+    println("valid wire module ok")
+}
+
+fn test_source_identity_check() -> void {
+    let uri = "file:///tests/dwu/118/source.kov"
+    let text = "return 42\n"
+    let identity = SourceIdentity.from_text(uri, text) catch |_| {
+        assert_msg(false, "build source identity")
+        return
+    }
+    let code = Vec[Instruction].with_capacity(2)
+    code.push(Instruction.make(O_LOAD_CONST, 0, 0, 0, 0))
+    code.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
+    let constants = Vec[Constant].with_capacity(1)
+    constants.push(Constant.Int(42))
+    let functions = Vec[WireFunction].with_capacity(1)
+    functions.push(WireFunction.create("main", 0, 8, 8, code))
+    let module = BytecodeModule.create(identity, wire_limits(), constants, functions)
+    defer module.destroy()
+    let encoded = encode_bytecode(module) catch |_| {
+        assert_msg(false, "encode source fixture")
+        return
+    }
+    defer encoded.destroy()
+    let source = ByteBuffer.from_str(text) catch |_| {
+        assert_msg(false, "allocate source")
+        return
+    }
+    defer source.destroy()
+    let report = verify_bytes_with_source(encoded, source) catch |error| {
+        println("source checksum: " ++ error.format())
+        assert_msg(false, "source checksum accepts matching source")
+        return
+    }
+    assert_msg(report.instructions == 2, "source checksum report")
+
+    let wrong = ByteBuffer.from_str("different\n") catch |_| {
+        assert_msg(false, "allocate wrong source")
+        return
+    }
+    defer wrong.destroy()
+    match verify_bytes_with_source(encoded, wrong) {
+        Ok(_) => assert_msg(false, "source checksum rejects mismatched source"),
+        Err(error) => assert_msg(
+            error.code() == "invalid_header",
+            "source checksum error: " ++ error.code(),
+        ),
+    }
+    println("source identity check ok")
+}
+
+fn test_wire_header_rejections() -> void {
+    let module = make_wire_module(simple_wire_code())
+    defer module.destroy()
+    let encoded = encode_bytecode(module) catch |_| {
+        assert_msg(false, "encode header fixture")
+        return
+    }
+    defer encoded.destroy()
+
+    let bad_magic = with_u8(encoded, 0, 0)
+    expect_bytes_error(bad_magic, "bad_magic", "wire magic")
+    bad_magic.destroy()
+
+    let bad_major = with_u16(encoded, 4, 2)
+    expect_bytes_error(bad_major, "unsupported_version", "wire major version")
+    bad_major.destroy()
+
+    let bad_minor = with_u16(encoded, 6, 1)
+    expect_bytes_error(bad_minor, "unsupported_version", "wire minor version")
+    bad_minor.destroy()
+
+    let bad_flags = with_u32(encoded, 8, 1)
+    expect_bytes_error(bad_flags, "invalid_header", "wire header flags")
+    bad_flags.destroy()
+
+    let bad_sections = with_u16(encoded, 12, 4)
+    expect_bytes_error(bad_sections, "invalid_header", "wire section count")
+    bad_sections.destroy()
+
+    let too_many_sections = with_u16(encoded, 12, 6)
+    expect_bytes_error(too_many_sections, "limit_exceeded", "wire section limit")
+    too_many_sections.destroy()
+
+    let bad_entry_size = with_u16(encoded, 14, 25)
+    expect_bytes_error(bad_entry_size, "invalid_header", "wire directory entry size")
+    bad_entry_size.destroy()
+
+    let declared_short = with_u32(encoded, 16, (encoded.len() - 1) as u32)
+    expect_bytes_error(declared_short, "trailing_garbage", "wire declared short size")
+    declared_short.destroy()
+
+    let declared_long = with_u32(encoded, 16, (encoded.len() + 1) as u32)
+    expect_bytes_error(declared_long, "truncated", "wire declared long size")
+    declared_long.destroy()
+
+    let bad_directory = with_u32(encoded, 20, 40)
+    expect_bytes_error(bad_directory, "invalid_header", "wire directory offset")
+    bad_directory.destroy()
+
+    let bad_payload = with_u32(encoded, 24, 160)
+    expect_bytes_error(bad_payload, "invalid_header", "wire payload offset")
+    bad_payload.destroy()
+
+    let bad_reserved = with_u32(encoded, 28, 1)
+    expect_bytes_error(bad_reserved, "invalid_header", "wire reserved header")
+    bad_reserved.destroy()
+
+    let appended = with_appended_byte(encoded, 0)
+    expect_bytes_error(appended, "trailing_garbage", "wire trailing byte")
+    appended.destroy()
+
+    let mut limits = VerifierLimits.canonical()
+    limits.max_file_bytes = (encoded.len() - 1) as i64
+    match verify_bytes_with_limits(encoded, limits) {
+        Ok(_) => assert_msg(false, "wire file limit accepted oversized input"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "wire file limit: " ++ error.code(),
+        ),
+    }
+    println("wire header rejections ok")
+}
+
+fn test_wire_truncation_and_section_shape() -> void {
+    let module = make_wire_module(simple_wire_code())
+    defer module.destroy()
+    let encoded = encode_bytecode(module) catch |_| {
+        assert_msg(false, "encode truncation fixture")
+        return
+    }
+    defer encoded.destroy()
+
+    let mut length = 0
+    while length < encoded.len() {
+        let short = truncated(encoded, length)
+        expect_bytes_rejected(short, "wire truncation")
+        short.destroy()
+        length += 1
+    }
+
+    let code_size_offset = 32 + 4 * 24 + 8
+    let bad_code_size = with_u32(
+        encoded,
+        code_size_offset,
+        read_u32_at(encoded, code_size_offset) - 1,
+    )
+    expect_bytes_rejected(bad_code_size, "wire code section alignment")
+    bad_code_size.destroy()
+
+    let constants_count_offset = 32 + 2 * 24 + 4
+    let constants_offset = read_u32_at(encoded, constants_count_offset) as i64
+    let oversized_pool = with_u32(encoded, constants_offset, 1000000)
+    expect_bytes_rejected(oversized_pool, "wire constant pool bound")
+    oversized_pool.destroy()
+    println("wire truncation and shape ok")
+}
+
+fn test_wire_instruction_rejections() -> void {
+    reject_wire_instruction(250, 0, 0, 0, 0, "invalid_opcode", "wire unknown opcode")
+    reject_wire_instruction(66, 0, 0, 0, 0, "reserved_opcode", "wire reserved gap")
+    reject_wire_instruction(67, 0, 0, 0, 0, "reserved_opcode", "wire reserved import")
+    reject_wire_instruction(O_LOAD_UNDEF, 16, 0, 0, 0, "invalid_operand", "wire register")
+    reject_wire_instruction(O_LOAD_CONST, 0, 0, 0, 1, "invalid_reference", "wire constant")
+    reject_wire_instruction(O_GET_GLOBAL, 0, 0, 0, 0, "missing_reference_table", "wire atom table")
+    reject_wire_instruction(
+        O_GET_UPVAL,
+        0,
+        0,
+        0,
+        0,
+        "missing_reference_table",
+        "wire upvalue",
+    )
+    reject_wire_instruction(O_GET_PROP_IC, 0, 0, 0, 0, "missing_reference_table", "wire IC table")
+    reject_wire_instruction(O_BINARY, 0, 0, 16, 0, "invalid_operand", "wire binary register")
+    reject_wire_instruction(O_UNARY, 0, 0, 0, 7, "invalid_operand", "wire unary opcode")
+    reject_wire_instruction(O_LOAD_BOOL, 0, 2, 0, 0, "invalid_operand", "wire boolean operand")
+    reject_wire_instruction(O_DEFINE_ACCESSOR, 0, 0, 0, 2, "invalid_operand", "wire accessor mode")
+    reject_wire_instruction(O_CLOSURE, 0, 0, 0, 4, "invalid_reference", "wire function ref")
+    reject_wire_instruction(O_CALL, 0, 14, 2, 0, "invalid_operand", "wire call range")
+    reject_wire_instruction(O_PUSH_TRY, 0, 99, 65535, 0, "invalid_handler", "wire handler")
+    reject_wire_instruction(O_JUMP_UNWIND, 0, 0, 16, 0, "invalid_operand", "wire close register")
+
+    let bad_flags = Vec[Instruction].with_capacity(1)
+    bad_flags.push(Instruction {
+        opcode: O_LOAD_UNDEF,
+        flags: 1,
+        a: 0,
+        b: 0,
+        c: 0,
+        imm: 0,
+    })
+    let module = make_wire_module(bad_flags)
+    defer module.destroy()
+    expect_wire_error(module, "invalid_flags", "wire instruction flags")
+
+    let empty = Vec[Instruction].with_capacity(0)
+    let empty_module = make_wire_module(empty)
+    defer empty_module.destroy()
+    expect_wire_error(empty_module, "invalid_fallthrough", "wire empty code")
+    println("wire instruction rejections ok")
+}
+
+fn test_wire_cfg_and_control_stack() -> void {
+    let jump_oob = Vec[Instruction].with_capacity(2)
+    jump_oob.push(Instruction.make(O_JUMP, 0, 0, 0, 2))
+    jump_oob.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
+    reject_wire_cfg(jump_oob, "invalid_jump_target", "wire jump out of bounds")
+
+    let jump_negative = Vec[Instruction].with_capacity(2)
+    jump_negative.push(Instruction.make(O_JUMP, 0, 0, 0, -1))
+    jump_negative.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
+    reject_wire_cfg(jump_negative, "invalid_jump_target", "wire negative jump")
+
+    let conditional_last = Vec[Instruction].with_capacity(1)
+    conditional_last.push(Instruction.make(O_JUMP_IF_FALSE, 0, 0, 0, 0))
+    reject_wire_cfg(conditional_last, "invalid_fallthrough", "wire conditional falloff")
+
+    let forward_backedge = Vec[Instruction].with_capacity(2)
+    forward_backedge.push(Instruction.make(O_LOOP_BACKEDGE, 0, 0, 0, 1))
+    forward_backedge.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
+    reject_wire_cfg(forward_backedge, "invalid_jump_target", "wire forward backedge")
+
+    let try_falloff = Vec[Instruction].with_capacity(1)
+    try_falloff.push(Instruction.make(O_PUSH_TRY, 0, 65535, 65535, 0))
+    reject_wire_cfg(try_falloff, "invalid_fallthrough", "wire try falloff")
+
+    let pop_underflow = Vec[Instruction].with_capacity(2)
+    pop_underflow.push(Instruction.make(O_POP_TRY, 0, 0, 0, 0))
+    pop_underflow.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
+    reject_wire_cfg(pop_underflow, "invalid_stack_depth", "wire try underflow")
+
+    let unwind_deepens = Vec[Instruction].with_capacity(2)
+    unwind_deepens.push(Instruction.make(O_JUMP_UNWIND, 1, 0, 65535, 0))
+    unwind_deepens.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
+    reject_wire_cfg(unwind_deepens, "invalid_stack_depth", "wire unwind underflow")
+
+    let dispose_deepens = Vec[Instruction].with_capacity(2)
+    dispose_deepens.push(Instruction.make(O_RUN_DISPOSE, 0, 0, 0, 1))
+    dispose_deepens.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
+    reject_wire_cfg(dispose_deepens, "invalid_stack_depth", "wire dispose underflow")
+
+    let join_mismatch = Vec[Instruction].with_capacity(5)
+    join_mismatch.push(Instruction.make(O_LOAD_BOOL, 0, 1, 0, 0))
+    join_mismatch.push(Instruction.make(O_JUMP_IF_FALSE, 0, 0, 0, 3))
+    join_mismatch.push(Instruction.make(O_PUSH_TRY, 0, 65535, 65535, 0))
+    join_mismatch.push(Instruction.make(0, 0, 0, 0, 0))
+    join_mismatch.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
+    reject_wire_cfg(join_mismatch, "stack_mismatch", "wire stack join")
+    println("wire CFG and control stack ok")
+}
+
+fn test_valid_runtime_module() -> void {
+    let names = Vec[String].with_capacity(6)
+    names.push("")
+    names.push("helper")
+    names.push("main")
+    names.push("spec")
+    names.push("imported")
+    names.push("public")
+    let atoms = runtime_atoms(names)
+    let _ = atoms.new_symbol("dwu118")
+
+    let constants = Vec[ScriptValue].with_capacity(3)
+    constants.push(ScriptValue.from_int(42))
+    constants.push(ScriptValue.from_atom(2))
+    constants.push(ScriptValue.from_symbol(0))
+
+    let imports = Vec[ImportBinding].with_capacity(1)
+    imports.push(ImportBinding {
+        spec_atom: 3,
+        imported_atom: 4,
+        local_atom: 1,
+        is_json: false,
+        is_namespace: false,
+    })
+    let exports = Vec[ExportBinding].with_capacity(1)
+    exports.push(ExportBinding { exported_atom: 5, local_atom: 2 })
+
+    let funcs = Vec[CompiledFunc].with_capacity(3)
+    let instantiate_code = two_instr(
+        O_CLOSURE, 0, 0, 0, 1,
+        O_RETURN, 0, 0, 0, 0,
+    )
+    funcs.push(compiled_func(2, 0, 2, instantiate_code))
+
+    let helper_upvals = Vec[UpvalDesc].with_capacity(1)
+    helper_upvals.push(UpvalDesc { is_local: true, index: 1 })
+    let helper_code = two_instr(
+        O_LOAD_UNDEF, 0, 0, 0, 0,
+        O_RETURN, 0, 0, 0, 0,
+    )
+    funcs.push(compiled_func_with_upvalues(1, 0, 1, helper_code, helper_upvals))
+
+    let main_code = Vec[Instr].with_capacity(3)
+    main_code.push(Instr.make(O_LOAD_CONST, 0, 0, 0, 0))
+    main_code.push(Instr.make(O_GET_PROP_IC, 1, 0, 0, 3))
+    main_code.push(Instr.make(O_RETURN, 1, 0, 0, 0))
+    funcs.push(compiled_func(2, 0, 2, main_code))
+
+    let module = runtime_module(atoms, constants, funcs, imports, exports, Some(0), 2, 1)
+    defer module.destroy()
+    let report = expect_runtime_ok(module, "valid runtime")
+    assert_msg(report.functions == 3, "runtime function count")
+    assert_msg(report.instructions == 7, "runtime instruction count")
+    assert_msg(report.constants == 3, "runtime constant count")
+    assert_msg(report.upvalues == 1, "runtime upvalue count")
+    assert_msg(report.closure_edges == 1, "runtime closure edge count")
+    println("valid runtime module ok")
+}
+
+fn test_runtime_reference_rejections() -> void {
+    let bad_constant_module = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
+    bad_constant_module.constants.push(ScriptValue.from_atom(9))
+    defer bad_constant_module.destroy()
+    expect_runtime_error(
+        bad_constant_module,
+        "invalid_reference",
+        "runtime constant atom",
+    )
+
+    let object_constant_module = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
+    object_constant_module.constants.push(ScriptValue {
+        tag: 8,
+        flags: 0,
+        extra: 0,
+        aux: 0,
+        payload: 0,
+    })
+    defer object_constant_module.destroy()
+    expect_runtime_error(
+        object_constant_module,
+        "invalid_constant",
+        "runtime object constant",
+    )
+
+    let names = Vec[String].with_capacity(1)
+    names.push("main")
+    let atoms = runtime_atoms(names)
+    let funcs = Vec[CompiledFunc].with_capacity(1)
+    funcs.push(compiled_func(9, 0, 1, one_instr(O_RETURN, 0, 0, 0, 0)))
+    let bad_name = runtime_module(
+        atoms,
+        Vec[ScriptValue].new(),
+        funcs,
+        Vec[ImportBinding].new(),
+        Vec[ExportBinding].new(),
+        None,
+        0,
+        0,
+    )
+    defer bad_name.destroy()
+    expect_runtime_error(bad_name, "invalid_reference", "runtime function name atom")
+
+    reject_runtime_instruction(
+        O_GET_GLOBAL,
+        0,
+        0,
+        0,
+        9,
+        1,
+        "invalid_reference",
+        "runtime global atom",
+    )
+    reject_runtime_instruction(
+        O_GET_UPVAL,
+        0,
+        0,
+        0,
+        0,
+        1,
+        "invalid_upvalue",
+        "runtime upvalue index",
+    )
+    reject_runtime_instruction(
+        O_CLOSURE,
+        0,
+        0,
+        0,
+        4,
+        1,
+        "invalid_reference",
+        "runtime closure index",
+    )
+
+    let ic_module = one_function_module(one_instr(O_GET_PROP_IC, 0, 0, 1, 0), 1)
+    defer ic_module.destroy()
+    expect_runtime_error(ic_module, "invalid_inline_cache", "runtime IC slot")
+    println("runtime reference rejections ok")
+}
+
+fn test_runtime_module_table_rejections() -> void {
+    let names = Vec[String].with_capacity(2)
+    names.push("main")
+    names.push("public")
+    let atoms = runtime_atoms(names)
+    let funcs = Vec[CompiledFunc].with_capacity(1)
+    funcs.push(compiled_func(0, 0, 1, one_instr(O_RETURN, 0, 0, 0, 0)))
+    let imports = Vec[ImportBinding].with_capacity(1)
+    imports.push(ImportBinding {
+        spec_atom: 9,
+        imported_atom: 0,
+        local_atom: 0,
+        is_json: false,
+        is_namespace: false,
+    })
+    let bad_import = runtime_module(
+        atoms,
+        Vec[ScriptValue].new(),
+        funcs,
+        imports,
+        Vec[ExportBinding].new(),
+        None,
+        0,
+        0,
+    )
+    defer bad_import.destroy()
+    expect_runtime_error(bad_import, "invalid_reference", "runtime import atom")
+
+    let names2 = Vec[String].with_capacity(2)
+    names2.push("main")
+    names2.push("public")
+    let atoms2 = runtime_atoms(names2)
+    let funcs2 = Vec[CompiledFunc].with_capacity(1)
+    funcs2.push(compiled_func(0, 0, 1, one_instr(O_RETURN, 0, 0, 0, 0)))
+    let exports = Vec[ExportBinding].with_capacity(2)
+    exports.push(ExportBinding { exported_atom: 1, local_atom: 0 })
+    exports.push(ExportBinding { exported_atom: 1, local_atom: 0 })
+    let duplicate_export = runtime_module(
+        atoms2,
+        Vec[ScriptValue].new(),
+        funcs2,
+        Vec[ImportBinding].new(),
+        exports,
+        None,
+        0,
+        0,
+    )
+    defer duplicate_export.destroy()
+    expect_runtime_error(
+        duplicate_export,
+        "invalid_export",
+        "runtime duplicate export",
+    )
+
+    let names3 = Vec[String].with_capacity(1)
+    names3.push("main")
+    let atoms3 = runtime_atoms(names3)
+    let funcs3 = Vec[CompiledFunc].with_capacity(1)
+    funcs3.push(compiled_func(0, 0, 1, one_instr(O_RETURN, 0, 0, 0, 0)))
+    let empty_exports = Vec[ExportBinding].with_capacity(1)
+    empty_exports.push(ExportBinding { exported_atom: 0, local_atom: 0 })
+    let empty_export = runtime_module(
+        atoms3,
+        Vec[ScriptValue].new(),
+        funcs3,
+        Vec[ImportBinding].new(),
+        empty_exports,
+        None,
+        0,
+        0,
+    )
+    defer empty_export.destroy()
+    expect_runtime_error(empty_export, "invalid_export", "runtime empty export")
+    println("runtime module table rejections ok")
+}
+
+fn test_runtime_closure_and_entry_checks() -> void {
+    let names = Vec[String].with_capacity(2)
+    names.push("root")
+    names.push("child")
+    let atoms = runtime_atoms(names)
+    let funcs = Vec[CompiledFunc].with_capacity(2)
+    funcs.push(compiled_func(0, 0, 1, two_instr(
+        O_CLOSURE, 0, 0, 0, 1,
+        O_RETURN, 0, 0, 0, 0,
+    ),
+    ))
+    let bad_local = Vec[UpvalDesc].with_capacity(1)
+    bad_local.push(UpvalDesc { is_local: true, index: 5 })
+    funcs.push(compiled_func_with_upvalues(
+        1,
+        0,
+        1,
+        one_instr(O_RETURN, 0, 0, 0, 0),
+        bad_local,
+    ))
+    let bad_capture = runtime_module(
+        atoms,
+        Vec[ScriptValue].new(),
+        funcs,
+        Vec[ImportBinding].new(),
+        Vec[ExportBinding].new(),
+        None,
+        0,
+        0,
+    )
+    defer bad_capture.destroy()
+    expect_runtime_error(bad_capture, "invalid_operand", "runtime local capture")
+
+    let names2 = Vec[String].with_capacity(2)
+    names2.push("root")
+    names2.push("child")
+    let atoms2 = runtime_atoms(names2)
+    let funcs2 = Vec[CompiledFunc].with_capacity(2)
+    funcs2.push(compiled_func(0, 0, 1, two_instr(
+        O_CLOSURE, 0, 0, 0, 1,
+        O_RETURN, 0, 0, 0, 0,
+    ),
+    ))
+    let bad_parent = Vec[UpvalDesc].with_capacity(1)
+    bad_parent.push(UpvalDesc { is_local: false, index: 0 })
+    funcs2.push(compiled_func_with_upvalues(
+        1,
+        0,
+        1,
+        one_instr(O_RETURN, 0, 0, 0, 0),
+        bad_parent,
+    ))
+    let bad_parent_capture = runtime_module(
+        atoms2,
+        Vec[ScriptValue].new(),
+        funcs2,
+        Vec[ImportBinding].new(),
+        Vec[ExportBinding].new(),
+        None,
+        0,
+        0,
+    )
+    defer bad_parent_capture.destroy()
+    expect_runtime_error(
+        bad_parent_capture,
+        "invalid_upvalue",
+        "runtime parent upvalue capture",
+    )
+
+    let names3 = Vec[String].with_capacity(3)
+    names3.push("root")
+    names3.push("a")
+    names3.push("b")
+    let atoms3 = runtime_atoms(names3)
+    let funcs3 = Vec[CompiledFunc].with_capacity(3)
+    funcs3.push(compiled_func(0, 0, 1, two_instr(
+        O_CLOSURE, 0, 0, 0, 1,
+        O_RETURN, 0, 0, 0, 0,
+    ),
+    ))
+    funcs3.push(compiled_func(1, 0, 1, two_instr(
+        O_CLOSURE, 0, 0, 0, 2,
+        O_RETURN, 0, 0, 0, 0,
+    ),
+    ))
+    funcs3.push(compiled_func(2, 0, 1, two_instr(
+        O_CLOSURE, 0, 0, 0, 1,
+        O_RETURN, 0, 0, 0, 0,
+    ),
+    ))
+    let cycle = runtime_module(
+        atoms3,
+        Vec[ScriptValue].new(),
+        funcs3,
+        Vec[ImportBinding].new(),
+        Vec[ExportBinding].new(),
+        None,
+        0,
+        0,
+    )
+    defer cycle.destroy()
+    expect_runtime_error(cycle, "reference_cycle", "runtime closure cycle")
+
+    let orphan_module = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
+    let orphan_code = one_instr(O_RETURN, 0, 0, 0, 0)
+    orphan_module.funcs.push(compiled_func(0, 0, 1, orphan_code))
+    defer orphan_module.destroy()
+    expect_runtime_error(
+        orphan_module,
+        "invalid_reference",
+        "runtime orphan function",
+    )
+
+    let mut bad_entry = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
+    bad_entry.entry_func = 5
+    defer bad_entry.destroy()
+    expect_runtime_error(bad_entry, "invalid_entry_point", "runtime entry index")
+    println("runtime closure and entry checks ok")
+}
+
+fn test_runtime_cfg_and_register_checks() -> void {
+    reject_runtime_instruction(
+        O_LOAD_UNDEF,
+        8,
+        0,
+        0,
+        0,
+        1,
+        "invalid_operand",
+        "runtime register bound",
+    )
+    reject_runtime_instruction(
+        O_JUMP,
+        0,
+        0,
+        0,
+        2,
+        1,
+        "invalid_jump_target",
+        "runtime jump target",
+    )
+    reject_runtime_instruction(
+        O_JUMP_IF_FALSE,
+        0,
+        0,
+        0,
+        0,
+        1,
+        "invalid_fallthrough",
+        "runtime conditional falloff",
+    )
+    reject_runtime_instruction(
+        O_POP_TRY,
+        0,
+        0,
+        0,
+        0,
+        1,
+        "invalid_stack_depth",
+        "runtime try underflow",
+    )
+    reject_runtime_instruction(
+        O_RUN_DISPOSE,
+        0,
+        0,
+        0,
+        1,
+        1,
+        "invalid_stack_depth",
+        "runtime dispose underflow",
+    )
+    reject_runtime_instruction(
+        O_PUSH_TRY,
+        0,
+        99,
+        65535,
+        0,
+        1,
+        "invalid_handler",
+        "runtime handler target",
+    )
+    reject_runtime_instruction(
+        O_JUMP_UNWIND,
+        1,
+        0,
+        65535,
+        0,
+        1,
+        "invalid_stack_depth",
+        "runtime unwind depth",
+    )
+
+    let empty_module = one_function_module(Vec[Instr].new(), 1)
+    defer empty_module.destroy()
+    expect_runtime_error(empty_module, "invalid_fallthrough", "runtime empty code")
+
+    let join_mismatch = Vec[Instr].with_capacity(5)
+    join_mismatch.push(Instr.make(O_LOAD_BOOL, 0, 1, 0, 0))
+    join_mismatch.push(Instr.make(O_JUMP_IF_FALSE, 0, 0, 0, 3))
+    join_mismatch.push(Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
+    join_mismatch.push(Instr.make(0, 0, 0, 0, 0))
+    join_mismatch.push(Instr.make(O_RETURN, 0, 0, 0, 0))
+    let join_module = one_function_module(join_mismatch, 1)
+    defer join_module.destroy()
+    expect_runtime_error(join_module, "stack_mismatch", "runtime stack join")
+    println("runtime CFG and register checks ok")
+}
+
+fn test_limits_and_hard_bounds() -> void {
+    let module = make_wire_module(simple_wire_code())
+    defer module.destroy()
+
+    let mut instruction_limits = VerifierLimits.canonical()
+    instruction_limits.max_instructions = 1
+    instruction_limits.max_function_instructions = 1
+    match verify_bytecode_with_limits(module, instruction_limits) {
+        Ok(_) => assert_msg(false, "instruction limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "instruction limit: " ++ error.code(),
+        ),
+    }
+
+    let mut register_limits = VerifierLimits.canonical()
+    register_limits.max_registers = 4
+    match verify_bytecode_with_limits(module, register_limits) {
+        Ok(_) => assert_msg(false, "register limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "register limit: " ++ error.code(),
+        ),
+    }
+
+    let mut constant_limits = VerifierLimits.canonical()
+    constant_limits.max_constants = 0
+    match verify_bytecode_with_limits(module, constant_limits) {
+        Ok(_) => assert_msg(false, "constant limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "constant limit: " ++ error.code(),
+        ),
+    }
+
+    let mut stack_limits = VerifierLimits.canonical()
+    stack_limits.max_stack = 4
+    match verify_bytecode_with_limits(module, stack_limits) {
+        Ok(_) => assert_msg(false, "stack limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "stack limit: " ++ error.code(),
+        ),
+    }
+
+    let mut local_limits = VerifierLimits.canonical()
+    local_limits.max_locals = 4
+    match verify_bytecode_with_limits(module, local_limits) {
+        Ok(_) => assert_msg(false, "local limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "local limit: " ++ error.code(),
+        ),
+    }
+
+    let mut recursion_limits = VerifierLimits.canonical()
+    recursion_limits.max_recursion = 4
+    match verify_bytecode_with_limits(module, recursion_limits) {
+        Ok(_) => assert_msg(false, "recursion limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "recursion limit: " ++ error.code(),
+        ),
+    }
+
+    let runtime = one_function_module(one_instr(O_RETURN, 0, 0, 0, 0), 1)
+    defer runtime.destroy()
+    let mut function_limits = VerifierLimits.canonical()
+    function_limits.max_functions = 0
+    match verify_script_module_with_limits(runtime, function_limits) {
+        Ok(_) => assert_msg(false, "function limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "function limit: " ++ error.code(),
+        ),
+    }
+
+    let mut atom_limits = VerifierLimits.canonical()
+    atom_limits.max_atoms = 0
+    match verify_script_module_with_limits(runtime, atom_limits) {
+        Ok(_) => assert_msg(false, "atom limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "atom limit: " ++ error.code(),
+        ),
+    }
+
+    let mut invalid_limits = VerifierLimits.canonical()
+    invalid_limits.max_registers = 0
+    match verify_script_module_with_limits(runtime, invalid_limits) {
+        Ok(_) => assert_msg(false, "invalid limits accepted"),
+        Err(error) => assert_msg(
+            error.code() == "invalid_limits",
+            "invalid limits: " ++ error.code(),
+        ),
+    }
+
+    let handler_code = two_instr(
+        O_PUSH_TRY, 0, 65535, 65535, 0,
+        O_RETURN, 0, 0, 0, 0,
+    )
+    let handler_module = one_function_module(handler_code, 1)
+    defer handler_module.destroy()
+    let mut handler_limits = VerifierLimits.canonical()
+    handler_limits.max_exception_handlers = 0
+    match verify_script_module_with_limits(handler_module, handler_limits) {
+        Ok(_) => assert_msg(false, "handler limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "handler limit: " ++ error.code(),
+        ),
+    }
+
+    let names = Vec[String].with_capacity(2)
+    names.push("root")
+    names.push("child")
+    let atoms = runtime_atoms(names)
+    let funcs = Vec[CompiledFunc].with_capacity(2)
+    funcs.push(compiled_func(0, 0, 1, two_instr(
+        O_CLOSURE, 0, 0, 0, 1,
+        O_RETURN, 0, 0, 0, 0,
+    ),
+    ))
+    let capture = Vec[UpvalDesc].with_capacity(1)
+    capture.push(UpvalDesc { is_local: true, index: 0 })
+    funcs.push(compiled_func_with_upvalues(
+        1,
+        0,
+        1,
+        one_instr(O_RETURN, 0, 0, 0, 0),
+        capture,
+    ))
+    let closure_module = runtime_module(
+        atoms,
+        Vec[ScriptValue].new(),
+        funcs,
+        Vec[ImportBinding].new(),
+        Vec[ExportBinding].new(),
+        None,
+        0,
+        0,
+    )
+    defer closure_module.destroy()
+
+    let mut upvalue_limits = VerifierLimits.canonical()
+    upvalue_limits.max_upvalues = 0
+    match verify_script_module_with_limits(closure_module, upvalue_limits) {
+        Ok(_) => assert_msg(false, "upvalue limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "upvalue limit: " ++ error.code(),
+        ),
+    }
+
+    let mut depth_limits = VerifierLimits.canonical()
+    depth_limits.max_closure_depth = 0
+    match verify_script_module_with_limits(closure_module, depth_limits) {
+        Ok(_) => assert_msg(false, "closure depth limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "closure depth limit: " ++ error.code(),
+        ),
+    }
+
+    let mut ic_module = one_function_module(
+        one_instr(O_GET_PROP_IC, 0, 0, 0, 0),
+        1,
+    )
+    ic_module.total_ic_slots = 1
+    defer ic_module.destroy()
+    let mut ic_limits = VerifierLimits.canonical()
+    ic_limits.max_ic_slots = 0
+    match verify_script_module_with_limits(ic_module, ic_limits) {
+        Ok(_) => assert_msg(false, "inline-cache limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "inline-cache limit: " ++ error.code(),
+        ),
+    }
+
+    let mut import_module = one_function_module(
+        one_instr(O_RETURN, 0, 0, 0, 0),
+        1,
+    )
+    import_module.imports.push(ImportBinding {
+        spec_atom: 0,
+        imported_atom: 0,
+        local_atom: 0,
+        is_json: false,
+        is_namespace: false,
+    })
+    defer import_module.destroy()
+    let mut import_limits = VerifierLimits.canonical()
+    import_limits.max_imports = 0
+    match verify_script_module_with_limits(import_module, import_limits) {
+        Ok(_) => assert_msg(false, "import limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "import limit: " ++ error.code(),
+        ),
+    }
+
+    let mut export_module = one_function_module(
+        one_instr(O_RETURN, 0, 0, 0, 0),
+        1,
+    )
+    export_module.exports.push(ExportBinding {
+        exported_atom: 0,
+        local_atom: 0,
+    })
+    defer export_module.destroy()
+    let mut export_limits = VerifierLimits.canonical()
+    export_limits.max_exports = 0
+    match verify_script_module_with_limits(export_module, export_limits) {
+        Ok(_) => assert_msg(false, "export limit accepted"),
+        Err(error) => assert_msg(
+            error.code() == "limit_exceeded",
+            "export limit: " ++ error.code(),
+        ),
+    }
+    println("limits and hard bounds ok")
+}
+
+fn test_fuzz_robustness() -> void {
+    let module = make_wire_module(simple_wire_code())
+    defer module.destroy()
+    let encoded = encode_bytecode(module) catch |_| {
+        assert_msg(false, "encode fuzz fixture")
+        return
+    }
+    defer encoded.destroy()
+
+    let mut index = 0
+    while index < encoded.len() {
+        let current = encoded.at(index) orelse { 0 }
+        let replacement = (if current == 0 { 1 } else { 0 }) as u8
+        let mutated = with_u8(encoded, index, replacement)
+        match verify_bytes(mutated) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        mutated.destroy()
+        index += 1
+    }
+
+    let mut opcode: i64 = 0
+    while opcode < 256 {
+        let code = Vec[Instruction].with_capacity(2)
+        code.push(Instruction.make(opcode as u8, 0, 0, 0, 0))
+        code.push(Instruction.make(O_RETURN, 0, 0, 0, 0))
+        let candidate = make_wire_module(code)
+        match verify_bytecode(candidate) {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        candidate.destroy()
+        opcode += 1
+    }
+    println("fuzz robustness ok")
+}
+
+fn main() -> i64 {
+    test_valid_wire_module()
+    test_source_identity_check()
+    test_wire_header_rejections()
+    test_wire_truncation_and_section_shape()
+    test_wire_instruction_rejections()
+    test_wire_cfg_and_control_stack()
+    test_valid_runtime_module()
+    test_runtime_reference_rejections()
+    test_runtime_module_table_rejections()
+    test_runtime_closure_and_entry_checks()
+    test_runtime_cfg_and_register_checks()
+    test_limits_and_hard_bounds()
+    test_fuzz_robustness()
+    println("dwu-118 verifier tests passed")
+    return 0
+}
