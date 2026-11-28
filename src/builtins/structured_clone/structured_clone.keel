@@ -13,6 +13,7 @@ package builtins.structured_clone
 
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
+import std.math.{is_nan}
 
 pub const DEFAULT_MAX_DEPTH: i64 = 128
 pub const DEFAULT_MAX_NODES: i64 = 65536
@@ -475,6 +476,14 @@ impl CloneGraph {
         if node.kind != CloneNodeKind.Map {
             return
         }
+        let mut i = 0
+        while i < node.children.len() {
+            if self.keys_same_value_zero(node.children.iter_get(i), key) {
+                let _ = node.children.set(i + 1, value)
+                return
+            }
+            i += 2
+        }
         node.children.push(key)
         node.children.push(value)
     }
@@ -487,7 +496,43 @@ impl CloneGraph {
         if node.kind != CloneNodeKind.Set {
             return
         }
+        let mut i = 0
+        while i < node.children.len() {
+            if self.keys_same_value_zero(node.children.iter_get(i), value) {
+                return
+            }
+            i += 1
+        }
         node.children.push(value)
+    }
+
+    fn keys_same_value_zero(self, left: i64, right: i64) -> bool {
+        if left == right {
+            return true
+        }
+        if left < 0 || left >= self.nodes.len() || right < 0 || right >= self.nodes.len() {
+            return false
+        }
+        let left_node = self.nodes.iter_get(left)
+        let right_node = self.nodes.iter_get(right)
+        if left_node.kind != right_node.kind {
+            return false
+        }
+        return match left_node.kind {
+            CloneNodeKind.Undefined => true,
+            CloneNodeKind.Null => true,
+            CloneNodeKind.Bool => left_node.bool_value == right_node.bool_value,
+            CloneNodeKind.Number => {
+                if is_nan(left_node.number_value) && is_nan(right_node.number_value) {
+                    true
+                } else {
+                    left_node.number_value == right_node.number_value
+                }
+            },
+            CloneNodeKind.BigInt => left_node.int_value == right_node.int_value,
+            CloneNodeKind.String => left_node.text_value == right_node.text_value,
+            _ => false,
+        }
     }
 
     pub fn buffer_set(self, buffer: i64, index: i64, byte: u8) -> void {
@@ -770,15 +815,6 @@ fn serialize_value(source: CloneGraph, source_id: i64, depth: i64,
         _ => {},
     }
 
-    let mut serialized = empty_node(node.kind)
-    serialized.bool_value = node.bool_value
-    serialized.number_value = node.number_value
-    serialized.int_value = node.int_value
-    serialized.aux_value = node.aux_value
-    serialized.flags = node.flags
-    serialized.text_value = node.text_value
-    serialized.text_value2 = node.text_value2
-
     let mut transferred = false
     match node.kind {
         CloneNodeKind.ArrayBuffer => {
@@ -794,14 +830,6 @@ fn serialize_value(source: CloneGraph, source_id: i64, depth: i64,
                 ))
             }
             try state.account_node(node.bytes.len())
-            let mut copy = Vec[u8].with_capacity(node.bytes.len())
-            let mut i = 0
-            while i < node.bytes.len() {
-                copy.push(node.bytes.iter_get(i))
-                i += 1
-            }
-            serialized.bytes = copy
-            serialized.bool_value = false
             transferred = state.transfer.contains(source_id)
         },
         CloneNodeKind.TypedArray => {
@@ -887,6 +915,31 @@ fn serialize_value(source: CloneGraph, source_id: i64, depth: i64,
         CloneNodeKind.Symbol => {},
         CloneNodeKind.Function => {},
         CloneNodeKind.HostHandle => {},
+    }
+
+    let mut serialized = empty_node(node.kind)
+    serialized.bool_value = node.bool_value
+    serialized.number_value = node.number_value
+    serialized.int_value = node.int_value
+    serialized.aux_value = node.aux_value
+    serialized.flags = node.flags
+    serialized.text_value = node.text_value
+    serialized.text_value2 = node.text_value2
+
+    match node.kind {
+        CloneNodeKind.ArrayBuffer => {
+            serialized.bool_value = false
+            serialized.bytes.reserve(node.bytes.len())
+            let mut i = 0
+            while i < node.bytes.len() {
+                serialized.bytes.push(node.bytes.iter_get(i))
+                i += 1
+            }
+        },
+        CloneNodeKind.RegExp => {
+            serialized.int_value = 0
+        },
+        _ => {},
     }
 
     let out_id = out.nodes.len()
@@ -993,7 +1046,7 @@ pub fn structured_serialize(
     }
 
     let state = SerializeState.create(options.limits)
-    errdefer state.destroy()
+    defer state.destroy()
     try validate_transfer_list(source, options.transfer, state)
 
     let out = SerializedGraph.new(options.limits)
@@ -1111,15 +1164,6 @@ fn deserialize_value(serialized: SerializedGraph, serialized_id: i64, depth: i64
         _ => {},
     }
 
-    let mut restored = empty_node(node.kind)
-    restored.bool_value = node.bool_value
-    restored.number_value = node.number_value
-    restored.int_value = node.int_value
-    restored.aux_value = node.aux_value
-    restored.flags = node.flags
-    restored.text_value = node.text_value
-    restored.text_value2 = node.text_value2
-
     match node.kind {
         CloneNodeKind.ArrayBuffer => {
             if node.bool_value {
@@ -1134,14 +1178,6 @@ fn deserialize_value(serialized: SerializedGraph, serialized_id: i64, depth: i64
                 ))
             }
             try state.account_node(node.bytes.len())
-            let mut copy = Vec[u8].with_capacity(node.bytes.len())
-            let mut i = 0
-            while i < node.bytes.len() {
-                copy.push(node.bytes.iter_get(i))
-                i += 1
-            }
-            restored.bytes = copy
-            restored.bool_value = false
         },
         CloneNodeKind.TypedArray => {
             if node.children.len() != 1 {
@@ -1213,6 +1249,31 @@ fn deserialize_value(serialized: SerializedGraph, serialized_id: i64, depth: i64
         CloneNodeKind.Symbol => {},
         CloneNodeKind.Function => {},
         CloneNodeKind.HostHandle => {},
+    }
+
+    let mut restored = empty_node(node.kind)
+    restored.bool_value = node.bool_value
+    restored.number_value = node.number_value
+    restored.int_value = node.int_value
+    restored.aux_value = node.aux_value
+    restored.flags = node.flags
+    restored.text_value = node.text_value
+    restored.text_value2 = node.text_value2
+
+    match node.kind {
+        CloneNodeKind.ArrayBuffer => {
+            restored.bool_value = false
+            restored.bytes.reserve(node.bytes.len())
+            let mut i = 0
+            while i < node.bytes.len() {
+                restored.bytes.push(node.bytes.iter_get(i))
+                i += 1
+            }
+        },
+        CloneNodeKind.RegExp => {
+            restored.int_value = 0
+        },
+        _ => {},
     }
 
     let out_id = out.nodes.len()
@@ -1329,7 +1390,7 @@ pub fn structured_deserialize(serialized: SerializedGraph) -> Result[CloneGraph,
     let out = CloneGraph.new()
     errdefer out.destroy()
     let state = DeserializeState.create(serialized.limits)
-    errdefer state.destroy()
+    defer state.destroy()
 
     let root = try deserialize_value(serialized, serialized.root, 0, state, out)
     let mut result = out
