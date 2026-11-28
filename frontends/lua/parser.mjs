@@ -101,6 +101,15 @@ export class Parser {
         });
     }
 
+    errorAtSpan(detail, span, code = 'parser-error') {
+        throw new LuaParseError(detail, {
+            filename: this.filename,
+            source: this.source,
+            span,
+            code,
+        });
+    }
+
     expected(description, token = this.current()) {
         this.error(`${description} expected near '${tokenText(token)}'`, token, 'expected-token');
     }
@@ -284,12 +293,12 @@ export class Parser {
         let test = this.parseExpression();
         this.expectKeyword('then');
         let body = this.parseBlock(new Set(['end', 'else', 'elseif']));
-        branches.push({ test, body });
+        branches.push(createNode('IfBranch', test.span.start, body.span.end, { test, body }));
         while (this.matchKeyword('elseif')) {
             test = this.parseExpression();
             this.expectKeyword('then');
             body = this.parseBlock(new Set(['end', 'else', 'elseif']));
-            branches.push({ test, body });
+            branches.push(createNode('IfBranch', test.span.start, body.span.end, { test, body }));
         }
         if (this.matchKeyword('else')) {
             elseBody = this.parseBlock(new Set(['end']));
@@ -521,7 +530,7 @@ export class Parser {
         }
         for (const target of targets) {
             if (!isAssignable(target)) {
-                this.error('syntax error: invalid assignment target', this.current(),
+                this.errorAtSpan('syntax error: invalid assignment target', target.span,
                     'invalid-lvalue');
             }
         }

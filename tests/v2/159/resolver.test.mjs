@@ -132,6 +132,12 @@ test('root environment is an environment upvalue and globals use it', () => {
     assert.equal(missing.isGlobal, true);
     assert.equal(missing.resolution.environment.kind, 'upvalue');
     assert.equal(missing.resolution.environment.upvalue, ast.upvalues[0]);
+    const nested = resolve('local function f() return missing end');
+    assert.deepEqual({
+        kind: nested.body[0].function.upvalues[0].kind,
+        slot: nested.body[0].function.upvalues[0].slot,
+    }, { kind: 'upvalue', slot: 0 });
+    assert.equal(nested.body[0].function.upvalues[0].source, nested.upvalues[0]);
     assert.equal(g.isGlobal, true);
     assert.deepEqual(ast.globals.map(global => global.name), ['missing', '_G']);
     assert.equal(ast.analysis, ast.semantics);
@@ -165,7 +171,8 @@ test('local _ENV shadows globals and is captured lexically by nested functions',
     assert.equal(f.body.body[0].values[0].resolution.environment.upvalue, f.upvalues[0]);
     assert.equal(f.body.body[0].values[1].resolution.upvalue, f.upvalues[0]);
     assert.equal(w.resolution.environment.binding, innerEnvironment);
-    assert.equal(first.initialised, false);
+    assert.equal(first.initialised, true);
+    assert.equal(first.hasInitializer, true);
     assert.deepEqual(new Set(ast.globals.map(global => global.name)), new Set(['x', 'y', 'w']));
 });
 

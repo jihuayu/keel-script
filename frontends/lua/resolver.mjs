@@ -8,6 +8,9 @@ const MAX_UPVALUES = 255;
 function contextBase(mode, site, fields = {}) {
     return {
         mode,
+        multiple: mode === 'multi',
+        single: mode === 'single',
+        discard: mode === 'discard',
         site,
         index: fields.index ?? 0,
         last: fields.last ?? false,
@@ -21,11 +24,15 @@ function contextBase(mode, site, fields = {}) {
 
 function applyContext(node, context) {
     node.valueContext = context;
+    node.context = context;
     node.resultMode = context.mode === 'multi'
         ? 'all'
         : context.mode === 'discard' ? 'discard' : 1;
     node.multiValue = context.mode === 'multi';
     node.adjustedToOne = context.mode === 'single';
+    node.isMultiResult = context.mode === 'multi';
+    node.isSingleResult = context.mode === 'single';
+    node.isDiscarded = context.mode === 'discard';
     return node;
 }
 
@@ -106,6 +113,7 @@ export class Resolver {
             isMethod: options.isMethod ?? false,
             displayName: options.displayName ?? null,
             upvalues: [],
+        captures: null,
             upvalueByKey: new Map(),
             globals: [],
             parameters: [],
@@ -121,6 +129,7 @@ export class Resolver {
             selfParameter: null,
         };
         if (parent) parent.children.push(info);
+        info.captures = info.upvalues;
         this.functions.push(info);
         return info;
     }
@@ -185,6 +194,7 @@ export class Resolver {
             kind,
             attribute,
             readonly,
+            isReadonly: readonly,
             const: kind === 'const',
             toClose: kind === 'close',
             implicit: options.implicit ?? false,
@@ -257,13 +267,18 @@ export class Resolver {
             id: this.nextUpvalueId++,
             name,
             kind,
+            captureKind: kind,
             index: info.upvalues.length,
             slot,
+            captureSlot: slot,
             source: source.kind === 'local' ? source.binding
                 : source.kind === 'upvalue' ? source.upvalue : source.binding,
             binding: sourceBinding,
             readonly,
             isReadonly: readonly,
+            readOnly: readonly,
+            capture: [kind, slot],
+            descriptor: { kind, slot },
             function: info,
             functionId: info.id,
             captured: false,
@@ -278,6 +293,11 @@ export class Resolver {
         } else if (source.kind === 'upvalue') {
             source.upvalue.captured = true;
             source.upvalue.capturedBy.push(info.id);
+            if (source.upvalue.kind === 'environment' && source.upvalue.binding) {
+                source.upvalue.binding.captured = true;
+                source.upvalue.binding.captureCount += 1;
+                source.upvalue.binding.capturedBy.push(info.id);
+            }
         } else if (source.binding) {
             source.binding.captured = true;
             source.binding.captureCount += 1;
@@ -297,7 +317,7 @@ export class Resolver {
         if (local !== null) return { kind: 'local', binding: local };
         if (parent.parent === null) {
             if (name === '_ENV') {
-                return { kind: 'environment', binding: parent.environment };
+                return { kind: 'upvalue', upvalue: parent.upvalues[0] };
             }
             return null;
         }
@@ -627,6 +647,7 @@ export class Resolver {
         node.parentFunctionId = parent.id;
         node.analysis = info;
         node.upvalues = info.upvalues;
+        node.captures = info.upvalues;
         node.locals = info.locals;
         node.scope = root;
         info.currentBlock = null;
@@ -653,16 +674,21 @@ export class Resolver {
             case 'LocalStatement': {
                 this.resolveExpressionList(node.values, 'local', node.names.length);
                 node.declared = [];
-                for (const name of node.names) {
+                for (let index = 0; index < node.names.length; index += 1) {
+                    const name = node.names[index];
                     let kind = 'local';
                     if (name.attribute === 'const') kind = 'const';
                     else if (name.attribute === 'close') kind = 'close';
                     const binding = this.declareBinding(name, kind, block, {
                         attribute: name.attribute,
                         declaration: name,
+                        initialised: true,
                     });
-                    binding.initialised = false;
+                    binding.hasInitializer = index < node.values.length;
+                    binding.initializer = node.values[index] ?? null;
                     binding.initializerCount = node.values.length;
+                    name.initialised = true;
+                    name.hasInitializer = binding.hasInitializer;
                     node.declared.push(binding);
                 }
                 node.bindingCount = node.declared.length;
@@ -674,6 +700,7 @@ export class Resolver {
                     initialised: true,
                 });
                 binding.initializer = node.function;
+                binding.hasInitializer = true;
                 node.binding = binding;
                 this.resolveFunctionExpression(node.function);
                 return;
@@ -911,12 +938,17 @@ export class Resolver {
             id: this.nextUpvalueId++,
             name: '_ENV',
             kind: 'environment',
+            captureKind: 'environment',
             index: 0,
             slot: 0,
+            captureSlot: 0,
             source: environment,
             binding: environment,
             readonly: false,
             isReadonly: false,
+            readOnly: false,
+            capture: ['environment', 0],
+            descriptor: { kind: 'environment', slot: 0 },
             function: root,
             functionId: root.id,
             captured: false,
@@ -948,6 +980,7 @@ export class Resolver {
         this.chunk.labels = this.labels;
         this.chunk.gotos = this.gotos;
         this.chunk.upvalues = root.upvalues;
+        this.chunk.captures = root.upvalues;
         this.chunk.locals = root.locals;
         this.chunk.scope = rootBlock;
         this.chunk.functionId = root.id;
