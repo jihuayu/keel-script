@@ -700,6 +700,56 @@ test "largest array index stays sparse and updates length" {
     assert_eq(clone.nodes.iter_get(out_value).text_value, "replacement")
 }
 
+test "a sparse array write fits the default clone budget" {
+    let mut source = CloneGraph.new()
+    defer source.destroy()
+    let root = source.add_array(4194304)
+    source.set_root(root)
+    let first = source.add_string("first")
+    let replacement = source.add_string("replacement")
+    source.object_set(root, "4194303", first)
+
+    let options = CloneOptions.standard()
+    defer options.destroy()
+    let clone = must_clone(source, options, "sparse array under default limits")
+    defer clone.destroy()
+    let node = clone.nodes.iter_get(clone.root)
+    assert_eq(node.flags, 4194304)
+    assert_eq(node.children.len(), 0)
+    assert_eq(node.properties.len(), 1)
+    let out_value = property_value(clone, clone.root, "4194303")
+    assert_eq(clone.nodes.iter_get(out_value).text_value, "first")
+
+    source.array_set(root, 4194303, replacement)
+    assert_eq(property_value(source, root, "4194303"), replacement)
+    source.array_set_hole(root, 4194303)
+    assert_eq(source.nodes.iter_get(root).properties.len(), 0)
+    assert_eq(source.nodes.iter_get(root).children.len(), 0)
+    assert_eq(source.nodes.iter_get(root).flags, 4194304)
+}
+
+test "dense array growth preserves sparse entries in its path" {
+    let source = CloneGraph.new()
+    defer source.destroy()
+    let root = source.add_array(0)
+    let first = source.add_string("first")
+    let replacement = source.add_string("replacement")
+    source.object_set(root, "127", first)
+    source.array_set(root, 128, first)
+    source.object_set(root, "label", first)
+    assert_eq(source.nodes.iter_get(root).children.len(), 0)
+
+    source.array_set(root, 64, first)
+    source.object_set(root, "128", replacement)
+    let node = source.nodes.iter_get(root)
+    assert_eq(node.flags, 129)
+    assert_eq(node.children.len(), 129)
+    assert_eq(node.children.iter_get(127), first)
+    assert_eq(node.children.iter_get(128), replacement)
+    assert_eq(node.properties.len(), 1)
+    assert_eq(property_value(source, root, "label"), first)
+}
+
 test "two-phase serialization detaches before deserialization" {
     let mut source = CloneGraph.new()
     defer source.destroy()

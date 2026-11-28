@@ -24,7 +24,7 @@ pub const MAX_ALLOWED_DEPTH: i64 = 512
 const NODE_OVERHEAD_BYTES: i64 = 64
 const REFERENCE_OVERHEAD_BYTES: i64 = 16
 const MAX_ARRAY_INDEX: i64 = 4294967294
-const MAX_DENSE_ARRAY_ELEMENTS: i64 = DEFAULT_MAX_BYTES / REFERENCE_OVERHEAD_BYTES
+const MAX_DENSE_ARRAY_GAP: i64 = 64
 
 const SERIALIZE_COUNTER_NODES: i64 = 0
 const SERIALIZE_COUNTER_BYTES: i64 = 1
@@ -282,7 +282,7 @@ pub struct CloneNode {
     pub text_value: String,
     pub text_value2: String,
     pub children: Vec[i64],
-    /// High array indices are stored here as sparse entries.
+    /// Sparse array elements beyond the dense prefix are stored here.
     pub properties: Vec[CloneProperty],
     pub bytes: Vec[u8],
 }
@@ -311,6 +311,25 @@ fn empty_node(kind: CloneNodeKind) -> CloneNode {
         children: Vec[i64].new(),
         properties: Vec[CloneProperty].new(),
         bytes: Vec[u8].new(),
+    }
+}
+
+fn extend_dense_array(node: CloneNode, index: i64) -> void {
+    let first_new_index = node.children.len()
+    while node.children.len() <= index {
+        node.children.push(-1)
+    }
+    // Move any sparse entries now covered by the dense prefix.
+    let mut i = 0
+    while i < node.properties.len() {
+        let property = node.properties.iter_get(i)
+        let sparse_index = parse_array_index(property.key)
+        if sparse_index >= first_new_index && sparse_index <= index {
+            let _ = node.children.set(sparse_index, property.value)
+            let _ = node.properties.remove(i)
+        } else {
+            i += 1
+        }
     }
 }
 
@@ -496,13 +515,12 @@ impl CloneGraph {
         if node.kind != CloneNodeKind.Array {
             return
         }
-        if index >= MAX_DENSE_ARRAY_ELEMENTS && index >= node.children.len() {
-            // Keep high indices sparse so one write does not allocate every intervening hole.
+        if index - node.children.len() > MAX_DENSE_ARRAY_GAP {
             let entry: Option[i64] = if value == -1 { None } else { Some(value) }
             write_property(node.properties, fmt_i64(index), entry)
         } else {
-            while node.children.len() <= index {
-                node.children.push(-1)
+            if index >= node.children.len() {
+                extend_dense_array(node, index)
             }
             let _ = node.children.set(index, value)
         }
