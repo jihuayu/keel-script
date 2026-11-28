@@ -1,0 +1,497 @@
+//! Hot-reloadable HTTP policy middleware host with capability-scoped TS plugins.
+
+import std.collections.{Vec}
+import std.err.{TrapInfo, isolate}
+import std.fmt.{fmt_i64}
+import std.mem.{FrozenIsland}
+import std.sync.{Mutex, WaitGroup}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{contains}
+import x.script.{
+    HostCallCtx, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
+}
+import x.script.ts.{TsRuntime, compile_frozen_ts}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_island_get_root(handle: *mut void) -> *mut void
+extern "c" fn keel_island_retain_frozen(handle: *mut void) -> *mut void
+extern "c" fn keel_island_release_frozen(handle: *mut void) -> void
+extern "c" fn keel_systemstack_call(entry: extern "c" fn(i64) -> i64, arg: i64) -> i64
+extern "c" fn malloc(size: i64) -> i64
+extern "c" fn free(address: i64) -> void
+
+struct Audit {
+    bytes: i64,
+    handles: i64,
+}
+
+impl Audit {
+    fn read() -> Audit {
+        return Audit {
+            bytes: unsafe { keel_rt_audit_live_bytes() },
+            handles: unsafe { keel_rt_audit_live_handles() },
+        }
+    }
+
+    fn unchanged(self) -> void {
+        let after = Audit.read()
+        assert_msg(after.bytes - self.bytes == 0, "live_bytes_delta == 0")
+        assert_msg(after.handles - self.handles == 0, "live_handles_delta == 0")
+    }
+}
+
+struct PolicyDecision {
+    allow: bool,
+    status: i64,
+    action: String,
+    reason: String,
+    score: i64,
+    headers_to_add: Vec[String],
+}
+
+struct RequestFixture {
+    id: String,
+    json: String,
+    tenant_bits: i64,
+}
+
+struct EvalCall {
+    handle: *mut void,
+    request_id: String,
+    request_json: String,
+    tenant_payload: i64,
+    sandbox: SandboxLimits,
+    arena_budget: i64,
+    summary: String,
+}
+
+fn tenant_bits(rate_count: i64, flags: i64) -> i64 {
+    return (rate_count << 8) | (flags & 0xff)
+}
+
+fn flag_bit(name: String) -> i64 {
+    if name == "premium-routing" { return 1 }
+    if name == "strict-auth" { return 2 }
+    if name == "beta-scoring" { return 4 }
+    return 0
+}
+
+fn host_log(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if args.len() > 0 && args.iter_get(0).is_string() {
+        println("[plugin] " ++ ctx.realm.atoms.resolve(args.iter_get(0).atom_id()))
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn host_rate_count(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if args.len() == 0 {
+        return Err(ScriptError.runtime(ScriptErrKind.HostError, "HostError", "hostRateCount requires a tenant handle"))
+    }
+    let payload = ctx.realm.resolve_external(args.iter_get(0)) orelse {
+        return Err(ScriptError.runtime(ScriptErrKind.HostError, "HostError", "tenant handle is stale or invalid"))
+    }
+    return Ok(ScriptValue.from_i64((payload >> 8) & 0xffff))
+}
+
+fn host_feature_flag(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if args.len() < 2 || !args.iter_get(1).is_string() {
+        return Err(ScriptError.runtime(ScriptErrKind.HostError, "HostError", "hostFeatureFlag requires tenant and flag name"))
+    }
+    let payload = ctx.realm.resolve_external(args.iter_get(0)) orelse {
+        return Err(ScriptError.runtime(ScriptErrKind.HostError, "HostError", "tenant handle is stale or invalid"))
+    }
+    let name = ctx.realm.atoms.resolve(args.iter_get(1).atom_id())
+    let bit = flag_bit(name)
+    return Ok(ScriptValue.from_bool(bit != 0 && (payload & bit) != 0))
+}
+
+fn policy_limits(fuel: i64) -> SandboxLimits {
+    return SandboxLimits { fuel: fuel, max_call_depth: 32, max_objects: 4096 }
+}
+
+fn snapshot_error(err: ScriptError) -> ScriptError {
+    return ScriptError {
+        kind: err.kind,
+        name: "" ++ err.name,
+        message: "" ++ err.message,
+        file: "" ++ err.file,
+        line: err.line,
+        col: err.col,
+        stack: "" ++ err.stack,
+        thrown: err.thrown,
+    }
+}
+
+fn required_field(rt: TsRuntime, object: ScriptValue, name: String) -> Result[ScriptValue, ScriptError] {
+    return rt.vm.get_prop_fast_or_slow(object, rt.realm.atoms.intern(name), -1)
+}
+
+fn read_decision(rt: TsRuntime, value: ScriptValue) -> Result[PolicyDecision, ScriptError] {
+    if !value.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "plugin must return a PolicyDecision object"))
+    }
+    let allow_value = try required_field(rt, value, "allow")
+    let status_value = try required_field(rt, value, "status")
+    let action_value = try required_field(rt, value, "action")
+    let reason_value = try required_field(rt, value, "reason")
+    let score_value = try required_field(rt, value, "score")
+    let headers_value = try required_field(rt, value, "headers_to_add")
+    if !allow_value.is_bool() || !status_value.is_number() || !action_value.is_string() ||
+        !reason_value.is_string() || !score_value.is_number() || !headers_value.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "PolicyDecision fields have invalid types"))
+    }
+    let headers = Vec[String].with_capacity(4)
+    errdefer headers.destroy()
+    let length_value = try required_field(rt, headers_value, "length")
+    let count = if length_value.is_number() { length_value.as_f64() as i64 } else { 0 }
+    let mut index = 0
+    while index < count {
+        let item = try rt.vm.lang.get_elem(rt.vm, headers_value, ScriptValue.from_i64(index))
+        if !item.is_string() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "headers_to_add must contain strings"))
+        }
+        headers.push("" ++ rt.realm.atoms.resolve(item.atom_id()))
+        index += 1
+    }
+    return Ok(PolicyDecision {
+        allow: allow_value.payload != 0,
+        status: status_value.as_f64() as i64,
+        action: "" ++ rt.realm.atoms.resolve(action_value.atom_id()),
+        reason: "" ++ rt.realm.atoms.resolve(reason_value.atom_id()),
+        score: score_value.as_f64() as i64,
+        headers_to_add: headers,
+    })
+}
+
+fn evaluate_request_inner(handle: *mut void, request_json: String, tenant_payload: i64,
+    sandbox: SandboxLimits, arena_budget: i64) -> Result[PolicyDecision, ScriptError] {
+    let share = unsafe { keel_island_retain_frozen(handle) }
+    defer { unsafe { keel_island_release_frozen(share) } }
+    let module = unsafe { *(keel_island_get_root(share) as *mut ScriptModule) }
+    let rt = try TsRuntime.with_limits(sandbox, arena_budget)
+    defer rt.destroy()
+    let _ = try rt.register_fn("hostLog", host_log)
+    let _ = try rt.register_fn("hostRateCount", host_rate_count)
+    let _ = try rt.register_fn("hostFeatureFlag", host_feature_flag)
+
+    let mut tenant_handle = ScriptValue.undefined()
+    let evaluation = with (mem: rt.string_arena) {
+        tenant_handle = rt.realm.register_external(tenant_payload)
+        rt.realm.set_global("__requestJSON", ScriptValue.from_atom(rt.realm.atoms.intern(request_json)), false)
+        rt.realm.set_global("__tenantContext", tenant_handle, false)
+        let module_id = try rt.realm.register_module_owned(module, false)
+        rt.vm.eval_module(module_id)
+    }
+    let value = match evaluation {
+        Ok(result) => result,
+        Err(err) => { return Err(snapshot_error(err)) },
+    }
+    let decision = read_decision(rt, value) catch |err| {
+        return Err(snapshot_error(err))
+    }
+    let released = rt.realm.release_external(tenant_handle)
+    assert_msg(released == Some(tenant_payload), "request tenant handle releases exactly once")
+    return Ok(decision)
+}
+
+fn evaluate_request(handle: *mut void, request_json: String, tenant_payload: i64,
+    sandbox: SandboxLimits, arena_budget: i64) -> Result[PolicyDecision, String] {
+    let isolated: Result[Result[PolicyDecision, String], TrapInfo] = isolate(|| -> Result[PolicyDecision, String] {
+        let inner: Result[PolicyDecision, String] = match evaluate_request_inner(handle, request_json, tenant_payload, sandbox, arena_budget) {
+            Ok(decision) => Ok(decision),
+            Err(err) => Err(err.format()),
+        }
+        return inner
+    })
+    let result = isolated catch |trap| {
+        return Err("RuntimeTrap: " ++ trap.message)
+    }
+    return result
+}
+
+fn fallback_decision(reason: String) -> PolicyDecision {
+    let headers = Vec[String].with_capacity(1)
+    headers.push("retry-after: 1")
+    return PolicyDecision {
+        allow: false,
+        status: 503,
+        action: "fallback",
+        reason: reason,
+        score: 0,
+        headers_to_add: headers,
+    }
+}
+
+fn decision_summary(id: String, decision: PolicyDecision) -> String {
+    defer decision.headers_to_add.destroy()
+    let mut header_signature = "-"
+    let mut index = 0
+    while index < decision.headers_to_add.len() {
+        if index == 0 { header_signature = "" }
+        else { header_signature = header_signature ++ "+" }
+        header_signature = header_signature ++ decision.headers_to_add.iter_get(index)
+        index += 1
+    }
+    return id ++ "=" ++ fmt_i64(decision.status) ++ ":" ++ decision.action ++ ":" ++
+        fmt_i64(decision.score) ++ ":" ++ header_signature
+}
+
+@export(abi: .c)
+fn policy_eval_on_system_stack(state_address: i64) -> i64 {
+    let mut call = unsafe { ptr_load[EvalCall](state_address, 0) }
+    let result = evaluate_request(call.handle, call.request_json, call.tenant_payload, call.sandbox, call.arena_budget)
+    call.summary = match result {
+        Ok(decision) => decision_summary(call.request_id, decision),
+        Err(message) => decision_summary(call.request_id, fallback_decision(message)),
+    }
+    unsafe { ptr_store[EvalCall](state_address, 0, call) }
+    return 0
+}
+
+fn evaluate_on_worker_stack(handle: *mut void, request_id: String, request_json: String,
+    tenant_payload: i64, sandbox: SandboxLimits, arena_budget: i64) -> String {
+    let state_address = unsafe { malloc(sizeof[EvalCall]() as i64) }
+    if state_address == 0 {
+        return request_id ++ "=503:fallback:0:retry-after: 1"
+    }
+    let call = EvalCall {
+        handle: handle,
+        request_id: request_id,
+        request_json: request_json,
+        tenant_payload: tenant_payload,
+        sandbox: sandbox,
+        arena_budget: arena_budget,
+        summary: "",
+    }
+    unsafe { ptr_store[EvalCall](state_address, 0, call) }
+    let status = unsafe { keel_systemstack_call(policy_eval_on_system_stack, state_address) }
+    let completed = unsafe { ptr_load[EvalCall](state_address, 0) }
+    let summary = if status == 0 { completed.summary } else {
+        completed.request_id ++ "=503:fallback:0:retry-after: 1"
+    }
+    unsafe { free(state_address) }
+    return summary
+}
+
+fn request_fixture(id: String, method: String, request_path: String, tenant: String,
+    ip: String, rate: i64, flags: i64) -> RequestFixture {
+    let json = "{\"id\":\"" ++ id ++ "\",\"method\":\"" ++ method ++
+        "\",\"path\":\"" ++ request_path ++ "\",\"tenant\":\"" ++ tenant ++
+        "\",\"headers\":{\"x-tier\":\"gold\"},\"body_json\":\"{}\",\"ip\":\"" ++ ip ++ "\"}"
+    return RequestFixture { id: id, json: json, tenant_bits: tenant_bits(rate, flags) }
+}
+
+fn dispatch_batch(handle: *mut void, move requests: Vec[RequestFixture],
+    sandbox: SandboxLimits, arena_budget: i64) -> Result[String, ScriptError] {
+    defer requests.destroy()
+    let outputs = Mutex[String].create("")
+    defer outputs.destroy()
+    let ready = WaitGroup.create()
+    defer ready.destroy()
+    ready.add(requests.len())
+    let manager = TaskMgr.isolated(3, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+
+    let mut index = 0
+    while index < requests.len() {
+        let request = requests.iter_get(index)
+        let request_id = request.id
+        let request_json = request.json
+        let payload = request.tenant_bits
+        match scope.spawn(move || {
+            ready.done()
+            ready.wait() catch |_| {
+                let _ = outputs.update(|all| { return all ++ "|" ++ request_id ++ "=503:join-failed:0:-" })
+                return
+            }
+            let summary = evaluate_on_worker_stack(handle, request_id, request_json, payload, sandbox, arena_budget)
+            let _ = outputs.update(|all| { return all ++ "|" ++ summary })
+        }) {
+            Ok(_) => {},
+            Err(_) => assert_msg(false, "policy worker admission failed"),
+        }
+        index += 1
+    }
+    assert_msg(scope.join() == 0, "policy worker batch joins cleanly")
+    return Ok(outputs.get())
+}
+
+fn plugin_v1_source() -> String {
+    return "interface RequestInput {\n" ++
+        "  id: string; method: string; path: string; tenant: string;\n" ++
+        "  headers: Record<string, string>; body_json: string; ip: string;\n" ++
+        "}\n" ++
+        "interface Decision {\n" ++
+        "  allow: boolean; status: number; action: string; reason: string;\n" ++
+        "  score: number; headers_to_add: string[];\n" ++
+        "}\n" ++
+        "const request: RequestInput = JSON.parse(__requestJSON);\n" ++
+        "const tenantContext = __tenantContext;\n" ++
+        "hostLog('policy-v1 ' + request.id + ' ' + request.path);\n" ++
+        "const ambient = typeof fetch !== 'undefined' || typeof require !== 'undefined' || typeof process !== 'undefined';\n" ++
+        "const pathAllowed = new Set(['/api/orders', '/api/profile']).has(request.path);\n" ++
+        "const scopes = new Set(['orders', 'profile', 'admin']);\n" ++
+        "const required = new Set(['orders']);\n" ++
+        "const scopeAllowed = scopes.intersection(required).has('orders');\n" ++
+        "const exactPath = new RegExp('^' + RegExp.escape(request.path) + '$').test(request.path);\n" ++
+        "const rateCount = hostRateCount(tenantContext);\n" ++
+        "const premium = hostFeatureFlag(tenantContext, 'premium-routing');\n" ++
+        "const tierBonus = request.headers['x-tier'] === 'gold' ? 4 : 0;\n" ++
+        "const score = Math.sumPrecise([40, pathAllowed ? 10 : 0, premium ? 10 : 0, exactPath ? 2 : 0, tierBonus]);\n" ++
+        "let allow = true, status = 200, action = 'route', reason = 'policy_v1_match';\n" ++
+        "if (ambient) { allow = false; status = 500; action = 'deny'; reason = 'ambient_capability'; }\n" ++
+        "else if (!scopeAllowed || !exactPath) { allow = false; status = 400; action = 'deny'; reason = 'invalid_route'; }\n" ++
+        "else if (!pathAllowed) { allow = false; status = 403; action = 'deny'; reason = 'path_not_allowlisted_v1'; }\n" ++
+        "else if (rateCount >= 10) { allow = false; status = 429; action = 'rate-limit'; reason = 'tenant_rate_limit'; }\n" ++
+        "const headers_to_add: string[] = allow ? ['x-policy-version: v1'] : [];\n" ++
+        "const decision: Decision = { allow, status, action, reason, score, headers_to_add };\n" ++
+        "decision;"
+}
+
+fn plugin_v2_source() -> String {
+    return "interface RequestInput {\n" ++
+        "  id: string; method: string; path: string; tenant: string;\n" ++
+        "  headers: Record<string, string>; body_json: string; ip: string;\n" ++
+        "}\n" ++
+        "interface Decision {\n" ++
+        "  allow: boolean; status: number; action: string; reason: string;\n" ++
+        "  score: number; headers_to_add: string[];\n" ++
+        "}\n" ++
+        "const request: RequestInput = JSON.parse(__requestJSON);\n" ++
+        "const tenantContext = __tenantContext;\n" ++
+        "hostLog('policy-v2 ' + request.id + ' ' + request.path);\n" ++
+        "const ambient = typeof fetch !== 'undefined' || typeof require !== 'undefined' || typeof process !== 'undefined';\n" ++
+        "const pathAllowed = new Set(['/api/orders', '/api/profile', '/api/checkout', '/api/invoices']).has(request.path);\n" ++
+        "const scopes = new Set(['orders', 'profile', 'checkout', 'admin']);\n" ++
+        "const required = new Set(['orders', 'checkout']);\n" ++
+        "const scopeAllowed = scopes.intersection(required).size === 2;\n" ++
+        "const exactPath = new RegExp('^' + RegExp.escape(request.path) + '$').test(request.path);\n" ++
+        "const rateCount = hostRateCount(tenantContext);\n" ++
+        "const premium = hostFeatureFlag(tenantContext, 'premium-routing');\n" ++
+        "const tierBonus = request.headers['x-tier'] === 'gold' ? 5 : 0;\n" ++
+        "const score = Math.sumPrecise([50, pathAllowed ? 20 : 0, premium ? 15 : 0, exactPath ? 5 : 0, tierBonus]);\n" ++
+        "let allow = true, status = 200, action = 'route', reason = 'policy_v2_match';\n" ++
+        "if (ambient) { allow = false; status = 500; action = 'deny'; reason = 'ambient_capability'; }\n" ++
+        "else if (!scopeAllowed || !exactPath) { allow = false; status = 400; action = 'deny'; reason = 'invalid_route'; }\n" ++
+        "else if (!pathAllowed) { allow = false; status = 403; action = 'deny'; reason = 'path_not_allowlisted_v2'; }\n" ++
+        "else if (rateCount >= 10) { allow = false; status = 429; action = 'rate-limit'; reason = 'tenant_rate_limit'; }\n" ++
+        "const headers_to_add: string[] = allow ? ['x-policy-version: v2', 'x-rule-score: ' + score] : [];\n" ++
+        "const decision: Decision = { allow, status, action, reason, score, headers_to_add };\n" ++
+        "decision;"
+}
+
+fn plugin_v4_source() -> String {
+    return "const request = JSON.parse(__requestJSON);\n" ++
+        "let spins = 0;\n" ++
+        "while (true) { spins += 1; }\n" ++
+        "({ allow: true, status: 200, action: 'route', reason: request.id, score: spins, headers_to_add: [] });"
+}
+
+fn v1_requests() -> Vec[RequestFixture] {
+    let requests = Vec[RequestFixture].new()
+    requests.push(request_fixture("r1", "GET", "/api/orders", "acme", "10.0.0.1", 3, 1))
+    requests.push(request_fixture("r2", "GET", "/api/checkout", "acme", "10.0.0.2", 1, 1))
+    requests.push(request_fixture("r3", "GET", "/api/orders", "beta", "10.0.0.3", 12, 0))
+    requests.push(request_fixture("r4", "POST", "/api/profile", "premium", "10.0.0.4", 2, 3))
+    return requests
+}
+
+fn checkout_request() -> Vec[RequestFixture] {
+    let requests = Vec[RequestFixture].new()
+    requests.push(request_fixture("r2", "GET", "/api/checkout", "acme", "10.0.0.2", 1, 1))
+    return requests
+}
+
+fn runaway_request() -> Vec[RequestFixture] {
+    let requests = Vec[RequestFixture].new()
+    requests.push(request_fixture("r4", "GET", "/api/orders", "acme", "10.0.0.1", 1, 1))
+    return requests
+}
+
+fn verify_external_handles() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    let first = rt.realm.register_external(0x1234)
+    let stale = ScriptValue.from_external(first.payload as u32, first.aux + 1)
+    assert_msg(rt.realm.resolve_external(stale) == None, "wrong handle generation is rejected")
+    assert_msg(rt.realm.release_external(first) == Some(0x1234), "valid tenant handle releases")
+    let second = rt.realm.register_external(0x5678)
+    assert_msg(second.payload == first.payload && second.aux != first.aux, "slot reuse advances the generation")
+    assert_msg(rt.realm.resolve_external(first) == None, "released handle cannot resolve a reused slot")
+    assert_msg(rt.realm.release_external(second) == Some(0x5678), "replacement handle releases")
+    return Ok(void)
+}
+
+fn run() -> Result[void, ScriptError] {
+    let baseline = Audit.read()
+    let standard = policy_limits(100000)
+    let constrained = policy_limits(300)
+
+    println("[host] compiling plugin v1")
+    let v1 = try compile_frozen_ts("<plugin:v1>", plugin_v1_source(), 2 * 1024 * 1024)
+    let FrozenIsland { handle: v1_handle } = move v1
+    println("[host] dispatching plugin v1")
+    let v1_results = try dispatch_batch(v1_handle, move v1_requests(), standard, 4 * 1024 * 1024)
+    assert_msg(contains(v1_results, "r1=200:route:66:x-policy-version: v1"), "v1 routes the orders request")
+    assert_msg(contains(v1_results, "r2=403:deny:56:-"), "v1 rejects checkout by its path allowlist")
+    assert_msg(contains(v1_results, "r3=429:rate-limit:56:-"), "v1 applies the tenant rate limit")
+    assert_msg(contains(v1_results, "r4=200:route:66:x-policy-version: v1"), "v1 routes the profile request")
+    println("[v1] " ++ v1_results)
+
+    println("[host] staging plugin v2 while v1 remains active")
+    let v2 = try compile_frozen_ts("<plugin:v2>", plugin_v2_source(), 2 * 1024 * 1024)
+    let FrozenIsland { handle: v2_handle } = move v2
+    let staged = try dispatch_batch(v1_handle, move checkout_request(), standard, 4 * 1024 * 1024)
+    assert_msg(contains(staged, "r2=403:deny:56:-"), "v1 keeps serving while v2 is staged")
+    unsafe { keel_island_release_frozen(v1_handle) }
+    baseline.unchanged()
+
+    let v2_results = try dispatch_batch(v2_handle, move v1_requests(), standard, 4 * 1024 * 1024)
+    assert_msg(contains(v2_results, "r1=200:route:95:x-policy-version: v2"), "v2 replaces the scoring policy")
+    assert_msg(contains(v2_results, "r2=200:route:95:x-policy-version: v2"), "v2 allowlists checkout")
+    assert_msg(contains(v2_results, "r3=429:rate-limit:80:-"), "v2 preserves the tenant rate limit")
+    println("[v2] " ++ v2_results)
+    baseline.unchanged()
+
+    match compile_frozen_ts("<plugin:v3>", "interface Broken { value: number }\nconst broken: number = ;", 2 * 1024 * 1024) {
+        Ok(_) => assert_msg(false, "v3 syntax error must be rejected"),
+        Err(err) => {
+            assert_msg(err.kind == ScriptErrKind.SyntaxError, "v3 rejection returns a structured SyntaxError")
+            assert_msg(err.file == "<plugin:v3>", "v3 diagnostic identifies the plugin source")
+            println("[v3] rejected " ++ err.name ++ " at " ++ fmt_i64(err.line) ++ ":" ++ fmt_i64(err.col))
+        },
+    }
+    let after_v3 = try dispatch_batch(v2_handle, move checkout_request(), standard, 4 * 1024 * 1024)
+    assert_msg(contains(after_v3, "r2=200:route:95:x-policy-version: v2"), "v2 remains active after v3 rejection")
+    baseline.unchanged()
+
+    let v4 = try compile_frozen_ts("<plugin:v4>", plugin_v4_source(), 2 * 1024 * 1024)
+    let FrozenIsland { handle: v4_handle } = move v4
+    let contained = try dispatch_batch(v4_handle, move runaway_request(), constrained, 2 * 1024 * 1024)
+    assert_msg(contains(contained, "r4=503:fallback:0:retry-after: 1"), "v4 runaway is contained as HTTP 503")
+    println("[v4] " ++ contained)
+    unsafe { keel_island_release_frozen(v4_handle) }
+    let recovered = try dispatch_batch(v2_handle, move checkout_request(), standard, 4 * 1024 * 1024)
+    assert_msg(contains(recovered, "r2=200:route:95:x-policy-version: v2"), "host recovers on v2 after containment")
+    println("[rollback] " ++ recovered)
+    baseline.unchanged()
+
+    try verify_external_handles()
+    unsafe { keel_island_release_frozen(v2_handle) }
+    baseline.unchanged()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    run() catch |error| {
+        println(error.format())
+        return 1
+    }
+    println("live_bytes_delta == 0")
+    println("live_handles_delta == 0")
+    println("rule_engine_host PASS")
+    return 0
+}
