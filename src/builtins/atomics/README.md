@@ -27,10 +27,10 @@ by argument coercion:
 
 - index conversion is `ToIndex` and happens before operand or timeout
   conversion;
-- BigInt views require BigInt operands, while Number-indexed views reject
-  BigInt operands;
-- `store` returns the coerced value before element-width narrowing, matching
-  the JavaScript result;
+- BigInt views apply `ToBigInt` to BigInt, Boolean, and integer String
+  operands. Number views reject BigInt operands;
+- `store` returns an `AtomicsValue` containing the coerced Number or BigInt
+  before element-width narrowing;
 - loads and fetch operations return the value exposed by the typed-array
   element type.
 

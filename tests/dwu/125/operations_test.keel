@@ -348,6 +348,38 @@ test "validation ordering precedes operand coercion" {
     assert_eq(load(big, 0), -7)
 }
 
+test "BigInt views coerce booleans and integer strings before narrowing" {
+    let signed = exclusive_view(TypedArrayKind.BigInt64, 1)
+    defer signed.destroy()
+    let unsigned = exclusive_view(TypedArrayKind.BigUint64, 1)
+    defer unsigned.destroy()
+
+    for view in [signed, unsigned] {
+        match Atomics.store(view, at(0), AtomicsValue.boolean(true)) {
+            Ok(AtomicsValue.BigInt(value)) => assert_eq(value, 1),
+            Ok(_) => assert_msg(false, "store must return BigInt 1"),
+            Err(error) => assert_msg(false, error.format()),
+        }
+        assert_eq(load(view, 0), 1)
+        match Atomics.add(view, at(0), AtomicsValue.string(" 0x10 ")) {
+            Ok(old) => assert_eq(old, 1),
+            Err(error) => assert_msg(false, error.format()),
+        }
+        assert_eq(load(view, 0), 17)
+        match Atomics.store(view, at(0), AtomicsValue.string("18446744073709551619")) {
+            Ok(AtomicsValue.BigIntLiteral(value)) => assert_eq(value, "18446744073709551619"),
+            Ok(_) => assert_msg(false, "store must preserve the full BigInt"),
+            Err(error) => assert_msg(false, error.format()),
+        }
+        assert_eq(load(view, 0), 3)
+        match Atomics.store(view, at(0), AtomicsValue.string("-0x1")) {
+            Ok(_) => assert_msg(false, "signed hexadecimal must be rejected"),
+            Err(error) => assert_eq(error.kind, AtomicsErrorKind.SyntaxError),
+        }
+        assert_eq(load(view, 0), 3)
+    }
+}
+
 test "shared Int8 and Uint16 wrap atomically" {
     let block = must_block(16)
     defer {

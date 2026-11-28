@@ -56,8 +56,7 @@ impl Atomics {
     ) -> Result[AtomicsValue, AtomicsError] {
         let access = try atomic_access(view, index, false)
         let (converted, raw) = if view.kind.is_bigint() {
-            let integer = try coerce_operand(view.kind, value)
-            (AtomicsValue.bigint(integer), integer)
+            try value.to_bigint()
         } else {
             let number = try value.to_integer_or_infinity()
             (AtomicsValue.number(number), number_to_unsigned(number, access.width * 8))
@@ -236,12 +235,8 @@ pub fn atomic_access(
 
 pub fn coerce_operand(kind: TypedArrayKind, value: AtomicsValue) -> Result[i64, AtomicsError] {
     if kind.is_bigint() {
-        return match value {
-            AtomicsValue.BigInt(integer) => Ok(integer),
-            _ => Err(AtomicsError.type_error(
-                "Atomics on a BigInt TypedArray requires a BigInt value",
-            )),
-        }
+        let (_, raw) = try value.to_bigint()
+        return Ok(raw)
     }
     let integer = try value.to_integer_or_infinity()
     return Ok(number_to_unsigned(integer, kind.bytes_per_element() * 8))

@@ -20,6 +20,8 @@ pub enum AtomicsValue {
     Boolean(bool),
     Number(f64),
     BigInt(i64),
+    /// Validated integer literal for a BigInt outside the i64 range.
+    BigIntLiteral(String),
     String(String),
     Symbol(i64),
     Object(i64),
@@ -69,6 +71,7 @@ impl AtomicsValue {
             AtomicsValue.Boolean(_) => "boolean",
             AtomicsValue.Number(_) => "number",
             AtomicsValue.BigInt(_) => "bigint",
+            AtomicsValue.BigIntLiteral(_) => "bigint",
             AtomicsValue.String(_) => "string",
             AtomicsValue.Symbol(_) => "symbol",
             AtomicsValue.Object(_) => "object",
@@ -78,7 +81,22 @@ impl AtomicsValue {
     pub fn is_bigint(self) -> bool {
         return match self {
             AtomicsValue.BigInt(_) => true,
+            AtomicsValue.BigIntLiteral(_) => true,
             _ => false,
+        }
+    }
+
+    /// ToBigInt and its low 64 bits for typed-array storage.
+    pub fn to_bigint(self) -> Result[(AtomicsValue, i64), AtomicsError] {
+        return match self {
+            AtomicsValue.BigInt(integer) => Ok((self, integer)),
+            AtomicsValue.Boolean(value) => {
+                let integer = if value { 1 } else { 0 }
+                Ok((AtomicsValue.bigint(integer), integer))
+            },
+            AtomicsValue.String(text) => parse_bigint_string(text),
+            AtomicsValue.BigIntLiteral(text) => parse_bigint_string(text),
+            _ => Err(AtomicsError.type_error("Cannot convert " ++ self.kind_name() ++ " to BigInt")),
         }
     }
 
@@ -92,7 +110,7 @@ impl AtomicsValue {
             AtomicsValue.Boolean(value) => Ok(if value { 1.0 } else { 0.0 }),
             AtomicsValue.Number(value) => Ok(value),
             AtomicsValue.String(value) => Ok(parse_number_string(value)),
-            AtomicsValue.BigInt(_) => Err(AtomicsError.type_error(
+            AtomicsValue.BigInt(_) | AtomicsValue.BigIntLiteral(_) => Err(AtomicsError.type_error(
                 "Cannot convert a BigInt value to a number",
             )),
             AtomicsValue.Symbol(_) => Err(AtomicsError.type_error(
@@ -200,6 +218,40 @@ fn decimal_end(value: String, start: i64, end: i64) -> i64 {
         cursor += 1
     }
     return cursor
+}
+
+fn parse_bigint_string(value: String) -> Result[(AtomicsValue, i64), AtomicsError] {
+    let (start, end) = trim_numeric_string(value)
+    if start == end { return Ok((AtomicsValue.bigint(0), 0)) }
+
+    let bits = radix_bits(value, start, end)
+    let first = byte_at(value, start)
+    let negative = first == 45
+    let signed = negative || first == 43
+    let base: u64 = if bits == 0 { 10 } else { 1 << bits }
+    let digits = start + (if bits != 0 { 2 } else if signed { 1 } else { 0 })
+    if digits == end {
+        return Err(AtomicsError.syntax_error("Invalid BigInt string"))
+    }
+
+    let limit: u64 = if negative { 0x8000000000000000 } else { 0x7fffffffffffffff }
+    let mut magnitude: u64 = 0
+    let mut wide = false
+    for index in digits..end {
+        let digit = digit_value(byte_at(value, index)) as u64
+        if digit >= base {
+            return Err(AtomicsError.syntax_error("Invalid BigInt string"))
+        }
+        wide = wide || magnitude > (limit - digit) / base
+        magnitude = magnitude.wrapping_mul(base).wrapping_add(digit)
+    }
+    let raw = (if negative { (0 as u64).wrapping_sub(magnitude) } else { magnitude }) as i64
+    let bigint = if wide {
+        AtomicsValue.BigIntLiteral(byte_slice(value, start, end))
+    } else {
+        AtomicsValue.bigint(raw)
+    }
+    return Ok((bigint, raw))
 }
 
 fn parse_radix_number(value: String, start: i64, end: i64, bits: i64) -> f64 {

@@ -139,6 +139,31 @@ fn expect_fulfilled(
     }
 }
 
+test "BigInt wait and waitAsync coerce their expected values" {
+    let block = must_block(8)
+    defer { let _ = block.release(1) }
+    let view = match TypedArrayView.shared_all(block.buffer(1), TypedArrayKind.BigInt64) {
+        Ok(view) => view,
+        Err(error) => {
+            assert_msg(false, error.format())
+            TypedArrayView.detached(TypedArrayKind.BigInt64, 0)
+        },
+    }
+    let queue = WaitAsyncMicrotaskQueue.create()
+    defer queue.destroy()
+    let zero = AtomicsValue.integer(0)
+
+    match Atomics.wait(view, zero, AtomicsValue.boolean(false), zero) {
+        Ok(result) => assert_eq(result.as_string(), "timed-out"),
+        Err(error) => assert_msg(false, error.format()),
+    }
+    expect_sync(
+        wait_async(view, 0, AtomicsValue.string("0x10000000000000000"), zero, queue),
+        WaitAsyncValue.TimedOut,
+        "coerced BigInt expected value matches modulo 64 bits",
+    )
+}
+
 test "waitAsync synchronous not-equal and timed-out paths" {
     let block = must_block(16)
     defer {

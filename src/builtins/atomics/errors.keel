@@ -6,6 +6,7 @@ pub enum AtomicsErrorKind {
     TypeError,
     RangeError,
     Error,
+    SyntaxError,
 }
 
 pub struct AtomicsError {
@@ -27,6 +28,14 @@ impl AtomicsError {
         return AtomicsError {
             kind: AtomicsErrorKind.RangeError,
             name: "RangeError",
+            message: message,
+        }
+    }
+
+    pub fn syntax_error(message: String) -> AtomicsError {
+        return AtomicsError {
+            kind: AtomicsErrorKind.SyntaxError,
+            name: "SyntaxError",
             message: message,
         }
     }
