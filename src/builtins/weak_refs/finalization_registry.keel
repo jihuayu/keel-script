@@ -157,25 +157,10 @@ impl FinalizationState {
         self.cells.destroy()
     }
 
-    fn mark_canceled(self, token: ObjectId) -> i64 {
-        let mut canceled = 0
-        let mut index = 0
-        while index < self.cells.len() {
-            let cell = self.cells.iter_get(index)
-            let matches = match cell.token {
-                Some(candidate) => same_object(candidate, token),
-                None => false,
-            }
-            if matches && (cell.state == RegistryCellState.Pending ||
-                cell.state == RegistryCellState.Queued) {
-                    let _ = self.cells.remove(index)
-                    canceled += 1
-                } else {
-                    index += 1
-                }
+    fn cancel(self, cell_id: i64) -> void {
+        if !self.is_destroyed() && self.remove_cell(cell_id) {
+            self.bump(COUNTER_CANCELED, 1)
         }
-        self.bump(COUNTER_CANCELED, canceled)
-        return canceled
     }
 }
 
@@ -221,6 +206,9 @@ impl FinalizationRegistry {
                     if state.active_calls() == 0 && state.destroy_requested() {
                         state.finish_destroy(registry)
                     }
+                },
+                cancel: |cell_id: i64| -> void {
+                    state.cancel(cell_id)
                 },
                 release: |registry: ObjectId| -> void {
                     state.finish_destroy(registry)
@@ -370,11 +358,7 @@ impl FinalizationRegistry {
                 ))
             },
         }
-        let canceled = self.state.heap.unregister_in(self.object, token_object)
-        if canceled > 0 {
-            let _ = self.state.mark_canceled(token_object)
-        }
-        return Ok(canceled)
+        return Ok(self.state.heap.unregister_in(self.object, token_object))
     }
 
     pub fn unregister_object(self,

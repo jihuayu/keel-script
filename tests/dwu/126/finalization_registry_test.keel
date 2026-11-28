@@ -388,6 +388,72 @@ test "unregister cancels queued cells and releases their held object" {
     assert_msg(heap.unpin_root(token), "unpin queued token")
 }
 
+test "VM unregister removes pending and queued builtin cells" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let registry = registry_ok(heap, FinalizationRegistry.with_callback(heap, noop),
+        "VM unregister registry",
+    )
+    defer registry.destroy()
+    let pending_token = heap.new_object()
+    let queued_token = heap.new_object()
+    assert_msg(heap.pin_root(pending_token), "keep pending token live")
+    assert_msg(heap.pin_root(queued_token), "keep queued token live")
+
+    register_ok(registry, WeakValue.object(heap.new_object()), WeakValue.integer(1),
+        Some(WeakValue.object(pending_token)),
+        "pending cell",
+    )
+    register_ok(registry, WeakValue.object(heap.new_object()), WeakValue.integer(2),
+        Some(WeakValue.object(queued_token)),
+        "queued cell",
+    )
+
+    assert_eq(heap.unregister(pending_token), 1)
+    assert_eq(registry.cell_count(), 1)
+    assert_eq(registry.pending_count(), 1)
+    assert_eq(registry.canceled_count(), 1)
+
+    let _ = heap.collect_garbage()
+    assert_eq(registry.queued_count(), 1)
+    assert_eq(heap.unregister_in(registry.handle(), queued_token), 1)
+    assert_eq(registry.cell_count(), 0)
+    assert_eq(registry.queued_count(), 0)
+    assert_eq(registry.canceled_count(), 2)
+    assert_eq(registry.drain(), 0)
+    assert_eq(registry.delivered_count(), 0)
+}
+
+test "foreign unregister tokens cannot cancel matching local slots" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let foreign_heap = WeakLiveness.new()
+    defer foreign_heap.destroy()
+    let local_token = heap.new_object()
+    let foreign_token = foreign_heap.new_object()
+    assert_eq(local_token.index, foreign_token.index)
+    assert_eq(local_token.generation, foreign_token.generation)
+    assert_msg(!WeakValue.object(local_token).same_value(WeakValue.object(foreign_token)),
+        "heap identity distinguishes builtin values",
+    )
+
+    let registry = registry_ok(heap, FinalizationRegistry.with_callback(heap, noop),
+        "foreign token registry",
+    )
+    defer registry.destroy()
+    register_ok(registry, WeakValue.object(heap.new_object()), WeakValue.integer(1),
+        Some(WeakValue.object(local_token)),
+        "local token registration",
+    )
+
+    assert_eq(unregister_ok(registry, WeakValue.object(foreign_token), "foreign token"), 0)
+    assert_eq(heap.unregister(foreign_token), 0)
+    assert_eq(registry.pending_count(), 1)
+    assert_eq(registry.canceled_count(), 0)
+    assert_eq(unregister_ok(registry, WeakValue.object(local_token), "local token"), 1)
+    assert_eq(registry.cell_count(), 0)
+}
+
 test "cleanupSome applies a per-invocation callback override" {
     let heap = WeakLiveness.new()
     defer heap.destroy()
@@ -854,7 +920,9 @@ test "FinalizationJobQueue rejects a foreign registry with a matching handle" {
         "foreign registry",
     )
     defer foreign.destroy()
-    assert_msg(same_object(local.handle(), foreign.handle()), "handles collide across heaps")
+    assert_eq(local.handle().index, foreign.handle().index)
+    assert_eq(local.handle().generation, foreign.handle().generation)
+    assert_msg(!same_object(local.handle(), foreign.handle()), "handles belong to distinct heaps")
 
     register_ok(local, WeakValue.object(heap.new_object()), WeakValue.integer(1), None,
         "local registration",

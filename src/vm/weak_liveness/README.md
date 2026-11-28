@@ -40,8 +40,9 @@ let _ = heap.end_job()
 let _ = heap.collect_garbage() // target can now be reclaimed
 ```
 
-Handles are generational `ObjectId` values. A freed slot can be reused, but an
-old handle remains invalid. Root pinning is explicit and idempotent.
+Generational `ObjectId` values belong to their originating heap. Reusing a
+slot or creating another heap keeps old handles invalid. Root pinning is
+explicit and idempotent.
 `add_strong_edge()` models an ordinary strong object edge, so rooted cycles
 survive and unrooted cycles are reclaimed.
 
