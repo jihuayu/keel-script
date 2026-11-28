@@ -134,10 +134,7 @@ impl AtomicsValue {
         if abs_f64(number) > JS_MAX_SAFE_INTEGER {
             return Ok(number)
         }
-        if number > 0.0 {
-            return Ok((number as i64) as f64)
-        }
-        return Ok(- (((-number) as i64) as f64))
+        return Ok((number as i64) as f64)
     }
 
     /// ECMA-262 `ToIndex`, including the `2^53 - 1` upper bound.

@@ -226,7 +226,12 @@ test "Number operands wrap at element width and store returns the coerced Number
             Err(error) => assert_msg(false, error.format()),
         }
         assert_eq(load(view, 0), 2048)
+        let zero = store_number(view, 0, -0.5)
+        assert_eq(zero, 0.0)
+        assert_msg(1.0 / zero > 0.0, "store must return positive zero")
+        assert_eq(load(view, 0), 0)
         assert_eq(store_number(view, 0, infinity), infinity)
+        assert_eq(store_number(view, 0, -infinity), -infinity)
         assert_eq(load(view, 0), 0)
     }
 }
