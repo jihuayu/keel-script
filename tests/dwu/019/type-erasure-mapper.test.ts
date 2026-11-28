@@ -241,6 +241,19 @@ test("TypeErasurePositionMapper falls back to spans for a source map with no sou
   assert.equal(new TypeErasurePositionMapper(options).mapGeneratedOffset(0), null);
 });
 
+test("TypeErasurePositionMapper returns an explicit null for an unnamed mapped source", () => {
+  const mapper = new TypeErasurePositionMapper({
+    generatedText: "x",
+    originalText: "Tx",
+    sourceMap: { version: 3, sources: [null], mappings: "AAAC" },
+  });
+
+  const mapped = mapper.mapGeneratedOffset(0);
+  assert.equal(mapped?.source, null);
+  assert.equal(mapped?.sourceIndex, 0);
+  assert.equal(mapped?.original.offset, 1);
+});
+
 test("TypeErasurePositionMapper validates inputs and out-of-range queries", () => {
   const original = "abc";
   const mapper = new TypeErasurePositionMapper({

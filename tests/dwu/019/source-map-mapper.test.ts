@@ -204,6 +204,32 @@ test("SourceMapPositionMapper reports names and multiple sources", () => {
   });
 });
 
+test("SourceMapPositionMapper preserves null source names and source indexes", () => {
+  const mapper = new SourceMapPositionMapper({
+    version: 3,
+    sources: [null, "named.ts"],
+    sourcesContent: ["a", "xb"],
+    mappings: "AAAA,CCAC",
+  });
+
+  assert.deepEqual(mapper.originalPositionFor(0, 0), {
+    line: 0,
+    column: 0,
+    offset: 0,
+    sourceIndex: 0,
+    source: null,
+    name: null,
+  });
+  assert.deepEqual(mapper.originalPositionFor(0, 1), {
+    line: 0,
+    column: 1,
+    offset: 1,
+    sourceIndex: 1,
+    source: "named.ts",
+    name: null,
+  });
+});
+
 test("SourceMapPositionMapper returns null for out-of-range queries", () => {
   const mapper = new SourceMapPositionMapper(
     sourceMap([

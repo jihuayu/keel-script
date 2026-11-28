@@ -164,10 +164,10 @@ test("Source Map v3 parser normalizes JSON and preserves source metadata", () =>
       version: 3,
       file: "output.js",
       sourceRoot: "/workspace",
-      sources: ["input.ts"],
-      sourcesContent: [source],
+      sources: [null, "input.ts"],
+      sourcesContent: [null, source],
       names: ["value"],
-      mappings: "AAAAA",
+      mappings: "ACAAA",
     }),
   );
 
@@ -175,16 +175,20 @@ test("Source Map v3 parser normalizes JSON and preserves source metadata", () =>
     version: 3,
     file: "output.js",
     sourceRoot: "/workspace",
-    sources: ["input.ts"],
-    sourcesContent: [source],
+    sources: [null, "input.ts"],
+    sourcesContent: [null, source],
     names: ["value"],
-    mappings: "AAAAA",
+    mappings: "ACAAA",
   });
 });
 
 test("Source Map v3 rejects malformed fields and references", () => {
   assert.throws(() => parseSourceMap("[]"), SourceMapFormatError);
   assert.throws(() => parseSourceMap("{"), SourceMapFormatError);
+  assert.throws(
+    () => parseSourceMap({ version: 3, sources: [null, 1], mappings: "" }),
+    /sources must be an array/,
+  );
   assert.throws(
     () =>
       parseSourceMap({

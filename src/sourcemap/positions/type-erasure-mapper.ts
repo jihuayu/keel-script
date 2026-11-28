@@ -36,7 +36,8 @@ export interface TypeErasureMappedPosition {
   readonly generated: OffsetPosition;
   readonly original: OffsetPosition;
   readonly sourceIndex: number;
-  readonly source: string;
+  /** Source name, or null for an unnamed source-map entry. */
+  readonly source: string | null;
   readonly name: string | null;
   readonly via: PositionMappingKind;
   readonly spanIndex?: number;

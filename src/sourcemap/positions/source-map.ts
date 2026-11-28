@@ -11,7 +11,7 @@ export interface SourceMapV3 {
   readonly version: 3;
   readonly file?: string;
   readonly sourceRoot?: string;
-  readonly sources: readonly string[];
+  readonly sources: readonly (string | null)[];
   readonly sourcesContent?: readonly (string | null)[];
   readonly names: readonly string[];
   readonly mappings: string;
@@ -40,21 +40,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function requireStringArray(
+function isNullableStringArray(
   value: unknown,
-  field: string,
-  required: boolean,
-): readonly string[] {
-  if (value === undefined && !required) {
-    return [];
-  }
-  if (
-    !Array.isArray(value) ||
-    !value.every((entry) => typeof entry === "string")
-  ) {
-    throw new SourceMapFormatError(`${field} must be an array of strings`);
-  }
-  return value;
+): value is readonly (string | null)[] {
+  return (
+    Array.isArray(value) &&
+    value.every((entry) => typeof entry === "string" || entry === null)
+  );
 }
 
 function normalizeSourceMap(input: string | unknown): SourceMapV3 {
@@ -84,27 +76,27 @@ function normalizeSourceMap(input: string | unknown): SourceMapV3 {
     throw new SourceMapFormatError("source map mappings must be a string");
   }
 
-  const sources = requireStringArray(raw.sources, "sources", true);
-  const names = requireStringArray(raw.names, "names", false);
+  const sources = raw.sources;
+  if (!isNullableStringArray(sources)) {
+    throw new SourceMapFormatError("sources must be an array of strings or null");
+  }
+  const names = raw.names === undefined ? [] : raw.names;
+  if (!Array.isArray(names) || !names.every((entry) => typeof entry === "string")) {
+    throw new SourceMapFormatError("names must be an array of strings");
+  }
 
-  let sourcesContent: readonly (string | null)[] | undefined;
-  if (raw.sourcesContent !== undefined) {
-    if (
-      !Array.isArray(raw.sourcesContent) ||
-      !raw.sourcesContent.every(
-        (entry) => typeof entry === "string" || entry === null,
-      )
-    ) {
+  const sourcesContent = raw.sourcesContent;
+  if (sourcesContent !== undefined) {
+    if (!isNullableStringArray(sourcesContent)) {
       throw new SourceMapFormatError(
         "sourcesContent must be an array of strings or null",
       );
     }
-    if (raw.sourcesContent.length !== sources.length) {
+    if (sourcesContent.length !== sources.length) {
       throw new SourceMapFormatError(
         "sourcesContent length must match sources length",
       );
     }
-    sourcesContent = raw.sourcesContent as readonly (string | null)[];
   }
 
   if (raw.file !== undefined && typeof raw.file !== "string") {

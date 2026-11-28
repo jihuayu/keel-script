@@ -31,8 +31,8 @@ export interface OriginalPosition extends Position {
   /** Absolute UTF-16 code-unit offset, or null when source text is unknown. */
   readonly offset: number | null;
   readonly sourceIndex: number;
-  /** Raw source-map `sources[sourceIndex]` value. */
-  readonly source: string;
+  /** Raw source-map `sources[sourceIndex]` value, or null for an unnamed source. */
+  readonly source: string | null;
   /** Name at the mapping segment, when present. */
   readonly name: string | null;
 }
@@ -209,7 +209,7 @@ export class SourceMapPositionMapper {
       return null;
     }
 
-    const source = this.sourceMap.sources[segment.sourceIndex];
+    const source = this.sourceMap.sources[segment.sourceIndex] ?? null;
     const originalLine = segment.originalLine;
     const originalColumn = segment.originalColumn;
     let offset: number | null = null;
