@@ -1,0 +1,257 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { filterCases } from "../../../tools/test262_corpus/lib/filter.mjs";
+import {
+  DEFAULT_MANIFEST_PATH,
+  loadCorpus,
+  loadManifest,
+  parseFeatureCatalog,
+  validateManifest,
+  verifyHarness,
+  verifyProvenance,
+} from "../../../tools/test262_corpus/lib/manifest.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "../../..");
+const TOOLS_ROOT = path.join(ROOT, "tools", "test262_corpus");
+const FIXTURE_ROOT = path.join(HERE, "fixtures", "corpus");
+const CLI = path.join(TOOLS_ROOT, "cli.mjs");
+const FIXTURE_CORPUS_DIGEST =
+  "sha256:cb4a89653d05713f547821422df51f359d813b3f8636c9ebff545a2e537f189a";
+
+function errorCode(expectedCode) {
+  return (error) => {
+    assert.equal(error.name, "Test262CorpusError");
+    assert.equal(error.code, expectedCode);
+    return true;
+  };
+}
+
+test("the pinned manifest validates provenance, harness, corpus, and shard digests", () => {
+  const manifest = loadManifest(DEFAULT_MANIFEST_PATH);
+  assert.equal(manifest.upstream.repository, "https://github.com/tc39/test262");
+  assert.equal(manifest.upstream.commit, "4e4505c343d64b3c25da2338f2594504b0728594");
+  assert.equal(manifest.license.spdx, "BSD-3-Clause");
+  assert.equal(manifest.featureCatalog.tags.length, 199);
+  assert.equal(manifest.featureCatalog.extensions.length, 72);
+  assert.deepEqual(manifest.featureCatalog.tags,
+    parseFeatureCatalog(fs.readFileSync(path.join(TOOLS_ROOT, "features.txt"), "utf8")));
+  assert.equal(manifest.harness.files.length, 3);
+
+  const provenance = verifyProvenance(manifest, {
+    manifestPath: DEFAULT_MANIFEST_PATH,
+  });
+  assert.equal(
+    provenance.license.sha256,
+    "4dd9244dfe8197c75348c4b24ab53d29d3b1cfad143ac76b5a3d8942aa354ce0",
+  );
+  assert.equal(
+    provenance.featureCatalog.sha256,
+    "2f8dfa3d3ba98ae4618692c30f7c365069fb55d5899add707f50749f648ba039",
+  );
+
+  const harness = verifyHarness(manifest, {
+    manifestPath: DEFAULT_MANIFEST_PATH,
+  });
+  assert.equal(
+    harness.digest,
+    "sha256:6d2b0f79ce909fc8388222ec1a111a884cf8f8033f4282675fe1a11f67d9b0b0",
+  );
+  assert.deepEqual(harness.files.map((file) => file.path),
+    ["assert.js", "doneprintHandle.js", "sta.js"]);
+
+  const report = loadCorpus();
+  assert.equal(report.cases.length, 102);
+  assert.equal(
+    report.digest,
+    "sha256:cbf283ba1dbe6d2127d544a4ea1176c6bdcf45dded54eae65c49c5c365e3af8a",
+  );
+  assert.equal(report.shards.length, 8);
+  assert.equal(
+    report.shards.reduce((total, shard) => total + shard.count, 0),
+    report.cases.length,
+  );
+  assert.equal(loadCorpus().digest, report.digest);
+});
+
+test("harness tampering and provenance mismatches fail closed", (t) => {
+  const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-test262-manifest-"));
+  t.after(() => fs.rmSync(tempDirectory, { recursive: true, force: true }));
+
+  const manifest = structuredClone(loadManifest());
+  const tempManifestPath = path.join(tempDirectory, "corpus_manifest.json");
+  fs.writeFileSync(tempManifestPath, JSON.stringify(manifest, null, 2));
+  fs.cpSync(path.join(TOOLS_ROOT, "harness"), path.join(tempDirectory, "harness"), {
+    recursive: true,
+  });
+
+  const valid = verifyHarness(manifest, { manifestPath: tempManifestPath });
+  assert.equal(valid.digest, manifest.harness.expectedDigest);
+
+  fs.appendFileSync(path.join(tempDirectory, "harness", "assert.js"), "\n// tampered\n");
+  assert.throws(
+    () => verifyHarness(manifest, { manifestPath: tempManifestPath }),
+    errorCode("ERR_TEST262_HARNESS_DIGEST"),
+  );
+
+  const tamperedLicense = structuredClone(manifest);
+  tamperedLicense.license.sha256 = "0".repeat(64);
+  assert.throws(
+    () => verifyProvenance(tamperedLicense, { manifestPath: DEFAULT_MANIFEST_PATH }),
+    errorCode("ERR_TEST262_LICENSE_DIGEST"),
+  );
+
+  const tamperedCatalog = structuredClone(manifest);
+  tamperedCatalog.featureCatalog.tags = ["Promise"];
+  assert.throws(
+    () => verifyProvenance(tamperedCatalog, { manifestPath: DEFAULT_MANIFEST_PATH }),
+    errorCode("ERR_TEST262_FEATURE_CATALOG_TAGS"),
+  );
+});
+
+test("malformed and corrupted manifests are rejected before corpus loading", (t) => {
+  const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-test262-corrupt-"));
+  t.after(() => fs.rmSync(tempDirectory, { recursive: true, force: true }));
+
+  const malformedPath = path.join(tempDirectory, "malformed.json");
+  fs.writeFileSync(malformedPath, "{ definitely not JSON");
+  assert.throws(
+    () => loadManifest(malformedPath),
+    errorCode("ERR_TEST262_MANIFEST_JSON"),
+  );
+
+  const unknownFieldPath = path.join(tempDirectory, "unknown-field.json");
+  const unknownField = structuredClone(loadManifest());
+  unknownField.unexpected = true;
+  fs.writeFileSync(unknownFieldPath, JSON.stringify(unknownField));
+  assert.throws(
+    () => loadManifest(unknownFieldPath),
+    errorCode("ERR_TEST262_MANIFEST"),
+  );
+
+  const badCommitPath = path.join(tempDirectory, "bad-commit.json");
+  const badCommit = structuredClone(loadManifest());
+  badCommit.upstream.commit = "not-a-sha";
+  fs.writeFileSync(badCommitPath, JSON.stringify(badCommit));
+  assert.throws(
+    () => loadManifest(badCommitPath),
+    errorCode("ERR_TEST262_MANIFEST"),
+  );
+
+  const unsortedTags = structuredClone(loadManifest());
+  unsortedTags.featureCatalog.tags.reverse();
+  fs.writeFileSync(path.join(tempDirectory, "unsorted.json"), JSON.stringify(unsortedTags));
+  assert.throws(
+    () => loadManifest(path.join(tempDirectory, "unsorted.json")),
+    errorCode("ERR_TEST262_MANIFEST"),
+  );
+
+  const badHarnessDigest = structuredClone(loadManifest());
+  badHarnessDigest.harness.expectedDigest = `sha256:${"0".repeat(64)}`;
+  fs.writeFileSync(path.join(tempDirectory, "harness-digest.json"),
+    JSON.stringify(badHarnessDigest));
+  assert.throws(
+    () => loadManifest(path.join(tempDirectory, "harness-digest.json")),
+    errorCode("ERR_TEST262_MANIFEST_HARNESS_DIGEST"),
+  );
+
+  const badCorpusDigest = structuredClone(loadManifest());
+  badCorpusDigest.corpus.expectedDigest = `sha256:${"0".repeat(64)}`;
+  assert.throws(
+    () => loadCorpus({
+      manifest: badCorpusDigest,
+      manifestPath: DEFAULT_MANIFEST_PATH,
+    }),
+    errorCode("ERR_TEST262_CORPUS_DIGEST"),
+  );
+  assert.throws(
+    () => validateManifest({ ...badCorpusDigest, corpus: null }),
+    errorCode("ERR_TEST262_MANIFEST"),
+  );
+
+  const cli = spawnSync(process.execPath, [
+    CLI,
+    "validate",
+    "--manifest",
+    badCommitPath,
+  ], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  assert.equal(cli.status, 1);
+  assert.match(cli.stderr, /error:/);
+});
+
+test("the golden fixture corpus loads with exclusions and deterministic shards", () => {
+  const manifest = structuredClone(loadManifest());
+  manifest.corpus.expectedDigest = FIXTURE_CORPUS_DIGEST;
+
+  const report = loadCorpus({
+    manifest,
+    manifestPath: DEFAULT_MANIFEST_PATH,
+    corpusDir: FIXTURE_ROOT,
+  });
+  assert.equal(report.corpusRoot, FIXTURE_ROOT);
+  assert.equal(report.cases.length, 6);
+  assert.equal(report.digest, FIXTURE_CORPUS_DIGEST);
+  assert.equal(report.cases.some((testCase) => testCase.path.includes("_fixtures")), false);
+  assert.deepEqual(report.cases.map((testCase) => testCase.path), [
+    "async/done-callback.js",
+    "feature-gated/set-union.js",
+    "module/import-attributes.js",
+    "negative/parse-error.js",
+    "negative/runtime-error.js",
+    "positive/array-at.js",
+  ]);
+  assert.deepEqual(report.shards.map((shard) => shard.count), [1, 0, 2, 2, 0, 0, 1, 0]);
+  assert.equal(report.shards.reduce((total, shard) => total + shard.count, 0), 6);
+
+  const selected = filterCases(report.cases, {
+    features: ["Promise", "Set.prototype.union"],
+    featureMode: "any",
+  });
+  assert.deepEqual(selected.map((testCase) => testCase.path), [
+    "async/done-callback.js",
+    "feature-gated/set-union.js",
+  ]);
+});
+
+test("the CLI validates and filters the pinned corpus", () => {
+  const validation = spawnSync(process.execPath, [CLI, "validate", "--json"], {
+    cwd: ROOT,
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.ifError(validation.error);
+  assert.equal(validation.status, 0, validation.stderr);
+  const report = JSON.parse(validation.stdout);
+  assert.equal(report.ok, true);
+  assert.equal(report.upstream.commit, "4e4505c343d64b3c25da2338f2594504b0728594");
+  assert.equal(report.corpus.cases, 102);
+  assert.equal(report.harness.files.length, 3);
+
+  const listing = spawnSync(process.execPath, [
+    CLI,
+    "list",
+    "--features",
+    "Promise.try",
+    "--flags",
+    "async",
+  ], {
+    cwd: ROOT,
+    encoding: "utf8",
+    timeout: 30000,
+  });
+  assert.ifError(listing.error);
+  assert.equal(listing.status, 0, listing.stderr);
+  assert.deepEqual(listing.stdout.trim().split(/\r?\n/), [
+    "es2025/promise/try-async.js",
+    "es2025/promise/try-sync.js",
+  ]);
+});
