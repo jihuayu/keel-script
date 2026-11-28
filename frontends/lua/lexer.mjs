@@ -14,11 +14,13 @@ export const TokenType = Object.freeze({
 
 export const TokenKind = TokenType;
 
-export const KEYWORDS = Object.freeze(new Set([
+const KEYWORD_LOOKUP = new Set([
     'and', 'break', 'do', 'else', 'elseif', 'end', 'false', 'for',
     'function', 'goto', 'if', 'in', 'local', 'nil', 'not', 'or',
     'repeat', 'return', 'then', 'true', 'until', 'while',
-]));
+]);
+
+export const KEYWORDS = Object.freeze(new Set(KEYWORD_LOOKUP));
 
 const MULTI_SYMBOLS = Object.freeze([
     '...', '..', '::', '//', '<<', '>>', '~=', '==', '<=', '>=',
@@ -439,7 +441,7 @@ export class Lexer {
             this.index += 1;
         }
         const value = this.source.slice(start.offset, this.index);
-        return this.makeToken(KEYWORDS.has(value) ? TokenType.KEYWORD : TokenType.NAME,
+        return this.makeToken(KEYWORD_LOOKUP.has(value) ? TokenType.KEYWORD : TokenType.NAME,
             value, start);
     }
 

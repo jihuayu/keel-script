@@ -69,6 +69,13 @@ function valueContext(node, site, index, length, limit = null) {
     });
 }
 
+function applyListContexts(expressions, site, limit) {
+    for (let index = 0; index < expressions.length; index += 1) {
+        applyContext(expressions[index],
+            valueContext(expressions[index], site, index, expressions.length, limit));
+    }
+}
+
 export class Resolver {
     constructor(chunk, options = {}) {
         if (chunk === null || typeof chunk !== 'object' || chunk.type !== 'Chunk') {
@@ -465,7 +472,7 @@ export class Resolver {
             return node;
         }
         if (node.type === 'MemberExpression') {
-            this.resolveMemberExpression(node);
+            this.resolveExpression(node);
             node.assignmentKind = 'member';
             node.valueContext = contextBase('target', 'assignment-target', {
                 last: true,
@@ -477,28 +484,9 @@ export class Resolver {
         return null;
     }
 
-    resolveMemberExpression(node) {
-        this.resolveSingle(node.object, 'member-object');
-        if (node.computed) {
-            this.resolveSingle(node.property, 'member-key');
-        } else {
-            this.annotateField(node.property);
-        }
-        node.isGlobal = false;
-        node.resolution = {
-            kind: 'member',
-            computed: node.computed,
-            name: node.computed ? null : node.property.name,
-            function: this.current(),
-        };
-    }
-
     resolveExpressionList(expressions, site, limit = null) {
         for (const expression of expressions) this.resolveExpression(expression);
-        for (let index = 0; index < expressions.length; index += 1) {
-            applyContext(expressions[index],
-                valueContext(expressions[index], site, index, expressions.length, limit));
-        }
+        applyListContexts(expressions, site, limit);
         return expressions;
     }
 
@@ -509,95 +497,127 @@ export class Resolver {
     }
 
     resolveExpression(node) {
-        if (node === null || typeof node !== 'object') return node;
-        switch (node.type) {
-            case 'NilLiteral':
-            case 'BooleanLiteral':
-            case 'IntegerLiteral':
-            case 'FloatLiteral':
-            case 'StringLiteral':
-            case 'VarargExpression':
-                return node;
-            case 'NameExpression':
-                this.resolveNameExpression(node);
-                return node;
-            case 'ParenthesizedExpression':
-                this.resolveSingle(node.expression, 'parenthesized');
-                node.parenthesized = true;
-                return node;
-            case 'UnaryExpression':
-                this.resolveSingle(node.argument, 'operand');
-                node.resolution = { kind: 'operator', operator: node.operator };
-                return node;
-            case 'BinaryExpression':
-            case 'LogicalExpression':
-                this.resolveSingle(node.left, 'operand');
-                this.resolveSingle(node.right, 'operand');
-                node.resolution = { kind: 'operator', operator: node.operator };
-                return node;
-            case 'MemberExpression':
-                this.resolveMemberExpression(node);
-                return node;
-            case 'CallExpression':
-                this.resolveCallExpression(node);
-                return node;
-            case 'TableExpression':
-                this.resolveTableExpression(node);
-                return node;
-            case 'FunctionExpression':
-                this.resolveFunctionExpression(node);
-                return node;
-            default:
-                this.error(`unsupported expression ${node.type}`, node,
-                    'unsupported-expression');
-                return node;
-        }
-    }
-
-    resolveCallExpression(node) {
-        if (node.isMethod && node.callee?.type === 'MemberExpression') {
-            this.resolveSingle(node.callee.object, 'method-object');
-            this.annotateField(node.callee.property);
-            node.callee.resolution = {
-                kind: 'method',
-                name: node.callee.property.name,
-                object: node.callee.object,
-                function: this.current(),
-            };
-            applyContext(node.callee, singleContext('method-callee'));
-        } else {
-            this.resolveSingle(node.callee, 'call-callee');
-        }
-        this.resolveExpressionList(node.arguments, 'call-arguments');
-        node.resolution = {
-            kind: 'call',
-            method: node.isMethod ? node.method : null,
-            function: this.current(),
+        // Push work in reverse order so siblings resolve left to right and
+        // annotations that depend on children run after their children.
+        const pending = [];
+        const schedule = expression => pending.push(() => visit(expression));
+        const scheduleSingle = (expression, site) => {
+            pending.push(() => applyContext(expression, singleContext(site)));
+            schedule(expression);
         };
-    }
-
-    resolveTableExpression(node) {
-        const last = node.fields.length - 1;
-        for (let index = 0; index < node.fields.length; index += 1) {
-            const field = node.fields[index];
-            if (field.kind === 'record') {
-                this.annotateField(field.key);
-                this.resolveSingle(field.value, 'table-value');
-            } else if (field.kind === 'index') {
-                this.resolveSingle(field.key, 'table-key');
-                this.resolveSingle(field.value, 'table-value');
-            } else {
-                this.resolveExpression(field.value);
-                if (index === last) {
-                    applyContext(field.value, valueContext(field.value,
-                        'table-constructor', index, node.fields.length));
-                } else {
-                    applyContext(field.value, singleContext('table-constructor'));
+        const visit = expression => {
+            if (expression === null || typeof expression !== 'object') return;
+            switch (expression.type) {
+                case 'NilLiteral':
+                case 'BooleanLiteral':
+                case 'IntegerLiteral':
+                case 'FloatLiteral':
+                case 'StringLiteral':
+                case 'VarargExpression':
+                    return;
+                case 'NameExpression':
+                    this.resolveNameExpression(expression);
+                    return;
+                case 'ParenthesizedExpression':
+                    pending.push(() => { expression.parenthesized = true; });
+                    scheduleSingle(expression.expression, 'parenthesized');
+                    return;
+                case 'UnaryExpression':
+                    pending.push(() => {
+                        expression.resolution = { kind: 'operator', operator: expression.operator };
+                    });
+                    scheduleSingle(expression.argument, 'operand');
+                    return;
+                case 'BinaryExpression':
+                case 'LogicalExpression':
+                    pending.push(() => {
+                        expression.resolution = { kind: 'operator', operator: expression.operator };
+                    });
+                    scheduleSingle(expression.right, 'operand');
+                    scheduleSingle(expression.left, 'operand');
+                    return;
+                case 'MemberExpression':
+                    pending.push(() => {
+                        expression.isGlobal = false;
+                        expression.resolution = {
+                            kind: 'member',
+                            computed: expression.computed,
+                            name: expression.computed ? null : expression.property.name,
+                            function: this.current(),
+                        };
+                    });
+                    if (expression.computed) {
+                        scheduleSingle(expression.property, 'member-key');
+                    } else {
+                        pending.push(() => this.annotateField(expression.property));
+                    }
+                    scheduleSingle(expression.object, 'member-object');
+                    return;
+                case 'CallExpression': {
+                    const { callee, arguments: args } = expression;
+                    pending.push(() => {
+                        applyListContexts(args, 'call-arguments');
+                        expression.resolution = {
+                            kind: 'call',
+                            method: expression.isMethod ? expression.method : null,
+                            function: this.current(),
+                        };
+                    });
+                    for (let index = args.length - 1; index >= 0; index -= 1) {
+                        schedule(args[index]);
+                    }
+                    if (expression.isMethod && callee?.type === 'MemberExpression') {
+                        pending.push(() => {
+                            this.annotateField(callee.property);
+                            callee.resolution = {
+                                kind: 'method',
+                                name: callee.property.name,
+                                object: callee.object,
+                                function: this.current(),
+                            };
+                            applyContext(callee, singleContext('method-callee'));
+                        });
+                        scheduleSingle(callee.object, 'method-object');
+                    } else {
+                        scheduleSingle(callee, 'call-callee');
+                    }
+                    return;
                 }
+                case 'TableExpression': {
+                    const fields = expression.fields;
+                    pending.push(() => {
+                        expression.resolution = { kind: 'table', function: this.current() };
+                    });
+                    for (let index = fields.length - 1; index >= 0; index -= 1) {
+                        const field = fields[index];
+                        pending.push(() => { field.valueContext = field.value.valueContext; });
+                        if (field.kind === 'record') {
+                            scheduleSingle(field.value, 'table-value');
+                            pending.push(() => this.annotateField(field.key));
+                        } else if (field.kind === 'index') {
+                            scheduleSingle(field.value, 'table-value');
+                            scheduleSingle(field.key, 'table-key');
+                        } else if (index === fields.length - 1) {
+                            pending.push(() => applyContext(field.value, valueContext(field.value,
+                                'table-constructor', index, fields.length)));
+                            schedule(field.value);
+                        } else {
+                            scheduleSingle(field.value, 'table-constructor');
+                        }
+                    }
+                    return;
+                }
+                case 'FunctionExpression':
+                    this.resolveFunctionExpression(expression);
+                    return;
+                default:
+                    this.error(`unsupported expression ${expression.type}`, expression,
+                        'unsupported-expression');
             }
-            field.valueContext = field.value.valueContext;
-        }
-        node.resolution = { kind: 'table', function: this.current() };
+        };
+        schedule(node);
+        while (pending.length > 0) pending.pop()();
+        return node;
     }
 
     resolveFunctionExpression(node) {
@@ -883,15 +903,17 @@ export class Resolver {
     resolveFunctionGotos(info) {
         for (const goto of info.gotos) {
             let target = null;
+            let activeCount = goto.activeCount;
             for (let block = goto.block; block !== null; block = block.parent) {
                 target = block.labels.find(label => label.name === goto.name) ?? null;
                 if (target !== null) break;
+                activeCount = block.entryActiveCount;
             }
             if (target === null) {
                 this.error(`no visible label '${goto.name}' for <goto> at line ${goto.line}`,
                     goto.node, 'undefined-label');
             }
-            if (goto.activeCount < target.effectiveActiveCount) {
+            if (activeCount < target.effectiveActiveCount) {
                 this.error(`<goto ${goto.name}> at line ${goto.line} jumps into the scope of a local`,
                     goto.node, 'goto-into-local-scope');
             }

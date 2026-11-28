@@ -2,6 +2,35 @@ export const AST_NODE = Symbol('lua.ast.node');
 
 const BLOCK_FOLLOW = new Set(['end', 'else', 'elseif', 'until']);
 
+const CHILD_KEYS = new Map(Object.entries({
+    Chunk: ['body'],
+    Block: ['body'],
+    GotoStatement: ['name'],
+    LabelStatement: ['name'],
+    DoStatement: ['body'],
+    WhileStatement: ['test', 'body'],
+    RepeatStatement: ['body', 'test'],
+    IfStatement: ['branches', 'elseBody'],
+    IfBranch: ['test', 'body'],
+    NumericForStatement: ['variable', 'start', 'limit', 'step', 'body'],
+    GenericForStatement: ['names', 'expressions', 'body'],
+    LocalFunctionDeclaration: ['name', 'function'],
+    LocalStatement: ['names', 'values'],
+    FunctionDeclaration: ['target', 'function'],
+    ReturnStatement: ['values'],
+    CallStatement: ['expression'],
+    AssignmentStatement: ['targets', 'values'],
+    FunctionExpression: ['parameters', 'body'],
+    ParenthesizedExpression: ['expression'],
+    UnaryExpression: ['argument'],
+    BinaryExpression: ['left', 'right'],
+    LogicalExpression: ['left', 'right'],
+    MemberExpression: ['object', 'property'],
+    CallExpression: ['callee', 'arguments'],
+    TableExpression: ['fields'],
+    TableField: ['key', 'value'],
+}));
+
 export function createNode(type, start, end, fields = {}) {
     const span = {
         start: {
@@ -58,19 +87,20 @@ export function isAssignable(node) {
 }
 
 export function walk(node, visitor) {
-    if (node === null || typeof node !== 'object') return;
-    if (Array.isArray(node)) {
-        for (const item of node) walk(item, visitor);
-        return;
-    }
-    if (!isLuaNode(node)) return;
-    visitor(node);
-    for (const [key, value] of Object.entries(node)) {
-        if (key === 'span' || key === 'loc' || key === 'binding' || key === 'scope'
-            || key === 'resolution' || key === 'valueContext' || key === 'semantics') {
-            continue;
+    const pending = [node];
+    while (pending.length > 0) {
+        const current = pending.pop();
+        if (Array.isArray(current)) {
+            for (let index = current.length - 1; index >= 0; index -= 1) {
+                pending.push(current[index]);
+            }
+        } else if (isLuaNode(current)) {
+            visitor(current);
+            const keys = CHILD_KEYS.get(current.type);
+            if (keys === undefined) continue;
+            for (let index = keys.length - 1; index >= 0; index -= 1) {
+                pending.push(current[keys[index]]);
+            }
         }
-        if (value === null || typeof value !== 'object') continue;
-        walk(value, visitor);
     }
 }

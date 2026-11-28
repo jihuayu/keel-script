@@ -291,6 +291,24 @@ test('goto diagnostics cover undefined labels, active duplicates and local scope
     assert.doesNotThrow(() => resolve('do ::label:: end; do ::label:: end'));
 });
 
+test('goto counts only locals still active when it reaches each enclosing block', () => {
+    const invalid = [
+        'do local inner; goto target end; local outer; ::target:: return outer',
+        'do local inner; do local deepest; goto target end; local skipped; ::target:: return skipped end',
+    ];
+    for (const source of invalid) {
+        assert.throws(() => resolve(source), { code: 'goto-into-local-scope' }, source);
+    }
+
+    const ast = resolve('local outer; do local inner; do goto target end end; ::target:: return outer');
+    const [jump] = ast.analysis.gotos;
+    const [label] = ast.analysis.labels;
+    assert.equal(jump.activeCount, 2);
+    assert.equal(jump.target, label);
+    assert.equal(label.effectiveActiveCount, 1);
+    assert.doesNotThrow(() => resolve('do local inner; goto target end; local skipped; ::target::'));
+});
+
 test('final-block labels ignore block locals except repeat conditions', () => {
     assert.doesNotThrow(() => resolve('do goto label; local x; ::label:: end'));
     assert.doesNotThrow(() => resolve('goto label; local x; ::label::'));
@@ -372,6 +390,41 @@ test('conditions, operands, indices and callees are single-valued contexts', () 
     const chainedCall = ast.body[2].values[1];
     assert.equal(context(chainedCall.callee).site, 'call-callee');
     assert.equal(context(chainedCall.callee).mode, 'single');
+});
+
+test('expression resolution visits receivers, keys, arguments and operands left to right', () => {
+    const ast = resolve(`
+        local a, b, c
+        return function()
+            return receiver[key()]:method({ [b] = a, named = namedValue(), c() }, argument())
+                + right
+        end
+    `);
+    const [closure] = ast.body[1].values;
+    assert.deepEqual(closure.upvalues.map(upvalue => upvalue.name), ['_ENV', 'b', 'a', 'c']);
+    assert.deepEqual(ast.globals.map(global => global.name),
+        ['receiver', 'key', 'namedValue', 'argument', 'right']);
+    const [sum] = closure.body.body[0].values;
+    const [table, argument] = sum.left.arguments;
+    assert.equal(context(sum.left.callee).site, 'method-callee');
+    assert.equal(context(sum.left.callee.object).site, 'method-object');
+    assert.equal(context(table.fields[2].value).mode, 'multi');
+    assert.equal(context(argument).mode, 'multi');
+});
+
+test('long method-call chains resolve their shared receiver syntax once', () => {
+    const calls = 12_000;
+    const ast = resolve(`return receiver${':step()'.repeat(calls)}`);
+    assert.deepEqual(ast.globals.map(global => global.name), ['receiver']);
+    let [expression] = ast.body[0].values;
+    assert.equal(context(expression).mode, 'multi');
+    for (let index = 0; index < calls; index += 1) {
+        assert.equal(expression.resolution.kind, 'call');
+        assert.equal(expression.callee.resolution.kind, 'method');
+        expression = expression.callee.object;
+        assert.equal(context(expression).site, 'method-object');
+    }
+    assert.equal(expression.name, 'receiver');
 });
 
 test('table keys and static member names are fields, not global references', () => {

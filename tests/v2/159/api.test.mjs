@@ -85,3 +85,48 @@ test('walk traverses resolved AST nodes without entering analysis graphs', () =>
     assert.ok(!types.includes('Scope'));
     assert.ok(types.length < 30);
 });
+
+test('walk visits structural children once in preorder before and after resolution', () => {
+    const ast = parse('goto done; ::done:: return object:method(argument)');
+    const [jump, label, returned] = ast.body;
+    const [call] = returned.values;
+    const { callee } = call;
+    const expected = [
+        ast, jump, jump.name, label, label.name, returned, call,
+        callee, callee.object, callee.property, call.arguments[0],
+    ];
+
+    const parsedNodes = [];
+    walk(ast, node => parsedNodes.push(node));
+    assert.deepEqual(parsedNodes, expected);
+
+    resolve(ast);
+    assert.equal(jump.target, label);
+    assert.equal(call.methodName, callee.property);
+    const resolvedNodes = [];
+    walk(ast, node => resolvedNodes.push(node));
+    assert.deepEqual(resolvedNodes, expected);
+});
+
+test('check and walk handle a 15,000-term flat expression', () => {
+    const terms = 15_000;
+    const source = `return ${Array(terms).fill('1').join(' + ')}`;
+    assert.deepEqual(check(source), { ok: true, error: null });
+
+    const [expression] = compile(source).body[0].values;
+    assert.equal(expression.valueContext.site, 'return');
+    let operators = 0;
+    let literals = 0;
+    walk(expression, node => {
+        if (node.type === 'BinaryExpression') {
+            assert.equal(node.resolution.operator, '+');
+            operators += 1;
+        } else {
+            assert.equal(node.type, 'IntegerLiteral');
+            assert.equal(node.valueContext.site, 'operand');
+            literals += 1;
+        }
+    });
+    assert.equal(operators, terms - 1);
+    assert.equal(literals, terms);
+});

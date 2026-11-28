@@ -34,6 +34,19 @@ test('lexes every Lua 5.4.8 keyword and representative names', () => {
     assert.ok(names.every(token => token.type === TokenType.NAME && token.kind === 'name'));
 });
 
+test('mutating the public keyword snapshot leaves tokenization unchanged', () => {
+    const keywords = [...KEYWORDS];
+    try {
+        KEYWORDS.delete('return');
+        KEYWORDS.add('identifier');
+        assert.equal(single('return').type, TokenType.KEYWORD);
+        assert.equal(single('identifier').type, TokenType.NAME);
+    } finally {
+        KEYWORDS.clear();
+        for (const keyword of keywords) KEYWORDS.add(keyword);
+    }
+});
+
 test('emits all operators in longest-match order', () => {
     const source = '... .. :: // << >> ~= == <= >= + - * / % ^ # & ~ | < > = ( ) { } [ ] ; : , .';
     const values = significant(source).map(token => token.value);
