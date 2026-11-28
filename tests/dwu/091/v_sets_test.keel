@@ -216,6 +216,36 @@ test "union nested classes and negation" {
     require_code(subtraction, 0x62, false, "subtraction chain cut")
 }
 
+test "nested classes are limited by depth" {
+    let mut opens = "["
+    let mut closes = "]"
+    let mut depth = 1
+    while depth < 16384 {
+        opens = opens ++ opens
+        closes = closes ++ closes
+        depth *= 2
+    }
+    let openings = slice(opens, 0, 127)
+    let closings = slice(closes, 0, 127)
+    let boundary = must_parse(
+        "[" ++ openings ++ "a" ++ closings ++ openings ++ "b" ++ closings ++ "]",
+        "v",
+    )
+    defer boundary.destroy()
+    require_code(boundary, 0x61, true, "first branch at the depth limit")
+    require_code(boundary, 0x62, true, "sibling branch at the depth limit")
+
+    let deep = opens ++ "a" ++ closes
+    expect_error(deep, "v", ParseErrorKind.ClassNestingLimit, "deep nested class")
+    match validate_class_set("[a&&" ++ deep ++ "]", "v") {
+        Err(error) => {
+            assert(error.kind == ParseErrorKind.ClassNestingLimit)
+            assert_eq(error.offset, 131)
+        },
+        Ok(_) => assert_msg(false, "deep intersection operand was accepted"),
+    }
+}
+
 test "mixed operators and range operands are rejected" {
     expect_error("[a&&b--c]", "v", ParseErrorKind.MixedSetOperators, "mix intersection subtraction")
     expect_error("[a--b&&c]", "v", ParseErrorKind.MixedSetOperators, "mix subtraction intersection")

@@ -1,4 +1,5 @@
 //! ECMAScript RegExp `/v` (UnicodeSets) character-class parser.
+//! Classes may nest up to 128 levels, including the outermost class.
 
 package regexp.v_sets
 
@@ -11,6 +12,9 @@ import sets.{
     ClassSet, SetRange, from_code_point, from_parts, from_range, from_strings,
 }
 import unicode.{PropertyError, property_expression}
+
+// Bound the native stack used by recursive class-set parsing.
+const MAX_CLASS_DEPTH: i64 = 128
 
 pub enum ParseErrorKind {
     InvalidFlags,
@@ -27,6 +31,7 @@ pub enum ParseErrorKind {
     NegatedStringClass,
     PropertyOfStringsComplement,
     InvalidProperty,
+    ClassNestingLimit,
 }
 
 pub struct ParseError {
@@ -51,6 +56,7 @@ impl ParseError {
             ParseErrorKind.NegatedStringClass => "A negated class cannot contain strings",
             ParseErrorKind.PropertyOfStringsComplement => "A property of strings cannot be complemented",
             ParseErrorKind.InvalidProperty => "Invalid Unicode property",
+            ParseErrorKind.ClassNestingLimit => "Character class nesting exceeds 128 levels",
         }
     }
 }
@@ -70,6 +76,7 @@ struct ClassParser {
     length: i64,
     pos: i64,
     ignore_case: bool,
+    depth: i64,
 }
 
 fn is_double_punctuator(first: i64, second: i64) -> bool {
@@ -437,12 +444,18 @@ impl ClassParser {
     }
 
     fn parse_nested_class(mut self) -> Result[ParsedSet, ParseError] {
+        if self.depth >= MAX_CLASS_DEPTH {
+            return Err(self.fail(ParseErrorKind.ClassNestingLimit))
+        }
         self.advance(1)
         let negated = self.peek() == 94
         if negated {
             self.advance(1)
         }
-        let contents = try self.parse_contents()
+        self.depth += 1
+        let result = self.parse_contents()
+        self.depth -= 1
+        let contents = try result
         if self.peek() != 93 {
             contents.set.destroy()
             return Err(self.fail(ParseErrorKind.UnclosedClass))
@@ -629,6 +642,7 @@ pub fn parse_class_set(source: String, flags: String) -> Result[ClassSet, ParseE
         length: byte_len(source),
         pos: 0,
         ignore_case: ignore_case,
+        depth: 1,
     }
     if parser.peek() != 91 {
         return Err(parser.fail(ParseErrorKind.MissingClass))
