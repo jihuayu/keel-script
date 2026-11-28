@@ -678,6 +678,66 @@ test "FinalizationJobQueue drains in deterministic enqueue order" {
     assert_eq(second.drain(), 0)
 }
 
+test "FinalizationJobQueue destruction waits for the outermost drain" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let seen = Vec[i64].new()
+    defer seen.destroy()
+    let queue = FinalizationJobQueue.new(heap)
+
+    let first = registry_ok(heap, FinalizationRegistry.with_callback(heap, |entry: CleanupEntry| -> void {
+        seen.push(held_integer(entry))
+        assert_eq(queue.drain(1), 1)
+    },
+    ), "outer drain registry",
+    )
+    defer first.destroy()
+    let second = registry_ok(heap, FinalizationRegistry.with_callback(heap, |entry: CleanupEntry| -> void {
+        seen.push(held_integer(entry))
+        queue.destroy()
+    },
+    ), "nested drain registry",
+    )
+    defer second.destroy()
+    let third = registry_ok(heap, FinalizationRegistry.with_callback(heap, |entry: CleanupEntry| -> void {
+        seen.push(held_integer(entry))
+    },
+    ), "remaining registry",
+    )
+    defer third.destroy()
+
+    register_ok(
+        first,
+        WeakValue.object(heap.new_object()),
+        WeakValue.integer(1),
+        None,
+        "first cell",
+    )
+    register_ok(
+        second,
+        WeakValue.object(heap.new_object()),
+        WeakValue.integer(2),
+        None,
+        "second cell",
+    )
+    register_ok(
+        third,
+        WeakValue.object(heap.new_object()),
+        WeakValue.integer(3),
+        None,
+        "third cell",
+    )
+    assert_msg(queue.enqueue(first), "enqueue first registry")
+    assert_msg(queue.enqueue(second), "enqueue second registry")
+    assert_msg(queue.enqueue(third), "enqueue third registry")
+
+    assert_eq(queue.drain_after_collection(-1), 2)
+    assert_eq(seen.len(), 3)
+    assert_eq(seen.iter_get(0), 1)
+    assert_eq(seen.iter_get(1), 2)
+    assert_eq(seen.iter_get(2), 3)
+}
+
 test "FinalizationJobQueue defers registry destruction until cleanup unwinds" {
     let heap = WeakLiveness.new()
     defer heap.destroy()

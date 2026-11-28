@@ -504,18 +504,26 @@ impl FinalizationRegistry {
     }
 }
 
+const QUEUE_ACTIVE_DRAINS: i64 = 0
+const QUEUE_DESTROY_REQUESTED: i64 = 1
+
 /// Deterministic host job queue. Registries are drained in enqueue order after
 /// an explicit collection; no wall-clock or allocator-triggered work is used.
 pub struct FinalizationJobQueue {
     heap: WeakLiveness,
     registries: Vec[FinalizationRegistry],
+    lifecycle: Vec[i64],
 }
 
 impl FinalizationJobQueue {
     pub fn new(heap: WeakLiveness) -> FinalizationJobQueue {
+        let lifecycle = Vec[i64].with_capacity(2)
+        lifecycle.push(0)
+        lifecycle.push(0)
         return FinalizationJobQueue {
             heap: heap,
             registries: Vec[FinalizationRegistry].with_capacity(4),
+            lifecycle: lifecycle,
         }
     }
 
@@ -553,6 +561,14 @@ impl FinalizationJobQueue {
         if limit == 0 {
             return 0
         }
+        let active = self.lifecycle.iter_get(QUEUE_ACTIVE_DRAINS)
+        let _ = self.lifecycle.set(QUEUE_ACTIVE_DRAINS, active + 1)
+        defer {
+            let _ = self.lifecycle.set(QUEUE_ACTIVE_DRAINS, active)
+            if active == 0 && self.lifecycle.iter_get(QUEUE_DESTROY_REQUESTED) != 0 {
+                self.finish_destroy()
+            }
+        }
         let snapshot_count = self.registries.len()
         let mut delivered = 0
         let mut index = 0
@@ -577,7 +593,19 @@ impl FinalizationJobQueue {
         return self.heap.end_job()
     }
 
+    /// Release queue storage after the outermost drain returns, if active.
     pub fn destroy(self) -> void {
-        self.registries.destroy()
+        if self.lifecycle.iter_get(QUEUE_ACTIVE_DRAINS) > 0 {
+            let _ = self.lifecycle.set(QUEUE_DESTROY_REQUESTED, 1)
+            return
+        }
+        self.finish_destroy()
+    }
+
+    fn finish_destroy(self) -> void {
+        let registries = self.registries
+        let lifecycle = self.lifecycle
+        registries.destroy()
+        lifecycle.destroy()
     }
 }
