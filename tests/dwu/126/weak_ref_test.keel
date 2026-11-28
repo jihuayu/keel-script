@@ -170,7 +170,7 @@ test "WeakRef prototype deref rejects non-WeakRef receivers" {
     assert_msg(!value_present(cleared), "prototype deref returns None for a cleared target")
 }
 
-test "WeakRef prototype deref returns a symbol from a VM WeakRef receiver" {
+test "WeakRef prototype deref returns a symbol through both receiver handle forms" {
     let heap = WeakLiveness.new()
     defer heap.destroy()
 
@@ -190,5 +190,13 @@ test "WeakRef prototype deref returns a symbol from a VM WeakRef receiver" {
     match result {
         Some(WeakValue.Symbol(id)) => assert_eq(id, 17),
         _ => assert_msg(false, "prototype deref must preserve the symbol tag and identity"),
+    }
+    let raw_result = WeakRef.deref_object(heap, receiver.object_id()) catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    match raw_result {
+        Some(WeakValue.Symbol(id)) => assert_eq(id, 17),
+        _ => assert_msg(false, "raw VM receiver must preserve the symbol tag and identity"),
     }
 }

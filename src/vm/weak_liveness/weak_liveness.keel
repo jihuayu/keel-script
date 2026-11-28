@@ -85,12 +85,17 @@ pub struct CleanupLifecycle {
     pub release: fn(ObjectId) -> void,
 }
 
+pub struct WeakRefTarget {
+    pub object: ObjectId,
+    pub symbol: Option[i64],
+}
+
 struct ObjectSlot {
     pub alive: bool,
     pub marked: bool,
     pub generation: u32,
     pub kind: ObjectKind,
-    pub weak_target: Option[ObjectId],
+    pub weak_target: Option[WeakRefTarget],
     pub cleanup_callback: Option[CleanupCallback],
     pub cleanup_lifecycle: Option[CleanupLifecycle],
 }
@@ -360,10 +365,25 @@ impl WeakLiveness {
         if !self.is_alive(target) {
             return ObjectId.invalid()
         }
+        return self.allocate_weak_ref(target, None)
+    }
+
+    pub fn new_symbol_weak_ref(self, symbol: i64) -> ObjectId {
+        if symbol < 0 {
+            return ObjectId.invalid()
+        }
+        let target = self.new_object()
+        let weak_ref = self.allocate_weak_ref(target, Some(symbol))
+        // The symbol is immediate. Keep its stand-in alive with the receiver.
+        let _ = self.add_strong_edge(weak_ref, target)
+        return weak_ref
+    }
+
+    fn allocate_weak_ref(self, target: ObjectId, symbol: Option[i64]) -> ObjectId {
         let weak_ref = self.new_object()
         let mut slot = self.objects.iter_get(weak_ref.index)
         slot.kind = ObjectKind.WeakRef
-        slot.weak_target = Some(target)
+        slot.weak_target = Some(WeakRefTarget { object: target, symbol: symbol })
         let _ = self.objects.set(weak_ref.index, slot)
         self.keep_during_job(target)
         return weak_ref
@@ -485,38 +505,31 @@ impl WeakLiveness {
     }
 
     pub fn deref(self, weak_ref: ObjectId) -> Option[ObjectId] {
+        return match self.deref_target(weak_ref) {
+            Some(target) => Some(target.object),
+            None => None,
+        }
+    }
+
+    /// Dereference the receiver and preserve the tag of a symbol target.
+    pub fn deref_target(self, weak_ref: ObjectId) -> Option[WeakRefTarget] {
         if !self.is_alive(weak_ref) {
             return None
         }
-        let slot = self.objects.iter_get(weak_ref.index)
+        let mut slot = self.objects.iter_get(weak_ref.index)
         if slot.kind != ObjectKind.WeakRef {
             return None
         }
         let target = slot.weak_target orelse {
             return None
         }
-        if !self.is_alive(target) {
-            self.clear_weak_ref(weak_ref, target)
+        if !self.is_alive(target.object) {
+            slot.weak_target = None
+            let _ = self.objects.set(weak_ref.index, slot)
             return None
         }
-        self.keep_during_job(target)
+        self.keep_during_job(target.object)
         return Some(target)
-    }
-
-    fn clear_weak_ref(self, weak_ref: ObjectId, expected_target: ObjectId) -> void {
-        if !self.is_alive(weak_ref) {
-            return
-        }
-        let mut slot = self.objects.iter_get(weak_ref.index)
-        if slot.kind != ObjectKind.WeakRef {
-            return
-        }
-        if let Some(target) = slot.weak_target {
-            if same_object(target, expected_target) {
-                slot.weak_target = None
-                let _ = self.objects.set(weak_ref.index, slot)
-            }
-        }
     }
 
     pub fn add_strong_edge(self, from: ObjectId, to: ObjectId) -> bool {
@@ -1041,7 +1054,7 @@ impl WeakLiveness {
             let mut slot = self.objects.iter_get(index)
             if slot.alive && slot.kind == ObjectKind.WeakRef {
                 if let Some(target) = slot.weak_target {
-                    if !self.is_marked(target) {
+                    if !self.is_marked(target.object) {
                         slot.weak_target = None
                         let _ = self.objects.set(index, slot)
                         cleared += 1

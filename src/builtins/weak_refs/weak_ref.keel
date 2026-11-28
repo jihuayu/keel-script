@@ -6,12 +6,10 @@ import errors.{WeakRefsError}
 import value.{WeakValue}
 import vm.weak_liveness.{GcReport, ObjectId, ObjectKind, WeakLiveness}
 
-/// A builtin receiver handle carries the tag for symbol targets alongside the
-/// VM object ID. The VM's weak slots only carry object IDs.
+/// A builtin receiver handle identifies the VM WeakRef and its heap.
 pub struct WeakRefHandle {
     heap: WeakLiveness,
     object: ObjectId,
-    symbol_target: Option[i64],
 }
 
 impl WeakRefHandle {
@@ -32,7 +30,7 @@ impl WeakRefReceiver for WeakRefHandle {
 
 impl WeakRefReceiver for ObjectId {
     fn weak_ref_handle(self, heap: WeakLiveness) -> WeakRefHandle {
-        return WeakRefHandle { heap: heap, object: self, symbol_target: None }
+        return WeakRefHandle { heap: heap, object: self }
     }
 }
 
@@ -47,33 +45,26 @@ impl WeakRef {
     pub fn new(heap: WeakLiveness,
         target: WeakValue,
     ) -> Result[WeakRef, WeakRefsError] {
-        let target_parts: (ObjectId, Option[i64]) = match target {
-            WeakValue.Object(object) => (object, None),
+        let object = match target {
+            WeakValue.Object(object) => heap.new_weak_ref(object),
             WeakValue.Symbol(symbol_id) => {
                 if symbol_id < 0 {
                     return Err(WeakRefsError.type_error(
                         "WeakRef symbol target must be an unregistered symbol",
                     ))
                 }
-                (heap.new_object(), Some(symbol_id))
+                heap.new_symbol_weak_ref(symbol_id)
             },
             _ => {
                 return Err(WeakRefsError.type_error("WeakRef target must be an object or symbol"))
             },
         }
-        let (target_object, symbol_target) = target_parts
-        let object = heap.new_weak_ref(target_object)
         if !object.is_valid() {
             return Err(WeakRefsError.type_error("WeakRef target must be a live object or symbol"))
         }
-        if symbol_target != None {
-            // Symbols are immediate values. Keep the VM stand-in alive for
-            // the lifetime of this receiver.
-            let _ = heap.add_strong_edge(object, target_object)
-        }
         let _ = heap.pin_root(object)
         return Ok(WeakRef {
-            receiver: WeakRefHandle { heap: heap, object: object, symbol_target: symbol_target },
+            receiver: WeakRefHandle { heap: heap, object: object },
         })
     }
 
@@ -110,7 +101,7 @@ impl WeakRef {
     }
 
     /// Validate the receiver before dispatching WeakRef.prototype.deref.
-    /// Pass the builtin's full handle to preserve an immediate symbol target.
+    /// Both receiver handle forms preserve an immediate symbol target.
     pub fn deref_object[T: WeakRefReceiver](heap: WeakLiveness,
         receiver: T,
     ) -> Result[Option[WeakValue], WeakRefsError] {
@@ -118,11 +109,11 @@ impl WeakRef {
         if handle.heap != heap || heap.kind_of(handle.object) != Some(ObjectKind.WeakRef) {
             return Err(WeakRefsError.type_error("WeakRef.prototype.deref receiver is not a WeakRef"))
         }
-        if let Some(target) = heap.deref(handle.object) {
-            if let Some(symbol_id) = handle.symbol_target {
+        if let Some(target) = heap.deref_target(handle.object) {
+            if let Some(symbol_id) = target.symbol {
                 return Ok(Some(WeakValue.symbol(symbol_id)))
             }
-            return Ok(Some(WeakValue.object(target)))
+            return Ok(Some(WeakValue.object(target.object)))
         }
         return Ok(None)
     }

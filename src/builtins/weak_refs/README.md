@@ -43,9 +43,9 @@ another collection. Symbols are immediates in this model and therefore always
 dereference while the WeakRef host handle is rooted.
 
 `WeakRef.deref_object(heap, weak_ref.handle())` checks the VM receiver kind
-and returns `Result[Option[WeakValue], WeakRefsError]`. Use the full builtin
-handle for prototype calls so the symbol tag is available. For VM operations
-that take an `ObjectId`, use `weak_ref.handle().object_id()`.
+and returns `Result[Option[WeakValue], WeakRefsError]`. The prototype call
+accepts the full builtin handle or its `object_id()`. Both forms read the
+target's type and identity from the VM receiver.
 
 The builtin holds a host root on its own weak-ref object. `destroy()` releases
 that root; it does not root the target.
