@@ -47,11 +47,6 @@ export interface SpanTableOptions {
   readonly originalLength?: number;
 }
 
-interface IndexedSpan {
-  readonly span: SpanMapping;
-  readonly index: number;
-}
-
 function isNonNegativeInteger(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0;
 }
@@ -90,11 +85,10 @@ function validateSpan(span: SpanMapping, index: number): void {
   }
 }
 
-function compareSpans(left: IndexedSpan, right: IndexedSpan): number {
+function compareSpans(left: SpanMapping, right: SpanMapping): number {
   return (
-    left.span.generatedStart - right.span.generatedStart ||
-    left.span.generatedEnd - right.span.generatedEnd ||
-    left.index - right.index
+    left.generatedStart - right.generatedStart ||
+    left.generatedEnd - right.generatedEnd
   );
 }
 
@@ -110,7 +104,6 @@ export class SpanTable {
   readonly spans: readonly SpanMapping[];
   readonly generatedLength: number;
   readonly originalLength: number;
-  private readonly indexed: readonly IndexedSpan[];
 
   constructor(
     spans: readonly SpanMapping[],
@@ -121,26 +114,23 @@ export class SpanTable {
     }
     spans.forEach(validateSpan);
 
-    const indexed = spans
-      .map((span, index) => ({ span, index }))
-      .sort(compareSpans);
+    const ordered = [...spans].sort(compareSpans);
 
     let maxGeneratedEnd = 0;
     let maxOriginalEnd = 0;
-    let covering: IndexedSpan | null = null;
-    for (const entry of indexed) {
-      const span = entry.span;
+    let covering: SpanMapping | null = null;
+    for (const span of ordered) {
       maxGeneratedEnd = Math.max(maxGeneratedEnd, span.generatedEnd);
       maxOriginalEnd = Math.max(maxOriginalEnd, span.originalEnd);
 
       if (span.generatedStart < span.generatedEnd) {
         if (
           covering !== null &&
-          span.generatedStart < covering.span.generatedEnd
+          span.generatedStart < covering.generatedEnd
         ) {
           const exactDuplicate =
-            span.generatedStart === covering.span.generatedStart &&
-            span.generatedEnd === covering.span.generatedEnd;
+            span.generatedStart === covering.generatedStart &&
+            span.generatedEnd === covering.generatedEnd;
           if (!exactDuplicate) {
             throw new SourceMapFormatError(
               `overlapping generated spans at ${span.generatedStart}:${span.generatedEnd}`,
@@ -149,9 +139,9 @@ export class SpanTable {
         }
         if (
           covering === null ||
-          span.generatedEnd > covering.span.generatedEnd
+          span.generatedEnd > covering.generatedEnd
         ) {
-          covering = entry;
+          covering = span;
         }
       }
     }
@@ -171,10 +161,9 @@ export class SpanTable {
       );
     }
 
-    this.spans = indexed.map((entry) => entry.span);
+    this.spans = ordered;
     this.generatedLength = generatedLength;
     this.originalLength = originalLength;
-    this.indexed = indexed;
   }
 
   /**
@@ -287,13 +276,13 @@ export class SpanTable {
       return null;
     }
 
-    let candidates: IndexedSpan[] = [];
+    const candidates: number[] = [];
 
     let low = 0;
-    let high = this.indexed.length;
+    let high = this.spans.length;
     while (low < high) {
       const middle = Math.floor((low + high) / 2);
-      if (this.indexed[middle].span.generatedStart <= generatedOffset) {
+      if (this.spans[middle].generatedStart <= generatedOffset) {
         low = middle + 1;
       } else {
         high = middle;
@@ -304,16 +293,15 @@ export class SpanTable {
     let index = upper;
     while (
       index >= 0 &&
-      this.indexed[index].span.generatedStart === generatedOffset
+      this.spans[index].generatedStart === generatedOffset
     ) {
-      candidates.push(this.indexed[index]);
+      candidates.push(index);
       index -= 1;
     }
 
     if (candidates.length === 0) {
       while (index >= 0) {
-        const entry = this.indexed[index];
-        const span = entry.span;
+        const span = this.spans[index];
         if (span.generatedStart === span.generatedEnd) {
           index -= 1;
           continue;
@@ -322,14 +310,14 @@ export class SpanTable {
           let groupStart = index;
           while (
             groupStart > 0 &&
-            this.indexed[groupStart - 1].span.generatedStart ===
+            this.spans[groupStart - 1].generatedStart ===
               span.generatedStart &&
-            this.indexed[groupStart - 1].span.generatedEnd === span.generatedEnd
+            this.spans[groupStart - 1].generatedEnd === span.generatedEnd
           ) {
             groupStart -= 1;
           }
           for (let group = groupStart; group <= index; group += 1) {
-            candidates.push(this.indexed[group]);
+            candidates.push(group);
           }
         }
         break;
@@ -342,12 +330,12 @@ export class SpanTable {
       generatedOffset === this.generatedLength &&
       generatedOffset > 0
     ) {
-      for (const entry of this.indexed) {
+      for (const [index, span] of this.spans.entries()) {
         if (
-          entry.span.generatedStart < entry.span.generatedEnd &&
-          entry.span.generatedEnd === generatedOffset
+          span.generatedStart < span.generatedEnd &&
+          span.generatedEnd === generatedOffset
         ) {
-          candidates.push(entry);
+          candidates.push(index);
         }
       }
     }
@@ -355,12 +343,12 @@ export class SpanTable {
     if (candidates.length === 0) {
       return null;
     }
-    candidates.sort(compareSpans);
-    const selected =
+    candidates.sort((left, right) => left - right);
+    const spanIndex =
       options.bias === "first"
         ? candidates[0]
         : candidates[candidates.length - 1];
-    const span = selected.span;
+    const span = this.spans[spanIndex];
     const delta = generatedOffset - span.generatedStart;
     const originalOffset =
       span.generatedStart === span.generatedEnd
@@ -368,7 +356,7 @@ export class SpanTable {
         : span.originalStart + delta;
     return {
       span,
-      spanIndex: selected.index,
+      spanIndex,
       generatedOffset,
       originalOffset,
     };

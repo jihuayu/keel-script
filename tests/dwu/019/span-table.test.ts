@@ -74,6 +74,19 @@ test("SpanTable resolves repeated exact ranges with bias", () => {
   assert.equal(table.lookup(1)?.originalOffset, 11);
 });
 
+test("SpanTable reports indexes in its normalized sorted spans", () => {
+  const later = { generatedStart: 2, generatedEnd: 4, originalStart: 8, originalEnd: 10 };
+  const first = { generatedStart: 0, generatedEnd: 2, originalStart: 0, originalEnd: 2 };
+  const last = { generatedStart: 0, generatedEnd: 2, originalStart: 4, originalEnd: 6 };
+  const table = new SpanTable([later, first, last]);
+
+  assert.deepEqual(table.spans, [first, last, later]);
+  assert.equal(table.lookup(1, { bias: "first" })?.spanIndex, 0);
+  assert.equal(table.lookup(1)?.spanIndex, 1);
+  assert.equal(table.lookup(2)?.spanIndex, 2);
+  assert.equal(table.lookup(4)?.spanIndex, 2);
+});
+
 test("SpanTable resolves repeated and nested zero-width anchors", () => {
   const table = new SpanTable([
     {
