@@ -1,4 +1,4 @@
-// Copyright 2026 Keel Authors
+// Copyright 2026 Kovar Authors
 /* SPDX-License-Identifier: BSD-3-Clause */
 
 /*---

@@ -21,7 +21,7 @@ Known unsupported behavior is not hidden or marked as passing. Such a case is
 written as a normal positive test and annotated with:
 
 ```js
-// keel-expected-gap: precise reason observed in the current runtime
+// kovar-expected-gap: precise reason observed in the current runtime
 ```
 
 The runner reports the case as `GAP` while preserving the real failing
@@ -33,8 +33,8 @@ and evaluator infrastructure exits remain `FAIL`.
 ## Running
 
 ```bash
-KEELC=/path/to/keelc node scripts/test262_runner.mjs --strict
-KEELC=/path/to/keelc node scripts/test262_runner.mjs \
+KOVAR_BIN=/path/to/kovar node scripts/test262_runner.mjs --strict
+KOVAR_BIN=/path/to/kovar node scripts/test262_runner.mjs \
   --markdown-out docs/es2023-2026-compatibility-matrix.md
 ```
 
@@ -42,7 +42,7 @@ To run an upstream `tc39/test262` checkout, point the runner at the repository
 root or its `test/` directory:
 
 ```bash
-KEELC=/path/to/keelc node scripts/test262_runner.mjs \
+KOVAR_BIN=/path/to/kovar node scripts/test262_runner.mjs \
   --test262-dir /path/to/test262 --filter Array.prototype.toSorted
 ```
 

@@ -263,7 +263,7 @@ function loadCases(casesDir, harnessDir, filter) {
     const source = fs.readFileSync(filePath, "utf8");
     const parsed = parseFrontmatter(source);
     const data = parsed.data;
-    const expectedGapMatch = source.match(/^\s*\/\/\s*keel-expected-gap:\s*(.*)$/mi);
+    const expectedGapMatch = source.match(/^\s*\/\/\s*kovar-expected-gap:\s*(.*)$/mi);
     const features = Array.isArray(data.features) && data.features.length > 0
       ? data.features
       : ["general"];
@@ -743,7 +743,7 @@ function makeMarkdown({ results, editionSummaries, featureSummaries, totals, com
 
 function makeJson({ results, editionSummaries, featureSummaries, totals, command, binary, durationMs, evaluatorBuild }) {
   return {
-    schema: "keel.script.test262.v1",
+    schema: "kovar.script.test262.v1",
     generatedAt: new Date().toISOString(),
     command,
     evaluator: {

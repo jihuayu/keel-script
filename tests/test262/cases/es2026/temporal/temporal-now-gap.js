@@ -4,6 +4,6 @@ esid: sec-temporal
 features: [Temporal]
 flags: []
 ---*/
-// keel-expected-gap: Temporal is not implemented by x.script.ts
+// kovar-expected-gap: Temporal is not implemented by x.script.ts
 assert.sameValue(typeof Temporal, "object");
 assert.sameValue(typeof Temporal.Now.instant(), "object");
