@@ -138,6 +138,17 @@ test("SourceMapPositionMapper honors repeated segments and bias", () => {
   );
 });
 
+test("SourceMapPositionMapper sorts descending columns without reordering ties", () => {
+  const mapper = new SourceMapPositionMapper(
+    sourceMap([], { mappings: "EAAA,DAAC,CAAC" }),
+  );
+
+  assert.equal(mapper.originalPositionFor(0, 0), null);
+  assert.equal(mapper.originalPositionFor(0, 1)?.column, 1);
+  assert.equal(mapper.originalPositionFor(0, 2)?.column, 2);
+  assert.equal(mapper.originalPositionFor(0, 2, { bias: "first" })?.column, 0);
+});
+
 test("SourceMapPositionMapper retains unmapped barriers", () => {
   const mapper = new SourceMapPositionMapper(
     sourceMap([

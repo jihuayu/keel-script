@@ -115,6 +115,10 @@ export class SourceMapPositionMapper {
         line.push(segment);
       }
     }
+    for (const line of byLine.values()) {
+      // Stable sorting keeps equal-column segments in wire order for bias.
+      line.sort((left, right) => left.generatedColumn - right.generatedColumn);
+    }
     this.byGeneratedLine = byLine;
 
     this.originalTextIndexes = sourceMap.sources.map((_source, index) => {

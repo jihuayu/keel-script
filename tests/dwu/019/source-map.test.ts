@@ -126,6 +126,16 @@ test("Source Map v3 decoder preserves repeated generated columns", () => {
   assert.deepEqual(decodeMappings(encodeMappings(segments)), segments);
 });
 
+test("Source Map v3 decoder applies descending column deltas in wire order", () => {
+  const segments = decodeMappings("EAAA,DAAC");
+  assert.deepEqual(
+    segments.map(({ generatedColumn, originalColumn }) => [generatedColumn, originalColumn]),
+    [[2, 0], [1, 1]],
+  );
+  assert.throws(() => decodeMappings("CAAA,FAAC"), /negative generated column/);
+  assert.throws(() => decodeMappings("AAAD"), /negative original column/);
+});
+
 test("Source Map v3 decoder accepts canonical inline mappings", () => {
   assert.deepEqual(decodeMappings("AAAA"), [
     {

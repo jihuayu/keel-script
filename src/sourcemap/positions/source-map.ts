@@ -186,7 +186,8 @@ function validateDecodedSegment(
 }
 
 /**
- * Decodes a Source Map v3 `mappings` string into zero-based segments.
+ * Decodes a Source Map v3 `mappings` string into zero-based segments in
+ * wire order.
  *
  * One-field segments are retained as explicit unmapped markers so a lookup
  * cannot accidentally fall through to an earlier mapped segment.
@@ -226,11 +227,10 @@ export function decodeMappings(
           );
         }
         const values = decodeSegment(field, generatedLine, segmentIndex);
-        const generatedColumn =
-          previousGeneratedColumn + values[0];
-        if (generatedColumn < previousGeneratedColumn) {
+        const generatedColumn = previousGeneratedColumn + values[0];
+        if (generatedColumn < 0) {
           throw new SourceMapFormatError(
-            `generated columns must be sorted on generated line ${generatedLine}`,
+            `negative generated column on generated line ${generatedLine}`,
           );
         }
         previousGeneratedColumn = generatedColumn;
