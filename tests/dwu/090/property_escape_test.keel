@@ -1,0 +1,779 @@
+//! Acceptance tests for ECMAScript RegExp Unicode property escapes.
+
+package dwu.property_escape_test
+
+import std.collections.{Vec}
+
+import regexp.property_escape.{
+    CODE_POINT_DOMAIN_SIZE,
+    MAX_CODE_POINT,
+    PropertyEscapeErrorKind,
+    PropertyEscapeKind,
+    PropertyRange,
+    PROPERTY_UNICODE_VERSION,
+    canonical_property_name,
+    canonical_property_value,
+    case_fold,
+    code_point_ranges,
+    complement,
+    contains_code_point,
+    intersection,
+    is_canonical,
+    is_disjoint,
+    is_full_domain,
+    parse,
+    parse_at,
+    parse_with_mode,
+    range_cardinality,
+    ranges_equal,
+    resolve_text,
+    string_property_matches,
+    subtract,
+    union,
+}
+
+fn expect_parse_error(
+    text: String,
+    expected: PropertyEscapeErrorKind,
+    label: String,
+) -> void {
+    match parse(text) {
+        Ok(_) => {
+            assert_msg(false, label ++ ": expected a parse failure")
+        },
+        Err(err) => {
+            assert_msg(err.kind == expected, label ++ ": got " ++ err.code())
+            assert_msg(err.message.len > 0, label ++ ": diagnostic message is empty")
+            assert_msg(err.format().len > err.code().len, label ++ ": diagnostic format")
+        },
+    }
+}
+
+fn expect_parse_error_mode(
+    text: String,
+    v_mode: bool,
+    expected: PropertyEscapeErrorKind,
+    label: String,
+) -> void {
+    match parse_with_mode(text, v_mode) {
+        Ok(_) => {
+            assert_msg(false, label ++ ": expected a parse failure")
+        },
+        Err(err) => {
+            assert_msg(err.kind == expected, label ++ ": got " ++ err.code())
+        },
+    }
+}
+
+fn resolved(text: String, label: String) -> Vec[PropertyRange] {
+    match resolve_text(text, false, false) {
+        Ok(found) => {
+            return found
+        },
+        Err(err) => {
+            println(label ++ ": " ++ err.format())
+            assert_msg(false, label ++ ": property escape did not resolve")
+            return Vec[PropertyRange].new()
+        },
+    }
+}
+
+fn resolved_folded(text: String, label: String) -> Vec[PropertyRange] {
+    match resolve_text(text, false, true) {
+        Ok(found) => {
+            return found
+        },
+        Err(err) => {
+            println(label ++ ": " ++ err.format())
+            assert_msg(false, label ++ ": property escape did not resolve")
+            return Vec[PropertyRange].new()
+        },
+    }
+}
+
+fn resolved_vi_folded(text: String, label: String) -> Vec[PropertyRange] {
+    match resolve_text(text, true, true) {
+        Ok(found) => {
+            return found
+        },
+        Err(err) => {
+            println(label ++ ": " ++ err.format())
+            assert_msg(false, label ++ ": property escape did not resolve")
+            return Vec[PropertyRange].new()
+        },
+    }
+}
+
+fn assert_contains(
+    ranges: Vec[PropertyRange],
+    code_point: i64,
+    label: String,
+) -> void {
+    assert_msg(contains_code_point(ranges, code_point), label)
+}
+
+fn assert_not_contains(
+    ranges: Vec[PropertyRange],
+    code_point: i64,
+    label: String,
+) -> void {
+    assert_msg(!contains_code_point(ranges, code_point), label)
+}
+
+fn assert_cardinality(
+    ranges: Vec[PropertyRange],
+    expected: i64,
+    label: String,
+) -> void {
+    assert_msg(range_cardinality(ranges) == expected, label)
+}
+
+fn test_parser_and_aliases() -> void {
+    assert_msg(PROPERTY_UNICODE_VERSION == "16.0.0", "alias tables are Unicode 16.0.0")
+
+    let single = parse("\\p{L}") catch |err| {
+        println(err.format())
+        assert_msg(false, "parse \\p{L}")
+        return
+    }
+    assert_msg(!single.negated, "\\p is not negated")
+    assert_msg(single.kind == PropertyEscapeKind.GeneralCategory, "\\p{L} kind")
+    assert_msg(single.property == "General_Category", "\\p{L} canonical property")
+    assert_msg(single.value == "L", "\\p{L} canonical value")
+    assert_msg(single.start == 0 && single.end == 5, "\\p{L} span")
+    assert_msg(single.consumed() == 5, "\\p{L} consumed")
+
+    let long_value = parse("\\p{Letter}") catch |err| {
+        println(err.format())
+        assert_msg(false, "parse \\p{Letter}")
+        return
+    }
+    assert_msg(long_value.value == "L", "Letter canonical value")
+
+    let pair = parse("\\P{scx=Kana}") catch |err| {
+        println(err.format())
+        assert_msg(false, "parse \\P{scx=Kana}")
+        return
+    }
+    assert_msg(pair.negated, "\\P is negated")
+    assert_msg(pair.kind == PropertyEscapeKind.ScriptExtensions, "scx kind")
+    assert_msg(pair.property == "Script_Extensions", "scx canonical property")
+    assert_msg(pair.value == "Katakana", "Kana canonical script")
+
+    let binary = parse("\\p{AHex}") catch |err| {
+        println(err.format())
+        assert_msg(false, "parse \\p{AHex}")
+        return
+    }
+    assert_msg(binary.kind == PropertyEscapeKind.Binary, "binary kind")
+    assert_msg(binary.property == "ASCII_Hex_Digit", "AHex canonical property")
+    assert_msg(binary.value == "Yes", "binary value is Yes")
+
+    let whitespace = parse("\\p{space}") catch |err| {
+        println(err.format())
+        assert_msg(false, "parse \\p{space}")
+        return
+    }
+    assert_msg(whitespace.property == "White_Space", "space property alias")
+
+    let string_property = parse_with_mode("\\p{RGI_Emoji}", true) catch |err| {
+        println(err.format())
+        assert_msg(false, "parse v-mode string property")
+        return
+    }
+    assert_msg(string_property.kind == PropertyEscapeKind.String, "string property kind")
+    assert_msg(string_property.is_string_property(), "string property predicate")
+    assert_msg(string_property.property == "RGI_Emoji", "string property canonical name")
+
+    let at = parse_at("x\\p{sc=Latn}y", 1) catch |err| {
+        println(err.format())
+        assert_msg(false, "parse_at property escape")
+        return
+    }
+    assert_msg(at.start == 1 && at.end == 12, "parse_at span")
+    assert_msg(at.value == "Latin", "parse_at canonical script")
+
+    assert_msg(
+        canonical_property_name("gc") == Some("General_Category"),
+        "canonical property alias gc",
+    )
+    assert_msg(
+        canonical_property_name("Script_Extensions") == Some("Script_Extensions"),
+        "canonical property Script_Extensions",
+    )
+    assert_msg(
+        canonical_property_name("AHex") == Some("ASCII_Hex_Digit"),
+        "canonical binary alias AHex",
+    )
+    assert_msg(
+        canonical_property_value("gc", "Letter") == Some("L"),
+        "canonical General_Category value",
+    )
+    assert_msg(
+        canonical_property_value("sc", "Kana") == Some("Katakana"),
+        "canonical Script value",
+    )
+    assert_msg(
+        canonical_property_value("ASCII", "Yes") == Some("Yes"),
+        "canonical binary value",
+    )
+    assert_msg(canonical_property_name("gc_") == None, "strict property spelling")
+    assert_msg(
+        canonical_property_name("letter") == None,
+        "General_Category value is not a property",
+    )
+    assert_msg(canonical_property_value("gc", "letter") == None, "strict value spelling")
+}
+
+fn test_rejections() -> void {
+    expect_parse_error("\\p{}", PropertyEscapeErrorKind.EmptyBraces, "empty braces")
+    expect_parse_error("\\p{L", PropertyEscapeErrorKind.UnclosedBrace, "unclosed braces")
+    expect_parse_error("\\pL", PropertyEscapeErrorKind.MissingOpenBrace, "missing open brace")
+    expect_parse_error("\\p", PropertyEscapeErrorKind.MissingOpenBrace, "bare marker")
+    expect_parse_error("x\\p{L}", PropertyEscapeErrorKind.NotPropertyEscape, "missing backslash")
+    expect_parse_error(
+        "\\p{L}x",
+        PropertyEscapeErrorKind.UnexpectedCharacters,
+        "trailing text",
+    )
+    expect_parse_error(
+        "\\p{NotAProperty}",
+        PropertyEscapeErrorKind.UnknownProperty,
+        "unknown property",
+    )
+    expect_parse_error(
+        "\\p{gc=NotACategory}",
+        PropertyEscapeErrorKind.UnknownValue,
+        "unknown General_Category",
+    )
+    expect_parse_error(
+        "\\p{script=Latin}",
+        PropertyEscapeErrorKind.UnknownProperty,
+        "property names are case-sensitive",
+    )
+    expect_parse_error(
+        "\\p{gc=letter}",
+        PropertyEscapeErrorKind.UnknownValue,
+        "values are case-sensitive",
+    )
+    expect_parse_error(
+        "\\p{gc= Lu}",
+        PropertyEscapeErrorKind.UnknownValue,
+        "no loose whitespace matching",
+    )
+    expect_parse_error(
+        "\\p{ASCII=Yes}",
+        PropertyEscapeErrorKind.BinaryValueNotAllowed,
+        "binary properties take no value",
+    )
+    expect_parse_error(
+        "\\p{gc=}",
+        PropertyEscapeErrorKind.EmptyPropertyPart,
+        "empty value",
+    )
+    expect_parse_error(
+        "\\p{=L}",
+        PropertyEscapeErrorKind.EmptyPropertyPart,
+        "empty property",
+    )
+    expect_parse_error(
+        "\\p{gc=L=Lu}",
+        PropertyEscapeErrorKind.InvalidPropertySyntax,
+        "multiple equals signs",
+    )
+    expect_parse_error(
+        "\\p{{L}}",
+        PropertyEscapeErrorKind.InvalidPropertySyntax,
+        "nested braces",
+    )
+    expect_parse_error(
+        "\\p{Script_Extensions}",
+        PropertyEscapeErrorKind.UnknownProperty,
+        "property selector requires a value",
+    )
+    expect_parse_error(
+        "\\p{Composition_Exclusion}",
+        PropertyEscapeErrorKind.UnknownProperty,
+        "unsupported Unicode 16 binary property",
+    )
+    expect_parse_error(
+        "\\p{Full_Composition_Exclusion}",
+        PropertyEscapeErrorKind.UnknownProperty,
+        "UCD-only binary property is not exposed by ECMAScript",
+    )
+    expect_parse_error(
+        "\\p{Hyphen}",
+        PropertyEscapeErrorKind.UnknownProperty,
+        "UCD-only Hyphen property is rejected",
+    )
+    expect_parse_error(
+        "\\p{ID_Compat_Math_Start}",
+        PropertyEscapeErrorKind.UnknownProperty,
+        "Unicode 16 compatibility property is not exposed by ECMAScript",
+    )
+    expect_parse_error(
+        "\\p{sc=Hrkt}",
+        PropertyEscapeErrorKind.UnknownValue,
+        "Katakana_Or_Hiragana is not a Script value",
+    )
+    expect_parse_error(
+        "\\p{scx=Katakana_Or_Hiragana}",
+        PropertyEscapeErrorKind.UnknownValue,
+        "Katakana_Or_Hiragana is not a Script_Extensions value",
+    )
+    expect_parse_error_mode(
+        "\\p{RGI_Emoji}",
+        false,
+        PropertyEscapeErrorKind.StringPropertyRequiresV,
+        "string property requires v",
+    )
+    expect_parse_error_mode(
+        "\\P{RGI_Emoji}",
+        true,
+        PropertyEscapeErrorKind.StringPropertyCannotBeNegated,
+        "string property cannot be complemented",
+    )
+    expect_parse_error_mode(
+        "\\p{RGI_Emoji=Yes}",
+        true,
+        PropertyEscapeErrorKind.StringPropertyValueNotAllowed,
+        "string property takes no value",
+    )
+}
+
+fn test_general_categories() -> void {
+    let letters = resolved("\\p{L}", "General_Category L")
+    defer letters.destroy()
+    assert_msg(is_canonical(letters), "L ranges are canonical")
+    assert_cardinality(letters, 141028, "L cardinality")
+    assert_contains(letters, 0x41, "L contains A")
+    assert_contains(letters, 0x03A9, "L contains Greek capital omega")
+    assert_contains(letters, 0x10400, "L contains non-BMP Deseret capital")
+    assert_not_contains(letters, 0x30, "L excludes digit zero")
+    assert_not_contains(letters, 0x20, "L excludes space")
+
+    let uppercase = resolved("\\p{Lu}", "General_Category Lu")
+    defer uppercase.destroy()
+    assert_cardinality(uppercase, 1858, "Lu cardinality")
+    assert_contains(uppercase, 0x41, "Lu contains A")
+    assert_contains(uppercase, 0x10400, "Lu contains Deseret capital")
+    assert_not_contains(uppercase, 0x61, "Lu excludes a")
+
+    let lowercase = resolved("\\p{Ll}", "General_Category Ll")
+    defer lowercase.destroy()
+    assert_cardinality(lowercase, 2258, "Ll cardinality")
+    assert_contains(lowercase, 0x61, "Ll contains a")
+    assert_contains(lowercase, 0x10428, "Ll contains Deseret small letter")
+
+    let cased = resolved("\\p{LC}", "General_Category LC")
+    defer cased.destroy()
+    assert_cardinality(cased, 4147, "LC cardinality")
+
+    let decimal = resolved("\\p{gc=Nd}", "General_Category Nd")
+    defer decimal.destroy()
+    assert_contains(decimal, 0x30, "Nd contains ASCII zero")
+    assert_contains(decimal, 0x10D40, "Nd contains Unicode 16 Garay digit zero")
+    assert_not_contains(decimal, 0x41, "Nd excludes letters")
+
+    let separators = resolved("\\p{Zs}", "General_Category Zs")
+    defer separators.destroy()
+    assert_contains(separators, 0x20, "Zs contains space")
+    assert_contains(separators, 0x3000, "Zs contains ideographic space")
+}
+
+fn test_alias_equivalence() -> void {
+    let short_letter = resolved("\\p{L}", "alias L")
+    defer short_letter.destroy()
+    let long_letter = resolved("\\p{Letter}", "alias Letter")
+    defer long_letter.destroy()
+    let explicit_short = resolved("\\p{gc=L}", "alias gc=L")
+    defer explicit_short.destroy()
+    let explicit_long = resolved("\\p{General_Category=Letter}", "alias General_Category=Letter")
+    defer explicit_long.destroy()
+    assert_msg(ranges_equal(short_letter, long_letter), "L == Letter")
+    assert_msg(ranges_equal(short_letter, explicit_short), "L == gc=L")
+    assert_msg(ranges_equal(short_letter, explicit_long), "L == General_Category=Letter")
+
+    let ahex_short = resolved("\\p{AHex}", "alias AHex")
+    defer ahex_short.destroy()
+    let ahex_long = resolved("\\p{ASCII_Hex_Digit}", "alias ASCII_Hex_Digit")
+    defer ahex_long.destroy()
+    assert_msg(ranges_equal(ahex_short, ahex_long), "AHex == ASCII_Hex_Digit")
+
+    let white_short = resolved("\\p{WSpace}", "alias WSpace")
+    defer white_short.destroy()
+    let white_long = resolved("\\p{White_Space}", "alias White_Space")
+    defer white_long.destroy()
+    assert_msg(ranges_equal(white_short, white_long), "WSpace == White_Space")
+
+    let pict_short = resolved("\\p{ExtPict}", "alias ExtPict")
+    defer pict_short.destroy()
+    let pict_long = resolved("\\p{Extended_Pictographic}", "alias Extended_Pictographic")
+    defer pict_long.destroy()
+    assert_msg(ranges_equal(pict_short, pict_long), "ExtPict == Extended_Pictographic")
+
+    let latin_short = resolved("\\p{sc=Latn}", "alias sc=Latn")
+    defer latin_short.destroy()
+    let latin_long = resolved("\\p{Script=Latin}", "alias Script=Latin")
+    defer latin_long.destroy()
+    assert_msg(ranges_equal(latin_short, latin_long), "sc=Latn == Script=Latin")
+
+    let hira_short = resolved("\\p{scx=Hira}", "alias scx=Hira")
+    defer hira_short.destroy()
+    let hira_long = resolved("\\p{Script_Extensions=Hiragana}", "alias scx=Hiragana")
+    defer hira_long.destroy()
+    assert_msg(
+        ranges_equal(hira_short, hira_long),
+        "scx=Hira == Script_Extensions=Hiragana",
+    )
+}
+
+fn test_scripts_and_extensions() -> void {
+    let latin = resolved("\\p{Script=Latin}", "Script Latin")
+    defer latin.destroy()
+    assert_cardinality(latin, 1487, "Latin cardinality")
+    assert_contains(latin, 0x41, "Latin contains A")
+    assert_contains(latin, 0xE9, "Latin contains e acute")
+    assert_not_contains(latin, 0x3A9, "Latin excludes Greek omega")
+
+    let greek = resolved("\\p{Script=Greek}", "Script Greek")
+    defer greek.destroy()
+    assert_contains(greek, 0x3A9, "Greek contains omega")
+
+    let deseret = resolved("\\p{Script=Deseret}", "Script Deseret")
+    defer deseret.destroy()
+    assert_cardinality(deseret, 80, "Deseret cardinality")
+    assert_contains(deseret, 0x10400, "Deseret contains capital")
+    assert_contains(deseret, 0x10428, "Deseret contains small letter")
+
+    let garay = resolved("\\p{Script=Garay}", "Script Garay")
+    defer garay.destroy()
+    assert_cardinality(garay, 69, "Garay cardinality")
+    assert_contains(garay, 0x10D40, "Garay contains digit zero")
+    assert_contains(garay, 0x10D50, "Garay contains capital A")
+
+    let gurung = resolved("\\p{Script=Gurung_Khema}", "Script Gurung_Khema")
+    defer gurung.destroy()
+    assert_cardinality(gurung, 58, "Gurung Khema cardinality")
+    assert_contains(gurung, 0x16100, "Gurung Khema contains letter A")
+
+    let todhri = resolved("\\p{Script=Todhri}", "Script Todhri")
+    defer todhri.destroy()
+    assert_cardinality(todhri, 52, "Todhri cardinality")
+    assert_contains(todhri, 0x105C0, "Todhri contains letter A")
+
+    let kirat = resolved("\\p{Script=Kirat_Rai}", "Script Kirat_Rai")
+    defer kirat.destroy()
+    assert_cardinality(kirat, 58, "Kirat Rai cardinality")
+    assert_contains(kirat, 0x16D40, "Kirat Rai contains letter A")
+
+    let ol_onal = resolved("\\p{Script=Ol_Onal}", "Script Ol_Onal")
+    defer ol_onal.destroy()
+    assert_cardinality(ol_onal, 44, "Ol Onal cardinality")
+    assert_contains(ol_onal, 0x1E5D0, "Ol Onal contains letter O")
+
+    let sunuwar = resolved("\\p{Script=Sunuwar}", "Script Sunuwar")
+    defer sunuwar.destroy()
+    assert_cardinality(sunuwar, 44, "Sunuwar cardinality")
+    assert_contains(sunuwar, 0x11BC0, "Sunuwar contains letter DEVI")
+
+    let tulu = resolved("\\p{Script=Tulu_Tigalari}", "Script Tulu_Tigalari")
+    defer tulu.destroy()
+    assert_cardinality(tulu, 80, "Tulu-Tigalari cardinality")
+    assert_contains(tulu, 0x11380, "Tulu-Tigalari contains letter A")
+
+    let hiragana_script = resolved("\\p{Script=Hiragana}", "Script Hiragana")
+    defer hiragana_script.destroy()
+    let hiragana_scx = resolved("\\p{Script_Extensions=Hiragana}", "scx Hiragana")
+    defer hiragana_scx.destroy()
+    let kana_scx = resolved("\\p{scx=Kana}", "scx Kana")
+    defer kana_scx.destroy()
+    let common_script = resolved("\\p{Script=Common}", "Script Common")
+    defer common_script.destroy()
+    assert_not_contains(
+        hiragana_script,
+        0x30FC,
+        "U+30FC has Common Script, not Hiragana Script",
+    )
+    assert_contains(common_script, 0x30FC, "U+30FC is Common Script")
+    assert_contains(
+        hiragana_scx,
+        0x30FC,
+        "U+30FC has Hiragana Script_Extensions",
+    )
+    assert_contains(kana_scx, 0x30FC, "U+30FC has Katakana Script_Extensions")
+
+    let inherited = resolved("\\p{sc=Qaai}", "Script Inherited alias")
+    defer inherited.destroy()
+    assert_contains(inherited, 0x0301, "Qaai contains combining acute")
+    assert_not_contains(inherited, 0x41, "Qaai excludes A")
+
+    let common_alias = resolved("\\p{Script=Zyyy}", "Script Common alias")
+    defer common_alias.destroy()
+    assert_contains(common_alias, 0x20, "Zyyy contains space")
+
+    let script_unknown = resolved("\\p{sc=Zzzz}", "Script Unknown alias")
+    defer script_unknown.destroy()
+    assert_contains(script_unknown, 0x0378, "Zzzz contains unassigned U+0378")
+    assert_not_contains(script_unknown, 0x41, "Zzzz excludes A")
+
+    let extension_unknown = resolved("\\p{scx=Zzzz}", "Script_Extensions Unknown alias")
+    defer extension_unknown.destroy()
+    let extension_unknown_long = resolved(
+        "\\p{Script_Extensions=Unknown}",
+        "Script_Extensions Unknown",
+    )
+    defer extension_unknown_long.destroy()
+    assert_msg(
+        ranges_equal(extension_unknown, extension_unknown_long),
+        "Script_Extensions Unknown == Zzzz",
+    )
+    assert_contains(
+        extension_unknown,
+        0x0378,
+        "Script_Extensions Zzzz contains unassigned U+0378",
+    )
+    assert_not_contains(extension_unknown, 0x41, "Script_Extensions Zzzz excludes A")
+}
+
+fn test_binary_properties() -> void {
+    let ascii = resolved("\\p{ASCII}", "binary ASCII")
+    defer ascii.destroy()
+    assert_msg(ascii.len() == 1, "ASCII is one range")
+    let ascii_range = ascii.iter_get(0)
+    assert_msg(ascii_range.first == 0 && ascii_range.last == 0x7F, "ASCII range is U+0000..U+007F")
+    assert_cardinality(ascii, 128, "ASCII cardinality")
+    assert_contains(ascii, 0x00, "ASCII contains NUL")
+    assert_contains(ascii, 0x7F, "ASCII contains DEL")
+    assert_not_contains(ascii, 0x80, "ASCII excludes U+0080")
+
+    let whitespace = resolved("\\p{White_Space}", "binary White_Space")
+    defer whitespace.destroy()
+    assert_cardinality(whitespace, 25, "White_Space cardinality")
+    assert_contains(whitespace, 0x20, "White_Space contains space")
+    assert_contains(whitespace, 0x09, "White_Space contains tab")
+    assert_contains(whitespace, 0x2028, "White_Space contains line separator")
+    assert_contains(whitespace, 0x3000, "White_Space contains ideographic space")
+    assert_not_contains(whitespace, 0x41, "White_Space excludes A")
+
+    let emoji = resolved("\\p{Emoji}", "binary Emoji")
+    defer emoji.destroy()
+    assert_cardinality(emoji, 1431, "Emoji cardinality")
+    assert_contains(emoji, 0x1F600, "Emoji contains grinning face")
+    assert_contains(emoji, 0x1FA89, "Emoji contains Unicode 16 harp")
+    assert_not_contains(emoji, 0x41, "Emoji excludes A")
+
+    let pictographic = resolved("\\p{Extended_Pictographic}", "binary Extended_Pictographic")
+    defer pictographic.destroy()
+    assert_cardinality(pictographic, 3537, "Extended_Pictographic cardinality")
+    assert_contains(pictographic, 0x1F600, "Extended_Pictographic contains grinning face")
+    assert_contains(
+        pictographic,
+        0x1FA89,
+        "Extended_Pictographic contains Unicode 16 harp",
+    )
+    assert_not_contains(pictographic, 0x41, "Extended_Pictographic excludes A")
+
+    let id_start = resolved("\\p{ID_Start}", "binary ID_Start")
+    defer id_start.destroy()
+    assert_contains(id_start, 0x41, "ID_Start contains A")
+    assert_not_contains(id_start, 0x30, "ID_Start excludes digit zero")
+    assert_not_contains(id_start, 0x5F, "ID_Start excludes underscore")
+
+    let id_continue = resolved("\\p{ID_Continue}", "binary ID_Continue")
+    defer id_continue.destroy()
+    assert_contains(id_continue, 0x41, "ID_Continue contains A")
+    assert_contains(id_continue, 0x30, "ID_Continue contains digit zero")
+    assert_contains(id_continue, 0x5F, "ID_Continue contains underscore")
+
+    let alphabetic = resolved("\\p{Alphabetic}", "binary Alphabetic")
+    defer alphabetic.destroy()
+    assert_cardinality(alphabetic, 142759, "Alphabetic cardinality")
+    assert_contains(alphabetic, 0x41, "Alphabetic contains A")
+    assert_contains(alphabetic, 0x3A9, "Alphabetic contains omega")
+
+    let assigned = resolved("\\p{Assigned}", "binary Assigned")
+    defer assigned.destroy()
+    assert_contains(assigned, 0x1FA89, "Assigned contains Unicode 16 harp")
+    assert_not_contains(assigned, 0x0378, "Assigned excludes unassigned U+0378")
+}
+
+fn test_complement_and_set_algebra() -> void {
+    let letters = resolved("\\p{L}", "complement positive")
+    defer letters.destroy()
+    let non_letters = resolved("\\P{L}", "complement negative")
+    defer non_letters.destroy()
+    assert_msg(is_canonical(non_letters), "\\P{L} ranges are canonical")
+    assert_msg(is_disjoint(letters, non_letters), "\\p{L} and \\P{L} are disjoint")
+    assert_msg(
+        range_cardinality(letters) + range_cardinality(non_letters) == CODE_POINT_DOMAIN_SIZE,
+        "\\p{L} and \\P{L} partition the code-point domain",
+    )
+    let together = union(letters, non_letters)
+    defer together.destroy()
+    assert_msg(is_full_domain(together), "\\p{L} union \\P{L} is U+0000..U+10FFFF")
+    let overlap = intersection(letters, non_letters)
+    defer overlap.destroy()
+    assert_msg(overlap.len() == 0, "\\p{L} intersection \\P{L} is empty")
+
+    let ascii = resolved("\\p{ASCII}", "set ascii")
+    defer ascii.destroy()
+    let ascii_other = resolved("\\P{ASCII}", "set not ascii")
+    defer ascii_other.destroy()
+    assert_msg(is_disjoint(ascii, ascii_other), "ASCII complement is disjoint")
+    let ascii_all = union(ascii, ascii_other)
+    defer ascii_all.destroy()
+    assert_msg(is_full_domain(ascii_all), "ASCII complement covers the domain")
+    assert_msg(contains_code_point(ascii_other, 0x80), "ASCII complement starts at U+0080")
+    assert_not_contains(ascii_other, 0x7F, "ASCII complement excludes DEL")
+    assert_contains(ascii_other, MAX_CODE_POINT, "ASCII complement includes U+10FFFF")
+
+    let decimal = resolved("\\p{Nd}", "set decimal")
+    defer decimal.destroy()
+    let ascii_digits = intersection(ascii, decimal)
+    defer ascii_digits.destroy()
+    assert_msg(ascii_digits.len() == 1, "ASCII intersection Nd is one range")
+    let digit_range = ascii_digits.iter_get(0)
+    assert_msg(digit_range.first == 0x30 && digit_range.last == 0x39, "ASCII digits are 0-9")
+
+    let ascii_non_digits = subtract(ascii, decimal)
+    defer ascii_non_digits.destroy()
+    assert_msg(ascii_non_digits.len() == 2, "ASCII minus Nd has two ranges")
+    let low = ascii_non_digits.iter_get(0)
+    let high = ascii_non_digits.iter_get(1)
+    assert_msg(low.first == 0 && low.last == 0x2F, "ASCII non-digits low range")
+    assert_msg(high.first == 0x3A && high.last == 0x7F, "ASCII non-digits high range")
+    let restored = union(ascii_digits, ascii_non_digits)
+    defer restored.destroy()
+    assert_msg(ranges_equal(ascii, restored), "ASCII digits union non-digits restores ASCII")
+}
+
+fn test_case_folding() -> void {
+    let uppercase = resolved("\\p{Lu}", "case Lu")
+    defer uppercase.destroy()
+    assert_not_contains(uppercase, 0x61, "Lu without i excludes a")
+    let folded_uppercase = resolved_folded("\\p{Lu}", "case Lu folded")
+    defer folded_uppercase.destroy()
+    assert_contains(folded_uppercase, 0x61, "Lu with i contains a")
+    assert_contains(folded_uppercase, 0x6B, "Lu with i contains k")
+    assert_contains(folded_uppercase, 0x212A, "Lu with i contains Kelvin sign")
+
+    let lowercase = resolved("\\p{Ll}", "case Ll folded")
+    defer lowercase.destroy()
+    let folded_lowercase = resolved_folded("\\p{Ll}", "case Ll folded i")
+    defer folded_lowercase.destroy()
+    assert_contains(folded_lowercase, 0x41, "Ll with i contains A")
+    assert_contains(folded_lowercase, 0x212A, "Ll with i contains Kelvin sign")
+
+    let ascii = resolved("\\p{ASCII}", "case ASCII")
+    defer ascii.destroy()
+    assert_not_contains(ascii, 0x212A, "ASCII without i excludes Kelvin sign")
+    let folded_ascii = resolved_folded("\\p{ASCII}", "case ASCII folded")
+    defer folded_ascii.destroy()
+    assert_contains(folded_ascii, 0x212A, "ASCII with i includes Kelvin sign")
+    assert_contains(folded_ascii, 0x017F, "ASCII with i includes long s")
+    assert_not_contains(folded_ascii, 0xE9, "ASCII with i still excludes e acute")
+
+    let ui_ascii = resolved_folded("\\P{ASCII}", "case negated ASCII ui")
+    defer ui_ascii.destroy()
+    assert_not_contains(ui_ascii, 0x41, "\\P{ASCII} ui excludes A")
+    assert_contains(ui_ascii, 0x4B, "\\P{ASCII} ui complement-then-fold restores K")
+    assert_contains(ui_ascii, 0x212A, "\\P{ASCII} ui complement-then-fold restores Kelvin")
+    assert_contains(ui_ascii, 0x017F, "\\P{ASCII} ui keeps long s")
+
+    let ascii_folded = case_fold(ascii)
+    defer ascii_folded.destroy()
+    let vi_ascii_expected = complement(ascii_folded)
+    defer vi_ascii_expected.destroy()
+    let vi_ascii = resolved_vi_folded("\\P{ASCII}", "case negated ASCII vi")
+    defer vi_ascii.destroy()
+    assert_msg(is_canonical(vi_ascii), "\\P{ASCII} vi ranges are canonical")
+    assert_msg(
+        ranges_equal(vi_ascii, vi_ascii_expected),
+        "\\P{ASCII} vi complements the positive fold closure",
+    )
+    assert_not_contains(vi_ascii, 0x41, "\\P{ASCII} vi excludes A")
+    assert_not_contains(vi_ascii, 0x4B, "\\P{ASCII} vi excludes K")
+    assert_not_contains(vi_ascii, 0x6B, "\\P{ASCII} vi excludes k")
+    assert_not_contains(vi_ascii, 0x53, "\\P{ASCII} vi excludes S")
+    assert_not_contains(vi_ascii, 0x73, "\\P{ASCII} vi excludes s")
+    assert_not_contains(vi_ascii, 0x017F, "\\P{ASCII} vi excludes long s")
+    assert_not_contains(vi_ascii, 0x212A, "\\P{ASCII} vi excludes Kelvin sign")
+    assert_contains(vi_ascii, 0x80, "\\P{ASCII} vi includes U+0080")
+    assert_contains(vi_ascii, 0xE9, "\\P{ASCII} vi includes e acute")
+
+    let negated_upper = resolved_folded("\\P{Lu}", "case negated Lu folded")
+    defer negated_upper.destroy()
+    assert_contains(negated_upper, 0x61, "\\P{Lu} with i follows complement-then-fold")
+    assert_contains(negated_upper, 0x31, "\\P{Lu} with i includes digit one")
+
+    let vi_upper = resolved_vi_folded("\\P{Lu}", "case negated Lu vi")
+    defer vi_upper.destroy()
+    assert_not_contains(vi_upper, 0x41, "\\P{Lu} vi excludes A")
+    assert_not_contains(vi_upper, 0x61, "\\P{Lu} vi excludes a")
+    assert_not_contains(vi_upper, 0x212A, "\\P{Lu} vi excludes Kelvin sign")
+    assert_contains(vi_upper, 0x31, "\\P{Lu} vi includes digit one")
+
+    let letters = resolved("\\p{L}", "case direct letters")
+    defer letters.destroy()
+    let direct = case_fold(letters)
+    defer direct.destroy()
+    assert_msg(is_canonical(direct), "case_fold output is canonical")
+    assert_contains(direct, 0x61, "case_fold keeps lowercase letters")
+    assert_contains(direct, 0x212A, "case_fold closure includes Kelvin sign")
+}
+
+fn test_v_mode_strings() -> void {
+    let rgi = parse_with_mode("\\p{RGI_Emoji}", true) catch |err| {
+        println(err.format())
+        assert_msg(false, "parse RGI_Emoji")
+        return
+    }
+    assert_msg(rgi.kind == PropertyEscapeKind.String, "RGI_Emoji is a string property")
+    assert_msg(string_property_matches("🇨🇳", rgi), "RGI_Emoji matches the China flag")
+    assert_msg(string_property_matches("😀", rgi), "RGI_Emoji matches grinning face")
+    assert_msg(!string_property_matches("A", rgi), "RGI_Emoji rejects A")
+
+    let basic = parse_with_mode("\\p{Basic_Emoji}", true) catch |err| {
+        println(err.format())
+        assert_msg(false, "parse Basic_Emoji")
+        return
+    }
+    assert_msg(string_property_matches("😀", basic), "Basic_Emoji matches grinning face")
+    assert_msg(!string_property_matches("🇨🇳", basic), "Basic_Emoji rejects a flag sequence")
+
+    match code_point_ranges(rgi) {
+        Ok(_) => {
+            assert_msg(false, "string property must not produce code-point ranges")
+        },
+        Err(err) => {
+            assert_msg(
+                err.kind == PropertyEscapeErrorKind.StringPropertyHasNoRanges,
+                "string property range rejection",
+            )
+        },
+    }
+}
+
+fn main() -> i64 {
+    test_parser_and_aliases()
+    println("parser and aliases ok")
+    test_rejections()
+    println("rejections ok")
+    test_general_categories()
+    println("general categories ok")
+    test_alias_equivalence()
+    println("alias equivalence ok")
+    test_scripts_and_extensions()
+    println("scripts and script extensions ok")
+    test_binary_properties()
+    println("binary properties ok")
+    test_complement_and_set_algebra()
+    println("complement and set algebra ok")
+    test_case_folding()
+    println("case folding ok")
+    test_v_mode_strings()
+    println("v-mode strings ok")
+    println("dwu 090 property_escape: all tests passed")
+    return 0
+}
