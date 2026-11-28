@@ -1,0 +1,159 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { CapabilityBroker, copySnapshot, Islands } from './island.mjs';
+
+const nil = { tag: 'nil' };
+const bool = value => ({ tag: 'bool', value });
+const i64 = value => ({ tag: 'i64', value });
+const f64 = value => ({ tag: 'f64', value });
+const bytes = value => ({ tag: 'bytes', value });
+const table = (...entries) => ({ tag: 'table', entries });
+
+test('snapshot copies preserve scalar tags, float bits, byte strings, and graph aliasing', () => {
+    const sample = [nil, bool(false), i64('-9223372036854775808'), i64('9223372036854775807'),
+        f64('8000000000000000'), f64('7ff8000000000001'), bytes('00ffc3a9')];
+    for (const value of sample) {
+        const copy = copySnapshot(value);
+        assert.deepEqual(copy, value);
+        assert.notEqual(copy, value);
+    }
+    const child = table([bool(false), bytes('00ff')]);
+    const source = table([f64('8000000000000000'), child], [i64('4'), child]);
+    const copy = copySnapshot(source);
+    assert.deepEqual(copy.entries[0][0], i64('0'));
+    assert.equal(copy.entries[0][1], copy.entries[1][1]);
+    assert.notEqual(copy.entries[0][1], child);
+    assert.deepEqual(source.entries[0][0], f64('8000000000000000'));
+    assert.deepEqual(copySnapshot(table([f64('43e0000000000000'), bool(true)])).entries[0][0],
+        f64('43e0000000000000')); // 2^63 lies outside the i64 key range.
+});
+
+test('snapshot rejects unsupported values and pointers even when nested', () => {
+    for (const tag of ['closure', 'upvalue', 'coroutine', 'userdata', 'external', 'realmRef',
+        'hostPointer', 'borrow', 'handle']) {
+        assert.throws(() => copySnapshot(table([i64('1'), table([bytes('78'), { tag, value: '7' }])])),
+            { message: 'denied value' });
+    }
+    assert.throws(() => copySnapshot({ ...table(), metatable: table() }), /table schema/);
+    assert.throws(() => copySnapshot({ ...bytes('ff'), pointer: 'address' }), /denied value/);
+    assert.throws(() => copySnapshot(f64('NaN')), /scalar schema/);
+    assert.throws(() => copySnapshot(bytes('0')), /scalar schema/);
+    assert.throws(() => copySnapshot(i64('9223372036854775808')), /integer range/);
+});
+
+test('snapshot denies invalid keys, cycles, excess depth and budget exhaustion', () => {
+    for (const key of [nil, table(), f64('7ff8000000000001')]) {
+        assert.throws(() => copySnapshot(table([key, bool(true)])), /denied key/);
+    }
+    assert.throws(() => copySnapshot(table([i64('0'), bool(true)], [f64('8000000000000000'), bool(false)])),
+        /duplicate key/);
+    assert.throws(() => copySnapshot(table([bool(false), nil])), /nil table entry/);
+    assert.throws(() => copySnapshot(table([bool(false)])), /entry schema/);
+    const cycle = table();
+    cycle.entries.push([i64('1'), cycle]);
+    assert.throws(() => copySnapshot(cycle), /cyclic table/);
+    const wrap = (value, levels) => {
+        for (let i = 0; i < levels; i += 1) value = table([bool(false), value]);
+        return value;
+    };
+    const shared = wrap(table(), 10);
+    assert.doesNotThrow(() => copySnapshot(wrap(shared, 22)));
+    assert.throws(() => copySnapshot(table([bool(false), shared], [bool(true), wrap(shared, 22)])),
+        /snapshot depth/);
+    assert.throws(() => copySnapshot(bytes('001122'), 3), /copy budget/);
+    assert.throws(() => copySnapshot(nil, -1), /invalid copy budget/);
+});
+
+test('mutable crossing is transactional and move or freeze consumes the old owner token', () => {
+    const islands = new Islands();
+    const input = table([bytes('6b'), bytes('00')]);
+    const token = islands.createMutable('realm A', input);
+    input.entries[0][1].value = 'ff';
+    assert.deepEqual(islands.readMutable(token, 'realm A'), table([bytes('6b'), bytes('00')]));
+    assert.throws(() => islands.readMutable(token, 'realm B'), /mutable ownership/);
+    assert.throws(() => islands.writeMutable({}, 'realm A', nil), /mutable ownership/);
+    const malformed = table([i64('1'), bool(false)], [i64('2'), { tag: 'hostPointer', value: '0' }]);
+    assert.throws(() => islands.writeMutable(token, 'realm A', malformed), /denied value/);
+    assert.throws(() => islands.writeMutable(token, 'realm A', bytes('010203'), 3), /copy budget/);
+    assert.deepEqual(islands.readMutable(token, 'realm A'), table([bytes('6b'), bytes('00')]));
+    const moved = islands.moveMutable(token, 'realm A', 'realm B');
+    assert.throws(() => islands.readMutable(token, 'realm A'), /mutable ownership/);
+    islands.writeMutable(moved, 'realm B', table([bytes('6b'), bytes('00ff')]));
+    const share = islands.freezeMutable(moved, 'realm B');
+    assert.throws(() => islands.writeMutable(moved, 'realm B', nil), /mutable ownership/);
+    assert.throws(() => islands.readFrozen({}, 'data'), /frozen share/);
+    assert.throws(() => islands.readFrozen(share, 'module'), /frozen share/);
+    assert.throws(() => islands.readFrozen(share, 'data', 1), /copy budget/);
+    const imported = islands.readFrozen(share, 'data');
+    imported.entries[0][1].value = '01';
+    assert.deepEqual(islands.readFrozen(share, 'data'), table([bytes('6b'), bytes('00ff')]));
+});
+
+test('a frozen module shares the exact verified bytes independently of producer and reader mutation', () => {
+    const islands = new Islands();
+    const module = {
+        format: 'lua-vm/0.5.0',
+        constants: [['bytes', '00ff']],
+        functions: [{
+            parent: null, regs: 1, params: 0, vararg: true, upvalues: [['environment', 0]], locals: [],
+            code: [['load', 0, 0], ['return', 0, 1, false]],
+        }],
+    };
+    const original = structuredClone(module);
+    const share = islands.freezeModule(module);
+    module.constants[0] = ['external', 'unverified'];
+    assert.throws(() => islands.freezeModule(module), /constant/);
+    const consumer = islands.readFrozen(share, 'module');
+    consumer.functions[0].code[1] = ['hostCall', 0];
+    assert.deepEqual(islands.readFrozen(share, 'module'), original);
+    assert.throws(() => islands.freezeModule(consumer), /opcode/);
+});
+
+test('capability use checks a live grant, resource identity, realm, kind and operation', () => {
+    const broker = new CapabilityBroker();
+    broker.register(6, 'records', ['read', 'write']);
+    assert.throws(() => broker.issue('realm A', 6, 'read'), /capability denied/);
+    broker.setGrant('realm A', 'records', ['read', 'scan']);
+    broker.setGrant('realm B', 'records', ['read']);
+    const token = broker.issue('realm A', 6, 'read');
+    assert.equal(broker.use(token, 'realm A', 'records', 'read'), 'read');
+    assert.throws(() => broker.issue('realm A', 6, 'scan'), /capability denied/);
+    assert.throws(() => broker.issue('realm A', 6, 'write'), /capability denied/);
+    assert.throws(() => broker.use(token, 'realm B', 'records', 'read'), /capability denied/);
+    assert.throws(() => broker.use(token, 'realm A', 'files', 'read'), /capability denied/);
+    assert.throws(() => broker.use(token, 'realm A', 'records', 'write'), /capability denied/);
+    assert.throws(() => broker.use({ slot: 6, generation: 1 }, 'realm A', 'records', 'read'),
+        /capability denied/);
+    assert.throws(() => broker.use(structuredClone(token), 'realm A', 'records', 'read'),
+        /capability denied/);
+    assert.throws(() => copySnapshot(token), /denied value/);
+});
+
+test('reset grants, revoked tokens, teardown and slot reuse cannot restore stale authority', () => {
+    const broker = new CapabilityBroker();
+    const realm = 'realm A';
+    const kind = 'records';
+    const read = token => broker.use(token, realm, kind, 'read');
+    const issue = () => broker.issue(realm, 6, 'read');
+    broker.register(6, kind, ['read']);
+    broker.setGrant(realm, kind, ['read']);
+    const original = issue();
+    broker.setGrant(realm, kind, []);
+    assert.throws(() => read(original), /capability denied/);
+    broker.setGrant(realm, kind, ['read']);
+    assert.throws(() => read(original), /capability denied/);
+    const removed = issue();
+    broker.revokeToken(removed);
+    assert.throws(() => read(removed), /capability denied/);
+    const oldSlot = issue();
+    broker.revokeResource(6);
+    assert.throws(() => read(oldSlot), /capability denied/);
+    broker.register(6, kind, ['read']);
+    assert.throws(() => read(oldSlot), /capability denied/);
+    const oldRealm = issue();
+    broker.teardownRealm(realm);
+    assert.throws(() => read(oldRealm), /capability denied/);
+    broker.setGrant(realm, kind, ['read']);
+    assert.throws(() => read(oldRealm), /capability denied/);
+    assert.equal(read(issue()), 'read');
+});

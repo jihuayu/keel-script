@@ -1,0 +1,217 @@
+import { verifyModule } from './bytecode.mjs';
+
+const I64_MIN = -(1n << 63n);
+const I64_END = 1n << 63n;
+
+function requireRule(condition, code) {
+    if (!condition) throw new Error(code);
+}
+
+function shape(value, ...keys) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+        && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function copyScalar(node) {
+    if (shape(node, 'tag') && node.tag === 'nil') return { tag: 'nil' };
+    requireRule(shape(node, 'tag', 'value'), 'denied value');
+    const { tag, value } = node;
+    switch (tag) {
+        case 'bool':
+            requireRule(typeof value === 'boolean', 'scalar schema');
+            break;
+        case 'i64': {
+            requireRule(typeof value === 'string' && value.length <= 20
+                && /^(?:0|-?[1-9][0-9]*)$/.test(value), 'scalar schema');
+            const integer = BigInt(value);
+            requireRule(integer >= I64_MIN && integer < I64_END, 'integer range');
+            break;
+        }
+        case 'f64':
+            requireRule(typeof value === 'string' && /^[0-9a-f]{16}$/.test(value), 'scalar schema');
+            break;
+        case 'bytes':
+            requireRule(typeof value === 'string' && /^(?:[0-9a-f]{2})*$/.test(value), 'scalar schema');
+            break;
+        default:
+            throw new Error('denied value');
+    }
+    return { tag, value };
+}
+
+function tableKey(key) {
+    if (key.tag === 'nil' || key.tag === 'table') throw new Error('denied key');
+    if (key.tag === 'f64') {
+        const asNumber = Buffer.from(key.value, 'hex').readDoubleBE();
+        requireRule(!Number.isNaN(asNumber), 'denied key');
+        if (Number.isInteger(asNumber)) {
+            const integer = BigInt(asNumber);
+            if (integer >= I64_MIN && integer < I64_END) return { tag: 'i64', value: String(integer) };
+        }
+    }
+    return key;
+}
+
+// Input is a decoded wire graph. The copy and all memo entries stay private
+// until the entire graph has passed schema, bounds and authority checks.
+export function copySnapshot(input, budget = 4096) {
+    requireRule(Number.isSafeInteger(budget) && budget >= 0, 'invalid copy budget');
+    const copies = new Map();
+    const active = new Set();
+
+    function charge(cost) {
+        requireRule(cost <= budget, 'copy budget');
+        budget -= cost;
+    }
+
+    function copy(node, depth) {
+        requireRule(depth <= 32, 'snapshot depth');
+        charge(1);
+        if (node?.tag === 'bytes' && typeof node.value === 'string') charge(Math.ceil(node.value.length / 2));
+        if (node?.tag !== 'table') return copyScalar(node);
+        requireRule(shape(node, 'tag', 'entries') && Array.isArray(node.entries), 'table schema');
+        requireRule(!active.has(node), 'cyclic table');
+        const cached = copies.get(node);
+        if (cached) {
+            requireRule(depth + cached.height <= 32, 'snapshot depth');
+            return cached.result;
+        }
+        charge(node.entries.length);
+        const result = { tag: 'table', entries: [] };
+        const keys = new Set();
+        let height = 0;
+        active.add(node);
+        for (const entry of node.entries) {
+            requireRule(Array.isArray(entry) && entry.length === 2, 'entry schema');
+            const [key, value] = entry;
+            requireRule(key?.tag !== 'table', 'denied key');
+            const canonical = tableKey(copy(key, depth + 1));
+            const signature = JSON.stringify(canonical);
+            requireRule(!keys.has(signature), 'duplicate key');
+            const item = copy(value, depth + 1);
+            requireRule(item.tag !== 'nil', 'nil table entry');
+            keys.add(signature);
+            result.entries.push([canonical, item]);
+            height = Math.max(height, 1 + (copies.get(value)?.height ?? 0));
+        }
+        active.delete(node);
+        copies.set(node, { result, height });
+        return result;
+    }
+
+    return copy(input, 0);
+}
+
+export class Islands {
+    #mutable = new WeakMap();
+    #frozen = new WeakMap();
+
+    #owned(token, owner) {
+        const record = this.#mutable.get(token);
+        requireRule(record && record.owner === owner, 'mutable ownership');
+        return record;
+    }
+
+    #publish(kind, payload) {
+        const share = Object.freeze({});
+        this.#frozen.set(share, { kind, payload });
+        return share;
+    }
+
+    createMutable(owner, value, budget) {
+        const token = Object.freeze({});
+        this.#mutable.set(token, { owner, value: copySnapshot(value, budget) });
+        return token;
+    }
+
+    readMutable(token, owner, budget) {
+        return copySnapshot(this.#owned(token, owner).value, budget);
+    }
+
+    writeMutable(token, owner, value, budget) {
+        const current = this.#owned(token, owner);
+        const next = copySnapshot(value, budget);
+        current.value = next;
+    }
+
+    moveMutable(token, owner, recipient) {
+        const current = this.#owned(token, owner);
+        const next = Object.freeze({});
+        this.#mutable.set(next, { owner: recipient, value: current.value });
+        this.#mutable.delete(token);
+        return next;
+    }
+
+    freezeMutable(token, owner) {
+        const current = this.#owned(token, owner);
+        const share = this.#publish('data', current.value);
+        this.#mutable.delete(token);
+        return share;
+    }
+
+    freezeModule(module) {
+        const snapshot = structuredClone(module);
+        verifyModule(snapshot);
+        return this.#publish('module', snapshot);
+    }
+
+    readFrozen(share, kind, budget) {
+        const record = this.#frozen.get(share);
+        requireRule(record && record.kind === kind, 'frozen share');
+        return kind === 'data' ? copySnapshot(record.payload, budget) : structuredClone(record.payload);
+    }
+}
+
+export class CapabilityBroker {
+    #resources = new Map();
+    #tokens = new WeakMap();
+    #grants = new Map();
+
+    register(slot, kind, operations) {
+        const generation = (this.#resources.get(slot)?.generation ?? 0n) + 1n;
+        this.#resources.set(slot, { kind, generation, operations: new Set(operations), live: true });
+    }
+
+    revokeResource(slot) {
+        const resource = this.#resources.get(slot);
+        if (resource) resource.live = false;
+    }
+
+    setGrant(realm, kind, operations) {
+        if (!this.#grants.has(realm)) this.#grants.set(realm, new Map());
+        this.#grants.get(realm).set(kind, new Set(operations));
+    }
+
+    teardownRealm(realm) {
+        this.#grants.delete(realm);
+    }
+
+    #authorization(realm, resource, operation) {
+        if (!resource?.live || !resource.operations.has(operation)) return undefined;
+        const grant = this.#grants.get(realm)?.get(resource.kind);
+        return grant?.has(operation) ? grant : undefined;
+    }
+
+    issue(realm, slot, operation) {
+        const resource = this.#resources.get(slot);
+        const grant = this.#authorization(realm, resource, operation);
+        requireRule(grant, 'capability denied');
+        const token = Object.freeze({});
+        this.#tokens.set(token, { realm, slot, generation: resource.generation, operation, grant });
+        return token;
+    }
+
+    use(token, realm, kind, operation) {
+        const binding = this.#tokens.get(token);
+        requireRule(binding && binding.realm === realm && binding.operation === operation, 'capability denied');
+        const resource = this.#resources.get(binding.slot);
+        requireRule(resource?.kind === kind && resource.generation === binding.generation
+            && this.#authorization(realm, resource, operation) === binding.grant, 'capability denied');
+        // Represents dispatch to the pre-registered operation in the fixture.
+        return operation;
+    }
+
+    revokeToken(token) {
+        this.#tokens.delete(token);
+    }
+}
