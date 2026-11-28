@@ -42,6 +42,7 @@ test "deref keeps a target alive until the explicit job boundary" {
     assert_eq(heap.end_job(), 1)
     assert_eq(heap.job_epoch(), 1)
     assert_eq(heap.kept_object_count(), 0)
+    assert_eq(heap.clearKeptObjects(), 0)
 
     let after_job = heap.collect_garbage()
     assert_eq(after_job.reclaimed, 1)
@@ -106,6 +107,24 @@ test "ephemeron chains converge and cycles do not loop" {
     assert_eq(heap.collect_garbage().reclaimed, 1)
     assert_msg(!heap.is_alive(cyclic), "unrooted ephemeron self-cycle dies")
     assert_eq(heap.weak_entry_count(), 2)
+
+    let cycle_a = heap.new_object()
+    let cycle_b = heap.new_object()
+    let map_a = heap.new_weak_map()
+    let map_b = heap.new_weak_map()
+    assert_msg(heap.pin_root(map_a), "pin cycle map a")
+    assert_msg(heap.pin_root(map_b), "pin cycle map b")
+    assert_msg(heap.pin_root(cycle_a), "pin cycle key a")
+    assert_msg(heap.weak_map_set(map_a, cycle_a, cycle_b), "cycle edge a")
+    assert_msg(heap.weak_map_set(map_b, cycle_b, cycle_a), "cycle edge b")
+    assert_eq(heap.collect_garbage().reclaimed, 0)
+    assert_msg(heap.is_alive(cycle_a), "rooted cycle key a survives")
+    assert_msg(heap.is_alive(cycle_b), "rooted cycle key b survives")
+
+    assert_msg(heap.unpin_root(cycle_a), "unpin cycle key a")
+    assert_eq(heap.collect_garbage().reclaimed, 2)
+    assert_msg(!heap.is_alive(cycle_a), "unrooted cycle key a dies")
+    assert_msg(!heap.is_alive(cycle_b), "unrooted cycle key b dies")
 }
 
 test "weak sets do not retain keys" {
@@ -190,6 +209,7 @@ test "unregister suppresses pending and queued cleanup cells" {
     assert_eq(live_gc.cleanup_cells_queued, 1)
     assert_eq(heap.cleanup_some(registry, 1), 1)
     assert_eq(heap.cleanup_some(registry, 1), 0)
+    assert_eq(heap.cleanupSome(registry, 1), 0)
     assert_eq(heap.delivered_cleanup_count(), 1)
     assert_msg(true, "cleanup delivered exactly once")
     return

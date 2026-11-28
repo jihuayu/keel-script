@@ -428,6 +428,11 @@ impl WeakLiveness {
         return cleared
     }
 
+    /// ECMAScript-spelling alias for the explicit keep-set clearing hook.
+    pub fn clearKeptObjects(self) -> i64 {
+        return self.clear_kept_objects()
+    }
+
     /// Explicit job-boundary hook. The caller must not keep a value obtained
     /// from `deref()` alive across this call without an independent root.
     pub fn end_job(self) -> i64 {
@@ -817,6 +822,11 @@ impl WeakLiveness {
             self.total_cleanup_cells_delivered() + delivered,
         )
         return delivered
+    }
+
+    /// ECMAScript-spelling alias for `cleanup_some`.
+    pub fn cleanupSome(self, registry: ObjectId, limit: i64) -> i64 {
+        return self.cleanup_some(registry, limit)
     }
 
     fn is_marked(self, object: ObjectId) -> bool {
