@@ -3,15 +3,44 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 root="$(cd "$here/../../.." && pwd -P)"
-kovar="${KOVAR_BIN:-kovar}"
 
-if [[ "$kovar" == */* && "$kovar" != /* ]]; then
-  kovar="$PWD/$kovar"
-fi
-if ! command -v "$kovar" >/dev/null 2>&1 && [[ ! -x "$kovar" ]]; then
+resolve_executable() {
+  local candidate="$1"
+  local resolved=""
+  if [[ "$candidate" == */* ]]; then
+    resolved="$candidate"
+  else
+    resolved="$(command -v -- "$candidate" 2>/dev/null || true)"
+  fi
+  if [[ -z "$resolved" ]]; then
+    return 1
+  fi
+  if [[ "$resolved" != /* ]]; then
+    resolved="$(cd "$(dirname -- "$resolved")" && pwd -P)/$(basename -- "$resolved")"
+  fi
+  if [[ ! -x "$resolved" ]]; then
+    return 1
+  fi
+  printf '%s\n' "$resolved"
+}
+
+if ! kovar="$(resolve_executable "${KOVAR_BIN:-kovar}")"; then
   echo "error: kovar binary not found (set KOVAR_BIN=/path/to/kovar)" >&2
   exit 1
 fi
+
+sanitize=""
+for arg in "$@"; do
+  case "$arg" in
+    --sanitize=mem)
+      sanitize="mem"
+      ;;
+    *)
+      echo "error: unsupported argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/dwu-018.XXXXXXXX")"
 trap 'rm -rf -- "$work"' EXIT
@@ -37,4 +66,8 @@ EOF
 
 cd "$work"
 "$kovar" check tests/wire_format_test.keel
-"$kovar" run tests/wire_format_test.keel
+if [[ "$sanitize" == "mem" ]]; then
+  "$kovar" run --sanitize=mem tests/wire_format_test.keel
+else
+  "$kovar" run tests/wire_format_test.keel
+fi
