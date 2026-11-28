@@ -20,8 +20,9 @@ export interface SourceMapPositionMapperOptions {
   readonly generatedText?: string | TextIndex;
   /**
    * Original source texts, indexed like `sources`. Entries here override
-   * `sourcesContent` from the map. A null/undefined entry disables offsets for
-   * that source while still allowing line/column lookups.
+   * `sourcesContent` from the map. A null entry disables offsets for that
+   * source while still allowing line/column lookups; an omitted/undefined
+   * entry falls back to `sourcesContent`.
    */
   readonly sourceTexts?: readonly (string | null | undefined)[];
 }

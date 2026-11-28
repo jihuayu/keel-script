@@ -280,8 +280,6 @@ export function utf8ByteOffsetToUtf16Offset(
 
 /**
  * Builds the absolute UTF-16 offset of the first code unit on each line.
- * This is a lightweight alternative to TextIndex for callers that only need
- * line starts.
  */
 export function lineStarts(text: string): readonly number[] {
   const index = new TextIndex(text);

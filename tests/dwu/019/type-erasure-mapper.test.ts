@@ -271,4 +271,14 @@ test("TypeErasurePositionMapper validates inputs and out-of-range queries", () =
       }),
     RangeError,
   );
+  assert.throws(
+    () =>
+      new TypeErasurePositionMapper({
+        generatedText: "a",
+        originalText: "a",
+        spans: [],
+        prefer: "invalid" as "span-table",
+      }),
+    TypeError,
+  );
 });

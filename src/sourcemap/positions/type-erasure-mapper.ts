@@ -28,7 +28,7 @@ export interface TypeErasurePositionMapperOptions {
    * to "span-table" because it preserves exact intra-span offsets.
    */
   readonly prefer?: PositionMappingKind;
-  /** Source name used when no Source Map v3 payload is supplied. */
+  /** Overrides the source name; otherwise uses the mapped source or input.ts. */
   readonly sourceName?: string;
 }
 
@@ -87,7 +87,11 @@ export class TypeErasurePositionMapper {
       options.originalText instanceof TextIndex
         ? options.originalText
         : new TextIndex(options.originalText);
-    this.prefer = options.prefer ?? "span-table";
+    const prefer = options.prefer ?? "span-table";
+    if (prefer !== "span-table" && prefer !== "source-map") {
+      throw new TypeError('prefer must be "span-table" or "source-map"');
+    }
+    this.prefer = prefer;
     this.defaultBias = options.bias ?? "last";
 
     let mapMapper: SourceMapPositionMapper | null = null;
