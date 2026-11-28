@@ -179,10 +179,16 @@ pub fn number_to_unsigned(value: f64, width: i64) -> i64 {
     if remainder < 0.0 {
         remainder += modulus
     }
+    if width == 64 && remainder >= 9223372036854775808.0 {
+        return (remainder - 18446744073709551616.0) as i64
+    }
     return remainder as i64
 }
 
 fn pow2_float(width: i64) -> f64 {
+    if width == 64 {
+        return 18446744073709551616.0
+    }
     if width == 32 {
         return 4294967296.0
     }
