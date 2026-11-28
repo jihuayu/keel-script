@@ -246,6 +246,34 @@ fn test_zoned_day_rounding() -> void {
         return
     }
     assert_eq(rounded_fall.to_string(), "2024-11-04T00:00:00-05:00[America/New_York]")
+
+    let berlin = ZonedDateTime.from_string("2037-12-31T00:30[Europe/Berlin]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let rounded_berlin = berlin.round("day") catch |err| {
+        assert_msg(false, "day rounding at the Berlin pin end: " ++ err.format())
+        return
+    }
+    assert_eq(rounded_berlin.to_string(), "2037-12-31T00:00:00+01:00[Europe/Berlin]")
+    match berlin.round_with("day", RoundingMode.Ceil) {
+        Ok(_) => assert_msg(false, "ceiling past the Berlin pin end must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.ZoneRuleOutOfRange),
+    }
+
+    let noon = ZonedDateTime.from_string("2037-12-31T12:00[Europe/Berlin]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let half_floor = noon.round_with("day", RoundingMode.HalfFloor) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(half_floor.equals(rounded_berlin), "half-floor selects the last pinned midnight")
+    match noon.round("day") {
+        Ok(_) => assert_msg(false, "half-expand past the Berlin pin end must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.ZoneRuleOutOfRange),
+    }
 }
 
 fn test_zoned_fraction_and_range() -> void {
@@ -308,6 +336,20 @@ fn test_zoned_fraction_and_range() -> void {
         Err(error) => assert_msg(error.kind == TemporalErrorKind.OutOfRange,
             "zoned add range error",
         ),
+    }
+
+    let fixed = ZonedDateTime.from_string("+275760-09-13T00:30[+01:00]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let rounded = fixed.round("day") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(rounded.to_string(), "+275760-09-13T00:00:00+01:00[+01:00]")
+    match fixed.round_with("day", RoundingMode.Ceil) {
+        Ok(_) => assert_msg(false, "ceiling past the maximum instant must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
     }
 }
 

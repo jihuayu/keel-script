@@ -3444,10 +3444,20 @@ impl ZonedDateTime {
             if elapsed == 0 || mode == RoundingMode.Floor || mode == RoundingMode.Trunc {
                 return Ok(start)
             }
-            let next = try shift_zoned_calendar_units(start, DurationUnit.Day, 1)
-            let length = next.epoch_nanoseconds - start.epoch_nanoseconds
+            let next = shift_zoned_calendar_units(start, DurationUnit.Day, 1)
+            let length = match next {
+                Ok(boundary) => boundary.epoch_nanoseconds - start.epoch_nanoseconds,
+                Err(err) => {
+                    if err.kind != TemporalErrorKind.ZoneRuleOutOfRange &&
+                    err.kind != TemporalErrorKind.OutOfRange {
+                        return Err(err)
+                    }
+                    // The pinned zones end in standard time, and fixed offsets never change.
+                    NANOS_PER_DAY
+                },
+            }
             let rounded = try round_i128(elapsed, length, mode)
-            return Ok(if rounded == 0 { start } else { next })
+            return if rounded == 0 { Ok(start) } else { next }
         }
         let rounded_local = try self.to_plain_date_time().round_with(
             smallest_unit, mode,
