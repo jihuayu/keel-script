@@ -84,16 +84,37 @@ test('open captures retain the suspended owner and close to the same shared cell
     realm.create('thread');
     realm.defineValue('initial');
     realm.defineValue('mutated');
-    realm.setFrames('thread', [{ registers: ['initial'] }]);
+    realm.setFrames('thread', [{ id: 'captured frame', registers: ['initial'] }]);
     assert.equal(realm.capture('cell', 'thread', 0, 0), 'cell');
     assert.equal(realm.capture('second', 'thread', 0, 0), 'cell');
     realm.defineValue('escaped closure', ['cell']);
-    realm.setFrames('thread', [{ registers: ['mutated'] }]);
+    realm.setFrames('thread', [{}, { id: 'captured frame', registers: ['mutated'] }]);
+    assert.equal(realm.capture('moved', 'thread', 1, 0), 'cell');
     assert.deepEqual(realm.rootsAtSafepoint({ globals: ['escaped closure'] }),
         new Set(['main', 'escaped closure', 'cell', 'thread', 'mutated']));
     assert.deepEqual(realm.close('thread'), [true]);
     assert.deepEqual(realm.rootsAtSafepoint({ globals: ['escaped closure'] }),
         new Set(['main', 'escaped closure', 'cell', 'mutated']));
+});
+
+test('replacing frames and dropping slots close captures using the prior publication', () => {
+    for (const replacement of [[], [{ registers: ['new'] }], [{ id: 'original', registers: [] }]]) {
+        const realm = new CoroutineRealm(100);
+        realm.create('thread');
+        realm.defineValue('old');
+        realm.defineValue('new');
+        realm.setFrames('thread', [{ id: 'original', registers: ['old'] }]);
+        realm.capture('old cell', 'thread', 0, 0);
+        realm.setFrames('thread', replacement);
+        assert.deepEqual(realm.rootsAtSafepoint({ pins: ['old cell'] }), new Set(['main', 'old cell', 'old']));
+
+        realm.setFrames('thread', [{ id: 'original', registers: ['new'] }]);
+        assert.equal(realm.capture('new cell', 'thread', 0, 0), 'new cell');
+        realm.resume('thread');
+        realm.finish();
+        assert.deepEqual(realm.rootsAtSafepoint({ pins: ['old cell', 'new cell'] }),
+            new Set(['main', 'old cell', 'old', 'new cell', 'new']));
+    }
 });
 
 test('failed dead stacks and errors are rooted until close and receiver handoff', () => {

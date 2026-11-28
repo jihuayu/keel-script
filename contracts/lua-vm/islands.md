@@ -28,6 +28,8 @@ A frozen share gives read authority to the exact immutable content it owns.
 Copy bytes before releasing the last share if the Realm will retain them.
 A module contains only verified code, bounded metadata and realm-independent
 constants. Code identity covers profile and revision along with content.
+The fixture copies schema fields and indexed elements under the module limits,
+then verifies that copy before publishing it.
 Re-verify untrusted cached bytes, and instantiate environment, closures,
 inline caches and capability bindings per Realm. No frozen share can mutate
 or execute an unverified builder.

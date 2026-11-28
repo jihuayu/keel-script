@@ -69,30 +69,39 @@ export class CoroutineRealm {
     setFrames(id, frames) {
         const thread = this.#thread(id);
         check(thread.state !== 'dead', 'dead frame owner');
-        thread.frames = frames.map(frame =>
-            Object.fromEntries(frameFields.map(field => [field, [...(frame[field] ?? [])]])));
+        const snapshots = frames.map(frame => ({
+            identity: frame.id ?? frame,
+            ...Object.fromEntries(frameFields.map(field => [field, [...(frame[field] ?? [])]])),
+        }));
+        this.#replaceFrames(id, snapshots);
     }
 
     capture(id, owner, frame, slot) {
-        const thread = this.#thread(owner);
-        check(Object.hasOwn(thread.frames[frame]?.registers ?? [], slot), 'invalid capture');
+        const published = this.#thread(owner).frames[frame];
+        check(Object.hasOwn(published?.registers ?? [], slot), 'invalid capture');
         for (const [cell, capture] of this.#captures) {
-            if (capture.owner === owner && capture.frame === frame && capture.slot === slot) return cell;
+            if (capture.owner === owner && capture.frame === published && capture.slot === slot) return cell;
         }
         check(!this.#threads.has(id) && !this.#heap.has(id) && !this.#captures.has(id), 'duplicate upvalue');
-        this.#captures.set(id, { owner, frame, slot });
+        this.#captures.set(id, { owner, frame: published, slot });
         return id;
     }
 
-    #releaseFrames(id) {
-        const thread = this.#thread(id);
+    #replaceFrames(id, frames) {
+        const nextFrames = new Map(frames.map(frame => [frame.identity, frame]));
+        check(nextFrames.size === frames.length, 'duplicate frame identity');
         for (const [cell, capture] of this.#captures) {
             if (capture.owner !== id) continue;
-            const value = thread.frames[capture.frame].registers[capture.slot];
+            const next = nextFrames.get(capture.frame.identity);
+            if (next && Object.hasOwn(next.registers, capture.slot)) {
+                capture.frame = next;
+                continue;
+            }
+            const value = capture.frame.registers[capture.slot];
             this.#captures.delete(cell);
             this.#heap.set(cell, [value]);
         }
-        thread.frames = [];
+        this.#thread(id).frames = frames;
     }
 
     resume(id, args = []) {
@@ -114,7 +123,7 @@ export class CoroutineRealm {
         const releaseCost = retainFrames ? 0 : this.#captures.size + thread.frames.length;
         this.charge(1 + values.length + releaseCost);
         this.#handoff = [...values];
-        if (!retainFrames) this.#releaseFrames(this.#current);
+        if (!retainFrames) this.#replaceFrames(this.#current, []);
         this.#current = thread.resumer;
         this.#thread(this.#current).state = 'running';
         thread.resumer = null;
@@ -143,7 +152,7 @@ export class CoroutineRealm {
         check(this.#handoff.length === 0, 'pending handoff');
         this.charge(1 + this.#captures.size + thread.frames.length);
         this.#handoff = thread.failure;
-        this.#releaseFrames(id);
+        this.#replaceFrames(id, []);
         const outcome = thread.failure.length ? [false, ...thread.failure] : [true];
         Object.assign(thread, { state: 'dead', frames: [], failure: [] });
         return outcome;

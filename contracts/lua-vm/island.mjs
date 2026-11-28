@@ -1,4 +1,4 @@
-import { verifyModule } from './bytecode.mjs';
+import { copyVerifiedModule } from './bytecode.mjs';
 
 const I64_MIN = -(1n << 63n);
 const I64_END = 1n << 63n;
@@ -150,9 +150,7 @@ export class Islands {
     }
 
     freezeModule(module) {
-        const snapshot = structuredClone(module);
-        verifyModule(snapshot);
-        return this.#publish('module', snapshot);
+        return this.#publish('module', copyVerifiedModule(module));
     }
 
     readFrozen(share, kind, budget) {

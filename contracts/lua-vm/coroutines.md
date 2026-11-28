@@ -48,6 +48,10 @@ cell identity and aliasing. Root ownership transfers before old storage is
 unregistered. A VM-owned explicit close, lexical scope exit, unwind or tail
 replacement closes cells before recycling slots.
 
+In the fixture model, repeated `setFrames` publications can identify a live
+frame with the same `id` or by reusing its input frame object. Use distinct
+identities for new frames, including those occupying a previous frame's index.
+
 Each published frame describes initialized register roots, its closure and
 upvalue cells, varargs and open-result segments, protected handlers and error
 objects, close values, pending continuations, and saved resume destinations

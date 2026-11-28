@@ -1,4 +1,6 @@
 // Executable schema and dataflow verifier for the logical instruction records.
+import { types } from 'node:util';
+
 const layouts = {
     load: ['reg', 'constant'],
     move: ['reg', 'reg'],
@@ -17,7 +19,13 @@ const layouts = {
 
 const MAX_REGISTERS = 256;
 const MAX_ITEMS = 4096;
+const MAX_INSTRUCTION_ITEMS = 1 + Math.max(...Object.values(layouts).map(layout => layout.length));
+const MAX_CONSTANT_CHARS = 2 * MAX_ITEMS;
+const MAX_ANALYSIS_SIZE = 1_000_000;
 const I64_LIMIT = 1n << 63n;
+const moduleFields = ['format', 'constants', 'functions'];
+const prototypeFields = ['parent', 'regs', 'params', 'vararg', 'upvalues', 'locals', 'code'];
+const localFields = ['reg', 'start', 'end', 'kind'];
 
 function requireRule(condition, code) {
     if (!condition) throw new Error(code);
@@ -51,19 +59,22 @@ function verifyConstant(constant) {
             && /^(?:0|-?[1-9][0-9]*)$/.test(value)
             && BigInt(value) >= -I64_LIMIT && BigInt(value) < I64_LIMIT,
         f64: () => typeof value === 'string' && /^[0-9a-f]{16}$/.test(value),
-        bytes: () => typeof value === 'string' && value.length <= 2 * MAX_ITEMS
+        bytes: () => typeof value === 'string' && value.length <= MAX_CONSTANT_CHARS
             && /^(?:[0-9a-f]{2})*$/.test(value),
     };
     requireRule(typeof kind === 'string' && Object.hasOwn(valid, kind) && (kind === 'nil' || constant.length === 2)
         && valid[kind](), 'constant');
 }
 
-function verifyPrototype(fn, id, functions) {
-    requireRule(fields(fn, ['parent', 'regs', 'params', 'vararg', 'upvalues', 'locals', 'code']),
-        'prototype schema');
-    requireRule(id === 0 ? fn.parent === null : index(fn.parent, id), 'prototype parent');
+function verifyFrameWidth(fn) {
     requireRule(index(fn.regs, MAX_REGISTERS + 1) && index(fn.params, fn.regs + 1)
         && typeof fn.vararg === 'boolean', 'frame width');
+}
+
+function verifyPrototype(fn, id, functions) {
+    requireRule(fields(fn, prototypeFields), 'prototype schema');
+    requireRule(id === 0 ? fn.parent === null : index(fn.parent, id), 'prototype parent');
+    verifyFrameWidth(fn);
     requireRule(list(fn.locals) && list(fn.upvalues) && list(fn.code) && fn.code.length > 0,
         'prototype lists');
     const parent = functions[fn.parent];
@@ -83,7 +94,7 @@ function verifyPrototype(fn, id, functions) {
 function scopeMaps(fn) {
     const scopes = fn.code.map(() => new Map());
     for (const local of fn.locals) {
-        requireRule(fields(local, ['reg', 'start', 'end', 'kind'])
+        requireRule(fields(local, localFields)
             && index(local.reg, fn.regs) && index(local.start, fn.code.length)
             && index(local.end, fn.code.length + 1) && local.end > local.start
             && ['local', 'const', 'close'].includes(local.kind), 'local schema');
@@ -226,17 +237,22 @@ function verifyFunction(module, fn, id) {
         pending.delete(pc);
         const { initialized, pack } = states.get(pc);
         const effect = effects[pc];
+        const active = scopes[pc];
         requireRule(effect.takesPack === pack, 'open pack flow');
-        for (const register of [...effect.reads, ...scopes[pc].keys()]) {
+        for (const register of [...effect.reads, ...active.keys()]) {
             requireRule(initialized.has(register), 'uninitialized register');
         }
         for (const target of effect.next) {
-            const after = new Set([...initialized, ...effect.writes]);
-            for (const [reg, local] of scopes[pc]) {
-                if (scopes[target].get(reg) !== local) after.delete(reg);
+            const incoming = scopes[target];
+            const after = new Set(initialized);
+            for (const [reg, local] of active) {
+                if (incoming.get(reg) !== local) after.delete(reg);
             }
-            for (const [reg, local] of scopes[target]) {
-                if (scopes[pc].get(reg) !== local) {
+            for (const register of effect.writes) {
+                if (!active.has(register) || incoming.has(register)) after.add(register);
+            }
+            for (const [reg, local] of incoming) {
+                if (active.get(reg) !== local) {
                     requireRule(effect.writes.includes(reg), 'local needs initializer');
                 }
             }
@@ -258,17 +274,84 @@ function verifyFunction(module, fn, id) {
     requireRule(states.size === fn.code.length, 'unreachable code');
 }
 
+function analysisSize(regs, instructions, locals, upvalues) {
+    return instructions * (1 + regs + locals + upvalues);
+}
+
 export function verifyModule(module) {
-    requireRule(fields(module, ['format', 'constants', 'functions']) && module.format === 'lua-vm/0.5.0',
+    requireRule(fields(module, moduleFields) && module.format === 'lua-vm/0.5.0',
         'module schema');
     requireRule(list(module.constants) && list(module.functions) && module.functions.length > 0,
         'module lists');
     module.constants.forEach(verifyConstant);
     module.functions.forEach((fn, id) => verifyPrototype(fn, id, module.functions));
-    const analysisSize = module.functions.reduce((total, fn) =>
-        total + fn.code.length * (1 + fn.regs + fn.locals.length + fn.upvalues.length), 0);
-    requireRule(analysisSize <= 1_000_000, 'module analysis budget');
+    const size = module.functions.reduce((total, fn) =>
+        total + analysisSize(fn.regs, fn.code.length, fn.locals.length, fn.upvalues.length), 0);
+    requireRule(size <= MAX_ANALYSIS_SIZE, 'module analysis budget');
     module.functions.forEach((fn, id) => verifyFunction(module, fn, id));
+}
+
+function ownData(source, key, error) {
+    const property = Object.getOwnPropertyDescriptor(source, key);
+    requireRule(property?.enumerable && Object.hasOwn(property, 'value'), error);
+    return property.value;
+}
+
+function copyRecord(source, keys, error) {
+    requireRule(source !== null && typeof source === 'object' && !types.isProxy(source)
+        && !Array.isArray(source), error);
+    return Object.fromEntries(keys.map(key => [key, ownData(source, key, error)]));
+}
+
+function boundedLength(source, limit, error) {
+    requireRule(!types.isProxy(source) && Array.isArray(source) && source.length <= limit, error);
+    return source.length;
+}
+
+function copyList(source, length, error, copyItem) {
+    return Array.from({ length }, (_, index) => copyItem(ownData(source, index, error)));
+}
+
+function copyTuple(source, limit, error) {
+    return copyList(source, boundedLength(source, limit, error), error, value => {
+        requireRule(typeof value === 'number' || typeof value === 'boolean'
+            || (typeof value === 'string' && value.length <= MAX_CONSTANT_CHARS), error);
+        return value;
+    });
+}
+
+export function copyVerifiedModule(input) {
+    // Read only own data fields so unknown properties and accessors stay outside the snapshot.
+    const module = copyRecord(input, moduleFields, 'module schema');
+    requireRule(module.format === 'lua-vm/0.5.0', 'module schema');
+    const constants = boundedLength(module.constants, MAX_ITEMS, 'module lists');
+    const functions = boundedLength(module.functions, MAX_ITEMS, 'module lists');
+    requireRule(functions > 0, 'module lists');
+    module.constants = copyList(module.constants, constants, 'module lists', value =>
+        copyTuple(value, 2, 'constant'));
+
+    let remaining = MAX_ANALYSIS_SIZE;
+    module.functions = copyList(module.functions, functions, 'module lists', source => {
+        const fn = copyRecord(source, prototypeFields, 'prototype schema');
+        verifyFrameWidth(fn);
+        const instructions = boundedLength(fn.code, MAX_ITEMS, 'prototype lists');
+        const locals = boundedLength(fn.locals, MAX_ITEMS, 'prototype lists');
+        const upvalues = boundedLength(fn.upvalues, MAX_ITEMS, 'prototype lists');
+        requireRule(instructions > 0, 'prototype lists');
+        remaining -= analysisSize(fn.regs, instructions, locals, upvalues);
+        requireRule(remaining >= 0, 'module analysis budget');
+
+        fn.code = copyList(fn.code, instructions, 'prototype lists', value =>
+            copyTuple(value, MAX_INSTRUCTION_ITEMS, 'instruction schema'));
+        fn.locals = copyList(fn.locals, locals, 'prototype lists', value =>
+            copyRecord(value, localFields, 'local schema'));
+        fn.upvalues = copyList(fn.upvalues, upvalues, 'prototype lists', value =>
+            copyTuple(value, 2, 'capture schema'));
+        return fn;
+    });
+
+    verifyModule(module);
+    return module;
 }
 
 export function receiveResults(values, count) {

@@ -105,13 +105,14 @@ read-only upvalues. Validate closure bindings at each closure site.
 
 Validate stack effects at every CFG merge, with a bounded worklist. In the
 fixture format, live lexical scopes derive from PC intervals, register
-initialization is intersected at merges, and an open pack must be consumed
-exactly once in the next instruction. Branches may not enter an open-pack
-consumer. Builds may encode richer register/liveness metadata if they enforce
-the same safety rules. Protect return sites and guest unwind continuations
-from ordinary branch targets. Only trusted call machinery creates protected
-continuations. No instruction can change a Realm budget, enter a host
-operation by address, or select fabricated root metadata. Runtime checks
-still apply to dynamic counts, realms, capability grants, yieldability,
-depth, allocation and fuel. Verification failure produces no executable
-module or partial frozen publication.
+initialization is intersected at merges, and a register reused by an incoming
+local requires a write on the edge even if the outgoing local was initialized.
+An open pack must be consumed exactly once in the next instruction. Branches
+may not enter an open-pack consumer. Builds may encode richer register and
+liveness metadata if they enforce the same safety rules. Protect return sites
+and guest unwind continuations from ordinary branch targets. Only trusted call
+machinery creates protected continuations. No instruction can change a Realm
+budget, enter a host operation by address, or select fabricated root metadata.
+Runtime checks still apply to dynamic counts, realms, capability grants,
+yieldability, depth, allocation and fuel. Verification failure produces no
+executable module or partial frozen publication.

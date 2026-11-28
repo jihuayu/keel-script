@@ -89,9 +89,8 @@ test('mutable crossing is transactional and move or freeze consumes the old owne
     assert.deepEqual(islands.readFrozen(share, 'data'), table([bytes('6b'), bytes('00ff')]));
 });
 
-test('a frozen module shares the exact verified bytes independently of producer and reader mutation', () => {
-    const islands = new Islands();
-    const module = {
+function moduleBuilder() {
+    return {
         format: 'lua-vm/0.5.0',
         constants: [['bytes', '00ff']],
         functions: [{
@@ -99,6 +98,11 @@ test('a frozen module shares the exact verified bytes independently of producer 
             code: [['load', 0, 0], ['return', 0, 1, false]],
         }],
     };
+}
+
+test('a frozen module shares the exact verified bytes independently of producer and reader mutation', () => {
+    const islands = new Islands();
+    const module = moduleBuilder();
     const original = structuredClone(module);
     const share = islands.freezeModule(module);
     module.constants[0] = ['external', 'unverified'];
@@ -107,6 +111,53 @@ test('a frozen module shares the exact verified bytes independently of producer 
     consumer.functions[0].code[1] = ['hostCall', 0];
     assert.deepEqual(islands.readFrozen(share, 'module'), original);
     assert.throws(() => islands.freezeModule(consumer), /opcode/);
+});
+
+test('frozen modules publish only schema fields and indexed tuple elements', () => {
+    const islands = new Islands();
+    const module = moduleBuilder();
+    module.constants[0].extra = { tag: 'hostPointer', value: 'unverified' };
+    module.functions[0].upvalues.extra = module;
+    const share = islands.freezeModule(module);
+    assert.deepEqual(islands.readFrozen(share, 'module'), moduleBuilder());
+
+    Object.defineProperty(module.functions[0].code[0], 'extra', {
+        enumerable: true,
+        get() { assert.fail('an unknown property was read'); },
+    });
+    module.extra = 'unverified';
+    assert.deepEqual(islands.readFrozen(islands.freezeModule(module), 'module'), moduleBuilder());
+});
+
+test('module snapshots apply list, payload, and cumulative analysis limits while copying', () => {
+    const islands = new Islands();
+    const module = moduleBuilder();
+    const oversized = Array(4097);
+    Object.defineProperty(oversized, 0, {
+        enumerable: true,
+        get() { assert.fail('an oversized list was traversed'); },
+    });
+    assert.throws(() => islands.freezeModule({ ...module, constants: oversized }), { message: 'module lists' });
+    assert.throws(() => islands.freezeModule({ ...module, functions: oversized }), { message: 'module lists' });
+    assert.throws(() => islands.freezeModule({ ...module, constants: [['bytes', 'ab'.repeat(4097)]] }),
+        { message: 'constant' });
+
+    const entry = module.functions[0];
+    assert.throws(() => islands.freezeModule({ ...module, functions: [{ ...entry, code: oversized }] }),
+        { message: 'prototype lists' });
+
+    const code = Array(2048).fill(['load', 0, 0]);
+    code[code.length - 1] = ['return', 0, 1, false];
+    const overBudget = Array(code.length);
+    Object.defineProperty(overBudget, 0, {
+        enumerable: true,
+        get() { assert.fail('a prototype over the analysis budget was traversed'); },
+    });
+    module.functions = [
+        { ...entry, regs: 256, code },
+        { ...entry, parent: 0, regs: 256, upvalues: [], code: overBudget },
+    ];
+    assert.throws(() => islands.freezeModule(module), { message: 'module analysis budget' });
 });
 
 test('capability use checks a live grant, resource identity, realm, kind and operation', () => {

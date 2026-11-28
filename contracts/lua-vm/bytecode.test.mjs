@@ -49,6 +49,24 @@ test('the schema accepts a lexical capture, branches, a loop and fixed/open arit
     verifyModule(module);
 });
 
+test('a write on scope exit can initialize the next local in the same register', () => {
+    const module = sample();
+    const fn = module.functions[0];
+    module.functions = [fn];
+    fn.locals = [
+        { reg: 0, start: 1, end: 2, kind: 'local' },
+        { reg: 0, start: 2, end: 3, kind: 'const' },
+    ];
+    fn.code = [['load', 0, 0], ['move', 0, 0], ['return', 0, 1, false]];
+    verifyModule(module);
+
+    fn.code[1] = ['move', 1, 0];
+    assert.throws(() => verifyModule(module), { message: 'local needs initializer' });
+    fn.code[1] = ['move', 0, 0];
+    fn.locals.pop();
+    assert.throws(() => verifyModule(module), { message: 'uninitialized register' });
+});
+
 const invalid = [
     ['module schema', module => { module.format = 'lua-vm/0.4.0'; }],
     ['constant', module => { module.constants[0] = ['external', 'process']; }],
