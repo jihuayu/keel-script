@@ -3024,43 +3024,49 @@ fn zoned_whole_calendar_units(start: ZonedDateTime, end: ZonedDateTime,
     }
 }
 
-fn zoned_calendar_total(start: ZonedDateTime, end: ZonedDateTime,
-    unit: DurationUnit,
-) -> Result[f64, TemporalError] {
-    if end.epoch_nanoseconds == start.epoch_nanoseconds {
-        return Ok(0.0)
-    }
-    if end.epoch_nanoseconds < start.epoch_nanoseconds {
-        return Ok(- (try zoned_calendar_total(end, start, unit)))
-    }
-    let whole = try zoned_whole_calendar_units(start, end, unit)
-    let lower = try shift_zoned_calendar_units(start, unit, whole)
-    let upper = try shift_zoned_calendar_units(start, unit, whole + 1)
-    let span = upper.epoch_nanoseconds - lower.epoch_nanoseconds
-    if span <= 0 {
-        return Err(temporal_error(TemporalErrorKind.OutOfRange,
-            "zoned calendar boundary is not increasing",
-        ))
-    }
-    let remainder = end.epoch_nanoseconds - lower.epoch_nanoseconds
-    return Ok(whole as f64 + (remainder as f64) / (span as f64))
+struct ZonedCalendarRemainder {
+    whole: i64,
+    remainder: i128,
+    span: i128,
 }
 
-fn round_zoned_calendar_count(negative: bool, whole: i64,
-    remainder: i128, span: i128, mode: RoundingMode,
-) -> Result[i64, TemporalError] {
-    if remainder < 0 || remainder >= span || span <= 0 {
+fn zoned_calendar_remainder(start: ZonedDateTime, end: ZonedDateTime,
+    unit: DurationUnit,
+) -> Result[ZonedCalendarRemainder, TemporalError] {
+    let whole = try zoned_whole_calendar_units(start, end, unit)
+    let boundary = try shift_zoned_calendar_units(start, unit, whole)
+    let remainder = end.epoch_nanoseconds - boundary.epoch_nanoseconds
+    if remainder == 0 {
+        return Ok(ZonedCalendarRemainder { whole: whole, remainder: 0, span: 0 })
+    }
+    let direction = if remainder < 0 { -1 } else { 1 }
+    let next = try shift_zoned_calendar_units(start, unit, whole + direction)
+    let span = if direction < 0 {
+        boundary.epoch_nanoseconds - next.epoch_nanoseconds
+    } else {
+        next.epoch_nanoseconds - boundary.epoch_nanoseconds
+    }
+    if span <= 0 || remainder >= span || remainder <= -span {
         return Err(temporal_error(TemporalErrorKind.OutOfRange,
-            "zoned rounding remainder is outside the calendar unit",
+            "zoned remainder is outside the calendar unit",
         ))
     }
-    if remainder == 0 {
-        return Ok(if negative { -whole } else { whole })
+    return Ok(ZonedCalendarRemainder { whole: whole, remainder: remainder, span: span })
+}
+
+fn round_zoned_calendar_count(fraction: ZonedCalendarRemainder,
+    mode: RoundingMode,
+) -> i64 {
+    let toward_zero = fraction.whole
+    if fraction.remainder == 0 {
+        return toward_zero
     }
-    let toward_zero = if negative { -whole } else { whole }
-    let away = if negative { - (whole + 1) } else { whole + 1 }
+    let negative = fraction.remainder < 0
+    let away = if negative { toward_zero - 1 } else { toward_zero + 1 }
+    let remainder = if negative { -fraction.remainder } else { fraction.remainder }
+    let span = fraction.span
     let twice = remainder * 2
-    return Ok(match mode {
+    return match mode {
         RoundingMode.Floor => if negative { away } else { toward_zero },
         RoundingMode.Ceil => if negative { toward_zero } else { away },
         RoundingMode.Trunc => toward_zero,
@@ -3086,13 +3092,13 @@ fn round_zoned_calendar_count(negative: bool, whole: i64,
                 away
             } else if twice < span {
                 toward_zero
-            } else if whole % 2 == 0 {
+            } else if toward_zero % 2 == 0 {
                 toward_zero
             } else {
                 away
             }
         },
-    })
+    }
 }
 
 impl ZonedDateTime {
@@ -3510,7 +3516,13 @@ impl Duration {
     ) -> Result[f64, TemporalError] {
         let end = try start.add(self)
         if unit_is_calendar(unit) {
-            return zoned_calendar_total(start, end, unit)
+            let fraction = try zoned_calendar_remainder(start, end, unit)
+            if fraction.remainder == 0 {
+                return Ok(fraction.whole as f64)
+            }
+            return Ok(fraction.whole as f64 +
+                (fraction.remainder as f64) / (fraction.span as f64),
+            )
         }
         let elapsed = end.epoch_nanoseconds - start.epoch_nanoseconds
         let increment = try duration_unit_nanoseconds(unit)
@@ -3523,13 +3535,6 @@ impl Duration {
         let parsed = try parse_duration_unit(unit)
         let end = try start.add(self)
         if unit_is_calendar(parsed) {
-            if end.epoch_nanoseconds == start.epoch_nanoseconds {
-                return Ok(0)
-            }
-            if end.epoch_nanoseconds < start.epoch_nanoseconds {
-                let whole = try zoned_whole_calendar_units(end, start, parsed)
-                return Ok(- (whole as i128))
-            }
             return Ok((try zoned_whole_calendar_units(start, end, parsed)) as i128)
         }
         let elapsed = end.epoch_nanoseconds - start.epoch_nanoseconds
@@ -3543,22 +3548,9 @@ impl Duration {
         let unit = try parse_duration_unit(smallest_unit)
         let end = try start.add(self)
         if unit_is_calendar(unit) {
-            if end.epoch_nanoseconds == start.epoch_nanoseconds {
-                return Ok(Duration.zero())
-            }
-            let negative = end.epoch_nanoseconds < start.epoch_nanoseconds
-            let base = if negative { end } else { start }
-            let target = if negative { start } else { end }
-            let whole = try zoned_whole_calendar_units(base, target, unit)
-            let lower = try shift_zoned_calendar_units(base, unit, whole)
-            let upper = try shift_zoned_calendar_units(base, unit, whole + 1)
-            let span = upper.epoch_nanoseconds - lower.epoch_nanoseconds
-            let remainder = target.epoch_nanoseconds - lower.epoch_nanoseconds
-            let count = try round_zoned_calendar_count(
-                negative, whole, remainder, span, mode,
-            )
-            let rounded_end = try shift_zoned_calendar_units(start, unit, count)
-            return start.until_with_largest(rounded_end, unit)
+            let fraction = try zoned_calendar_remainder(start, end, unit)
+            let count = round_zoned_calendar_count(fraction, mode)
+            return calendar_unit_duration(unit, count)
         }
         let elapsed = end.epoch_nanoseconds - start.epoch_nanoseconds
         let increment = try duration_unit_nanoseconds(unit)

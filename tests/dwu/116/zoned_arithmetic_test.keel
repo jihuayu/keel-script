@@ -469,6 +469,58 @@ fn test_zoned_day_totals() -> void {
     assert_eq(rounded.to_string(), "P1D")
 }
 
+fn test_negative_zoned_calendar_fraction() -> void {
+    let start = ZonedDateTime.from_string("2024-03-11T00:00[America/New_York]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let duration = Duration.new(0, 0, 0, 0, -11, -45, 0, 0, 0, 0)
+    let total = duration.total_with_zoned("day", start) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(total == -705.0 / 1380.0, "backward fraction uses the preceding 23-hour day")
+    let rounded = duration.round_with_zoned("day", RoundingMode.HalfExpand, start) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(rounded.to_string(), "-P1D")
+    let truncated = duration.round_with_zoned("day", RoundingMode.Ceil, start) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(truncated.is_zero(), "ceiling rounds a negative fractional day to zero")
+
+    let month_start = ZonedDateTime.from_string("2024-02-29T00:00[UTC]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let days = Duration.new(0, 0, 0, -29, 0, 0, 0, 0, 0, 0)
+    let whole = days.total_whole_with_zoned("month", month_start) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(whole, 0)
+}
+
+fn test_exact_zoned_calendar_at_pin_end() -> void {
+    let start = ZonedDateTime.from_string("2037-12-30T00:00[Europe/Berlin]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let day = Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+    let total = day.total_with_zoned("day", start) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(total == 1.0, "exact total at the pin end")
+    let rounded = day.round_with_zoned("day", RoundingMode.HalfExpand, start) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(rounded.to_string(), "P1D")
+}
+
 fn main() -> i64 {
     test_spring_add()
     println("spring add ok")
@@ -498,6 +550,10 @@ fn main() -> i64 {
     println("reverse zoned calendar difference ok")
     test_zoned_day_totals()
     println("zoned day totals ok")
-    println("DWU 116 zoned arithmetic: 14 groups passed, 0 skipped")
+    test_negative_zoned_calendar_fraction()
+    println("negative zoned calendar fraction ok")
+    test_exact_zoned_calendar_at_pin_end()
+    println("exact zoned calendar at pin end ok")
+    println("DWU 116 zoned arithmetic: 16 groups passed, 0 skipped")
     return 0
 }
