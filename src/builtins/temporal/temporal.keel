@@ -1578,10 +1578,7 @@ fn date_until_duration(start: PlainDate, end: PlainDate,
     if comparison == 0 {
         return Ok(Duration.zero())
     }
-    if comparison > 0 {
-        let reverse = try date_until_duration(end, start, largest)
-        return Ok(reverse.negated())
-    }
+    let direction = -comparison
     let total_days = days_between(start.year, start.month, start.day,
         end.year, end.month, end.day,
     )
@@ -1596,8 +1593,8 @@ fn date_until_duration(start: PlainDate, end: PlainDate,
         }
         while compare_dates(candidate.year, candidate.month, candidate.day,
             end.year, end.month, end.day,
-        ) > 0 {
-            total_months -= 1
+        ) * direction > 0 {
+            total_months -= direction
             candidate = add_years_months(start.year, start.month, start.day,
                 0, total_months, true,
             ) orelse {
@@ -2264,51 +2261,32 @@ impl PlainDateTime {
     pub fn until_with_largest(self, other: PlainDateTime,
         largest: DurationUnit,
     ) -> Result[Duration, TemporalError] {
-        let largest_code = duration_unit_code(largest)
-        if largest_code <= 2 {
-            let comparison = compare_dates(self.year, self.month, self.day,
-                other.year, other.month, other.day,
-            )
-            if comparison > 0 || (comparison == 0 &&
-                date_time_local_nanoseconds(self) > date_time_local_nanoseconds(other)) {
-                    return Ok((try other.until_with_largest(self, largest)).negated())
-                }
-            let mut date_part = try date_until_duration(self.to_plain_date(),
-                other.to_plain_date(), largest,
-            )
-            let mut candidate_date = try date_add_fields(self.year, self.month, self.day,
-                date_part, 0, Overflow.Constrain,
-            )
-            let mut candidate = PlainDateTime {
-                year: candidate_date.year, month: candidate_date.month,
-                day: candidate_date.day, hour: self.hour, minute: self.minute,
-                second: self.second, millisecond: self.millisecond,
-                microsecond: self.microsecond, nanosecond: self.nanosecond,
-                calendar: self.calendar,
-            }
-            if date_time_local_nanoseconds(candidate) >
-            date_time_local_nanoseconds(other) {
-                let adjusted = try date_add_fields(candidate_date.year,
-                    candidate_date.month, candidate_date.day,
-                    Duration.new(0, 0, 0, -1, 0, 0, 0, 0, 0, 0), 0, Overflow.Constrain,
-                )
-                candidate = PlainDateTime {
-                    year: adjusted.year, month: adjusted.month, day: adjusted.day,
-                    hour: candidate.hour, minute: candidate.minute,
-                    second: candidate.second, millisecond: candidate.millisecond,
-                    microsecond: candidate.microsecond,
-                    nanosecond: candidate.nanosecond, calendar: candidate.calendar,
-                }
-                date_part = try date_until_duration(self.to_plain_date(),
-                    candidate.to_plain_date(), largest,
-                )
-                return combine_date_time_duration(date_part, candidate, other)
-            }
-            return combine_date_time_duration(date_part, candidate, other)
-        }
         let difference = date_time_local_nanoseconds(other) -
         date_time_local_nanoseconds(self)
-        return duration_from_nanoseconds(difference, largest)
+        if duration_unit_code(largest) >= 3 {
+            return duration_from_nanoseconds(difference, largest)
+        }
+        let date_order = compare_dates(self.year, self.month, self.day,
+            other.year, other.month, other.day,
+        )
+        let mut time_difference = time_nanoseconds(other.hour, other.minute,
+            other.second, other.millisecond, other.microsecond, other.nanosecond,
+        ) - time_nanoseconds(self.hour, self.minute, self.second,
+            self.millisecond, self.microsecond, self.nanosecond,
+        )
+        let mut end_date = other.to_plain_date()
+        if (date_order < 0 && time_difference < 0) ||
+        (date_order > 0 && time_difference > 0) {
+            let civil = civil_from_days(days_from_civil(other.year, other.month, other.day) +
+                date_order)
+            end_date = PlainDate {
+                year: civil.year, month: civil.month, day: civil.day, calendar: other.calendar,
+            }
+            time_difference += if date_order < 0 { NANOS_PER_DAY } else { -NANOS_PER_DAY }
+        }
+        let date_part = try date_until_duration(self.to_plain_date(), end_date, largest)
+        return combine_date_time_duration(date_part, time_difference)
+
     }
 
     pub fn since(self, other: PlainDateTime) -> Result[Duration, TemporalError] {
@@ -2365,11 +2343,9 @@ impl PlainDateTime {
     }
 }
 
-fn combine_date_time_duration(date_part: Duration, candidate: PlainDateTime,
-    end: PlainDateTime,
+fn combine_date_time_duration(date_part: Duration,
+    remainder: i128,
 ) -> Result[Duration, TemporalError] {
-    let remainder = date_time_local_nanoseconds(end) -
-    date_time_local_nanoseconds(candidate)
     let time_part = try duration_from_nanoseconds(remainder, DurationUnit.Hour)
     return Ok(Duration.new(
         date_part.years, date_part.months, date_part.weeks, date_part.days,
@@ -3375,109 +3351,38 @@ impl ZonedDateTime {
                 self.epoch_nanoseconds, largest,
             )
         }
-        if other.epoch_nanoseconds == self.epoch_nanoseconds {
+        let elapsed = other.epoch_nanoseconds - self.epoch_nanoseconds
+        if elapsed == 0 {
             return Ok(Duration.zero())
         }
-        if other.epoch_nanoseconds < self.epoch_nanoseconds {
-            return Ok((try other.until_with_largest(self, largest)).negated())
-        }
+        let direction = if elapsed > 0 { 1 } else { -1 }
         let zone = zone_from_zoned(self)
-        let mut date_part = try date_until_duration(self.to_plain_date(),
-            other.to_plain_date(), largest,
-        )
-        let mut candidate = self
-        if duration_has_calendar_fields(date_part) {
-            let local = self.to_plain_date_time()
-            let shifted = try local.add_with_overflow(
-                date_part, Overflow.Constrain,
-            )
-            let resolved = try resolve_local_zoned(zone, LocalResolveRequest {
-                year: shifted.year, month: shifted.month, day: shifted.day,
-                hour: shifted.hour, minute: shifted.minute, second: shifted.second,
-                nanosecond: fractional_nanoseconds(shifted.millisecond,
-                    shifted.microsecond, shifted.nanosecond,
-                ),
-                disambiguation: disambiguation_code(Disambiguation.Compatible),
-                has_expected: 0, expected_offset: 0,
-            },
-            )
-            candidate = ZonedDateTime {
-                year: resolved.year, month: resolved.month, day: resolved.day,
-                hour: resolved.hour, minute: resolved.minute, second: resolved.second,
-                millisecond: resolved.millisecond, microsecond: resolved.microsecond,
-                nanosecond: resolved.nanosecond,
-                epoch_nanoseconds: resolved.epoch_nanoseconds,
-                offset_seconds: resolved.offset_seconds,
-                time_zone: self.time_zone, zone_code: self.zone_code,
-                fixed_offset_seconds: self.fixed_offset_seconds,
-                calendar: self.calendar,
+        let target = try resolved_at_epoch(zone, other.epoch_nanoseconds)
+        let start_date = self.to_plain_date()
+        let start_day = days_from_civil(start_date.year, start_date.month, start_date.day)
+        let mut target_day = days_from_civil(target.year, target.month, target.day)
+        while (target_day - start_day) * direction > 0 {
+            let civil = civil_from_days(target_day)
+            let target_date = PlainDate {
+                year: civil.year, month: civil.month, day: civil.day, calendar: self.calendar,
             }
-            if candidate.epoch_nanoseconds > other.epoch_nanoseconds {
-                let adjusted_date = add_days(candidate.year, candidate.month,
-                    candidate.day, -1,
-                ) orelse {
-                    return Err(temporal_error(TemporalErrorKind.OutOfRange,
-                        "zoned difference is outside the supported range",
-                    ))
+            let date_part = try date_until_duration(start_date, target_date, largest)
+            let candidate = self.add(date_part) catch |err| {
+                if err.kind != TemporalErrorKind.ZoneRuleOutOfRange &&
+                err.kind != TemporalErrorKind.OutOfRange {
+                    return Err(err)
                 }
-                date_part = try date_until_duration(self.to_plain_date(),
-                    PlainDate {
-                        year: adjusted_date.year, month: adjusted_date.month,
-                        day: adjusted_date.day, calendar: self.calendar,
-                    },
-                    largest,
-                )
-                if duration_has_calendar_fields(date_part) {
-                    let adjusted_shifted = try local.add_with_overflow(
-                        date_part, Overflow.Constrain,
-                    )
-                    let adjusted_resolved = try resolve_local_zoned(zone,
-                        LocalResolveRequest {
-                            year: adjusted_shifted.year,
-                            month: adjusted_shifted.month,
-                            day: adjusted_shifted.day,
-                            hour: adjusted_shifted.hour,
-                            minute: adjusted_shifted.minute,
-                            second: adjusted_shifted.second,
-                            nanosecond: fractional_nanoseconds(
-                                adjusted_shifted.millisecond,
-                                adjusted_shifted.microsecond,
-                                adjusted_shifted.nanosecond,
-                            ),
-                            disambiguation: disambiguation_code(
-                                Disambiguation.Compatible,
-                            ),
-                            has_expected: 0, expected_offset: 0,
-                        },
-                    )
-                    candidate = ZonedDateTime {
-                        year: adjusted_resolved.year,
-                        month: adjusted_resolved.month,
-                        day: adjusted_resolved.day,
-                        hour: adjusted_resolved.hour,
-                        minute: adjusted_resolved.minute,
-                        second: adjusted_resolved.second,
-                        millisecond: adjusted_resolved.millisecond,
-                        microsecond: adjusted_resolved.microsecond,
-                        nanosecond: adjusted_resolved.nanosecond,
-                        epoch_nanoseconds: adjusted_resolved.epoch_nanoseconds,
-                        offset_seconds: adjusted_resolved.offset_seconds,
-                        time_zone: self.time_zone, zone_code: self.zone_code,
-                        fixed_offset_seconds: self.fixed_offset_seconds,
-                        calendar: self.calendar,
-                    }
-                } else {
-                    candidate = self
-                }
+                // The start's local clock can put this candidate beyond a range boundary.
+                target_day -= direction
+                continue
             }
+            let remainder = other.epoch_nanoseconds - candidate.epoch_nanoseconds
+            if (direction > 0 && remainder >= 0) || (direction < 0 && remainder <= 0) {
+                return combine_date_time_duration(date_part, remainder)
+            }
+            target_day -= direction
         }
-        let remainder = other.epoch_nanoseconds - candidate.epoch_nanoseconds
-        let time_part = try duration_from_nanoseconds(remainder, DurationUnit.Hour)
-        return Ok(Duration.new(date_part.years, date_part.months,
-            date_part.weeks, date_part.days, time_part.hours,
-            time_part.minutes, time_part.seconds, time_part.milliseconds,
-            time_part.microseconds, time_part.nanoseconds,
-        ))
+        return combine_date_time_duration(Duration.zero(), elapsed)
     }
 
     pub fn since(self, other: ZonedDateTime) -> Result[Duration, TemporalError] {

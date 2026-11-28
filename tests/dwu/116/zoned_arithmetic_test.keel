@@ -405,6 +405,29 @@ fn test_zoned_calendar_differences() -> void {
     )
 }
 
+fn test_reverse_zoned_calendar_difference() -> void {
+    let start = ZonedDateTime.from_string("2024-02-29T10:00[Europe/Berlin]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let end = ZonedDateTime.from_string("2024-01-31T12:00[Europe/Berlin]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let difference = start.until_with_largest(end, DurationUnit.Month) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(difference.to_string() == "-P28DT22H", "date-time: " ++ difference.to_string())
+    let reached = start.add(difference) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(reached.epoch_nanoseconds() == end.epoch_nanoseconds(),
+        "reverse zoned difference adds back",
+    )
+}
+
 fn test_zoned_day_totals() -> void {
     let start = match ZonedDateTime.from_string(
         "2024-03-10T00:00[America/New_York]",
@@ -471,8 +494,10 @@ fn main() -> i64 {
     println("zoned offset and fold rounding ok")
     test_zoned_calendar_differences()
     println("zoned calendar differences ok")
+    test_reverse_zoned_calendar_difference()
+    println("reverse zoned calendar difference ok")
     test_zoned_day_totals()
     println("zoned day totals ok")
-    println("DWU 116 zoned arithmetic: 13 groups passed, 0 skipped")
+    println("DWU 116 zoned arithmetic: 14 groups passed, 0 skipped")
     return 0
 }

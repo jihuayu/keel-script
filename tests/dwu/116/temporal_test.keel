@@ -149,6 +149,49 @@ fn test_calendar_overflow() -> void {
     assert_eq(difference.days, 1)
 }
 
+fn test_reverse_calendar_differences() -> void {
+    let date_start = PlainDate.from_string("2024-02-29") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let date_end = PlainDate.from_string("2024-01-31") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let date_difference = date_start.until_with_largest(date_end, DurationUnit.Month) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(
+        date_difference.to_string() == "-P29D",
+        "plain date: " ++ date_difference.to_string(),
+    )
+    let reached_date = date_start.add(date_difference) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(reached_date.equals(date_end), "reverse date difference adds back")
+
+    let start = PlainDateTime.from_string("2024-02-29T10:00") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let end = PlainDateTime.from_string("2024-01-31T12:00") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let difference = start.until_with_largest(end, DurationUnit.Month) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(difference.to_string() == "-P28DT22H", "date-time: " ++ difference.to_string())
+    let reached = start.add(difference) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(reached.equals(end), "reverse date-time difference adds back")
+}
+
 fn test_plain_ranges() -> void {
     match PlainDate.new(300000, 1, 1) {
         Ok(_) => assert_msg(false, "out-of-range plain date must reject"),
@@ -599,6 +642,8 @@ fn main() -> i64 {
     println("expanded years and annotations ok")
     test_calendar_overflow()
     println("calendar overflow ok")
+    test_reverse_calendar_differences()
+    println("reverse plain calendar differences ok")
     test_plain_ranges()
     println("plain ranges ok")
     test_plain_types()
@@ -625,6 +670,6 @@ fn main() -> i64 {
     println("duration grammar ok")
     test_plain_time_difference_units()
     println("plain-time difference units ok")
-    println("DWU 116: 16 groups passed, 0 skipped")
+    println("DWU 116: 17 groups passed, 0 skipped")
     return 0
 }
