@@ -2,7 +2,7 @@
 
 package dwu.weak_liveness_test
 
-import vm.weak_liveness.{ObjectId, WeakLiveness, same_object}
+import vm.weak_liveness.{CleanupRecord, ObjectId, WeakLiveness, same_object}
 
 fn valid(value: Option[ObjectId]) -> bool {
     return match value {
@@ -134,4 +134,177 @@ test "generational slots reject stale handles" {
     assert_msg(!same_object(stale, replacement), "new generation")
     assert_msg(!heap.is_alive(stale), "stale handle stays dead")
     assert_msg(heap.is_alive(replacement), "replacement handle is live")
+}
+
+test "unregister suppresses pending and queued cleanup cells" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let registry = heap.new_finalization_registry(
+        |_heap: WeakLiveness, _record: CleanupRecord| -> void {},
+    )
+    assert_msg(heap.pin_root(registry), "pin registry")
+
+    let pending_target = heap.new_object()
+    let pending_token = heap.new_object()
+    assert_msg(heap.pin_root(pending_target), "pin pending target")
+    assert_msg(heap.pin_root(pending_token), "pin pending token")
+    assert_msg(
+        heap.register(registry, pending_target, 1, Some(pending_token)),
+        "register pending cell",
+    )
+    assert_eq(heap.pending_cleanup_count(), 1)
+    assert_eq(heap.unregister(pending_token), 1)
+    assert_eq(heap.canceled_cleanup_count(), 1)
+    assert_eq(heap.cleanup_some(registry, -1), 0)
+
+    let queued_target = heap.new_object()
+    let queued_token = heap.new_object()
+    let held = heap.new_object()
+    assert_msg(heap.pin_root(queued_token), "pin queued token")
+    assert_msg(
+        heap.register_with_object(
+            registry,
+            queued_target,
+            2,
+            Some(held),
+            Some(queued_token),
+        ),
+        "register queued cell",
+    )
+    let queued_gc = heap.collect_garbage()
+    assert_eq(queued_gc.cleanup_cells_queued, 1)
+    assert_eq(heap.queued_cleanup_count(), 1)
+    assert_msg(heap.is_alive(held), "queued held object remains rooted")
+    assert_eq(heap.unregister(queued_token), 1)
+    assert_eq(heap.unregister(queued_token), 0)
+    assert_eq(heap.cleanup_some(registry, -1), 0)
+    assert_eq(heap.delivered_cleanup_count(), 0)
+
+    let live_target = heap.new_object()
+    let live_token = heap.new_object()
+    assert_msg(heap.pin_root(live_target), "pin live target")
+    assert_msg(heap.pin_root(live_token), "pin live token")
+    assert_msg(heap.register(registry, live_target, 3, Some(live_token)), "register live")
+    assert_msg(heap.unpin_root(live_target), "unpin live target")
+    let live_gc = heap.collect_garbage()
+    assert_eq(live_gc.cleanup_cells_queued, 1)
+    assert_eq(heap.cleanup_some(registry, 1), 1)
+    assert_eq(heap.cleanup_some(registry, 1), 0)
+    assert_eq(heap.delivered_cleanup_count(), 1)
+    assert_msg(true, "cleanup delivered exactly once")
+    return
+}
+
+test "cleanup callbacks can unregister and re-register safely" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+
+    let second_token = heap.new_object()
+    let replacement_token = heap.new_object()
+    let replacement_target = heap.new_object()
+    assert_msg(heap.pin_root(second_token), "pin second token")
+    assert_msg(heap.pin_root(replacement_token), "pin replacement token")
+    assert_msg(heap.pin_root(replacement_target), "pin replacement target")
+
+    let registry = heap.new_finalization_registry(
+        |driver: WeakLiveness, record: CleanupRecord| -> void {
+            if record.held_value == 10 {
+                let held = record.held_object orelse ObjectId.invalid()
+                let _ = driver.collect_garbage()
+                if driver.is_alive(held) {
+                    let _ = driver.pin_root(held)
+                }
+                let _ = driver.unregister(second_token)
+                let _ = driver.register(
+                    record.registry,
+                    replacement_target,
+                    30,
+                    Some(replacement_token),
+                )
+            }
+        },
+    )
+    assert_msg(heap.pin_root(registry), "pin registry")
+    let first_token = heap.new_object()
+    let first_target = heap.new_object()
+    let second_target = heap.new_object()
+    let payload = heap.new_object()
+    assert_msg(heap.pin_root(first_token), "pin first token")
+    assert_msg(
+        heap.register_with_object(
+            registry,
+            first_target,
+            10,
+            Some(payload),
+            Some(first_token),
+        ),
+        "register first cell",
+    )
+    assert_msg(
+        heap.register(registry, second_target, 20, Some(second_token)),
+        "register second cell",
+    )
+
+    let gc = heap.collect_garbage()
+    assert_eq(gc.cleanup_cells_queued, 2)
+    assert_eq(heap.cleanup_some(registry, 1), 1)
+    assert_msg(heap.gc_runs() >= 2, "callback re-entered collection")
+    assert_msg(heap.is_rooted(payload), "callback held root survived reentrant GC")
+    assert_eq(heap.canceled_cleanup_count(), 1)
+    assert_eq(heap.pending_cleanup_count(), 1)
+    assert_eq(heap.queued_cleanup_count(), 0)
+    assert_eq(heap.cleanup_some(registry, -1), 0)
+
+    assert_msg(heap.unpin_root(payload), "release callback-held root")
+    assert_msg(heap.unpin_root(replacement_target), "unpin replacement target")
+    let replacement_gc = heap.collect_garbage()
+    assert_eq(replacement_gc.cleanup_cells_queued, 1)
+    assert_msg(!heap.is_alive(payload), "delivered callback root was temporary")
+    assert_eq(heap.cleanup_some(registry, 1), 1)
+    assert_eq(heap.cleanup_some(registry, 1), 0)
+    assert_eq(heap.delivered_cleanup_count(), 2)
+    assert_msg(true, "reentrant cleanup completed")
+    return
+}
+
+test "dead registries cancel queued cells and teardown is clean" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let registry = heap.new_finalization_registry(
+        |_heap: WeakLiveness, _record: CleanupRecord| -> void {},
+    )
+    let target = heap.new_object()
+    let token = heap.new_object()
+    assert_msg(heap.pin_root(registry), "pin registry")
+    assert_msg(heap.pin_root(token), "pin token")
+    assert_msg(heap.register(registry, target, 7, Some(token)), "register target")
+    let queued = heap.collect_garbage()
+    assert_eq(queued.cleanup_cells_queued, 1)
+    assert_eq(heap.queued_cleanup_count(), 1)
+
+    let map = heap.new_weak_map()
+    let map_key = heap.new_object()
+    let map_value = heap.new_object()
+    assert_msg(heap.pin_root(map), "pin map")
+    assert_msg(heap.weak_map_set(map, map_key, map_value), "map entry")
+    let weak_ref = heap.new_weak_ref(map_value)
+    assert_msg(heap.pin_root(weak_ref), "pin weak ref")
+    assert_msg(same_object(unwrap_id(heap.deref(weak_ref)), map_value), "deref value")
+
+    assert_msg(heap.unpin_root(map), "unpin map")
+    assert_msg(heap.unpin_root(weak_ref), "unpin weak ref")
+    assert_msg(heap.unpin_root(registry), "unpin registry")
+    assert_msg(heap.unpin_root(token), "unpin token")
+    let teardown = heap.collect_garbage()
+    assert_eq(teardown.cleanup_cells_canceled, 1)
+    assert_eq(heap.queued_cleanup_count(), 0)
+    assert_eq(heap.weak_entry_count(), 0)
+    assert_eq(heap.cleanup_some(registry, -1), 0)
+
+    let _ = heap.end_job()
+    assert_eq(heap.collect_garbage().reclaimed, 1)
+    assert_eq(heap.live_object_count(), 0)
+    assert_eq(heap.total_cleanup_cells_delivered(), 0)
+    assert_msg(true, "teardown left no live objects")
+    return
 }
