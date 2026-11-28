@@ -91,6 +91,30 @@ function requireHttpsUrl(value, field, manifestPath) {
   if (parsed.protocol !== "https:") {
     manifestFail(`'${field}' must use https`, { manifestPath });
   }
+  return parsed;
+}
+
+function verifyUpstreamUrls(manifest, manifestPath) {
+  const { repository, commit } = manifest.upstream;
+  const parsed = requireHttpsUrl(repository, "upstream.repository", manifestPath);
+  if (repository !== `${parsed.origin}${parsed.pathname}` ||
+      parsed.pathname === "/") {
+    manifestFail("'upstream.repository' must identify a repository by its HTTPS path", {
+      manifestPath,
+    });
+  }
+  requireString(commit, "upstream.commit", manifestPath, { pattern: COMMIT_SHA });
+  const base = `${repository.replace(/\/$/, "")}/blob/${commit}`;
+  for (const [url, field, upstreamPath] of [
+    [manifest.license.url, "license.url", "LICENSE"],
+    [manifest.featureCatalog.source, "featureCatalog.source", "features.txt"],
+  ]) {
+    if (url !== `${base}/${upstreamPath}`) {
+      manifestFail(`'${field}' must point to ${upstreamPath} at the declared repository and commit`, {
+        manifestPath,
+      });
+    }
+  }
 }
 
 function requireRelativePath(value, field, manifestPath, {
@@ -229,10 +253,6 @@ export function validateManifest(manifest, {
     "upstream",
     manifestPath,
   );
-  requireHttpsUrl(manifest.upstream.repository, "upstream.repository", manifestPath);
-  requireString(manifest.upstream.commit, "upstream.commit", manifestPath, {
-    pattern: COMMIT_SHA,
-  });
   requireString(manifest.upstream.ref, "upstream.ref", manifestPath);
   requireString(manifest.upstream.capturedAt, "upstream.capturedAt", manifestPath, {
     pattern: DATE,
@@ -248,7 +268,6 @@ export function validateManifest(manifest, {
   );
   requireString(manifest.license.spdx, "license.spdx", manifestPath);
   requireString(manifest.license.copyright, "license.copyright", manifestPath);
-  requireHttpsUrl(manifest.license.url, "license.url", manifestPath);
   requireRelativePath(manifest.license.path, "license.path", manifestPath);
   requireString(manifest.license.sha256, "license.sha256", manifestPath, {
     pattern: SHA256_HEX,
@@ -271,7 +290,7 @@ export function validateManifest(manifest, {
     manifestFail("'harness.files' must be a non-empty array", { manifestPath });
   }
   const harnessPaths = new Set();
-  const harnessDescriptors = manifest.harness.files.map((file, index) => {
+  manifest.harness.files.forEach((file, index) => {
     const field = `harness.files[${index}]`;
     requireObject(file, field, manifestPath);
     checkKeys(file, ["path", "sha256", "upstreamPath"], [], field, manifestPath);
@@ -289,7 +308,6 @@ export function validateManifest(manifest, {
       manifestFail(`duplicate harness file '${file.path}'`, { manifestPath });
     }
     harnessPaths.add(file.path);
-    return { path: file.path, sha256: file.sha256 };
   });
   for (let index = 1; index < manifest.harness.files.length; index += 1) {
     if (compareText(
@@ -307,12 +325,6 @@ export function validateManifest(manifest, {
     }
   }
   requireDigest(manifest.harness.expectedDigest, "harness.expectedDigest", manifestPath);
-  if (computeHarnessDigest(harnessDescriptors) !== manifest.harness.expectedDigest) {
-    manifestFail("'harness.expectedDigest' does not match the declared file digests", {
-      manifestPath,
-      code: "ERR_TEST262_MANIFEST_HARNESS_DIGEST",
-    });
-  }
 
   requireObject(manifest.featureCatalog, "featureCatalog", manifestPath);
   checkKeys(
@@ -322,7 +334,14 @@ export function validateManifest(manifest, {
     "featureCatalog",
     manifestPath,
   );
-  requireHttpsUrl(manifest.featureCatalog.source, "featureCatalog.source", manifestPath);
+  verifyUpstreamUrls(manifest, manifestPath);
+  if (computeHarnessDigest(manifest.harness.files, manifest.upstream) !==
+      manifest.harness.expectedDigest) {
+    manifestFail("'harness.expectedDigest' does not match the declared upstream pin and files", {
+      manifestPath,
+      code: "ERR_TEST262_MANIFEST_HARNESS_DIGEST",
+    });
+  }
   requireRelativePath(manifest.featureCatalog.path, "featureCatalog.path", manifestPath);
   requireString(
     manifest.featureCatalog.sourceSha256,
@@ -462,6 +481,7 @@ export function loadManifest(manifestPath = DEFAULT_MANIFEST_PATH) {
 export function verifyProvenance(manifest, {
   manifestPath = DEFAULT_MANIFEST_PATH,
 } = {}) {
+  verifyUpstreamUrls(manifest, manifestPath);
   const baseDirectory = path.dirname(path.resolve(manifestPath));
   const licensePath = resolveContainedPath(
     baseDirectory,
@@ -578,7 +598,7 @@ export function verifyHarness(manifest, {
     };
   });
 
-  const digest = computeHarnessDigest(files);
+  const digest = computeHarnessDigest(files, manifest.upstream);
   if (digest !== manifest.harness.expectedDigest) {
     throw new Test262CorpusError(
       `harness set digest mismatch: expected ${manifest.harness.expectedDigest}, got ${digest}`,

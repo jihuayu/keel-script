@@ -63,7 +63,7 @@ test("the pinned manifest validates provenance, harness, corpus, and shard diges
   });
   assert.equal(
     harness.digest,
-    "sha256:6d2b0f79ce909fc8388222ec1a111a884cf8f8033f4282675fe1a11f67d9b0b0",
+    "sha256:2b6502431f49d3386a79d57fd6203da0936fdb0d46d90dd1cc352149bc5e2f89",
   );
   assert.deepEqual(harness.files.map((file) => file.path),
     ["assert.js", "doneprintHandle.js", "sta.js"]);
@@ -114,6 +114,36 @@ test("harness tampering and provenance mismatches fail closed", (t) => {
   assert.throws(
     () => verifyProvenance(tamperedCatalog, { manifestPath: DEFAULT_MANIFEST_PATH }),
     errorCode("ERR_TEST262_FEATURE_CATALOG_TAGS"),
+  );
+});
+
+test("provenance URLs and harness descriptors are tied to the same upstream pin", () => {
+  const manifest = structuredClone(loadManifest());
+  const originalCommit = manifest.upstream.commit;
+  const originalSource = manifest.featureCatalog.source;
+
+  manifest.featureCatalog.source = originalSource.replace("/tc39/", "/another-owner/");
+  assert.throws(() => verifyProvenance(manifest), {
+    code: "ERR_TEST262_MANIFEST",
+    message: /'featureCatalog.source' must point to/,
+  });
+  manifest.featureCatalog.source = originalSource;
+
+  manifest.upstream.commit = "a".repeat(40);
+  assert.throws(() => validateManifest(manifest), {
+    code: "ERR_TEST262_MANIFEST",
+    message: /'license.url' must point to/,
+  });
+  manifest.license.url = manifest.license.url.replace(originalCommit, manifest.upstream.commit);
+  manifest.featureCatalog.source = originalSource.replace(originalCommit, manifest.upstream.commit);
+  assert.throws(() => validateManifest(manifest), errorCode("ERR_TEST262_MANIFEST_HARNESS_DIGEST"));
+  assert.throws(() => verifyHarness(manifest), errorCode("ERR_TEST262_HARNESS_SET_DIGEST"));
+
+  const renamedHarness = structuredClone(loadManifest());
+  renamedHarness.harness.files[0].upstreamPath = "harness/different.js";
+  assert.throws(
+    () => validateManifest(renamedHarness),
+    errorCode("ERR_TEST262_MANIFEST_HARNESS_DIGEST"),
   );
 });
 
@@ -237,6 +267,7 @@ test("the CLI validates and filters the pinned corpus", () => {
   assert.equal(report.upstream.commit, "4e4505c343d64b3c25da2338f2594504b0728594");
   assert.equal(report.corpus.cases, 102);
   assert.equal(report.harness.files.length, 3);
+  assert.equal(report.harness.files[0].upstreamPath, "harness/assert.js");
 
   const listing = spawnSync(process.execPath, [
     CLI,

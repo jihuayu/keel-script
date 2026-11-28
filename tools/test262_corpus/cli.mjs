@@ -160,6 +160,7 @@ function main(argv) {
           digest: report.harness.digest,
           files: report.harness.files.map((file) => ({
             path: file.path,
+            upstreamPath: file.upstreamPath,
             sha256: file.sha256,
           })),
         },

@@ -16,8 +16,10 @@ access and executes no corpus code.
 - `corpus_manifest.schema.json` documents the manifest shape. The loader
   applies the stricter semantic checks described below.
 
-Every file digest in the manifest is SHA-256. The harness set has an additional
-aggregate digest. The corpus digest covers sorted case descriptors containing
+Every file digest in the manifest is SHA-256. The harness digest binds the
+local and upstream paths and byte digests to the upstream repository and
+commit. The license and feature catalog URLs must point to their respective
+files at that commit. The corpus digest covers sorted case descriptors containing
 the POSIX relative path, source digest, normalized frontmatter, and negative
 expectation. Feature, flag, and locale ordering do not affect the digest;
 `includes` order is preserved because it is execution-significant.

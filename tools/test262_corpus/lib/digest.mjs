@@ -142,21 +142,26 @@ export function computeCorpusDigest(cases) {
   }));
 }
 
-export function computeHarnessDigest(files) {
+export function computeHarnessDigest(files, { repository, commit }) {
   const normalized = files.map((file) => {
-    if (typeof file.path !== "string" || !/^[0-9a-f]{64}$/.test(file.sha256)) {
-      throw new Test262CorpusError("harness digest entries require a path and SHA-256", {
-        code: "ERR_TEST262_HARNESS_DESCRIPTOR",
-      });
+    if (typeof file.path !== "string" || typeof file.upstreamPath !== "string" ||
+        !/^[0-9a-f]{64}$/.test(file.sha256)) {
+      throw new Test262CorpusError(
+        "harness digest entries require local and upstream paths and SHA-256",
+        { code: "ERR_TEST262_HARNESS_DESCRIPTOR" },
+      );
     }
     return {
       path: normalizeCorpusPath(file.path),
+      upstreamPath: normalizeCorpusPath(file.upstreamPath),
       sha256: file.sha256,
     };
   }).sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
 
   return taggedSha256(canonicalJson({
-    schema: "kovar.test262.harness.v1",
+    schema: "kovar.test262.harness.v2",
+    repository,
+    commit,
     files: normalized,
   }));
 }
