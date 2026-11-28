@@ -14,9 +14,9 @@ const BASE64_VALUES: readonly number[] = (() => {
 const VLQ_CONTINUATION_BIT = 0x20;
 const VLQ_VALUE_MASK = 0x1f;
 const VLQ_RADIX = 0x20;
-const MAX_VLQ_GROUPS = 12;
-const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
-const MAX_UNSIGNED_BIGINT = MAX_SAFE_BIGINT * 2n + 1n;
+const MIN_SIGNED_VLQ = -(2 ** 31);
+const MAX_SIGNED_VLQ = 2 ** 31 - 1;
+const UNSIGNED_VLQ_LIMIT = 2 ** 32;
 
 export interface VlqDecodeResult {
   readonly value: number;
@@ -48,12 +48,10 @@ export function decodeVlq(
     throw new RangeError("startIndex must point inside the VLQ input");
   }
 
-  let unsigned = 0n;
-  let scale = 1n;
+  let unsigned = 0;
+  let scale = 1;
   let index = startIndex;
-  let groups = 0;
   let digit: number;
-  let continuation: boolean;
 
   do {
     if (index >= input.length) {
@@ -69,53 +67,50 @@ export function decodeVlq(
       );
     }
     index += 1;
-    groups += 1;
-    if (groups > MAX_VLQ_GROUPS) {
+    unsigned += (digit & VLQ_VALUE_MASK) * scale;
+    if (unsigned >= UNSIGNED_VLQ_LIMIT) {
       throw new SourceMapFormatError(
-        `VLQ value at index ${startIndex} is too large`,
+        `VLQ value at index ${startIndex} exceeds the signed 32-bit range`,
       );
     }
+    // Higher groups may be zero. Cap their scale to keep arithmetic exact.
+    scale = Math.min(scale * VLQ_RADIX, UNSIGNED_VLQ_LIMIT);
+  } while ((digit & VLQ_CONTINUATION_BIT) !== 0);
 
-    unsigned += BigInt(digit & VLQ_VALUE_MASK) * scale;
-    if (unsigned > MAX_UNSIGNED_BIGINT) {
-      throw new SourceMapFormatError(
-        `VLQ value at index ${startIndex} exceeds JavaScript's safe integer range`,
-      );
-    }
-    continuation = (digit & VLQ_CONTINUATION_BIT) !== 0;
-    if (continuation) {
-      scale *= BigInt(VLQ_RADIX);
-    }
-  } while (continuation);
-
-  const magnitude = unsigned / 2n;
-  if (magnitude > MAX_SAFE_BIGINT) {
-    throw new SourceMapFormatError(
-      `VLQ value at index ${startIndex} exceeds JavaScript's safe integer range`,
-    );
+  // ECMA-426 assigns the sign-only encoding to the minimum signed value.
+  if (unsigned === 1) {
+    return { value: MIN_SIGNED_VLQ, nextIndex: index };
   }
-  const signed = unsigned % 2n === 1n ? -magnitude : magnitude;
-  return { value: Number(signed), nextIndex: index };
+  const magnitude = Math.floor(unsigned / 2);
+  const signed = unsigned % 2 === 1 ? -magnitude : magnitude;
+  return { value: signed, nextIndex: index };
 }
 
 /**
  * Encodes a signed integer using the Source Map v3 Base64 VLQ alphabet.
  */
 export function encodeVlq(value: number): string {
-  if (!Number.isSafeInteger(value)) {
-    throw new RangeError("VLQ values must be safe integers");
+  if (
+    !Number.isInteger(value) ||
+    value < MIN_SIGNED_VLQ ||
+    value > MAX_SIGNED_VLQ
+  ) {
+    throw new RangeError("VLQ values must be signed 32-bit integers");
+  }
+  if (value === MIN_SIGNED_VLQ) {
+    return "B";
   }
 
-  let unsigned = value < 0 ? BigInt(-value) * 2n + 1n : BigInt(value) * 2n;
+  let unsigned = value < 0 ? -value * 2 + 1 : value * 2;
   let output = "";
   do {
-    let digit = Number(unsigned % BigInt(VLQ_RADIX));
-    unsigned /= BigInt(VLQ_RADIX);
-    if (unsigned > 0n) {
+    let digit = unsigned % VLQ_RADIX;
+    unsigned = Math.floor(unsigned / VLQ_RADIX);
+    if (unsigned > 0) {
       digit |= VLQ_CONTINUATION_BIT;
     }
     output += BASE64[digit];
-  } while (unsigned > 0n);
+  } while (unsigned > 0);
   return output;
 }
 

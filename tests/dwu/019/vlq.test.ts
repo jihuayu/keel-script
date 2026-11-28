@@ -20,6 +20,7 @@ test("VLQ uses the canonical Source Map v3 alphabet", () => {
 test("VLQ decodes the canonical signed examples", () => {
   const examples: ReadonlyArray<readonly [string, number]> = [
     ["A", 0],
+    ["B", -(2 ** 31)],
     ["C", 1],
     ["D", -1],
     ["E", 2],
@@ -56,15 +57,24 @@ test("VLQ encoding round-trips boundary and large values", () => {
     511,
     512,
     -512,
-    2 ** 31,
+    2 ** 31 - 1,
     -(2 ** 31),
-    Number.MAX_SAFE_INTEGER,
-    Number.MIN_SAFE_INTEGER + 1,
+    -(2 ** 31) + 1,
   ];
   for (const value of values) {
     assert.equal(decodeVlqSequence(encodeVlq(value))[0], value);
   }
   assert.deepEqual(decodeVlqSequence(encodeVlqSequence(values)), values);
+  assert.equal(encodeVlq(-(2 ** 31)), "B");
+  assert.equal(encodeVlq(2 ** 31 - 1), "+/////D");
+});
+
+test("VLQ bounds apply to the value including when high groups are zero", () => {
+  assert.equal(decodeVlq("h" + "g".repeat(12) + "A").value, -(2 ** 31));
+  assert.throws(() => decodeVlq("ggggggE"), SourceMapFormatError);
+  assert.throws(() => decodeVlq("hgggggE"), SourceMapFormatError);
+  assert.throws(() => encodeVlq(2 ** 31), RangeError);
+  assert.throws(() => encodeVlq(-(2 ** 31) - 1), RangeError);
 });
 
 test("VLQ decode reports invalid and truncated values", () => {
