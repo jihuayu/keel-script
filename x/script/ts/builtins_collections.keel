@@ -24,6 +24,7 @@ import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
 import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
 import std.math.{abs_f64, is_inf, is_nan}
+import std.mem.{ArenaMgr}
 import std.regex.{Match, RxRegex}
 
 extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
@@ -1449,64 +1450,133 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
 // 6. ES2025 RegExp.escape & Thompson NFA RegExp Execution
 // ============================================================================
 
+fn regexp_syntax_char(code: i64) -> bool {
+    return code == 94 || code == 36 || code == 92 || code == 46 || code == 42 || code == 43 ||
+        code == 63 || code == 40 || code == 41 || code == 91 || code == 93 || code == 123 ||
+        code == 125 || code == 124
+}
+
+fn regexp_unicode_whitespace(code: i64) -> bool {
+    return code == 0x00a0 || code == 0x1680 || (code >= 0x2000 && code <= 0x200a) ||
+        code == 0x2028 || code == 0x2029 || code == 0x202f || code == 0x205f ||
+        code == 0x3000 || code == 0xfeff
+}
+
 pub fn exec_regexp_escape(vm: RegisterVm, input: String) -> ScriptValue {
-    let n = unsafe { keel_str_byte_len(input) }
+    let len = unsafe { keel_str_byte_len(input) }
     let buf = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buf) } }
     let mut i = 0
-    while i < n {
-        let ch = unsafe { keel_str_byte_at(input, i) }
-        // First char ASCII digit or letter must be hex-escaped `\xHH` per ES2025 RegExp.escape spec!
-        if i == 0 && ((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) {
-            let hex = "0123456789abcdef"
-            unsafe {
-                keel_buf_push_str(buf, "\\x")
-                keel_buf_push_byte(buf, keel_str_byte_at(hex, (ch >> 4) & 15))
-                keel_buf_push_byte(buf, keel_str_byte_at(hex, ch & 15))
-            }
-        } else if ch == 94 || ch == 36 || ch == 92 || ch == 46 || ch == 42 || ch == 43 ||
-                  ch == 63 || ch == 40 || ch == 41 || ch == 91 || ch == 93 || ch == 123 ||
-                  ch == 125 || ch == 124 || ch == 47 {
+    while i < len {
+        let scalar = utf8_next(input, i, len)
+        let ch = scalar.code
+        let first_alnum = i == 0 && (json_digit(ch) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122))
+        if first_alnum {
+            push_hex_escape(buf, "\\x", ch, 2)
+        } else if regexp_syntax_char(ch) || ch == 47 {
             unsafe {
                 keel_buf_push_byte(buf, 92)
                 keel_buf_push_byte(buf, ch)
             }
         } else if ch == 45 || ch == 44 || ch == 61 || ch == 60 || ch == 62 || ch == 58 ||
                   ch == 33 || ch == 35 || ch == 37 || ch == 38 || ch == 59 || ch == 64 ||
-                  ch == 126 || ch == 96 || ch == 32 {
-            let hex = "0123456789abcdef"
-            unsafe {
-                keel_buf_push_str(buf, "\\x")
-                keel_buf_push_byte(buf, keel_str_byte_at(hex, (ch >> 4) & 15))
-                keel_buf_push_byte(buf, keel_str_byte_at(hex, ch & 15))
-            }
+                  ch == 126 || ch == 96 || ch == 34 || ch == 39 || ch == 32 {
+            push_hex_escape(buf, "\\x", ch, 2)
         } else if ch == 10 {
             unsafe { keel_buf_push_str(buf, "\\n") }
         } else if ch == 13 {
             unsafe { keel_buf_push_str(buf, "\\r") }
         } else if ch == 9 {
             unsafe { keel_buf_push_str(buf, "\\t") }
+        } else if ch == 12 {
+            unsafe { keel_buf_push_str(buf, "\\f") }
+        } else if ch == 11 {
+            unsafe { keel_buf_push_str(buf, "\\v") }
+        } else if regexp_unicode_whitespace(ch) || (ch >= 0xd800 && ch <= 0xdfff) {
+            push_hex_escape(buf, "\\u", ch, 4)
         } else {
-            unsafe { keel_buf_push_byte(buf, ch) }
+            push_utf8_codepoint(buf, ch)
         }
-        i += 1
+        i += scalar.width
     }
     let out = unsafe { keel_buf_as_str(buf) } ++ ""
     return ScriptValue.from_atom(vm.realm.atoms.intern(out))
 }
 
-pub fn exec_regexp_match_first(pattern: String, text: String) -> Option[Match] {
-    if pattern == "" {
-        return Some(Match { start: 0, end: 0, text: "" })
+// Translate ECMAScript literal escapes to the equivalent std.regex tokens.
+// Preserve metacharacters as literals when they came from hex escapes.
+fn regexp_backend_pattern(pattern: String) -> Result[String, ScriptError] {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let len = unsafe { keel_str_byte_len(pattern) }
+    let mut i = 0
+    while i < len {
+        let ch = unsafe { keel_str_byte_at(pattern, i) }
+        i += 1
+        if ch != 92 || i >= len {
+            unsafe { keel_buf_push_byte(buf, ch) }
+            continue
+        }
+        let esc = unsafe { keel_str_byte_at(pattern, i) }
+        i += 1
+        if esc == 120 || esc == 117 {
+            let digits = if esc == 120 { 2 } else { 4 }
+            let code = if i + digits <= len { read_hex_digits(pattern, i, digits) } else { -1 }
+            if code <= 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid or unsupported regular expression escape"))
+            }
+            if regexp_syntax_char(code) || code == 45 {
+                unsafe { keel_buf_push_byte(buf, 92) }
+            }
+            push_utf8_codepoint(buf, code)
+            i += digits
+        } else if esc == 47 || esc == 102 || esc == 118 {
+            unsafe { keel_buf_push_byte(buf, if esc == 102 { 12 } else if esc == 118 { 11 } else { 47 }) }
+        } else {
+            unsafe {
+                keel_buf_push_byte(buf, 92)
+                keel_buf_push_byte(buf, esc)
+            }
+        }
     }
-    match RxRegex.compile(pattern) {
-        Ok(rx) => {
-            let res = rx.find(text)
-            rx.destroy()
-            return res
-        },
-        Err(_) => {
-            return None
-        },
+    return Ok(unsafe { keel_buf_as_str(buf) } ++ "")
+}
+
+fn compile_regexp_backend(pattern: String) -> Result[RxRegex, ScriptError] {
+    let backend = try regexp_backend_pattern(pattern)
+    return match RxRegex.compile(backend) {
+        Ok(regex) => Ok(regex),
+        Err(_) => Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid or unsupported regular expression")),
+    }
+}
+
+pub fn validate_regexp_pattern(pattern: String) -> Result[void, ScriptError] {
+    if pattern == "" { return Ok(void) }
+    let scratch = ArenaMgr.create(4 * 1024 * 1024)
+    defer scratch.destroy()
+    let compiled = with (mem: scratch) { compile_regexp_backend(pattern) }
+    return match compiled {
+        Ok(regex) => { regex.destroy(); Ok(void) },
+        Err(err) => Err(ScriptError.runtime(err.kind, err.name, "" ++ err.message)),
+    }
+}
+
+fn find_regex_match(pattern: String, text: String, from: i64) -> Result[Option[Match], ScriptError] {
+    let regex = try compile_regexp_backend(pattern)
+    defer regex.destroy()
+    return Ok(regex.find_at(text, from))
+}
+
+pub fn exec_regexp_match_first(pattern: String, text: String, from: i64) -> Result[Option[Match], ScriptError] {
+    if pattern == "" {
+        return Ok(Some(Match { start: from, end: from, text: "" }))
+    }
+    let scratch = ArenaMgr.create(4 * 1024 * 1024)
+    defer scratch.destroy()
+    let result = with (mem: scratch) { find_regex_match(pattern, text, from) }
+    return match result {
+        Ok(None) => Ok(None),
+        Ok(Some(found)) => Ok(Some(Match { start: found.start, end: found.end, text: "" ++ found.text })),
+        Err(err) => Err(ScriptError.runtime(err.kind, err.name, "" ++ err.message)),
     }
 }
