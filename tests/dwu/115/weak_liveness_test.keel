@@ -237,6 +237,7 @@ test "unregister suppresses pending and queued cleanup cells" {
     assert_eq(heap.pending_cleanup_count(), 1)
     assert_eq(heap.unregister(pending_token), 1)
     assert_eq(heap.canceled_cleanup_count(), 1)
+    assert_eq(heap.cleanup_cell_count(), 0)
     assert_eq(heap.cleanup_some(registry, -1), 0)
 
     let queued_target = heap.new_object()
@@ -259,6 +260,10 @@ test "unregister suppresses pending and queued cleanup cells" {
     assert_msg(heap.is_alive(held), "queued held object remains rooted")
     assert_eq(heap.unregister(queued_token), 1)
     assert_eq(heap.unregister(queued_token), 0)
+    assert_eq(heap.cleanup_cell_count(), 0)
+    assert_eq(heap.canceled_cleanup_count(), 2)
+    assert_eq(heap.total_unregistered(), 2)
+    assert_eq(heap.total_cleanup_cells_canceled(), 0)
     assert_eq(heap.cleanup_some(registry, -1), 0)
     assert_eq(heap.delivered_cleanup_count(), 0)
 
@@ -276,6 +281,42 @@ test "unregister suppresses pending and queued cleanup cells" {
     assert_eq(heap.delivered_cleanup_count(), 1)
     assert_msg(true, "cleanup delivered exactly once")
     return
+}
+
+test "delivered cleanup cells are reclaimed under churn" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let registry = heap.new_finalization_registry(
+        |_heap: WeakLiveness, _record: CleanupRecord| -> void {},
+    )
+    assert_msg(heap.pin_root(registry), "pin registry")
+
+    let pending_target = heap.new_object()
+    assert_msg(heap.pin_root(pending_target), "pin long-lived target")
+    assert_msg(heap.register(registry, pending_target, -1, None), "register pending cell")
+
+    let mut iteration = 0
+    while iteration < 64 {
+        let target = heap.new_object()
+        assert_msg(heap.register(registry, target, iteration, None), "register target")
+        assert_eq(heap.collect_garbage().cleanup_cells_queued, 1)
+        assert_eq(heap.cleanup_cell_count(), 2)
+        assert_eq(heap.cleanup_some(registry, 1), 1)
+        assert_eq(heap.cleanup_cell_count(), 1)
+        assert_eq(heap.queued_cleanup_count(), 0)
+        iteration += 1
+    }
+
+    assert_eq(heap.pending_cleanup_count(), 1)
+    assert_eq(heap.total_cleanup_cells_queued(), 64)
+    assert_eq(heap.total_cleanup_cells_delivered(), 64)
+    assert_eq(heap.delivered_cleanup_count(), 64)
+
+    assert_msg(heap.unpin_root(pending_target), "unpin long-lived target")
+    assert_eq(heap.collect_garbage().cleanup_cells_queued, 1)
+    assert_eq(heap.cleanup_some(registry, -1), 1)
+    assert_eq(heap.cleanup_cell_count(), 0)
+    assert_eq(heap.collect_garbage().cleanup_cells_queued, 0)
 }
 
 test "registration rejects a target used as its own held value" {
@@ -331,6 +372,7 @@ test "cleanup callbacks can unregister and re-register safely" {
                     30,
                     Some(replacement_token),
                 )
+                let _ = driver.cleanup_some(record.registry, 1)
             }
         },
     )
@@ -354,15 +396,20 @@ test "cleanup callbacks can unregister and re-register safely" {
         heap.register(registry, second_target, 20, Some(second_token)),
         "register second cell",
     )
+    let third_target = heap.new_object()
+    let fourth_target = heap.new_object()
+    assert_msg(heap.register(registry, third_target, 40, None), "register third cell")
+    assert_msg(heap.register(registry, fourth_target, 50, None), "register fourth cell")
 
     let gc = heap.collect_garbage()
-    assert_eq(gc.cleanup_cells_queued, 2)
-    assert_eq(heap.cleanup_some(registry, 1), 1)
+    assert_eq(gc.cleanup_cells_queued, 4)
+    assert_eq(heap.cleanup_some(registry, -1), 2)
     assert_msg(heap.gc_runs() >= 2, "callback re-entered collection")
     assert_msg(heap.is_rooted(payload), "callback held root survived reentrant GC")
     assert_eq(heap.canceled_cleanup_count(), 1)
     assert_eq(heap.pending_cleanup_count(), 1)
     assert_eq(heap.queued_cleanup_count(), 0)
+    assert_eq(heap.cleanup_cell_count(), 1)
     assert_eq(heap.cleanup_some(registry, -1), 0)
 
     assert_msg(heap.unpin_root(payload), "release callback-held root")
@@ -372,7 +419,7 @@ test "cleanup callbacks can unregister and re-register safely" {
     assert_msg(!heap.is_alive(payload), "delivered callback root was temporary")
     assert_eq(heap.cleanup_some(registry, 1), 1)
     assert_eq(heap.cleanup_some(registry, 1), 0)
-    assert_eq(heap.delivered_cleanup_count(), 2)
+    assert_eq(heap.delivered_cleanup_count(), 4)
     assert_msg(true, "reentrant cleanup completed")
     return
 }
@@ -407,6 +454,9 @@ test "dead registries cancel queued cells and teardown is clean" {
     assert_msg(heap.unpin_root(token), "unpin token")
     let teardown = heap.collect_garbage()
     assert_eq(teardown.cleanup_cells_canceled, 1)
+    assert_eq(heap.cleanup_cell_count(), 0)
+    assert_eq(heap.canceled_cleanup_count(), 1)
+    assert_eq(heap.total_cleanup_cells_canceled(), 1)
     assert_eq(heap.queued_cleanup_count(), 0)
     assert_eq(heap.weak_entry_count(), 0)
     assert_eq(heap.cleanup_some(registry, -1), 0)
