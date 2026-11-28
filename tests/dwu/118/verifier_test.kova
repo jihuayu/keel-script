@@ -33,14 +33,17 @@ import test_support
 
 const O_NOP: u8 = 0
 const O_LOAD_UNDEF: u8 = 1
+const O_LOAD_NULL: u8 = 2
 const O_LOAD_BOOL: u8 = 3
 const O_LOAD_CONST: u8 = 5
+const O_LOAD_UNINIT: u8 = 6
 const O_MOVE: u8 = 7
 const O_JUMP: u8 = 8
 const O_JUMP_IF_FALSE: u8 = 10
 const O_LOOP_BACKEDGE: u8 = 13
 const O_GET_GLOBAL: u8 = 15
 const O_GET_UPVAL: u8 = 18
+const O_CLOSE_UPVALS: u8 = 20
 const O_GET_PROP_IC: u8 = 27
 const O_SET_PROP_IC: u8 = 28
 const O_DEFINE_PROP: u8 = 29
@@ -1131,36 +1134,49 @@ fn test_execution_modes_and_empty_initializer() -> void {
 }
 
 fn test_closure_cleanup_modes() -> void {
-    let code = two_instr(
-        O_PUSH_DISPOSE, 0, 1, 0, 0,
-        O_RETURN, 0, 0, 0, 0,
-    )
-    let mut module = one_function_module(code, 1)
+    // Instructions emitted for:
+    // (async function cleanup() { await using resource = null; })();
+    let entry_code = Vec[Instr].with_capacity(9)
+    entry_code.push(Instr.make(O_LOAD_UNDEF, 0, 0, 0, 0))
+    entry_code.push(Instr.make(O_LOAD_UNDEF, 1, 0, 0, 0))
+    entry_code.push(Instr.make(O_CLOSURE, 2, 0, 0, 1))
+    entry_code.push(Instr.make(O_MOVE, 1, 2, 0, 0))
+    entry_code.push(Instr.make(O_CLOSE_UPVALS, 1, 0, 0, 0))
+    entry_code.push(Instr.make(O_MOVE, 4, 2, 0, 0))
+    entry_code.push(Instr.make(O_CALL, 3, 4, 0, 0))
+    entry_code.push(Instr.make(O_MOVE, 0, 3, 0, 0))
+    entry_code.push(Instr.make(O_RETURN, 0, 0, 0, 0))
+    let mut module = one_function_module(entry_code, 5)
     defer module.destroy()
-    let mut entry = module.funcs.iter_get(0)
-    entry.is_async = true
-    let _ = module.funcs.set(0, entry)
-    expect_runtime_ok(module, "async cleanup in an entry without a closure reference")
 
-    // Entry metadata does not prevent the initializer from creating a closure for it.
-    let init_code = two_instr(
-        O_CLOSURE, 0, 0, 0, 0,
-        O_RETURN, 0, 0, 0, 0,
-    )
-    module.funcs.push(compiled_func(0, 0, 1, init_code))
-    module.instantiate_func = Some(1)
-    expect_runtime_error(module, "invalid_operand", "closure may run async disposal synchronously")
-    let _ = code.set(0, Instr.make(O_PUSH_ITER_CLOSE, 0, 0, 0, 0))
+    let code = Vec[Instr].with_capacity(7)
+    code.push(Instr.make(O_LOAD_UNINIT, 0, 0, 0, 0))
+    code.push(Instr.make(O_LOAD_NULL, 1, 0, 0, 0))
+    code.push(Instr.make(O_MOVE, 0, 1, 0, 0))
+    code.push(Instr.make(O_PUSH_DISPOSE, 1, 1, 0, 0))
+    code.push(Instr.make(O_RUN_DISPOSE, 0, 0, 0, 0))
+    code.push(Instr.make(O_LOAD_UNDEF, 2, 0, 0, 0))
+    code.push(Instr.make(O_RETURN, 2, 0, 0, 0))
+    let mut cleanup = compiled_func(0, 0, 3, code)
+    cleanup.is_async = true
+    module.funcs.push(cleanup)
+    module.funcs.push(compiled_func(0, 0, 1, empty_instructions()))
+    module.instantiate_func = Some(2)
+
+    expect_runtime_ok(module, "await using in an ordinary async function")
+    cleanup.is_async = false
+    let _ = module.funcs.set(1, cleanup)
+    expect_runtime_error(module, "invalid_operand", "sync closure cannot use async disposal")
+
+    let _ = code.set(3, Instr.make(O_PUSH_ITER_CLOSE, 1, 0, 0, 0))
     expect_runtime_error(
         module,
         "invalid_operand",
-        "closure may run async iterator cleanup synchronously",
+        "sync closure cannot use async iterator cleanup",
     )
-
-    let _ = code.set(0, Instr.make(O_NOP, 0, 0, 0, 0))
-    expect_runtime_ok(module, "async closure without async cleanup")
-    let _ = code.set(0, Instr.make(O_PUSH_DISPOSE, 0, 0, 0, 0))
-    expect_runtime_ok(module, "closure with sync disposal")
+    cleanup.is_async = true
+    let _ = module.funcs.set(1, cleanup)
+    expect_runtime_ok(module, "async iterator cleanup in an async closure")
     println("closure cleanup modes ok")
 }
 

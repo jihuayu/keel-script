@@ -1491,6 +1491,7 @@ fn check_instruction(
     let opcode = instruction.opcode
     let code_len = function.code.len()
     // Module initializers run synchronously regardless of their flags.
+    // The VM rejects async closures as super constructors.
     let has_async_frame = function.is_async && function_index != module.instantiate
     if instruction.flags != 0 {
         return Err(verify_error(
@@ -2412,15 +2413,6 @@ fn check_closure_graph(
                     index,
                     -1,
                 ))
-            }
-            // Super calls can run any closure synchronously, including one
-            // passed across module boundaries. Even an entry can be a closure target.
-            if indegree.iter_get(index) > 0 && function.is_async && index != module.instantiate {
-                let mut pc = 0
-                while pc < function.code.len() {
-                    try check_sync_cleanup(function.code.iter_get(pc), index, pc)
-                    pc += 1
-                }
             }
             index += 1
         }

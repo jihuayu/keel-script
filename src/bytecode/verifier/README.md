@@ -41,9 +41,9 @@ requires those tables is rejected as `missing_reference_table` when verifying
 KBC1 directly. The runtime module entry point validates them when present.
 
 For runtime modules, async disposal and async iterator cleanup require an
-async entry function with no incoming closure references. Module initializers
-run synchronously. A closure can also run synchronously as a superclass even
-when it is marked async, and the superclass can come from another module.
+async frame, which can be an async entry function or an async closure. Module
+initializers always run synchronously. The VM rejects async closures as `super()`
+targets, including when the superclass comes from another module.
 
 The KBC1 header has no whole-file checksum field. Its source section carries a
 canonical SHA-256 source identity; `verify_bytes_with_source` verifies that
