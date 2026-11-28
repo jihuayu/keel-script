@@ -142,6 +142,20 @@ fn case_string_repeat_bomb() -> Result[void, ScriptError] {
     )
 }
 
+fn case_string_repeat_coercion() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.with_limits(limits(100000, 32, 4096), 2 * 1024 * 1024)
+    defer rt.destroy()
+    let result = try rt.eval_to_string(
+        "[''.repeat(NaN), 'a'.repeat(NaN), 'a'.repeat(-0.5), 'a'.repeat(2.9), 'a'.repeat(-0)].join('|');"
+    )
+    assert_msg(result == "|||aa|", "repeat must apply ToIntegerOrInfinity before validation")
+    match rt.eval("'a'.repeat(-1);") {
+        Err(err) => assert_msg(err.kind == ScriptErrKind.RangeError, "negative repeat count must throw RangeError"),
+        Ok(_) => assert_msg(false, "negative repeat count must throw RangeError"),
+    }
+    return Ok(void)
+}
+
 fn case_padding_linear() -> Result[void, ScriptError] {
     let rt = try TsRuntime.with_limits(limits(1000000, 32, 4096), 16 * 1024 * 1024)
     defer rt.destroy()
@@ -438,6 +452,8 @@ fn run() -> Result[void, ScriptError] {
     try case_string_doubling()
     baseline.unchanged()
     try case_string_repeat_bomb()
+    baseline.unchanged()
+    try case_string_repeat_coercion()
     baseline.unchanged()
     try case_padding_linear()
     baseline.unchanged()

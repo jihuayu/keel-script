@@ -2388,10 +2388,20 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
     if bid == BI_STR_TO_UPPER { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(to_upper(s)))) }
     if bid == BI_STR_REPEAT {
         let count_number = try js_to_number(vm, arg_at(args, 0))
-        if is_nan(count_number) || is_inf(count_number) || count_number < 0.0 || count_number > 9007199254740991.0 {
+        if is_inf(count_number) {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
         }
-        let cnt = count_number as i64
+        let count_integer = if is_nan(count_number) {
+            0.0
+        } else if count_number < 0.0 {
+            unsafe { ceil(count_number) }
+        } else {
+            unsafe { floor(count_number) }
+        }
+        if count_integer < 0.0 || count_integer > 9007199254740991.0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
+        }
+        let cnt = count_integer as i64
         if cnt == 0 || unsafe { keel_str_byte_len(s) } == 0 { return Ok(ScriptValue.from_atom(ATOM_EMPTY)) }
         let result_bytes = (unsafe { keel_str_byte_len(s) }).checked_mul(cnt) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
