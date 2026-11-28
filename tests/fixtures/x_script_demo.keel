@@ -365,6 +365,14 @@ fn modern_syntax() -> Result[void, ScriptError] {
         "function overrideReturn() { try { try { return 1; } finally { throw 2; } } catch (e) { return e; } finally { return 3; } }\n" ++
         "for (let i = 0; i < 3; i++) { try { if (i === 0) continue; break; } finally { finallyLog.push(i); } }\n" ++
         "check(keepReturn() === 1 && overrideReturn() === 3 && finallyLog.join(',') === '0,1,return', 'finally preserves or replaces abrupt completions');\n" ++
+        "const absent = null; let chainEffects = 0;\n" ++
+        "const present = { a: [{ n: 42, c() { return this.n; } }] };\n" ++
+        "check(absent?.a.b === undefined && absent?.a[chainEffects++].c(chainEffects++) === undefined && chainEffects === 0, 'optional short circuit skips the full chain and its side effects');\n" ++
+        "check(present?.a[0].c() === 42 && (present?.a[0].c)() === 42 && present.a[0].missing?.().x === undefined, 'optional access and call preserve method receivers');\n" ++
+        "let groupedError, liveBaseError;\n" ++
+        "try { (absent?.a).b; } catch (e) { groupedError = e.name; }\n" ++
+        "try { present?.missing.b; } catch (e) { liveBaseError = e.name; }\n" ++
+        "check(groupedError === 'TypeError' && liveBaseError === 'TypeError', 'parentheses terminate the chain and plain accesses still reject nullish receivers');\n" ++
         "const captures = [];\n" ++
         "for (let i = 0; i < 3; i++) { captures.push(() => i); }\n" ++
         "check(captures.map(f => f()).join(',') === '0,1,2', 'for-let closures capture each iteration independently');\n" ++

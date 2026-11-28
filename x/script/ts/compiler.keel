@@ -52,6 +52,11 @@ struct LoopCtx {
     continue_jumps: Vec[i64],
 }
 
+struct ExprReference {
+    value_reg: u16,
+    receiver_reg: i32,
+}
+
 struct ProgramEntries {
     instantiate: u32,
     body: u32,
@@ -2259,59 +2264,17 @@ impl ModuleCompiler {
             let _ = self.emit(OP_CALL, out, cb, argc as u16, 0, off)
             return Ok(out)
         }
-        if ex.kind == EX_MEMBER {
-            let obj_r = try self.compile_expr(ex.a)
-            let dst = self.alloc_reg()
-            if (ex.flags & 1) != 0 {
-                let jnull = self.emit(OP_JUMP_IF_NULLISH, obj_r, 0, 0, 0, off)
-                let _ = self.emit(OP_GET_PROP_IC, dst, obj_r, self.next_ic(), self.atoms.intern(ex.text) as i64, off)
-                let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
-                self.patch_jump(jnull, self.cur_pc())
-                let _ = self.emit(OP_LOAD_UNDEF, dst, 0, 0, 0, off)
-                self.patch_jump(jend, self.cur_pc())
-                return Ok(dst)
-            }
-            let _ = self.emit(OP_GET_PROP_IC, dst, obj_r, self.next_ic(), self.atoms.intern(ex.text) as i64, off)
-            return Ok(dst)
+        if ex.kind == EX_MEMBER || ex.kind == EX_PRIVATE_MEMBER || ex.kind == EX_INDEX {
+            return Ok((try self.compile_property_reference(ex, None, false)).value_reg)
         }
-        if ex.kind == EX_PRIVATE_MEMBER {
-            let obj_r = try self.compile_expr(ex.a)
-            let dst = self.alloc_reg()
-            let patom = try self.resolve_priv_atom(ex.text)
-            if (ex.flags & 1) != 0 {
-                let jnull = self.emit(OP_JUMP_IF_NULLISH, obj_r, 0, 0, 0, off)
-                let _ = self.emit(OP_GET_PRIVATE, dst, obj_r, 0, patom as i64, off)
-                let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
-                self.patch_jump(jnull, self.cur_pc())
-                let _ = self.emit(OP_LOAD_UNDEF, dst, 0, 0, 0, off)
-                self.patch_jump(jend, self.cur_pc())
-                return Ok(dst)
-            }
-            let _ = self.emit(OP_GET_PRIVATE, dst, obj_r, 0, patom as i64, off)
-            return Ok(dst)
+        if ex.kind == EX_OPTIONAL_CHAIN {
+            return Ok((try self.compile_optional_chain(ex, false)).value_reg)
         }
         if ex.kind == EX_PRIVATE_IN {
             let rhs_r = try self.compile_expr(ex.a)
             let patom = try self.resolve_priv_atom(ex.text)
             let dst = self.alloc_reg()
             let _ = self.emit(OP_HAS_PRIVATE, dst, rhs_r, 0, patom as i64, off)
-            return Ok(dst)
-        }
-        if ex.kind == EX_INDEX {
-            let obj_r = try self.compile_expr(ex.a)
-            let dst = self.alloc_reg()
-            if (ex.flags & 1) != 0 {
-                let jnull = self.emit(OP_JUMP_IF_NULLISH, obj_r, 0, 0, 0, off)
-                let idx_r = try self.compile_expr(ex.b)
-                let _ = self.emit(OP_GET_ELEM, dst, obj_r, idx_r, 0, off)
-                let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
-                self.patch_jump(jnull, self.cur_pc())
-                let _ = self.emit(OP_LOAD_UNDEF, dst, 0, 0, 0, off)
-                self.patch_jump(jend, self.cur_pc())
-                return Ok(dst)
-            }
-            let idx_r = try self.compile_expr(ex.b)
-            let _ = self.emit(OP_GET_ELEM, dst, obj_r, idx_r, 0, off)
             return Ok(dst)
         }
         if ex.kind == EX_SUPER_CALL {
@@ -2348,7 +2311,7 @@ impl ModuleCompiler {
             return Ok(dst)
         }
         if ex.kind == EX_CALL {
-            return self.compile_call_expr(ex)
+            return self.compile_call_expr(ex, None)
         }
         if ex.kind == EX_NEW {
             let has_spread = self.args_have_spread(ex.list)
@@ -2375,18 +2338,13 @@ impl ModuleCompiler {
             // `delete` operator (`ex.op == 99`)
             if ex.op == 99 {
                 let target = self.ast.exprs.iter_get(ex.a as i64)
+                if target.kind == EX_OPTIONAL_CHAIN {
+                    return Ok((try self.compile_optional_chain(target, true)).value_reg)
+                }
+                if target.kind == EX_MEMBER || target.kind == EX_INDEX {
+                    return Ok((try self.compile_property_reference(target, None, true)).value_reg)
+                }
                 let dst = self.alloc_reg()
-                if target.kind == EX_MEMBER {
-                    let obj_r = try self.compile_expr(target.a)
-                    let _ = self.emit(OP_DELETE_PROP, dst, obj_r, 0, self.atoms.intern(target.text) as i64, off)
-                    return Ok(dst)
-                }
-                if target.kind == EX_INDEX {
-                    let obj_r = try self.compile_expr(target.a)
-                    let idx_r = try self.compile_expr(target.b)
-                    let _ = self.emit(OP_DELETE_ELEM, dst, obj_r, idx_r, 0, off)
-                    return Ok(dst)
-                }
                 let _ = try self.compile_expr(ex.a)
                 let _ = self.emit(OP_LOAD_BOOL, dst, 1, 0, 0, off)
                 return Ok(dst)
@@ -2530,102 +2488,122 @@ impl ModuleCompiler {
         return Ok(arr_r)
     }
 
-    fn compile_call_expr(self, ex: ExprNode) -> Result[u16, ScriptError] {
-        let off = ex.offset
-        let callee_node = self.ast.exprs.iter_get(ex.a as i64)
-        let has_spread = self.args_have_spread(ex.list)
-        let is_opt_call = (ex.flags & 1) != 0
+    fn emit_optional_guard(self, ex: ExprNode, reg: u16, exits: Option[Vec[i64]]) -> void {
+        if (ex.flags & 1) != 0 {
+            if let Some(jumps) = exits {
+                jumps.push(self.emit(OP_JUMP_IF_NULLISH, reg, 0, 0, 0, ex.offset))
+            }
+        }
+    }
+
+    fn compile_reference(self, expr_id: i32, exits: Option[Vec[i64]]) -> Result[ExprReference, ScriptError] {
+        let ex = self.ast.exprs.iter_get(expr_id as i64)
+        if ex.kind == EX_MEMBER || ex.kind == EX_PRIVATE_MEMBER || ex.kind == EX_INDEX {
+            return self.compile_property_reference(ex, exits, false)
+        }
+        if ex.kind == EX_OPTIONAL_CHAIN {
+            return self.compile_optional_chain(ex, false)
+        }
+        if ex.kind == EX_SUPER_PROP {
+            let recv = self.alloc_reg()
+            let _ = self.emit(OP_GET_THIS, recv, 0, 0, 0, ex.offset)
+            let value = self.alloc_reg()
+            try self.emit_get_super_property(value, ex.text, ex.offset)
+            return Ok(ExprReference { value_reg: value, receiver_reg: recv as i32 })
+        }
+        let value = if ex.kind == EX_CALL { try self.compile_call_expr(ex, exits) } else { try self.compile_expr(expr_id) }
+        return Ok(ExprReference { value_reg: value, receiver_reg: -1 })
+    }
+
+    fn compile_property_reference(self, ex: ExprNode, exits: Option[Vec[i64]], deleting: bool) -> Result[ExprReference, ScriptError] {
+        let recv = match exits {
+            Some(_) => (try self.compile_reference(ex.a, exits)).value_reg,
+            None => try self.compile_expr(ex.a),
+        }
         let dst = self.alloc_reg()
-
-        // Method call `obj.method(...)`, `obj.#priv(...)`, `obj[k](...)`, or `super.method(...)`
-        if callee_node.kind == EX_MEMBER || callee_node.kind == EX_PRIVATE_MEMBER || callee_node.kind == EX_INDEX || callee_node.kind == EX_SUPER_PROP {
-            let mut j_opt_recv: i64 = -1
-            let recv_r = if callee_node.kind == EX_SUPER_PROP {
-                let th = self.alloc_reg()
-                let _ = self.emit(OP_GET_THIS, th, 0, 0, 0, off)
-                th
+        self.emit_optional_guard(ex, recv, exits)
+        if ex.kind == EX_MEMBER {
+            let key = self.atoms.intern(ex.text) as i64
+            if deleting {
+                let _ = self.emit(OP_DELETE_PROP, dst, recv, 0, key, ex.offset)
             } else {
-                try self.compile_expr(callee_node.a)
+                let _ = self.emit(OP_GET_PROP_IC, dst, recv, self.next_ic(), key, ex.offset)
             }
-            if (callee_node.flags & 1) != 0 {
-                j_opt_recv = self.emit(OP_JUMP_IF_NULLISH, recv_r, 0, 0, 0, off)
-            }
-            let fn_r = self.alloc_reg()
-            if callee_node.kind == EX_MEMBER {
-                let _ = self.emit(OP_GET_PROP_IC, fn_r, recv_r, self.next_ic(), self.atoms.intern(callee_node.text) as i64, off)
-            } else if callee_node.kind == EX_PRIVATE_MEMBER {
-                let patom = try self.resolve_priv_atom(callee_node.text)
-                let _ = self.emit(OP_GET_PRIVATE, fn_r, recv_r, 0, patom as i64, off)
-            } else if callee_node.kind == EX_INDEX {
-                let idx_r = try self.compile_expr(callee_node.b)
-                let _ = self.emit(OP_GET_ELEM, fn_r, recv_r, idx_r, 0, off)
-            } else {
-                try self.emit_get_super_property(fn_r, callee_node.text, off)
-            }
-
-            let mut j_opt_fn: i64 = -1
-            if is_opt_call {
-                j_opt_fn = self.emit(OP_JUMP_IF_NULLISH, fn_r, 0, 0, 0, off)
-            }
-
-            if has_spread {
-                let cb = self.alloc_reg_block(2)
-                let _ = self.emit(OP_MOVE, cb, recv_r, 0, 0, off)
-                let _ = self.emit(OP_MOVE, cb + 1, fn_r, 0, 0, off)
-                let arr_r = try self.compile_spread_args_array(ex.list, off)
-                let _ = self.emit(OP_CALL_SPREAD, dst, cb, arr_r, 0, off)
-            } else {
-                let cb = self.alloc_reg_block((ex.list.len() + 2) as u16)
-                let _ = self.emit(OP_MOVE, cb, recv_r, 0, 0, off)
-                let _ = self.emit(OP_MOVE, cb + 1, fn_r, 0, 0, off)
-                let mut ai = 0
-                while ai < ex.list.len() {
-                    let ar = try self.compile_expr(ex.list.iter_get(ai))
-                    let _ = self.emit(OP_MOVE, cb + 2 + (ai as u16), ar, 0, 0, off)
-                    ai += 1
-                }
-                let _ = self.emit(OP_CALL_METHOD, dst, cb, ex.list.len() as u16, 0, off)
-            }
-
-            if j_opt_recv >= 0 || j_opt_fn >= 0 {
-                let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
-                let null_pc = self.cur_pc()
-                if j_opt_recv >= 0 { self.patch_jump(j_opt_recv, null_pc) }
-                if j_opt_fn >= 0 { self.patch_jump(j_opt_fn, null_pc) }
-                let _ = self.emit(OP_LOAD_UNDEF, dst, 0, 0, 0, off)
-                self.patch_jump(jend, self.cur_pc())
-            }
-            return Ok(dst)
-        }
-
-        // Plain function call `fn(...)` or `fn?.(...)`
-        let fn_r = try self.compile_expr(ex.a)
-        let mut j_opt: i64 = -1
-        if is_opt_call {
-            j_opt = self.emit(OP_JUMP_IF_NULLISH, fn_r, 0, 0, 0, off)
-        }
-        if has_spread {
-            let cb = self.alloc_reg_block(2)
-            let _ = self.emit(OP_LOAD_UNDEF, cb, 0, 0, 0, off)
-            let _ = self.emit(OP_MOVE, cb + 1, fn_r, 0, 0, off)
-            let arr_r = try self.compile_spread_args_array(ex.list, off)
-            let _ = self.emit(OP_CALL_SPREAD, dst, cb, arr_r, 0, off)
+        } else if ex.kind == EX_INDEX {
+            let idx = try self.compile_expr(ex.b)
+            let _ = self.emit(if deleting { OP_DELETE_ELEM } else { OP_GET_ELEM }, dst, recv, idx, 0, ex.offset)
         } else {
-            let cb = self.alloc_reg_block((ex.list.len() + 1) as u16)
-            let _ = self.emit(OP_MOVE, cb, fn_r, 0, 0, off)
-            let mut ai = 0
-            while ai < ex.list.len() {
-                let ar = try self.compile_expr(ex.list.iter_get(ai))
-                let _ = self.emit(OP_MOVE, cb + 1 + (ai as u16), ar, 0, 0, off)
-                ai += 1
-            }
-            let _ = self.emit(OP_CALL, dst, cb, ex.list.len() as u16, 0, off)
+            if deleting { return Err(ScriptError.syntax(self.file, 1, 1, "Cannot delete a private field")) }
+            let key = try self.resolve_priv_atom(ex.text)
+            let _ = self.emit(OP_GET_PRIVATE, dst, recv, 0, key as i64, ex.offset)
         }
-        if j_opt >= 0 {
-            let jend = self.emit(OP_JUMP, 0, 0, 0, 0, off)
-            self.patch_jump(j_opt, self.cur_pc())
-            let _ = self.emit(OP_LOAD_UNDEF, dst, 0, 0, 0, off)
-            self.patch_jump(jend, self.cur_pc())
+        return Ok(ExprReference { value_reg: dst, receiver_reg: recv as i32 })
+    }
+
+    fn compile_optional_chain(self, chain: ExprNode, deleting: bool) -> Result[ExprReference, ScriptError] {
+        let exits = Vec[i64].new()
+        defer exits.destroy()
+        let tail = self.ast.exprs.iter_get(chain.a as i64)
+        let mut result = if deleting && (tail.kind == EX_MEMBER || tail.kind == EX_PRIVATE_MEMBER || tail.kind == EX_INDEX) {
+            try self.compile_property_reference(tail, Some(exits), true)
+        } else {
+            try self.compile_reference(chain.a, Some(exits))
+        }
+        // Keep a dedicated result register. The normal path may reuse a local or a
+        // register that an earlier segment reads, and the nullish path skips it.
+        let dst = self.alloc_reg()
+        if deleting && tail.kind == EX_CALL {
+            let _ = self.emit(OP_LOAD_BOOL, dst, 1, 0, 0, chain.offset)
+        } else {
+            let _ = self.emit(OP_MOVE, dst, result.value_reg, 0, 0, chain.offset)
+        }
+        let end = self.emit(OP_JUMP, 0, 0, 0, 0, chain.offset)
+        let nullish = self.cur_pc()
+        let mut i = 0
+        while i < exits.len() {
+            self.patch_jump(exits.iter_get(i), nullish)
+            i += 1
+        }
+        if deleting {
+            let _ = self.emit(OP_LOAD_BOOL, dst, 1, 0, 0, chain.offset)
+        } else {
+            let _ = self.emit(OP_LOAD_UNDEF, dst, 0, 0, 0, chain.offset)
+        }
+        self.patch_jump(end, self.cur_pc())
+        result.value_reg = dst
+        return Ok(result)
+    }
+
+    fn compile_call_expr(self, ex: ExprNode, exits: Option[Vec[i64]]) -> Result[u16, ScriptError] {
+        let off = ex.offset
+        let callee = try self.compile_reference(ex.a, exits)
+        self.emit_optional_guard(ex, callee.value_reg, exits)
+        let dst = self.alloc_reg()
+        let method = callee.receiver_reg >= 0
+        if self.args_have_spread(ex.list) {
+            let cb = self.alloc_reg_block(2)
+            if method {
+                let _ = self.emit(OP_MOVE, cb, callee.receiver_reg as u16, 0, 0, off)
+            } else {
+                let _ = self.emit(OP_LOAD_UNDEF, cb, 0, 0, 0, off)
+            }
+            let _ = self.emit(OP_MOVE, cb + 1, callee.value_reg, 0, 0, off)
+            let arr = try self.compile_spread_args_array(ex.list, off)
+            let _ = self.emit(OP_CALL_SPREAD, dst, cb, arr, 0, off)
+        } else {
+            let prefix: u16 = if method { 2 } else { 1 }
+            let cb = self.alloc_reg_block((ex.list.len() as u16) + prefix)
+            if method {
+                let _ = self.emit(OP_MOVE, cb, callee.receiver_reg as u16, 0, 0, off)
+            }
+            let _ = self.emit(OP_MOVE, cb + prefix - 1, callee.value_reg, 0, 0, off)
+            let mut i = 0
+            while i < ex.list.len() {
+                let arg = try self.compile_expr(ex.list.iter_get(i))
+                let _ = self.emit(OP_MOVE, cb + prefix + (i as u16), arg, 0, 0, off)
+                i += 1
+            }
+            let _ = self.emit(if method { OP_CALL_METHOD } else { OP_CALL }, dst, cb, ex.list.len() as u16, 0, off)
         }
         return Ok(dst)
     }

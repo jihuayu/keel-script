@@ -1764,6 +1764,7 @@ impl TsParser {
     }
 
     fn parse_postfix_chain(self, mut expr: i32) -> Result[i32, ScriptError] {
+        let mut chain_start: i32 = -1
         while true {
             // TS postfix non-null assertion `expr!` (when no newline before `!`)
             if !self.cur.peek().newline_before && self.cur.at_kind(TK_BANG) {
@@ -1777,8 +1778,9 @@ impl TsParser {
                 }
             }
 
-            let is_opt = self.cur.eat_kind(TK_OPT_CHAIN)
-            if is_opt {
+            if self.cur.at_kind(TK_OPT_CHAIN) {
+                let opt = self.cur.advance()
+                if chain_start < 0 { chain_start = opt.offset }
                 let _ = self.cur.try_skip_call_type_args()
                 if self.cur.at_kind(TK_LPAREN) {
                     let off = self.cur.peek().offset
@@ -1839,6 +1841,7 @@ impl TsParser {
             }
             if self.cur.at_kind(TK_TMPL_NOSUB) || self.cur.at_kind(TK_TMPL_HEAD) {
                 let off = self.cur.peek().offset
+                if chain_start >= 0 { return Err(self.cur.err_here("Optional chain cannot be used as a template tag")) }
                 let tmpl_id = try self.parse_template_literal()
                 let mut tex = ExprNode.create(EX_TAGGED_TEMPLATE, off)
                 tex.a = expr
@@ -1847,6 +1850,11 @@ impl TsParser {
                 continue
             }
             break
+        }
+        if chain_start >= 0 {
+            let mut chain = ExprNode.create(EX_OPTIONAL_CHAIN, chain_start)
+            chain.a = expr
+            return Ok(self.ast.add_expr(chain))
         }
         return Ok(expr)
     }
