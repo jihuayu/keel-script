@@ -57,6 +57,8 @@ const KBC1_MAGIC_2: u8 = 0x43
 const KBC1_MAGIC_3: u8 = 0x31
 const NO_REGISTER: u16 = 65535
 const MAX_CONTROL_OPERAND_DEPTH: i64 = 65535
+// Writable, enumerable, and configurable bits from x/script/shape.kova.
+const DATA_PROPERTY_ATTR_MASK: i64 = 7
 
 // Mirrors x/script/opcode.kova. The verifier intentionally owns these numeric
 // values so it does not depend on a runtime package while checking artifacts.
@@ -508,6 +510,8 @@ struct CheckFunction {
     local_count: i64,
     max_stack: i64,
     reg_count: i64,
+    is_async: bool,
+    is_generator: bool,
     code: Vec[CheckInstruction],
     upvals: Vec[CheckUpvalue],
 }
@@ -704,7 +708,8 @@ fn load_wire_module(
         ))
     }
 
-    if module.constants.len() > limits.max_constants {
+    if module.constants.len() > limits.max_constants ||
+    module.constants.len() > module.limits.max_constants as i64 {
         return Err(wire_error(VerifyErrorKind.LimitExceeded, "constant count exceeds limit", -1))
     }
     let mut constant_index = 0
@@ -760,10 +765,11 @@ fn load_wire_module(
                 -1,
             ))
         }
-        if local_count > limits.max_locals || max_stack > limits.max_stack {
+        if local_count > limits.max_locals || local_count > module.limits.max_locals as i64 ||
+        max_stack > limits.max_stack || max_stack > module.limits.max_stack as i64 {
             return Err(verify_error(
                 VerifyErrorKind.LimitExceeded,
-                "function frame declaration exceeds verifier limit",
+                "function frame declaration exceeds resource limit",
                 function_index,
                 -1,
             ))
@@ -804,7 +810,8 @@ fn load_wire_module(
         ) catch |error| {
             return Err(error)
         }
-        if total_instructions > limits.max_instructions {
+        if total_instructions > limits.max_instructions ||
+        total_instructions > module.limits.max_instructions as i64 {
             return Err(wire_error(
                 VerifyErrorKind.LimitExceeded,
                 "total instruction count exceeds limit",
@@ -832,6 +839,8 @@ fn load_wire_module(
             local_count: local_count,
             max_stack: max_stack,
             reg_count: reg_count,
+            is_async: false,
+            is_generator: false,
             code: code,
             upvals: Vec[CheckUpvalue].with_capacity(0),
         })
@@ -1158,7 +1167,7 @@ fn load_script_module(
             ))
         }
         let count = function.code.len()
-        if count <= 0 {
+        if count == 0 && function_index != instantiate {
             return Err(verify_error(
                 VerifyErrorKind.InvalidFallthrough,
                 "function must contain at least one terminating instruction",
@@ -1223,6 +1232,8 @@ fn load_script_module(
             local_count: 0,
             max_stack: reg_count,
             reg_count: reg_count,
+            is_async: function.is_async,
+            is_generator: function.is_generator,
             code: code,
             upvals: upvals,
         })
@@ -1385,6 +1396,7 @@ fn check_inline_cache_reference(
     function_index: i64,
     instruction: i64,
     slot: i64,
+    used_slots: HashSet[i64],
 ) -> Result[void, VerifyError] {
     if slot == NO_REGISTER as i64 {
         return Ok(void)
@@ -1401,6 +1413,14 @@ fn check_inline_cache_reference(
         return Err(verify_error(
             VerifyErrorKind.InvalidInlineCache,
             "inline-cache slot " ++ fmt_i64(slot) ++ " is out of range",
+            function_index,
+            instruction,
+        ))
+    }
+    if !used_slots.insert(slot) {
+        return Err(verify_error(
+            VerifyErrorKind.InvalidInlineCache,
+            "inline-cache slot " ++ fmt_i64(slot) ++ " is shared by multiple instructions",
             function_index,
             instruction,
         ))
@@ -1442,9 +1462,12 @@ fn check_instruction(
     instruction_index: i64,
     instruction: CheckInstruction,
     edges: Vec[ClosureEdge],
+    used_ic_slots: HashSet[i64],
 ) -> Result[void, VerifyError] {
     let opcode = instruction.opcode
     let code_len = function.code.len()
+    // Module initializers run synchronously regardless of their flags.
+    let has_async_frame = function.is_async && function_index != module.instantiate
     if instruction.flags != 0 {
         return Err(verify_error(
             VerifyErrorKind.InvalidFlags,
@@ -1508,13 +1531,23 @@ fn check_instruction(
     }
     if opcode == OP_CHECK_TDZ || opcode == OP_SET_THIS || opcode == OP_RETURN ||
     opcode == OP_THROW || opcode == OP_PUSH_DISPOSE || opcode == OP_ITER_CLOSE {
-        if opcode == OP_PUSH_DISPOSE && instruction.b > 1 {
-            return Err(verify_error(
-                VerifyErrorKind.InvalidOperand,
-                "dispose mode must be zero or one",
-                function_index,
-                instruction_index,
-            ))
+        if opcode == OP_PUSH_DISPOSE {
+            if instruction.b > 1 {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidOperand,
+                    "dispose mode must be zero or one",
+                    function_index,
+                    instruction_index,
+                ))
+            }
+            if instruction.b == 1 && !has_async_frame {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidOperand,
+                    "async disposal requires an async frame",
+                    function_index,
+                    instruction_index,
+                ))
+            }
         }
         try check_register(function, function_index, instruction_index, instruction.a as i64)
         return Ok(void)
@@ -1604,10 +1637,10 @@ fn check_instruction(
     }
     if opcode == OP_COPY_DATA_PROPS || opcode == OP_DEFINE_PROP ||
     opcode == OP_DEFINE_ACCESSOR || opcode == OP_SET_ELEM {
-        if opcode == OP_DEFINE_PROP && (instruction.imm < 0 || instruction.imm > 255) {
+        if opcode == OP_DEFINE_PROP && (instruction.imm & ~DATA_PROPERTY_ATTR_MASK) != 0 {
             return Err(verify_error(
                 VerifyErrorKind.InvalidOperand,
-                "property attributes must fit in one byte",
+                "property attributes must contain only data-property bits",
                 function_index,
                 instruction_index,
             ))
@@ -1632,6 +1665,7 @@ fn check_instruction(
             function_index,
             instruction_index,
             instruction.c as i64,
+            used_ic_slots,
         )
         return check_atom_imm(
             module.atoms,
@@ -1795,6 +1829,14 @@ fn check_instruction(
     if opcode == OP_PUSH_ITER_CLOSE {
         try check_register(function, function_index, instruction_index, instruction.a as i64)
         if instruction.b != NO_REGISTER {
+            if !has_async_frame {
+                return Err(verify_error(
+                    VerifyErrorKind.InvalidOperand,
+                    "async iterator cleanup requires an async frame",
+                    function_index,
+                    instruction_index,
+                ))
+            }
             try check_register(function, function_index, instruction_index, instruction.b as i64)
         }
         return Ok(void)
@@ -1877,347 +1919,370 @@ fn check_instruction(
     ))
 }
 
-fn queue_state(
-    target: i64,
-    try_depth: i64,
+struct CfgState {
+    handler: i64,
     dispose_depth: i64,
-    source: i64,
+}
+
+struct CfgHandler {
+    parent: i64,
+    depth: i64,
+    dispose_base: i64,
+    finally_handler: i64,
+    finally_pc: i64,
+    end_pc: i64,
+    first_completion: i64,
+}
+
+struct CfgCompletion {
+    origin: i64,
+    next: i64,
+}
+
+enum CfgWork {
+    Visit(i64),
+    Resume(i64, i64),
+}
+
+struct Cfg {
+    function: CheckFunction,
     function_index: i64,
-    seen_try: Vec[i64],
-    seen_dispose: Vec[i64],
-    queue: Vec[i64],
-) -> Result[void, VerifyError] {
-    if seen_try.iter_get(target) < 0 {
-        let _ = seen_try.set(target, try_depth)
-        let _ = seen_dispose.set(target, dispose_depth)
-        queue.push(target)
+    states: Vec[CfgState],
+    handlers: Vec[CfgHandler],
+    queue: Vec[CfgWork],
+    completions: Vec[CfgCompletion],
+    seen_completions: HashSet[i64],
+}
+
+impl Cfg {
+    fn error(self, kind: VerifyErrorKind, message: String, pc: i64) -> VerifyError {
+        return verify_error(kind, message, self.function_index, pc)
+    }
+
+    fn queue_state(
+        self,
+        target: i64,
+        handler: i64,
+        dispose_depth: i64,
+        source: i64,
+    ) -> Result[void, VerifyError] {
+        let previous = self.states.iter_get(target)
+        if previous.handler == -2 {
+            let _ = self.states.set(
+                target,
+                CfgState { handler: handler, dispose_depth: dispose_depth },
+            )
+            self.queue.push(CfgWork.Visit(target))
+        } else if previous.handler != handler || previous.dispose_depth != dispose_depth {
+            return Err(self.error(
+                VerifyErrorKind.StackMismatch,
+                "join at instruction " ++ fmt_i64(target) ++ " has an inconsistent control stack",
+                source,
+            ))
+        }
         return Ok(void)
     }
-    if seen_try.iter_get(target) != try_depth ||
-    seen_dispose.iter_get(target) != dispose_depth {
-        return Err(verify_error(
-            VerifyErrorKind.StackMismatch,
-            "join at instruction " ++ fmt_i64(target) ++ " has inconsistent stack depth",
-            function_index,
-            source,
-        ))
+
+    fn handler_depth(self, handler: i64) -> i64 {
+        if handler < 0 { return 0 }
+        return self.handlers.iter_get(handler).depth
     }
-    return Ok(void)
+
+    fn dispose_base(self, handler: i64) -> i64 {
+        if handler < 0 { return 0 }
+        return self.handlers.iter_get(handler).dispose_base
+    }
+
+    fn add_handler(
+        self,
+        state: CfgState,
+        depth: i64,
+        finally_handler: i64,
+        finally_pc: i64,
+    ) -> i64 {
+        let id = self.handlers.len()
+        self.handlers.push(CfgHandler {
+            parent: state.handler,
+            depth: depth,
+            dispose_base: state.dispose_depth,
+            finally_handler: finally_handler,
+            finally_pc: finally_pc,
+            end_pc: -1,
+            first_completion: -1,
+        })
+        return id
+    }
+
+    fn enter_finally(self, id: i64, origin: i64, source: i64) -> Result[void, VerifyError] {
+        let mut handler = self.handlers.iter_get(id)
+        try self.queue_state(handler.finally_pc, id, handler.dispose_base, source)
+
+        // Return uses origin -1. A jump uses its instruction index.
+        let key = id * (self.function.code.len() + 1) + origin + 1
+        if self.seen_completions.insert(key) {
+            if handler.end_pc >= 0 {
+                self.queue.push(CfgWork.Resume(id, origin))
+            } else {
+                let next = handler.first_completion
+                handler.first_completion = self.completions.len()
+                self.completions.push(CfgCompletion { origin: origin, next: next })
+                let _ = self.handlers.set(id, handler)
+            }
+        }
+        return Ok(void)
+    }
+
+    fn end_finally(self, id: i64, pc: i64) -> void {
+        let mut handler = self.handlers.iter_get(id)
+        if handler.end_pc >= 0 { return }
+        handler.end_pc = pc
+        let _ = self.handlers.set(id, handler)
+
+        // Each END of this finally preserves its saved dispose depth. Every
+        // pending jump was checked against that depth on entry, so the same
+        // continuation is valid from any of the finally's reachable ends.
+        let mut next = handler.first_completion
+        while next >= 0 {
+            let completion = self.completions.iter_get(next)
+            self.queue.push(CfgWork.Resume(id, completion.origin))
+            next = completion.next
+        }
+    }
+
+    fn unwind(
+        self,
+        state: CfgState,
+        origin: i64,
+        source: i64,
+        budget: i64,
+    ) -> Result[i64, VerifyError] {
+        let mut target_try = 0
+        let mut target_dispose = 0
+        let mut target_pc = -1
+        if origin >= 0 {
+            let jump = self.function.code.iter_get(origin)
+            target_try = jump.a as i64
+            target_dispose = jump.b as i64
+            target_pc = jump.imm
+        }
+        let mut depth = self.handler_depth(state.handler)
+        if target_try > depth || target_dispose > state.dispose_depth {
+            return Err(self.error(
+                VerifyErrorKind.InvalidStackDepth,
+                "unwind target deepens the control stack",
+                source,
+            ))
+        }
+
+        let mut id = state.handler
+        let mut crossed = 0
+        while depth > target_try {
+            if crossed >= budget {
+                return Err(self.error(
+                    VerifyErrorKind.LimitExceeded,
+                    "control-flow unwind work exceeds verifier limit",
+                    source,
+                ))
+            }
+            crossed += 1
+            let handler = self.handlers.iter_get(id)
+            if target_dispose > handler.dispose_base {
+                return Err(self.error(
+                    VerifyErrorKind.InvalidStackDepth,
+                    "unwind target retains disposals drained by a handler",
+                    source,
+                ))
+            }
+            if handler.finally_handler >= 0 {
+                try self.enter_finally(handler.finally_handler, origin, source)
+                return Ok(crossed)
+            }
+            id = handler.parent
+            depth -= 1
+        }
+        if target_pc >= 0 {
+            if target_dispose < self.dispose_base(id) {
+                return Err(self.error(
+                    VerifyErrorKind.InvalidStackDepth,
+                    "unwind drains below a retained handler's saved dispose depth",
+                    source,
+                ))
+            }
+            try self.queue_state(target_pc, id, target_dispose, source)
+        }
+        return Ok(crossed)
+    }
 }
 
 fn check_cfg(
     function: CheckFunction,
     function_index: i64,
     limits: VerifierLimits,
-) -> Result[i64, VerifyError] {
+) -> Result[void, VerifyError] {
     let code_len = function.code.len()
-    if code_len <= 0 {
-        return Err(verify_error(
-            VerifyErrorKind.InvalidFallthrough,
-            "empty function code cannot terminate",
-            function_index,
-            -1,
-        ))
-    }
+    // Only runtime initializers can reach here with empty code.
+    if code_len == 0 { return Ok(void) }
 
-    let seen_try = Vec[i64].with_capacity(code_len)
-    let seen_dispose = Vec[i64].with_capacity(code_len)
+    let states = Vec[CfgState].with_capacity(code_len)
+    defer states.destroy()
+    let handlers = Vec[CfgHandler].new()
+    defer handlers.destroy()
+    let queue = Vec[CfgWork].with_capacity(code_len)
+    defer queue.destroy()
+    let completions = Vec[CfgCompletion].new()
+    defer completions.destroy()
+    let seen_completions = HashSet[i64].with_capacity(0)
+    defer seen_completions.destroy()
+
     let mut index = 0
     while index < code_len {
-        seen_try.push(-1)
-        seen_dispose.push(-1)
+        states.push(CfgState { handler: -2, dispose_depth: 0 })
         index += 1
     }
-    defer seen_try.destroy()
-    defer seen_dispose.destroy()
-
-    let queue = Vec[i64].with_capacity(code_len)
-    defer queue.destroy()
-    let _ = seen_try.set(0, 0)
-    let _ = seen_dispose.set(0, 0)
-    queue.push(0)
+    let cfg = Cfg {
+        function: function,
+        function_index: function_index,
+        states: states,
+        handlers: handlers,
+        queue: queue,
+        completions: completions,
+        seen_completions: seen_completions,
+    }
+    try cfg.queue_state(0, -1, 0, -1)
 
     let mut cursor = 0
-    let mut handlers: i64 = 0
+    // Bound repeated handler walks and the number of queued continuations.
+    let mut unwind_budget = HARD_MAX_INSTRUCTIONS
     while cursor < queue.len() {
-        let pc = queue.iter_get(cursor)
+        let work = queue.iter_get(cursor)
         cursor += 1
-        let try_depth = seen_try.iter_get(pc)
-        let dispose_depth = seen_dispose.iter_get(pc)
+        let pc = match work {
+            CfgWork.Visit(pc) => pc,
+            CfgWork.Resume(id, origin) => {
+                let handler = handlers.iter_get(id)
+                let state = CfgState {
+                    handler: handler.parent,
+                    dispose_depth: handler.dispose_base,
+                }
+                unwind_budget -= try cfg.unwind(state, origin, handler.end_pc, unwind_budget)
+                continue
+            },
+        }
+        let state = states.iter_get(pc)
         let instruction = function.code.iter_get(pc)
         let opcode = instruction.opcode
+        let mut next_handler = state.handler
+        let mut next_dispose = state.dispose_depth
 
-        if opcode == OP_RETURN || opcode == OP_THROW {
+        if opcode == OP_RETURN || opcode == OP_JUMP_UNWIND {
+            let origin = if opcode == OP_RETURN { -1 } else { pc }
+            unwind_budget -= try cfg.unwind(state, origin, pc, unwind_budget)
             continue
         }
-        if opcode == OP_JUMP || opcode == OP_LOOP_BACKEDGE {
+        // The exceptional edges are seeded when the handlers are pushed.
+        if opcode == OP_THROW { continue }
+        if (opcode == OP_YIELD || opcode == OP_AWAIT) && function.is_generator {
+            // Resuming a suspended generator with return unwinds its handlers.
+            unwind_budget -= try cfg.unwind(state, -1, pc, unwind_budget)
+        }
+        if opcode == OP_JUMP || opcode == OP_LOOP_BACKEDGE ||
+        opcode == OP_JUMP_IF_TRUE || opcode == OP_JUMP_IF_FALSE ||
+        opcode == OP_JUMP_IF_NULLISH || opcode == OP_JUMP_IF_NOT_UNDEF {
             if opcode == OP_LOOP_BACKEDGE && instruction.imm > pc {
-                return Err(verify_error(
+                return Err(cfg.error(
                     VerifyErrorKind.InvalidJumpTarget,
                     "loop backedge must not point forward",
-                    function_index,
                     pc,
                 ))
             }
-            try queue_state(
-                instruction.imm,
-                try_depth,
-                dispose_depth,
-                pc,
-                function_index,
-                seen_try,
-                seen_dispose,
-                queue,
-            )
-            continue
+            try cfg.queue_state(instruction.imm, state.handler, state.dispose_depth, pc)
+            if opcode == OP_JUMP || opcode == OP_LOOP_BACKEDGE { continue }
         }
-        if opcode == OP_JUMP_IF_TRUE || opcode == OP_JUMP_IF_FALSE ||
-        opcode == OP_JUMP_IF_NULLISH || opcode == OP_JUMP_IF_NOT_UNDEF {
-            try queue_state(
-                instruction.imm,
-                try_depth,
-                dispose_depth,
-                pc,
-                function_index,
-                seen_try,
-                seen_dispose,
-                queue,
-            )
-            if pc + 1 >= code_len {
-                return Err(verify_error(
-                    VerifyErrorKind.InvalidFallthrough,
-                    "conditional branch falls off the end of the function",
-                    function_index,
-                    pc,
-                ))
-            }
-            try queue_state(
-                pc + 1,
-                try_depth,
-                dispose_depth,
-                pc,
-                function_index,
-                seen_try,
-                seen_dispose,
-                queue,
-            )
-            continue
-        }
-        if opcode == OP_JUMP_UNWIND {
-            let target_try = instruction.a as i64
-            let target_dispose = instruction.b as i64
-            if target_try > try_depth || target_dispose > dispose_depth {
-                return Err(verify_error(
-                    VerifyErrorKind.InvalidStackDepth,
-                    "unwind target deepens the control stack",
-                    function_index,
-                    pc,
-                ))
-            }
-            try queue_state(
-                instruction.imm,
-                target_try,
-                target_dispose,
-                pc,
-                function_index,
-                seen_try,
-                seen_dispose,
-                queue,
-            )
-            continue
-        }
-        if opcode == OP_PUSH_TRY {
-            handlers += 1
-            if handlers > limits.max_exception_handlers {
-                return Err(verify_error(
-                    VerifyErrorKind.LimitExceeded,
-                    "exception handler count exceeds limit",
-                    function_index,
-                    pc,
-                ))
-            }
-            let next_try = try_depth + 1
-            if next_try > MAX_CONTROL_OPERAND_DEPTH {
-                return Err(verify_error(
+        if opcode == OP_PUSH_TRY || opcode == OP_PUSH_ITER_CLOSE {
+            let depth = cfg.handler_depth(state.handler) + 1
+            if depth > MAX_CONTROL_OPERAND_DEPTH {
+                return Err(cfg.error(
                     VerifyErrorKind.LimitExceeded,
                     "try depth is not representable by unwind operands",
-                    function_index,
                     pc,
                 ))
             }
-            if next_try > limits.max_exception_handlers {
-                return Err(verify_error(
+            if depth > limits.max_exception_handlers {
+                return Err(cfg.error(
                     VerifyErrorKind.InvalidStackDepth,
                     "try depth exceeds handler limit",
-                    function_index,
                     pc,
                 ))
             }
-            if pc + 1 >= code_len {
-                return Err(verify_error(
-                    VerifyErrorKind.InvalidFallthrough,
-                    "try body falls off the end of the function",
-                    function_index,
-                    pc,
-                ))
+            let mut finally_handler = -1
+            if opcode == OP_PUSH_TRY && instruction.c != NO_REGISTER {
+                finally_handler = cfg.add_handler(state, depth, -1, instruction.c as i64)
+                // A throw through the finally has no local continuation at
+                // END_FINALLY. An outer handler has its own exceptional edge.
+                try cfg.queue_state(instruction.c as i64, finally_handler, state.dispose_depth, pc)
             }
-            try queue_state(
-                pc + 1,
-                next_try,
-                dispose_depth,
-                pc,
-                function_index,
-                seen_try,
-                seen_dispose,
-                queue,
-            )
-            let has_catch = instruction.b != NO_REGISTER
-            let has_finally = instruction.c != NO_REGISTER
-            if has_catch {
-                let catch_try = if has_finally { try_depth + 1 } else { try_depth }
-                try queue_state(
-                    instruction.b as i64,
-                    catch_try,
-                    dispose_depth,
-                    pc,
-                    function_index,
-                    seen_try,
-                    seen_dispose,
-                    queue,
-                )
+            next_handler = cfg.add_handler(state, depth, finally_handler, -1)
+            if opcode == OP_PUSH_TRY && instruction.b != NO_REGISTER {
+                let catch_handler = if finally_handler < 0 {
+                    state.handler
+                } else {
+                    cfg.add_handler(state, depth, finally_handler, -1)
+                }
+                try cfg.queue_state(instruction.b as i64, catch_handler, state.dispose_depth, pc)
             }
-            if has_finally {
-                try queue_state(
-                    instruction.c as i64,
-                    try_depth + 1,
-                    dispose_depth,
-                    pc,
-                    function_index,
-                    seen_try,
-                    seen_dispose,
-                    queue,
-                )
-            }
-            continue
-        }
-        if opcode == OP_PUSH_ITER_CLOSE {
-            handlers += 1
-            if handlers > limits.max_exception_handlers {
-                return Err(verify_error(
-                    VerifyErrorKind.LimitExceeded,
-                    "iterator close entry count exceeds limit",
-                    function_index,
-                    pc,
-                ))
-            }
-            let next_try = try_depth + 1
-            if next_try > MAX_CONTROL_OPERAND_DEPTH {
-                return Err(verify_error(
-                    VerifyErrorKind.LimitExceeded,
-                    "iterator close depth is not representable",
-                    function_index,
-                    pc,
-                ))
-            }
-            if next_try > limits.max_exception_handlers {
-                return Err(verify_error(
-                    VerifyErrorKind.InvalidStackDepth,
-                    "iterator close depth exceeds handler limit",
-                    function_index,
-                    pc,
-                ))
-            }
-            if pc + 1 >= code_len {
-                return Err(verify_error(
-                    VerifyErrorKind.InvalidFallthrough,
-                    "iterator scope falls off the end of the function",
-                    function_index,
-                    pc,
-                ))
-            }
-            try queue_state(
-                pc + 1,
-                next_try,
-                dispose_depth,
-                pc,
-                function_index,
-                seen_try,
-                seen_dispose,
-                queue,
-            )
-            continue
         }
         if opcode == OP_POP_TRY || opcode == OP_END_FINALLY {
-            if try_depth <= 0 {
-                return Err(verify_error(
+            if state.handler < 0 {
+                return Err(cfg.error(
                     VerifyErrorKind.InvalidStackDepth,
                     "control stack underflow",
-                    function_index,
                     pc,
                 ))
             }
+            let handler = handlers.iter_get(state.handler)
+            if opcode == OP_END_FINALLY && handler.finally_pc >= 0 {
+                cfg.end_finally(state.handler, pc)
+                continue
+            }
+            next_handler = handler.parent
         }
         if opcode == OP_PUSH_DISPOSE {
-            let next_dispose = dispose_depth + 1
+            next_dispose += 1
             if next_dispose > MAX_CONTROL_OPERAND_DEPTH {
-                return Err(verify_error(
+                return Err(cfg.error(
                     VerifyErrorKind.LimitExceeded,
                     "dispose depth is not representable by unwind operands",
-                    function_index,
                     pc,
                 ))
             }
             if next_dispose > limits.max_exception_handlers {
-                return Err(verify_error(
+                return Err(cfg.error(
                     VerifyErrorKind.InvalidStackDepth,
                     "dispose depth exceeds control-stack limit",
-                    function_index,
                     pc,
                 ))
             }
         }
         if opcode == OP_RUN_DISPOSE {
-            if instruction.imm < 0 || instruction.imm > dispose_depth {
-                return Err(verify_error(
+            if instruction.imm > state.dispose_depth || instruction.imm < cfg.dispose_base(state.handler) {
+                return Err(cfg.error(
                     VerifyErrorKind.InvalidStackDepth,
-                    "dispose target exceeds current dispose depth",
-                    function_index,
+                    "dispose target is outside the live scope's dispose stack",
                     pc,
                 ))
             }
+            next_dispose = instruction.imm
         }
         if pc + 1 >= code_len {
-            return Err(verify_error(
+            return Err(cfg.error(
                 VerifyErrorKind.InvalidFallthrough,
                 "reachable instruction falls off the end of the function",
-                function_index,
                 pc,
             ))
         }
-
-        let mut next_try = try_depth
-        let mut next_dispose = dispose_depth
-        if opcode == OP_POP_TRY || opcode == OP_END_FINALLY {
-            next_try -= 1
-        }
-        if opcode == OP_PUSH_DISPOSE {
-            next_dispose += 1
-        }
-        if opcode == OP_RUN_DISPOSE {
-            next_dispose = instruction.imm
-        }
-        try queue_state(
-            pc + 1,
-            next_try,
-            next_dispose,
-            pc,
-            function_index,
-            seen_try,
-            seen_dispose,
-            queue,
-        )
+        try cfg.queue_state(pc + 1, next_handler, next_dispose, pc)
     }
-    return Ok(handlers)
+    return Ok(void)
 }
 
 fn is_root_function(module: CheckModule, index: i64) -> bool {
@@ -2358,6 +2423,8 @@ fn check_module(
 ) -> Result[VerifyReport, VerifyError] {
     let edges = Vec[ClosureEdge].new()
     defer edges.destroy()
+    let used_ic_slots = HashSet[i64].with_capacity(0)
+    defer used_ic_slots.destroy()
     let mut total_instructions: i64 = 0
     let mut total_upvalues: i64 = 0
     let mut exception_handlers: i64 = 0
@@ -2392,6 +2459,7 @@ fn check_module(
                 instruction_index,
                 instruction,
                 edges,
+                used_ic_slots,
             ) catch |error| {
                 return Err(error)
             }
@@ -2404,7 +2472,7 @@ fn check_module(
 
     function_index = 0
     while function_index < module.functions.len() {
-        let _ = try check_cfg(
+        try check_cfg(
             module.functions.iter_get(function_index),
             function_index,
             limits,
