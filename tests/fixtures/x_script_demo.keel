@@ -1,0 +1,290 @@
+//! RFC-0009 acceptance gates for the polyglot VM and TypeScript runtime.
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr, FrozenIsland}
+import std.sync.{Mutex, WaitGroup}
+import std.task.{TaskMgr, TaskScope}
+import std.text.{contains}
+import std.time.{monotonic_now_ns}
+import x.script.{
+    CNT_GC_RUNS, CNT_IC_HITS, CNT_LIVE_OBJECTS,
+    HostCallCtx, IterStepResult, LangSemantics, NativeFnCell, Realm, RegisterVm,
+    SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
+}
+import x.script.ts.{TsRuntime, compile_frozen_ts, compile_ts_module, eval_ts_sandboxed}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_island_get_root(handle: *mut void) -> *mut void
+extern "c" fn keel_island_retain_frozen(handle: *mut void) -> *mut void
+extern "c" fn keel_island_release_frozen(handle: *mut void) -> void
+
+struct Audit {
+    bytes: i64,
+    handles: i64,
+}
+
+impl Audit {
+    fn read() -> Audit {
+        return Audit {
+            bytes: unsafe { keel_rt_audit_live_bytes() },
+            handles: unsafe { keel_rt_audit_live_handles() },
+        }
+    }
+
+    fn unchanged(self) -> void {
+        let after = Audit.read()
+        assert_msg(after.bytes - self.bytes == 0, "live_bytes_delta == 0")
+        assert_msg(after.handles - self.handles == 0, "live_handles_delta == 0")
+    }
+}
+
+struct RuleSemantics {}
+
+fn unsupported_rule_operation() -> ScriptError {
+    return ScriptError.runtime(ScriptErrKind.HostError, "RuleError", "operation is outside the rule language")
+}
+
+impl LangSemantics for RuleSemantics {
+    pub fn lang_name(self) -> String { return "rules" }
+
+    pub fn is_truthy(self, _realm: Realm, value: ScriptValue) -> bool {
+        return !value.is_nullish() && (!value.is_bool() || value.payload != 0)
+    }
+
+    pub fn typeof_str(self, _realm: Realm, _value: ScriptValue) -> String { return "rule value" }
+
+    pub fn to_string_val(self, _vm: RegisterVm, _value: ScriptValue) -> Result[String, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn to_prop_key(self, _vm: RegisterVm, _value: ScriptValue) -> Result[u32, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn binary_op(self, _vm: RegisterVm, _op: u16, _lhs: ScriptValue, _rhs: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn unary_op(self, _vm: RegisterVm, _op: u16, _value: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn get_prop_slow(self, _vm: RegisterVm, _recv: ScriptValue, _key: u32) -> Result[ScriptValue, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn set_prop_slow(self, _vm: RegisterVm, _recv: ScriptValue, _key: u32, _val: ScriptValue) -> Result[void, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn get_elem(self, _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn set_elem(self, _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue, _val: ScriptValue) -> Result[void, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn delete_prop(self, _vm: RegisterVm, _recv: ScriptValue, _key: u32) -> Result[bool, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn delete_elem(self, _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue) -> Result[bool, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn call_builtin(self, _vm: RegisterVm, _id: i64, _recv: ScriptValue, _args: Vec[ScriptValue], _fn: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn construct_builtin(self, _vm: RegisterVm, _id: i64, _args: Vec[ScriptValue], _fn: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn get_iterator(self, _vm: RegisterVm, _iterable: ScriptValue, _async: bool) -> Result[ScriptValue, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn iter_next(self, _vm: RegisterVm, _iter: ScriptValue) -> Result[IterStepResult, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+    pub fn make_runtime_error_val(self, _vm: RegisterVm, err: ScriptError) -> Result[ScriptValue, ScriptError] {
+        return Err(err)
+    }
+    pub fn resolve_import(self, _vm: RegisterVm, _referrer: String, _specifier: String, _json: bool) -> Result[u32, ScriptError] {
+        return Err(unsupported_rule_operation())
+    }
+}
+
+fn rule_plugin() -> Result[void, ScriptError] {
+    let source = "0 && '' ? 7 : 3;"
+    let arena = ArenaMgr.create(1024 * 1024)
+    defer arena.destroy()
+    let answer = with (mem: arena) {
+        let realm = Realm.create(SandboxLimits.default_limits())
+        defer realm.destroy()
+        let language: dyn LangSemantics = RuleSemantics {}
+        let vm = RegisterVm.create(realm, language)
+        defer vm.destroy()
+        let module = try compile_ts_module("<rule>", source)
+        let id = try realm.register_module_owned(module, true)
+        vm.eval_module(id)
+    }
+    let rule = try answer
+    assert_msg(rule.is_int() && rule.payload == 7, "rule VM treats zero and empty string as truthy")
+
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    let js = try rt.eval(source)
+    assert_msg(js.is_int() && js.payload == 3, "JS VM treats zero as falsy on the same branch")
+    assert_msg(try rt.eval_to_string("'' ? 7 : 3;") == "3", "JS VM treats empty string as falsy")
+    return Ok(void)
+}
+
+fn host_resource(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let op = args.iter_get(0).payload
+    let value = args.iter_get(1)
+    if op == 0 { return Ok(ctx.realm.register_external(value.payload)) }
+    let word = if op == 1 { ctx.realm.resolve_external(value) } else { ctx.realm.release_external(value) }
+    return Ok(ScriptValue.from_i64(word orelse -1))
+}
+
+fn realm_features() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    let host = try rt.register_fn("hostResource", host_resource)
+    assert_msg(host.is_object(), "host registration returns a callable object")
+    let result = try rt.eval_to_string(
+        "const old = hostResource(0, 41); const released = hostResource(2, old);\n" ++
+        "const fresh = hostResource(0, 42);\n" ++
+        "[released, hostResource(1, old), hostResource(2, old), hostResource(1, fresh), hostResource(2, fresh)].join(',');"
+    )
+    assert_msg(result == "41,-1,-1,42,42", "JS host callbacks reject the stale generation and resolve the fresh handle")
+    let previous = rt.realm.register_external(11)
+    assert_msg(rt.realm.release_external(previous) == Some(11), "release initial external payload")
+    let next = rt.realm.register_external(21)
+    assert_msg(next.payload == previous.payload && next.aux != previous.aux, "external slot is reused with a new generation")
+    assert_msg(rt.realm.resolve_external(previous) == None && rt.realm.resolve_external(next) == Some(21), "old handle cannot resolve the new slot")
+    assert_msg(rt.realm.release_external(next) == Some(21), "release replacement external payload")
+
+    let sum = try rt.eval(
+        "const record = { n: 7 }; let total = 0;\n" ++
+        "for (let i = 0; i < 20; i++) { total += record.n; } total;"
+    )
+    assert_msg(sum.is_int() && sum.payload == 140, "repeated monomorphic property access produces the exact sum")
+    assert_msg(rt.realm.counter(CNT_IC_HITS) > 0, "monomorphic access records Shape IC hits")
+
+    let _ = try rt.eval(
+        "let rootKey = {}; const firstWeak = new WeakMap(); const secondWeak = new WeakMap();\n" ++
+        "{ const firstValue = { key: {} }; firstWeak.set(rootKey, firstValue);\n" ++
+        "  secondWeak.set(firstValue.key, { answer: 42 }); firstWeak.set({}, { dead: {} }); }"
+    )
+    let before = rt.realm.counter(CNT_LIVE_OBJECTS)
+    let reclaimed = rt.collect_gc()
+    assert_msg(reclaimed >= 3 && rt.realm.counter(CNT_LIVE_OBJECTS) == before - reclaimed, "bitmap GC reclaims unreachable weak key and values")
+    assert_msg(rt.realm.maps.iter_get(0).live_len == 1 && rt.realm.maps.iter_get(1).live_len == 1, "ephemeron fixpoint retains only rooted weak entries")
+    assert_msg(try rt.eval_to_string("secondWeak.get(firstWeak.get(rootKey).key).answer;") == "42", "ephemeron value keeps the dependent key reachable")
+    let _ = try rt.eval("rootKey = null;")
+    assert_msg(rt.collect_gc() >= 4 && rt.realm.counter(CNT_GC_RUNS) >= 2, "second collection follows the released root")
+    assert_msg(rt.realm.maps.iter_get(0).live_len == 0 && rt.realm.maps.iter_get(1).live_len == 0, "both weak tables remove dead entries")
+
+    match rt.eval("throw new Error('expected fixture failure');") {
+        Err(err) => assert_msg(err.message == "expected fixture failure", "exception crosses the host bridge"),
+        Ok(_) => assert_msg(false, "throw must reach the host"),
+    }
+    assert_msg(try rt.eval_to_string("6 * 7;") == "42", "realm can execute after a script exception")
+    return Ok(void)
+}
+
+fn exhausted_realm() -> Result[void, ScriptError] {
+    let limits = SandboxLimits { fuel: 10, max_call_depth: 128, max_objects: 4096 }
+    let rt = try TsRuntime.with_limits(limits, 4 * 1024 * 1024)
+    defer rt.destroy()
+    match rt.eval("while (true) {}") {
+        Err(err) => assert_msg(err.kind == ScriptErrKind.FuelExhausted, "realm reports typed fuel exhaustion"),
+        Ok(_) => assert_msg(false, "fuel must stop an unbounded loop"),
+    }
+    return Ok(void)
+}
+
+fn sandbox_recovery() -> void {
+    match eval_ts_sandboxed("while (true) {}", 10, 4096) {
+        Err(error) => assert_msg(contains(error, "script execution fuel limit exceeded"), "sandbox reports fuel exhaustion"),
+        Ok(_) => assert_msg(false, "sandbox must stop an unbounded loop"),
+    }
+    match eval_ts_sandboxed("6 * 7;", 100, 4096) {
+        Ok(value) => assert_msg(value == "42", "fresh isolate recovers after fuel exhaustion"),
+        Err(error) => { println(error); assert_msg(false, "sandbox recovery") },
+    }
+}
+
+fn frozen_compilation() -> Result[void, ScriptError] {
+    let frozen = try compile_frozen_ts("<compile>", "21 * 2;", 1024 * 1024)
+    defer frozen.destroy()
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    let share = frozen.retain()
+    let value = try rt.eval_frozen_module(move share)
+    assert_msg(value.is_int() && value.payload == 42, "frozen module runs after compiler scratch is destroyed")
+    return Ok(void)
+}
+
+fn frozen_worker(handle: *mut void) -> Result[i64, ScriptError] {
+    let share = unsafe { keel_island_retain_frozen(handle) }
+    defer { unsafe { keel_island_release_frozen(share) } }
+    let module = unsafe { *(keel_island_get_root(share) as *mut ScriptModule) }
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    let answer = with (mem: rt.string_arena) {
+        let id = try rt.realm.register_module_owned(module, false)
+        rt.vm.eval_module(id)
+    }
+    let value = try answer
+    assert_msg(value.is_int(), "frozen script returns an integer")
+    return Ok(value.payload)
+}
+
+fn concurrent_frozen() -> Result[void, ScriptError] {
+    let frozen = try compile_frozen_ts("<shared>", "let total = 0; for (let i = 1; i <= 100; i++) { total += i; } total;", 1024 * 1024)
+    // Task admission forbids capturing a unique value. Keep one reference
+    // through the join and let each admitted worker retain its own share.
+    let FrozenIsland { handle: handle } = move frozen
+    defer { unsafe { keel_island_release_frozen(handle) } }
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let ready = WaitGroup.create()
+    defer ready.destroy()
+    let completed = Mutex[i64].create(0)
+    defer completed.destroy()
+
+    ready.add(4)
+    let mut i = 0
+    while i < 4 {
+        match scope.spawn(move || {
+            ready.done()
+            ready.wait() catch |_| { assert_msg(false, "frozen worker rendezvous") }
+            let value = frozen_worker(handle) catch |e| { println(e.format()); return }
+            assert_msg(value == 5050, "each fiber gets the exact frozen script result")
+            let _ = completed.update(|n| { return n + 1 })
+        }) {
+            Ok(_) => {},
+            Err(_) => assert_msg(false, "spawn frozen script worker"),
+        }
+        i += 1
+    }
+    assert_msg(scope.join() == 0 && completed.get() == 4, "all frozen workers complete")
+    return Ok(void)
+}
+
+fn run() -> Result[void, ScriptError] {
+    let baseline = Audit.read()
+    try rule_plugin()
+    baseline.unchanged()
+    try realm_features()
+    baseline.unchanged()
+    try exhausted_realm()
+    baseline.unchanged()
+    sandbox_recovery()
+    baseline.unchanged()
+    try frozen_compilation()
+    baseline.unchanged()
+    try concurrent_frozen()
+    baseline.unchanged()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    run() catch |error| { println(error.format()); return 1 }
+    println("x.script PASS")
+    return 0
+}
