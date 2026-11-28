@@ -74,13 +74,22 @@ test("the pinned manifest validates provenance, harness, corpus, and shard diges
 
   const report = loadCorpus();
   assert.equal(report.cases.length, 102);
-  assert.deepEqual(report.fixtures, [{
-    path: "es2025/modules/_fixtures/import-attributes.json",
-    sha256: "d5aef823130da7e816ca1323e7e9f74c2892a1aff158f5a070d663fc869293f3",
-  }]);
+  const fixturePaths = report.fixtures.map((file) => file.path);
+  assert.deepEqual(fixturePaths, [
+    "core-ts7/esm/_cycle-a.js",
+    "core-ts7/esm/_cycle-b.js",
+    "core-ts7/esm/_live-state.js",
+    "core-ts7/negative/_resolution-helper.js",
+    "es2025/modules/_fixtures/import-attributes.json",
+    "es2026/modules/_nested/left/entry.js",
+    "es2026/modules/_nested/left/helper.js",
+    "es2026/modules/_nested/right/entry.js",
+    "es2026/modules/_nested/right/helper.js",
+  ]);
+  assert.equal(report.cases.some((testCase) => fixturePaths.includes(testCase.path)), false);
   assert.equal(
     report.digest,
-    "sha256:0bd2a39d470b80f0bb7acc50014417c0b701a55af0669adacf94940ff9e8317c",
+    "sha256:7ef8fe25264af0d5e150506071281ce8f084a03ad4d1c2f5af590e43914e97b6",
   );
   assert.equal(report.shards.length, 8);
   assert.equal(
@@ -312,7 +321,7 @@ test("the CLI validates and filters the pinned corpus", () => {
   assert.equal(report.ok, true);
   assert.equal(report.upstream.commit, "4e4505c343d64b3c25da2338f2594504b0728594");
   assert.equal(report.corpus.cases, 102);
-  assert.equal(report.corpus.fixtures.length, 1);
+  assert.equal(report.corpus.fixtures.length, 9);
   assert.equal(report.harness.files.length, 3);
   assert.equal(report.harness.files[0].upstreamPath, "harness/assert.js");
 
