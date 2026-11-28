@@ -65,6 +65,22 @@ test('snapshot denies invalid keys, cycles, excess depth and budget exhaustion',
     assert.throws(() => copySnapshot(nil, -1), /invalid copy budget/);
 });
 
+test('snapshot charges for own keys before scanning descriptors', () => {
+    const scalar = bool(true);
+    const empty = table();
+    const pair = [i64('1'), bool(true)];
+    for (const [input, record] of [[scalar, scalar], [empty, empty.entries], [table(pair), pair]]) {
+        Object.defineProperty(record, 'accessor', {
+            get() { assert.fail('snapshot read an extra property'); },
+        });
+        for (let index = 0; index < 10_000; index += 1) record[`extra${index}`] = true;
+        assert.throws(() => copySnapshot(input, 64), { message: 'copy budget' });
+    }
+
+    assert.throws(() => copySnapshot(table(), 3), { message: 'copy budget' });
+    assert.deepEqual(copySnapshot(table(), 4), table());
+});
+
 test('mutable crossing is transactional and move or freeze consumes the old owner token', () => {
     const islands = new Islands();
     const input = table([bytes('6b'), bytes('00')]);

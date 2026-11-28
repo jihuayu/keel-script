@@ -12,13 +12,6 @@ function shape(value, ...keys) {
     return Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
-function requireDataProperties(value) {
-    for (const key of Reflect.ownKeys(value)) {
-        const property = Object.getOwnPropertyDescriptor(value, key);
-        requireRule(Object.hasOwn(property, 'value'), 'snapshot accessor');
-    }
-}
-
 function arrayLength(value, error) {
     requireRule(!types.isProxy(value), 'snapshot proxy');
     requireRule(Array.isArray(value), error);
@@ -75,6 +68,15 @@ export function copySnapshot(input, budget = 4096) {
     function charge(cost) {
         requireRule(cost <= budget, 'copy budget');
         budget -= cost;
+    }
+
+    function requireDataProperties(value) {
+        const keys = Reflect.ownKeys(value);
+        charge(keys.length);
+        for (const key of keys) {
+            const property = Object.getOwnPropertyDescriptor(value, key);
+            requireRule(Object.hasOwn(property, 'value'), 'snapshot accessor');
+        }
     }
 
     function copy(node, depth, isKey = false) {
