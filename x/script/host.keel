@@ -39,8 +39,8 @@ pub trait LangSemantics {
 impl Realm {
     pub fn register_host_fn(self, name: String, callback: HostCallback) -> Result[ScriptValue, ScriptError] {
         let host_idx = self.host_fns.len()
-        self.host_fns.push(HostFnEntry { name: name, callback: callback })
         let fn_obj = try self.alloc_native_fn(name, -1, host_idx)
+        self.host_fns.push(HostFnEntry { name: name, callback: callback })
         let fn_val = ScriptValue.from_object(fn_obj)
         let atom = self.atoms.intern(name)
         let _ = self.globals.insert(atom as i64, fn_val)

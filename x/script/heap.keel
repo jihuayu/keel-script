@@ -451,8 +451,9 @@ impl Realm {
     }
 
     pub fn alloc_native_fn(self, name: String, builtin_id: i64, host_idx: i64) -> Result[u32, ScriptError] {
-        let name_atom = self.atoms.intern(name)
         let fn_idx = self.native_fns.len() as u32
+        let obj_id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, fn_idx)
+        let name_atom = self.atoms.intern(name)
         self.native_fns.push(NativeFnCell {
             name_atom: name_atom,
             builtin_id: builtin_id,
@@ -462,7 +463,7 @@ impl Realm {
             aux_i64: 0,
             aux_val: ScriptValue.undefined(),
         })
-        return self.alloc_object_with_proto(self.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, fn_idx)
+        return Ok(obj_id)
     }
 
     pub fn alloc_error(self, err_name: String, msg: String, has_cause: bool, cause: ScriptValue) -> Result[u32, ScriptError] {
