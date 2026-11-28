@@ -441,34 +441,126 @@ fn append_directory_entry(
     return Ok(void)
 }
 
+struct EncodedLayout {
+    source_size: i64,
+    limits_size: i64,
+    constants_size: i64,
+    functions_size: i64,
+    code_size: i64,
+    source_offset: i64,
+    limits_offset: i64,
+    constants_offset: i64,
+    functions_offset: i64,
+    code_offset: i64,
+    file_size: i64,
+}
+
+fn wire_add(left: i64, right: i64) -> Result[i64, WireError] {
+    if left < 0 || right < 0 || left > 9223372036854775807 - right {
+        return Err(WireError.IntegerOverflow)
+    }
+    return Ok(left + right)
+}
+
+fn constant_wire_size(constant: Constant) -> Result[i64, WireError] {
+    return match constant {
+        Constant.Undefined => Ok(1),
+        Constant.Null => Ok(1),
+        Constant.Bool(_) => Ok(1),
+        Constant.Int(_) => Ok(9),
+        Constant.Float(_) => Ok(9),
+        Constant.Text(text) => {
+            let length = byte_len(text)
+            if length > MAX_CONSTANT_STRING_BYTES {
+                return Err(WireError.InvalidConstant)
+            }
+            wire_add(5, length)
+        },
+    }
+}
+
+fn constants_wire_size(constants: Vec[Constant]) -> Result[i64, WireError] {
+    let mut total: i64 = 4
+    let mut index = 0
+    while index < constants.len() {
+        total = try wire_add(total, try constant_wire_size(constants.iter_get(index)))
+        index += 1
+    }
+    return Ok(total)
+}
+
+fn functions_wire_size(functions: Vec[WireFunction]) -> Result[i64, WireError] {
+    let mut total: i64 = 4
+    let mut index = 0
+    while index < functions.len() {
+        let name_length = byte_len(functions.iter_get(index).name)
+        if name_length == 0 || name_length > MAX_NAME_BYTES {
+            return Err(WireError.InvalidFunction)
+        }
+        let descriptor = try wire_add(try wire_add(4, name_length), 24)
+        total = try wire_add(total, descriptor)
+        index += 1
+    }
+    return Ok(total)
+}
+
+fn encoded_layout(module: BytecodeModule) -> Result[EncodedLayout, WireError] {
+    let source_size = try wire_add(4 + SOURCE_DIGEST_SIZE + 8, byte_len(module.source.uri))
+    let limits_size = LIMITS_WIRE_SIZE
+    let constants_size = try constants_wire_size(module.constants)
+    let functions_size = try functions_wire_size(module.functions)
+    let instruction_total = try total_instructions(module.functions)
+    if instruction_total > 9223372036854775807 / INSTRUCTION_WIRE_SIZE {
+        return Err(WireError.IntegerOverflow)
+    }
+    let code_size = instruction_total * INSTRUCTION_WIRE_SIZE
+    let source_offset = PAYLOAD_OFFSET
+    let limits_offset = try align8(try wire_add(source_offset, source_size))
+    let constants_offset = try align8(try wire_add(limits_offset, limits_size))
+    let functions_offset = try align8(try wire_add(constants_offset, constants_size))
+    let code_offset = try align8(try wire_add(functions_offset, functions_size))
+    let file_size = try align8(try wire_add(code_offset, code_size))
+    if file_size > HARD_MAX_FILE_BYTES {
+        return Err(WireError.LimitExceeded)
+    }
+    return Ok(EncodedLayout {
+        source_size: source_size,
+        limits_size: limits_size,
+        constants_size: constants_size,
+        functions_size: functions_size,
+        code_size: code_size,
+        source_offset: source_offset,
+        limits_offset: limits_offset,
+        constants_offset: constants_offset,
+        functions_offset: functions_offset,
+        code_offset: code_offset,
+        file_size: file_size,
+    })
+}
+
 pub fn encode_bytecode(module: BytecodeModule) -> Result[ByteBuffer, WireError] {
     try validate_module(module)
+    let layout = try encoded_layout(module)
 
-    let source_section = new_buffer(4 + byte_len(module.source.uri) + SOURCE_DIGEST_SIZE + 8) catch |error| {
+    let source_section = new_buffer(layout.source_size) catch |error| {
         return Err(error)
     }
-    let limits_section = new_buffer(32) catch |error| {
+    let limits_section = new_buffer(layout.limits_size) catch |error| {
         source_section.destroy()
         return Err(error)
     }
-    let constants_section = new_buffer(4 + module.constants.len() * 9) catch |error| {
-        source_section.destroy()
-        limits_section.destroy()
-        return Err(error)
-    }
-    let instruction_total = total_instructions(module.functions) catch |error| {
+    let constants_section = new_buffer(layout.constants_size) catch |error| {
         source_section.destroy()
         limits_section.destroy()
-        constants_section.destroy()
         return Err(error)
     }
-    let functions_section = new_buffer(4 + module.functions.len() * 25 + instruction_total * INSTRUCTION_WIRE_SIZE) catch |error| {
+    let functions_section = new_buffer(layout.functions_size) catch |error| {
         source_section.destroy()
         limits_section.destroy()
         constants_section.destroy()
         return Err(error)
     }
-    let code_section = new_buffer(instruction_total * INSTRUCTION_WIRE_SIZE) catch |error| {
+    let code_section = new_buffer(layout.code_size) catch |error| {
         source_section.destroy()
         limits_section.destroy()
         constants_section.destroy()
@@ -509,55 +601,12 @@ pub fn encode_bytecode(module: BytecodeModule) -> Result[ByteBuffer, WireError] 
         return Err(error)
     }
 
-    let source_offset = PAYLOAD_OFFSET
-    let limits_offset = align8(source_offset + source_section.len()) catch |error| {
-        source_section.destroy()
-        limits_section.destroy()
-        constants_section.destroy()
-        functions_section.destroy()
-        code_section.destroy()
-        return Err(error)
-    }
-    let constants_offset = align8(limits_offset + limits_section.len()) catch |error| {
-        source_section.destroy()
-        limits_section.destroy()
-        constants_section.destroy()
-        functions_section.destroy()
-        code_section.destroy()
-        return Err(error)
-    }
-    let functions_offset = align8(constants_offset + constants_section.len()) catch |error| {
-        source_section.destroy()
-        limits_section.destroy()
-        constants_section.destroy()
-        functions_section.destroy()
-        code_section.destroy()
-        return Err(error)
-    }
-    let code_offset = align8(functions_offset + functions_section.len()) catch |error| {
-        source_section.destroy()
-        limits_section.destroy()
-        constants_section.destroy()
-        functions_section.destroy()
-        code_section.destroy()
-        return Err(error)
-    }
-    let file_size = align8(code_offset + code_section.len()) catch |error| {
-        source_section.destroy()
-        limits_section.destroy()
-        constants_section.destroy()
-        functions_section.destroy()
-        code_section.destroy()
-        return Err(error)
-    }
-    if file_size > HARD_MAX_FILE_BYTES {
-        source_section.destroy()
-        limits_section.destroy()
-        constants_section.destroy()
-        functions_section.destroy()
-        code_section.destroy()
-        return Err(WireError.LimitExceeded)
-    }
+    let source_offset = layout.source_offset
+    let limits_offset = layout.limits_offset
+    let constants_offset = layout.constants_offset
+    let functions_offset = layout.functions_offset
+    let code_offset = layout.code_offset
+    let file_size = layout.file_size
 
     let output = new_buffer(file_size) catch |error| {
         source_section.destroy()
@@ -1148,8 +1197,23 @@ pub fn encode_bytecode_hex(module: BytecodeModule) -> Result[String, WireError] 
 }
 
 pub fn decode_bytecode_hex(text: String) -> Result[BytecodeModule, WireError] {
+    return decode_bytecode_hex_with_policy(text, DecodePolicy.canonical())
+}
+
+pub fn decode_bytecode_hex_with_policy(
+    text: String,
+    policy: DecodePolicy,
+) -> Result[BytecodeModule, WireError] {
+    try validate_policy(policy)
+    let encoded_length = byte_len(text)
+    if encoded_length % 2 != 0 {
+        return Err(WireError.InvalidHeader)
+    }
+    if encoded_length / 2 > policy.max_file_bytes {
+        return Err(WireError.LimitExceeded)
+    }
     let encoded = hex_decode(text) catch |_| { return Err(WireError.InvalidHeader) }
     let bytes = encoded.to_bytes() catch |_| { return Err(WireError.OutOfMemory) }
     defer bytes.destroy()
-    return decode_bytecode(bytes)
+    return decode_bytecode_with_policy(bytes, policy)
 }
