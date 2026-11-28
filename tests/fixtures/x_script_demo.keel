@@ -360,6 +360,11 @@ fn modern_syntax() -> Result[void, ScriptError] {
         "try { stale; let stale = 1; } catch (e) { letTDZ = e.name; }\n" ++
         "try { typeof uninitialized; const uninitialized = 1; } catch (e) { constTDZ = e.name; }\n" ++
         "check(letTDZ === 'ReferenceError' && constTDZ === 'ReferenceError', 'let and const report TDZ even through typeof');\n" ++
+        "const finallyLog = [];\n" ++
+        "function keepReturn() { try { return 1; } finally { finallyLog.push('return'); } }\n" ++
+        "function overrideReturn() { try { try { return 1; } finally { throw 2; } } catch (e) { return e; } finally { return 3; } }\n" ++
+        "for (let i = 0; i < 3; i++) { try { if (i === 0) continue; break; } finally { finallyLog.push(i); } }\n" ++
+        "check(keepReturn() === 1 && overrideReturn() === 3 && finallyLog.join(',') === '0,1,return', 'finally preserves or replaces abrupt completions');\n" ++
         "const captures = [];\n" ++
         "for (let i = 0; i < 3; i++) { captures.push(() => i); }\n" ++
         "check(captures.map(f => f()).join(',') === '0,1,2', 'for-let closures capture each iteration independently');\n" ++

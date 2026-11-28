@@ -929,7 +929,9 @@ impl RegisterVm {
             let roots = self.realm.pinned_roots
             let root_base = roots.len()
             if let Some(err) = work.error { roots.push(err.thrown) }
-            if let DisposeAfter.Return(value) = work.after { roots.push(value) }
+            if let DisposeAfter.Complete(completion) = work.after {
+                if let FrameCompletion.Return(value) = completion { roots.push(value) }
+            }
             defer { while roots.len() > root_base { let _ = roots.pop() } }
             match self.call_value(entry.method, entry.resource, empty) {
                 Ok(value) => {
@@ -957,10 +959,25 @@ impl RegisterVm {
         return Ok(DisposeProgress { work: work, awaited: awaited })
     }
 
-    fn dispose_before_return(self, frame: ExecFrame, value: ScriptValue) -> DisposeWork {
-        // A try handler can catch cleanup errors from inside its scope.
-        let target = match frame.try_stack.last() { Some(handler) => handler.dispose_base, None => 0 }
-        return DisposeWork { target: target, after: DisposeAfter.Return(value), error: None, has_awaited: false }
+    fn dispose_before_completion(self, frame: ExecFrame, completion: FrameCompletion) -> DisposeWork {
+        let mut try_depth = 0
+        let mut target = 0
+        if let FrameCompletion.Jump(jump) = completion {
+            try_depth = jump.try_depth
+            target = jump.dispose_depth
+        }
+        if frame.try_stack.len() > try_depth {
+            target = frame.try_stack.iter_get(frame.try_stack.len() - 1).dispose_base
+        }
+        return DisposeWork { target: target, after: DisposeAfter.Complete(completion), error: None, has_awaited: false }
+    }
+
+    fn enter_finally(self, stack: Vec[TryEntry], handler: TryEntry, completion: FrameCompletion) -> i64 {
+        stack.push(TryEntry {
+            catch_pc: -1, finally_pc: -1, catch_reg: 0, dispose_base: handler.dispose_base,
+            pending: Some(completion),
+        })
+        return handler.finally_pc
     }
 
     fn suspend_frame(self, frame: ExecFrame, depth: i64, status: u8, value: ScriptValue, disposal: Option[DisposeWork]) -> StepSignal {
@@ -1079,7 +1096,7 @@ impl RegisterVm {
         let root_idx = self.realm.active_frames.len()
         let mut roots = ActiveFrameRoots {
             regs: self.reg_stack, base: frame.base_reg, count: frame.reg_count, this_val: frame.this_val,
-            upvals: frame.upvals, dispose_stack: frame.dispose_stack, susp_obj: frame.susp_obj,
+            upvals: frame.upvals, try_stack: frame.try_stack, dispose_stack: frame.dispose_stack, susp_obj: frame.susp_obj,
         }
         self.realm.active_frames.push(roots)
         defer { let _ = self.realm.active_frames.pop() }
@@ -1103,7 +1120,7 @@ impl RegisterVm {
         } else if resume_mode == 2 {
             pending_err = Some(self.error_from_js_val(resume_val))
         } else if resume_mode == 1 {
-            disposal = Some(self.dispose_before_return(frame, resume_val))
+            disposal = Some(self.dispose_before_completion(frame, FrameCompletion.Return(resume_val)))
         }
 
         while true {
@@ -1125,16 +1142,30 @@ impl RegisterVm {
                 }
                 match work.after {
                     DisposeAfter.Continue => { pending_err = work.error },
-                    DisposeAfter.Return(value) => {
+                    DisposeAfter.Complete(completion) => {
                         if let Some(err) = work.error {
                             pending_err = Some(err)
-                        } else if let Some(_) = frame.try_stack.pop() {
-                            disposal = Some(self.dispose_before_return(frame, value))
-                            continue
                         } else {
-                            self.set_depth(cur_depth)
-                            self.cleanup_frame_stack(base, frame)
-                            return Ok(StepSignal.ReturnVal(value))
+                            let try_depth = match completion { FrameCompletion.Jump(jump) => jump.try_depth, _ => 0 }
+                            if frame.try_stack.len() > try_depth {
+                                let handler = frame.try_stack.iter_get(frame.try_stack.len() - 1)
+                                let _ = frame.try_stack.pop()
+                                if handler.finally_pc >= 0 {
+                                    frame.pc = self.enter_finally(frame.try_stack, handler, completion)
+                                } else {
+                                    disposal = Some(self.dispose_before_completion(frame, completion))
+                                    continue
+                                }
+                            } else if let FrameCompletion.Jump(jump) = completion {
+                                if jump.close_reg != 65535 {
+                                    self.close_upvals_from(base + (jump.close_reg as i64))
+                                }
+                                frame.pc = jump.pc
+                            } else if let FrameCompletion.Return(value) = completion {
+                                self.set_depth(cur_depth)
+                                self.cleanup_frame_stack(base, frame)
+                                return Ok(StepSignal.ReturnVal(value))
+                            }
                         }
                     },
                     DisposeAfter.Handle(handler) => {
@@ -1154,12 +1185,13 @@ impl RegisterVm {
                                         finally_pc: handler.finally_pc,
                                         catch_reg: 0,
                                         dispose_base: handler.dispose_base,
+                                        pending: None,
                                     })
                                 }
                                 let _ = self.reg_stack.set(base + (handler.catch_reg as i64), js_val)
                                 frame.pc = handler.catch_pc
                             } else if handler.finally_pc >= 0 {
-                                frame.pc = handler.finally_pc
+                                frame.pc = self.enter_finally(frame.try_stack, handler, FrameCompletion.Throw(err))
                             } else {
                                 pending_err = Some(err)
                             }
@@ -1203,7 +1235,7 @@ impl RegisterVm {
             }
 
             if frame.pc >= code.len() {
-                disposal = Some(self.dispose_before_return(frame, ScriptValue.undefined()))
+                disposal = Some(self.dispose_before_completion(frame, FrameCompletion.Return(ScriptValue.undefined())))
                 continue
             }
 
@@ -1786,7 +1818,23 @@ impl RegisterVm {
                     finally_pc: finally_pc,
                     catch_reg: ins.a,
                     dispose_base: frame.dispose_stack.len(),
+                    pending: None,
                 })
+            } else if op == OP_JUMP_UNWIND {
+                let jump = UnwindJump {
+                    pc: ins.imm, try_depth: ins.a as i64, dispose_depth: ins.b as i64, close_reg: ins.c,
+                }
+                disposal = Some(self.dispose_before_completion(frame, FrameCompletion.Jump(jump)))
+            } else if op == OP_END_FINALLY {
+                if let Some(handler) = frame.try_stack.pop() {
+                    if let Some(completion) = handler.pending {
+                        if let FrameCompletion.Throw(err) = completion {
+                            pending_err = Some(err)
+                        } else {
+                            disposal = Some(self.dispose_before_completion(frame, completion))
+                        }
+                    }
+                }
             } else if op == OP_POP_TRY {
                 let _ = frame.try_stack.pop()
             } else if op == OP_PUSH_DISPOSE {
@@ -1850,7 +1898,7 @@ impl RegisterVm {
                 let thrown_val = self.reg_stack.iter_get(ra)
                 pending_err = Some(self.error_from_js_val(thrown_val))
             } else if op == OP_RETURN {
-                disposal = Some(self.dispose_before_return(frame, self.reg_stack.iter_get(ra)))
+                disposal = Some(self.dispose_before_completion(frame, FrameCompletion.Return(self.reg_stack.iter_get(ra))))
             }
         }
         return Ok(StepSignal.ReturnVal(ScriptValue.undefined()))

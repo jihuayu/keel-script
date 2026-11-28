@@ -18,11 +18,11 @@ import x.script.{
     OP_DELETE_ELEM, OP_DELETE_PROP,
     OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_ITER, OP_GET_PRIVATE, OP_GET_PROP_IC,
     OP_GET_SUPER_PROP, OP_GET_THIS, OP_GET_UPVAL, OP_HAS_PRIVATE,
-    OP_ITER_CLOSE, OP_ITER_NEXT, OP_JUMP, OP_JUMP_IF_FALSE, OP_JUMP_IF_NOT_UNDEF,
+    OP_END_FINALLY, OP_ITER_CLOSE, OP_ITER_NEXT, OP_JUMP, OP_JUMP_UNWIND, OP_JUMP_IF_FALSE, OP_JUMP_IF_NOT_UNDEF,
     OP_JUMP_IF_NULLISH, OP_JUMP_IF_TRUE, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT,
     OP_LOAD_NULL, OP_LOAD_UNDEF, OP_LOAD_UNINIT, OP_LOOP_BACKEDGE, OP_MOVE,
     OP_NEW_ARR, OP_NEW_OBJ, OP_NEW_REGEXP, OP_OBJ_SPREAD,
-    OP_POP_TRY, OP_PUSH_DISPOSE, OP_PUSH_TRY, OP_REST_ARGS, OP_RETURN, OP_RUN_DISPOSE,
+    OP_PUSH_DISPOSE, OP_PUSH_TRY, OP_REST_ARGS, OP_RETURN, OP_RUN_DISPOSE,
     OP_SET_ELEM, OP_SET_GLOBAL, OP_SET_HOME_OBJ, OP_SET_PRIVATE, OP_SET_PROP_IC,
     OP_SET_UPVAL, OP_SUPER_CALL, OP_SUPER_CALL_SPREAD, OP_THROW, OP_TYPEOF_GLOBAL,
     OP_UNARY, OP_YIELD,
@@ -45,6 +45,7 @@ struct LoopCtx {
     label: String,
     scope_depth: i64,
     dispose_depth: i64,
+    try_depth: i64,
     is_switch: bool,
     iter_reg: i32,
     break_jumps: Vec[i64],
@@ -58,6 +59,7 @@ struct FuncState {
     max_reg: u16,
     scope_depth: i64,
     dispose_depth: i64,
+    try_depth: i64,
     is_top_level: bool,
     is_arrow: bool,
     is_async: bool,
@@ -518,6 +520,7 @@ impl ModuleCompiler {
             max_reg: 0,
             scope_depth: 0,
             dispose_depth: 0,
+            try_depth: 0,
             is_top_level: true,
             is_arrow: false,
             is_async: is_tla,
@@ -602,6 +605,7 @@ impl ModuleCompiler {
             max_reg: 0,
             scope_depth: 0,
             dispose_depth: 0,
+            try_depth: 0,
             is_top_level: false,
             is_arrow: fdecl.is_arrow,
             is_async: fdecl.is_async,
@@ -1050,14 +1054,12 @@ impl ModuleCompiler {
                 return Err(ScriptError.syntax(self.file, 1, 1, "Invalid break/continue target"))
             }
             let lctx = f.loops.iter_get(target_idx)
-            if f.dispose_depth > lctx.dispose_depth {
-                let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, lctx.dispose_depth, st.offset)
-            }
+            let mut close_reg: u16 = 65535
             let mut li = 0
             while li < f.locals.len() {
                 let local = f.locals.iter_get(li)
                 if local.depth > lctx.scope_depth {
-                    let _ = self.emit(OP_CLOSE_UPVALS, local.reg, 0, 0, 0, st.offset)
+                    close_reg = local.reg
                     break
                 }
                 li += 1
@@ -1071,7 +1073,7 @@ impl ModuleCompiler {
                 }
                 exiting -= 1
             }
-            let jpc = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
+            let jpc = self.emit(OP_JUMP_UNWIND, lctx.try_depth as u16, lctx.dispose_depth as u16, close_reg, 0, st.offset)
             if is_brk {
                 lctx.break_jumps.push(jpc)
             } else {
@@ -1096,24 +1098,18 @@ impl ModuleCompiler {
             return Ok(void)
         }
         if st.kind == ST_TRY {
-            // `a`: try_blk, `b`: catch_pat, `c`: catch_blk, `d`: finally_blk
+            let f = self.active_frames.iter_get(self.top_idx())
             let catch_reg = self.alloc_reg()
             let push_pc = self.emit(OP_PUSH_TRY, catch_reg, 65535, 65535, 0, st.offset)
+            self.set_try_depth(f.try_depth + 1)
             try self.compile_stmt(st.a, false)
-            let _ = self.emit(OP_POP_TRY, 0, 0, 0, 0, st.offset)
-            if st.d >= 0 {
-                try self.compile_stmt(st.d, false)
-            }
-            let j_after_all = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
+            let j_after_try = self.emit(OP_JUMP_UNWIND, f.try_depth as u16, f.dispose_depth as u16, 65535, 0, st.offset)
 
-            let mut catch_entry_pc: u16 = 65535
+            let mut catch_pc: u16 = 65535
             let mut j_after_catch: i64 = -1
             if st.c >= 0 {
-                catch_entry_pc = self.cur_pc() as u16
-                let mut inner_fin_push: i64 = -1
-                if st.d >= 0 {
-                    inner_fin_push = self.emit(OP_PUSH_TRY, 0, 65535, 65535, 0, st.offset)
-                }
+                catch_pc = self.cur_pc() as u16
+                self.set_try_depth(f.try_depth + (if st.d >= 0 { 1 } else { 0 }))
                 self.enter_block_scope()
                 if st.b >= 0 {
                     let names = Vec[String].new()
@@ -1128,30 +1124,21 @@ impl ModuleCompiler {
                 }
                 try self.compile_stmt(st.c, false)
                 self.leave_block_scope(st.offset)
-                if inner_fin_push >= 0 {
-                    let _ = self.emit(OP_POP_TRY, 0, 0, 0, 0, st.offset)
-                    try self.compile_stmt(st.d, false)
-                }
-                j_after_catch = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
-
-                if inner_fin_push >= 0 {
-                    // Uncaught throw inside `catch`: run `finally` then rethrow!
-                    let fin_unwind_pc = self.cur_pc() as u16
-                    let err_tmp = self.alloc_reg()
-                    self.patch_try_targets(inner_fin_push, err_tmp, fin_unwind_pc, 65535)
-                    try self.compile_stmt(st.d, false)
-                    let _ = self.emit(OP_THROW, err_tmp, 0, 0, 0, st.offset)
-                }
-            } else if st.d >= 0 {
-                // `try { ... } finally { ... }` without `catch`: catch error, run `finally`, rethrow!
-                catch_entry_pc = self.cur_pc() as u16
-                try self.compile_stmt(st.d, false)
-                let _ = self.emit(OP_THROW, catch_reg, 0, 0, 0, st.offset)
+                j_after_catch = self.emit(OP_JUMP_UNWIND, f.try_depth as u16, f.dispose_depth as u16, 65535, 0, st.offset)
             }
 
-            self.patch_try_targets(push_pc, catch_reg, catch_entry_pc, 65535)
+            let mut finally_pc: u16 = 65535
+            if st.d >= 0 {
+                finally_pc = self.cur_pc() as u16
+                self.set_try_depth(f.try_depth + 1)
+                try self.compile_stmt(st.d, false)
+                let _ = self.emit(OP_END_FINALLY, 0, 0, 0, 0, st.offset)
+            }
+
+            self.set_try_depth(f.try_depth)
+            self.patch_try_targets(push_pc, catch_reg, catch_pc, finally_pc)
             let end_pc = self.cur_pc()
-            self.patch_jump(j_after_all, end_pc)
+            self.patch_jump(j_after_try, end_pc)
             if j_after_catch >= 0 {
                 self.patch_jump(j_after_catch, end_pc)
             }
@@ -1179,6 +1166,13 @@ impl ModuleCompiler {
         }
     }
 
+    fn set_try_depth(self, depth: i64) -> void {
+        let idx = self.top_idx()
+        let mut f = self.active_frames.iter_get(idx)
+        f.try_depth = depth
+        let _ = self.active_frames.set(idx, f)
+    }
+
     fn patch_try_targets(self, pc: i64, catch_reg: u16, catch_pc: u16, finally_pc: u16) -> void {
         let f = self.active_frames.iter_get(self.top_idx())
         let mut ins = f.code.iter_get(pc)
@@ -1194,6 +1188,7 @@ impl ModuleCompiler {
             label: label,
             scope_depth: f.scope_depth,
             dispose_depth: f.dispose_depth,
+            try_depth: f.try_depth,
             is_switch: is_switch,
             iter_reg: iter_reg,
             break_jumps: Vec[i64].new(),
@@ -1704,6 +1699,7 @@ impl ModuleCompiler {
             max_reg: 0,
             scope_depth: 0,
             dispose_depth: 0,
+            try_depth: 0,
             is_top_level: false,
             is_arrow: false,
             is_async: false,
@@ -1783,6 +1779,7 @@ impl ModuleCompiler {
             max_reg: 0,
             scope_depth: 0,
             dispose_depth: 0,
+            try_depth: 0,
             is_top_level: false,
             is_arrow: false,
             is_async: false,
@@ -1864,6 +1861,7 @@ impl ModuleCompiler {
             max_reg: 0,
             scope_depth: 0,
             dispose_depth: 0,
+            try_depth: 0,
             is_top_level: false,
             is_arrow: false,
             is_async: false,
@@ -1915,6 +1913,7 @@ impl ModuleCompiler {
             max_reg: 0,
             scope_depth: 0,
             dispose_depth: 0,
+            try_depth: 0,
             is_top_level: false,
             is_arrow: false,
             is_async: mdecl.is_async,

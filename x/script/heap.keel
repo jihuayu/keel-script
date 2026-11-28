@@ -149,11 +149,25 @@ pub struct PromiseCell {
     pub reactions: Vec[PromiseReaction],
 }
 
+pub struct UnwindJump {
+    pub pc: i64,
+    pub try_depth: i64,
+    pub dispose_depth: i64,
+    pub close_reg: u16,
+}
+
+pub enum FrameCompletion {
+    Return(ScriptValue),
+    Jump(UnwindJump),
+    Throw(ScriptError),
+}
+
 pub struct TryEntry {
     pub catch_pc: i64,
     pub finally_pc: i64,
     pub catch_reg: u16,
     pub dispose_base: i64,
+    pub pending: Option[FrameCompletion],
 }
 
 pub struct DisposeEntry {
@@ -165,7 +179,7 @@ pub struct DisposeEntry {
 
 pub enum DisposeAfter {
     Continue,
-    Return(ScriptValue),
+    Complete(FrameCompletion),
     Handle(TryEntry),
     Propagate,
 }
@@ -183,6 +197,7 @@ pub struct ActiveFrameRoots {
     pub count: i64,
     pub this_val: ScriptValue,
     pub upvals: Vec[u32],
+    pub try_stack: Vec[TryEntry],
     pub dispose_stack: Vec[DisposeEntry],
     pub susp_obj: i64,
 }
@@ -693,6 +708,24 @@ impl Realm {
         }
     }
 
+    fn trace_completion(self, work: Vec[u32], completion: FrameCompletion) -> void {
+        match completion {
+            FrameCompletion.Return(value) => { self.push_mark_val(work, value) },
+            FrameCompletion.Throw(err) => { self.push_mark_val(work, err.thrown) },
+            FrameCompletion.Jump(_) => {},
+        }
+    }
+
+    fn trace_try_stack(self, work: Vec[u32], stack: Vec[TryEntry]) -> void {
+        let mut i = 0
+        while i < stack.len() {
+            if let Some(completion) = stack.iter_get(i).pending {
+                self.trace_completion(work, completion)
+            }
+            i += 1
+        }
+    }
+
     fn trace_dispose_stack(self, work: Vec[u32], stack: Vec[DisposeEntry]) -> void {
         let mut i = 0
         while i < stack.len() {
@@ -720,6 +753,7 @@ impl Realm {
             if !uv.is_open { self.push_mark_val(work, uv.closed) }
             i += 1
         }
+        self.trace_try_stack(work, frame.try_stack)
         self.trace_dispose_stack(work, frame.dispose_stack)
     }
 
@@ -972,8 +1006,9 @@ impl Realm {
             }
             if let Some(disposal) = sp.dispose_work {
                 if let Some(err) = disposal.error { self.push_mark_val(work, err.thrown) }
-                if let DisposeAfter.Return(value) = disposal.after { self.push_mark_val(work, value) }
+                if let DisposeAfter.Complete(completion) = disposal.after { self.trace_completion(work, completion) }
             }
+            self.trace_try_stack(work, sp.try_stack)
             self.trace_dispose_stack(work, sp.dispose_stack)
         } else if obj.exotic_kind == EXOTIC_MAP {
             let mc = self.maps.iter_get(eidx)
