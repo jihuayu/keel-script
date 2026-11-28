@@ -14,10 +14,13 @@ const modelPath = fileURLToPath(new URL("eval_model.mjs", research));
 const fromWorkloads = (value) => Object.fromEntries(WORKLOADS.map((name) => [name, value]));
 
 function passingEvidence() {
+  const baselineUs = 100;
+  const candidateUs = 105;
+  const startupRegression = (candidateUs - baselineUs) / baselineUs;
   const targets = Object.fromEntries(NATIVE_TARGETS.map((platform) => [platform, {
     startup: {
-      sandbox_cold_eval: { median: 0.05, p95: 0.05 },
-      ts_type_strip_eval: { median: 0.05, p95: 0.05 },
+      sandbox_cold_eval: { median: startupRegression, p95: startupRegression },
+      ts_type_strip_eval: { median: startupRegression, p95: startupRegression },
       functionCompileUs: 100,
       firstHotCompileUs: 1000,
     },
@@ -95,6 +98,7 @@ test("required artifacts describe the six dimensions and the fixed gate", () => 
   }
   assert.match(gate, /\*\*NO-GO for production baseline JIT\.\*\*/);
   assert.match(gate, new RegExp(EVIDENCE_KIND));
+  assert.ok(gate.includes("`(candidate - baseline) / baseline`"));
 
   for (const markdown of [design, report, gate]) {
     for (const [, path] of markdown.matchAll(/\]\(([^)#]+)(?:#[^)]*)?\)/g)) {

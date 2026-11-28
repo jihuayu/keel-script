@@ -31,7 +31,7 @@ Run `node research/baseline-jit/eval_model.mjs --evidence PATH` with a JSON obje
 
 | Field on each native `targets` entry | Summary to supply |
 | --- | --- |
-| `startup` | `sandbox_cold_eval` and `ts_type_strip_eval` objects with `median` and `p95` relative regressions (candidate divided by baseline minus one). Also provide `functionCompileUs` and `firstHotCompileUs` as P95 microseconds. |
+| `startup` | `sandbox_cold_eval` and `ts_type_strip_eval` objects with `median` and `p95` relative regressions. Compute each as `(candidate - baseline) / baseline` so a 105 µs candidate against a 100 µs baseline evaluates to `0.05` in JavaScript. Also provide `functionCompileUs` and `firstHotCompileUs` as P95 microseconds. |
 | `throughputPairs` | Array of process-pair results. Each entry supplies `minSamplesPerSide` across the required timings and a `speedups` map with `arith_loop`, `shape_ic_props`, and `json_transform`. The checker evaluates all three scores and the geometric mean for every pair. |
 | `size` | `binaryGrowthBytes`, `binaryGrowthFraction` (delta divided by baseline stripped bytes), `processCacheBytes`, `realmCacheBytes`, and boolean `capsEnforcedUnderChurnAndConcurrency`. |
 | `gcDeopt` | `p95Fraction` map keyed by the three throughput workloads, plus `mismatches`, `maxAbsLiveBytesDrift`, `maxAbsLiveHandlesDrift`, and `retiredCacheBytes` (bytes still charged after retirement). Coverage flags are `activeAndWeakRoots`, `icMiss`, `slowSemantics`, `unwind`, and `suspension`. |
