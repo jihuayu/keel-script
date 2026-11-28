@@ -9,7 +9,7 @@ import std.text.{byte_slice, ends_with, parse_i64, replace_all, split_vec, start
 import x.script.{
     HostCallCtx, SandboxLimits, ScriptErrKind, ScriptError, ScriptValue,
 }
-import x.script.ts.{TsRuntime}
+import x.script.ts.{TsRuntime, compile_frozen_ts}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
@@ -122,10 +122,19 @@ fn error_exit_code(error: ScriptError) -> i64 {
     if is_call_depth_error(error) {
         return 3
     }
-    if error.kind == ScriptErrKind.SyntaxError && error.file != "" {
+    return 1
+}
+
+fn precheck_source(file: String, source: String) -> i64 {
+    let frozen = compile_frozen_ts(file, source, 4 * 1024 * 1024) catch |error| {
+        print_script_error(error)
+        if error.kind == ScriptErrKind.SyntaxError { return 2 }
+        if error.kind == ScriptErrKind.FuelExhausted ||
+            error.kind == ScriptErrKind.MemoryQuotaExceeded { return 3 }
         return 2
     }
-    return 1
+    frozen.destroy()
+    return 0
 }
 
 fn usage() -> void {
@@ -458,6 +467,10 @@ fn main() -> i64 {
             print_error("IOError", "HostError", message)
             return 4
         },
+    }
+    let parse_status = precheck_source(options.file, program)
+    if parse_status != 0 {
+        return parse_status
     }
     return run_eval(options, program)
 }
