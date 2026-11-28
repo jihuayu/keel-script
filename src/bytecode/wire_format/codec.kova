@@ -5,7 +5,7 @@ package bytecode.wire_format
 import std.bytes.{ByteBuffer, BytesErr}
 import std.collections.{Vec}
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
-import std.text.{byte_at, byte_len}
+import std.text.{byte_at, byte_address, byte_len}
 
 struct SectionEntry {
     kind: u16,
@@ -226,9 +226,10 @@ fn valid_constant_text(text: String, maximum: i64) -> bool {
     if length > maximum {
         return false
     }
+    let address = byte_address(text)
     let mut index = 0
     while index < length {
-        if byte_at(text, index) == 0 {
+        if unsafe { ptr_load[u8](address, index) } == 0 {
             return false
         }
         index += 1

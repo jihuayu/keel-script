@@ -298,6 +298,26 @@ fn test_decoder_oom_recovery() -> void {
     println("decoder allocation failure recovery ok")
 }
 
+fn test_large_constant_round_trip() -> void {
+    let module = large_constant_module()
+    let encoded = encode_bytecode(module) catch |error| {
+        module.destroy()
+        assert_msg(false, "large constant encode: " ++ error.code())
+        return
+    }
+    let decoded = decode_bytecode(encoded) catch |error| {
+        encoded.destroy()
+        module.destroy()
+        assert_msg(false, "large constant decode: " ++ error.code())
+        return
+    }
+    assert_msg(decoded.same_as(module), "large constant round trip")
+    decoded.destroy()
+    encoded.destroy()
+    module.destroy()
+    println("large constant round trip ok")
+}
+
 fn test_corruption_rejection() -> void {
     let fixture = load_fixture() catch |_| {
         assert_msg(false, "load fixture for corruption")
@@ -548,6 +568,7 @@ fn main() -> i64 {
     test_truncation_rejection()
     test_decoder_cleanup_on_truncation()
     test_decoder_oom_recovery()
+    test_large_constant_round_trip()
     test_corruption_rejection()
     test_declared_limits()
     test_encoder_validation()

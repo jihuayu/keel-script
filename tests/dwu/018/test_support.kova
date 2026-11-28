@@ -4,7 +4,7 @@ package dwu.wire_format_test
 
 import std.bytes.{ByteBuffer}
 import std.fs.{OsFs}
-import std.text.{trim_ascii}
+import std.text.{repeat, trim_ascii}
 
 import bytecode.wire_format.wire_format.{
     BytecodeModule,
@@ -176,6 +176,26 @@ pub fn round_trip_module() -> BytecodeModule {
     })
     functions.push(WireFunction.create("main", 0, 2, 4, main_code))
     return BytecodeModule.create(source, limits, constants, functions)
+}
+
+pub fn large_constant_module() -> BytecodeModule {
+    let text = repeat("b", 4 * 1024 * 1024)
+    let constants = Vec[Constant].with_capacity(1)
+    constants.push(Constant.Text(text))
+    let limits = ResourceLimits {
+        max_stack: 16,
+        max_locals: 8,
+        max_constants: 8,
+        max_instructions: 16,
+        max_recursion: 4,
+        max_memory_bytes: 1048576,
+    }
+    return BytecodeModule.create(
+        fixture_source(),
+        limits,
+        constants,
+        Vec[WireFunction].with_capacity(0),
+    )
 }
 
 pub fn load_fixture() -> Result[ByteBuffer, i64] {
