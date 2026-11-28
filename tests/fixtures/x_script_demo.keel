@@ -316,6 +316,159 @@ fn type_stripping() -> Result[void, ScriptError] {
     return Ok(void)
 }
 
+fn modern_syntax() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    let _ = try rt.register_fn("check", check_script)
+    let _ = try rt.eval(
+        "function makeCounter(n) { return () => ++n; }\n" ++
+        "const next = makeCounter(5);\n" ++
+        "check(next() === 6 && next() === 7 && makeCounter(1)() === 2, 'closures retain independent mutable upvalues');\n" ++
+        "let letTDZ = '', constTDZ = '';\n" ++
+        "try { stale; let stale = 1; } catch (e) { letTDZ = e.name; }\n" ++
+        "try { typeof uninitialized; const uninitialized = 1; } catch (e) { constTDZ = e.name; }\n" ++
+        "check(letTDZ === 'ReferenceError' && constTDZ === 'ReferenceError', 'let and const report TDZ even through typeof');\n" ++
+        "const captures = [];\n" ++
+        "for (let i = 0; i < 3; i++) { captures.push(() => i); }\n" ++
+        "check(captures.map(f => f()).join(',') === '0,1,2', 'for-let closures capture each iteration independently');\n" ++
+        "const { a, ...rest } = { a: 7, b: 8, c: 9 };\n" ++
+        "const [first, ...tail] = [1, 2, 3];\n" ++
+        "check(a === 7 && !Object.hasOwn(rest, 'a') && rest.b === 8 && rest.c === 9 &&\n" ++
+        "      first === 1 && [0, ...tail, 4].join(',') === '0,2,3,4', 'object and array rest and spread preserve values');\n" ++
+        "const copied = { ...rest, b: 10 };\n" ++
+        "check(copied.b === 10 && copied.c === 9 && rest.b === 8, 'object spread copies own enumerable data');\n" ++
+        "\n" ++
+        "const method = 'adjust';\n" ++
+        "class Base {\n" ++
+        "    constructor(n) { this.n = n; }\n" ++
+        "    compute() { return this.n * 2; }\n" ++
+        "}\n" ++
+        "class Derived extends Base {\n" ++
+        "    #x = 3;\n" ++
+        "    #bonus() { return this.#x; }\n" ++
+        "    static { this.marker = 42; }\n" ++
+        "    constructor(n) { super(n); }\n" ++
+        "    get value() { return super.compute() + this.#bonus(); }\n" ++
+        "    set value(n) { this.#x = n; }\n" ++
+        "    [method](other) { return #x in other; }\n" ++
+        "}\n" ++
+        "const instance = new Derived(5);\n" ++
+        "check(instance.value === 13 && Derived.marker === 42, 'derived constructor, super methods, getter and static block');\n" ++
+        "instance.value = 7;\n" ++
+        "check(instance.value === 17 && instance.adjust(instance) && !instance.adjust({ x: 7, '#x': 7 }),\n" ++
+        "      'computed methods, setter, private field, private method and brand checks');\n" ++
+        "\n" ++
+        "const phases = [];\n" ++
+        "{\n" ++
+        "    using outer = { [Symbol.dispose]() { phases.push('outer'); } };\n" ++
+        "    using nothing = null;\n" ++
+        "    {\n" ++
+        "        using first = { [Symbol.dispose]() { phases.push('first'); } };\n" ++
+        "        using second = { [Symbol.dispose]() { phases.push('second'); } };\n" ++
+        "        using missing = undefined;\n" ++
+        "        phases.push('body');\n" ++
+        "    }\n" ++
+        "    phases.push('after');\n" ++
+        "}\n" ++
+        "check(phases.join(',') === 'body,second,first,after,outer', 'using cleans up in LIFO order and respects nullish scope depth');\n" ++
+        "const bodyErr = new Error('body');\n" ++
+        "const disposeErr = new Error('cleanup');\n" ++
+        "let syncCaught = false;\n" ++
+        "try {\n" ++
+        "    using resource = { [Symbol.dispose]() { throw disposeErr; } };\n" ++
+        "    throw bodyErr;\n" ++
+        "} catch (err) {\n" ++
+        "    syncCaught = err.name === 'SuppressedError' && err.error === disposeErr && err.suppressed === bodyErr;\n" ++
+        "}\n" ++
+        "check(syncCaught, 'sync cleanup preserves both original exceptions');\n" ++
+        "\n" ++
+        "const latch = Promise.withResolvers();\n" ++
+        "const cleanupOrder = [];\n" ++
+        "async function releaseResources() {\n" ++
+        "    {\n" ++
+        "        await using fallback = { [Symbol.dispose]() { cleanupOrder.push('fallback'); } };\n" ++
+        "        await using blank = null;\n" ++
+        "        await using preferred = {\n" ++
+        "            [Symbol.dispose]() { cleanupOrder.push('wrong method'); },\n" ++
+        "            [Symbol.asyncDispose]() { cleanupOrder.push('start'); return latch.promise.then(() => cleanupOrder.push('finish')); }\n" ++
+        "        };\n" ++
+        "        cleanupOrder.push('body');\n" ++
+        "    }\n" ++
+        "    cleanupOrder.push('after');\n" ++
+        "    return 42;\n" ++
+        "}\n" ++
+        "const pending = releaseResources();\n" ++
+        "check(cleanupOrder.join(',') === 'body,start', 'await using suspends on an unresolved disposal promise');\n" ++
+        "latch.resolve();\n" ++
+        "check(await pending === 42 && cleanupOrder.join(',') === 'body,start,finish,fallback,after',\n" ++
+        "      'await using waits in reverse order and falls back to Symbol.dispose');\n" ++
+        "let caught = false;\n" ++
+        "try {\n" ++
+        "    await using ignored = undefined;\n" ++
+        "    await using resource = { async [Symbol.asyncDispose]() {\n" ++
+        "        await Promise.resolve(); cleanupOrder.push('reject'); throw disposeErr;\n" ++
+        "    }};\n" ++
+        "    throw bodyErr;\n" ++
+        "} catch (err) {\n" ++
+        "    caught = err.name === 'SuppressedError' && err.error === disposeErr && err.suppressed === bodyErr;\n" ++
+        "}\n" ++
+        "check(caught && cleanupOrder.at(-1) === 'reject', 'exception unwind awaits cleanup and records async suppression');\n" ++
+        "async function earlyReturn() {\n" ++
+        "    await using resource = { async [Symbol.asyncDispose]() {\n" ++
+        "        await Promise.resolve(); cleanupOrder.push('before return');\n" ++
+        "    }};\n" ++
+        "    return 29;\n" ++
+        "}\n" ++
+        "check(await earlyReturn() === 29 && cleanupOrder.at(-1) === 'before return', 'return awaits async cleanup');\n" ++
+        "\n" ++
+        "function* pair() { yield 4; yield 9; return 12; }\n" ++
+        "const generator = pair();\n" ++
+        "const stepOne = generator.next(), stepTwo = generator.next(), end = generator.next();\n" ++
+        "check(!stepOne.done && stepOne.value === 4 && !stepTwo.done && stepTwo.value === 9 && end.done && end.value === 12,\n" ++
+        "      'generator resumes twice and exposes its return value');\n" ++
+        "async function doubleAfterAwait(n) { const value = await Promise.resolve(n); return value * 2; }\n" ++
+        "check(await doubleAfterAwait(21) === 42, 'async function returns to a top-level await');\n"
+    )
+    return Ok(void)
+}
+
+fn modules() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    let _ = try rt.register_fn("check", check_script)
+    rt.add_module("./state.ts", "export let count = await Promise.resolve(0); export function inc() { count += 1; } export default 99;")
+    rt.add_module("./middle.ts", "export * from './state.ts';")
+    rt.add_module("./barrel.ts", "export * from './middle.ts'; export * from './state.ts'; export { count as mirror } from './state.ts'; export * as state from './state.ts';")
+    rt.add_module("./independent.ts", "let count = 40; export function local() { return ++count; }")
+    rt.add_module("./other.ts", "export const count = -1;")
+    rt.add_module("./conflict.ts", "export * from './barrel.ts'; export * from './other.ts';")
+    rt.add_module("./config.json", "{\"service\":{\"port\":8080},\"enabled\":true}")
+    let _ = try rt.eval(
+        "import { count, inc, mirror, state } from './barrel.ts';\n" ++
+        "import * as namespace from './barrel.ts';\n" ++
+        "import cfg from './config.json' with { type: 'json' };\n" ++
+        "import { local } from './independent.ts';\n" ++
+        "import * as ambiguous from './conflict.ts';\n" ++
+        "check(count === 0 && mirror === 0 && namespace.count === 0 && !Object.hasOwn(namespace, 'default'),\n" ++
+        "      'dependency top-level await initializes bindings and star excludes default');\n" ++
+        "inc();\n" ++
+        "check(count === 1 && mirror === 1 && namespace['count'] === 1 && state.count === 1,\n" ++
+        "      'named, aliased and namespace imports observe a mutated export');\n" ++
+        "check(local() === 41 && count === 1, 'distinct modules scope identical declaration names independently');\n" ++
+        "check(!Object.hasOwn(ambiguous, 'count') && ambiguous.mirror === 1, 'conflicting star exports leave other exports intact');\n" ++
+        "let readonly = false;\n" ++
+        "try { count = 99; } catch (err) { readonly = err.name === 'TypeError'; }\n" ++
+        "check(readonly && count === 1, 'import binding rejects writes');\n" ++
+        "check(cfg.service.port === 8080 && cfg.enabled === true, 'JSON module exposes parsed configuration through its default export');\n"
+    )
+    match rt.eval("import { count } from './conflict.ts'; count;") {
+        Err(err) => assert_msg(err.kind == ScriptErrKind.SyntaxError, "ambiguous named import fails to link"),
+        Ok(_) => assert_msg(false, "ambiguous named import must fail"),
+    }
+    assert_msg(try rt.eval_to_string("import { count } from './state.ts'; count;") == "1", "module stays live after a link failure")
+    return Ok(void)
+}
+
 fn run() -> Result[void, ScriptError] {
     let baseline = Audit.read()
     try rule_plugin()
@@ -331,6 +484,10 @@ fn run() -> Result[void, ScriptError] {
     try concurrent_frozen()
     baseline.unchanged()
     try type_stripping()
+    baseline.unchanged()
+    try modern_syntax()
+    baseline.unchanged()
+    try modules()
     baseline.unchanged()
     return Ok(void)
 }
