@@ -8,8 +8,12 @@ function requireRule(condition, code) {
     if (!condition) throw new Error(code);
 }
 
-function shape(value, ...keys) {
-    return Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+function readData(record, key, error, enumerable = false) {
+    const property = Object.getOwnPropertyDescriptor(record, key);
+    requireRule(property, error);
+    requireRule(Object.hasOwn(property, 'value'), 'snapshot accessor');
+    requireRule(!enumerable || property.enumerable, error);
+    return property.value;
 }
 
 function arrayLength(value, error) {
@@ -18,10 +22,7 @@ function arrayLength(value, error) {
     return value.length;
 }
 
-function copyScalar(node) {
-    if (shape(node, 'tag') && node.tag === 'nil') return { tag: 'nil' };
-    requireRule(shape(node, 'tag', 'value'), 'denied value');
-    const { tag, value } = node;
+function copyScalar(tag, value) {
     switch (tag) {
         case 'bool':
             requireRule(typeof value === 'boolean', 'scalar schema');
@@ -58,8 +59,9 @@ function tableKey(key) {
     return key;
 }
 
-// Input is a decoded wire graph. The copy and all memo entries stay private
-// until the entire graph has passed schema, bounds and authority checks.
+// Project decoded wire graphs from known own fields and array indices. Extra
+// JS metadata can have arbitrary width, so never enumerate it. The copy and
+// its memo entries stay private until schema, bounds and authority checks pass.
 export function copySnapshot(input, budget = 4096) {
     requireRule(Number.isSafeInteger(budget) && budget >= 0, 'invalid copy budget');
     const copies = new Map();
@@ -70,52 +72,52 @@ export function copySnapshot(input, budget = 4096) {
         budget -= cost;
     }
 
-    function requireDataProperties(value) {
-        const keys = Reflect.ownKeys(value);
-        charge(keys.length);
-        for (const key of keys) {
-            const property = Object.getOwnPropertyDescriptor(value, key);
-            requireRule(Object.hasOwn(property, 'value'), 'snapshot accessor');
-        }
-    }
-
     function copy(node, depth, isKey = false) {
         requireRule(depth <= 32, 'snapshot depth');
         charge(1);
         requireRule(!types.isProxy(node), 'snapshot proxy');
         requireRule(node !== null && typeof node === 'object' && !Array.isArray(node), 'denied value');
-        requireDataProperties(node);
-        const tag = Object.hasOwn(node, 'tag') ? node.tag : undefined;
-        if (tag === 'bytes' && Object.hasOwn(node, 'value') && typeof node.value === 'string') {
-            charge(Math.ceil(node.value.length / 2));
+        charge(1);
+        const tag = readData(node, 'tag', 'denied value', true);
+        const schema = tag === 'table' ? 'table schema' : 'denied value';
+        requireRule(!Object.hasOwn(node, 'metatable') && !Object.hasOwn(node, 'pointer'), schema);
+        if (tag !== 'table') {
+            requireRule(!Object.hasOwn(node, 'entries'), schema);
+            if (tag === 'nil') {
+                requireRule(!Object.hasOwn(node, 'value'), schema);
+                return { tag };
+            }
+            charge(1);
+            const value = readData(node, 'value', schema, true);
+            if (tag === 'bytes' && typeof value === 'string') charge(Math.ceil(value.length / 2));
+            return copyScalar(tag, value);
         }
-        if (tag !== 'table') return copyScalar(node);
         requireRule(!isKey, 'denied key');
-        requireRule(shape(node, 'tag', 'entries'), 'table schema');
-        const entries = node.entries;
-        const length = arrayLength(entries, 'table schema');
+        requireRule(!Object.hasOwn(node, 'value'), schema);
+        charge(1);
+        const entries = readData(node, 'entries', schema, true);
+        const length = arrayLength(entries, schema);
         requireRule(!active.has(node), 'cyclic table');
         const cached = copies.get(node);
         if (cached) {
             requireRule(depth + cached.height <= 32, 'snapshot depth');
             return cached.result;
         }
-        charge(length);
-        requireDataProperties(entries);
+        // Account for the array length and for both lookup and copy work per entry.
+        charge(1 + 2 * length);
         const result = { tag: 'table', entries: [] };
         const keys = new Set();
         let height = 0;
         active.add(node);
         for (let index = 0; index < length; index += 1) {
-            requireRule(Object.hasOwn(entries, index), 'entry schema');
-            const entry = entries[index];
+            const entry = readData(entries, index, 'entry schema');
             requireRule(arrayLength(entry, 'entry schema') === 2, 'entry schema');
-            requireDataProperties(entry);
-            requireRule(Object.hasOwn(entry, 0) && Object.hasOwn(entry, 1), 'entry schema');
-            const canonical = tableKey(copy(entry[0], depth + 1, true));
+            charge(3);
+            const key = readData(entry, 0, 'entry schema');
+            const value = readData(entry, 1, 'entry schema');
+            const canonical = tableKey(copy(key, depth + 1, true));
             const signature = JSON.stringify(canonical);
             requireRule(!keys.has(signature), 'duplicate key');
-            const value = entry[1];
             const item = copy(value, depth + 1);
             requireRule(item.tag !== 'nil', 'nil table entry');
             keys.add(signature);

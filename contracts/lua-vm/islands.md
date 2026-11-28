@@ -67,5 +67,8 @@ for a future broker. Lua crossings require the additional provenance,
 destination and per-operation checks above. [Existing host bridge and slots](../../x/script/heap.keel).
 
 [The executable boundary model](island.mjs) uses decoded wire values and
-private token registries. Its limits bound fixture traversal and stand in
-for the production Realm and island budgets.
+private token registries. Snapshot copying reads only the wire fields and
+indexed entries through their own data properties. It discards unrelated
+JavaScript properties and rejects explicit `metatable` and `pointer` fields
+on wire records. Its limits bound fixture traversal and stand in for the
+production Realm and island budgets.
