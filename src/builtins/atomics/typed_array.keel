@@ -96,7 +96,7 @@ pub enum ViewState {
 /// Storage for a non-shared ArrayBuffer view. Copies share the same mutex and
 /// bytes, matching the shared backing-store behavior of the VM value model.
 pub struct ExclusiveStore {
-    bytes: Mutex[Vec[u8]],
+    pub bytes: Mutex[Vec[u8]],
 }
 
 impl ExclusiveStore {
@@ -169,11 +169,11 @@ pub enum AtomicBacking {
 }
 
 pub struct TypedArrayView {
-    kind: TypedArrayKind,
-    backing: AtomicBacking,
-    byte_offset: i64,
-    element_length: i64,
-    state: ViewState,
+    pub kind: TypedArrayKind,
+    pub backing: AtomicBacking,
+    pub byte_offset: i64,
+    pub element_length: i64,
+    pub state: ViewState,
 }
 
 impl TypedArrayView {

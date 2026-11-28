@@ -1,0 +1,418 @@
+//! Test262-style Atomics numeric operation and multi-agent contention cases.
+
+package dwu.atomics_test
+
+import std.sync.{Mutex}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+import builtins.atomics.{
+    Atomics,
+    AtomicsError,
+    AtomicsErrorKind,
+    AtomicsValue,
+    TypedArrayKind,
+    TypedArrayView,
+}
+import vm.shared_memory.{SharedBlock, SharedBuffer}
+
+fn must_block(byte_length: i64) -> SharedBlock {
+    return match SharedBlock.create(byte_length, byte_length) {
+        Ok(block) => block,
+        Err(error) => {
+            assert_msg(false, "create shared block: " ++ error.format())
+            return must_block(0)
+        },
+    }
+}
+
+fn view_of(
+    block: SharedBlock,
+    agent: i64,
+    kind: TypedArrayKind,
+    byte_offset: i64,
+    element_length: i64,
+) -> TypedArrayView {
+    return view_on_buffer(block.buffer(agent), kind, byte_offset, element_length)
+}
+
+fn view_on_buffer(
+    buffer: SharedBuffer,
+    kind: TypedArrayKind,
+    byte_offset: i64,
+    element_length: i64,
+) -> TypedArrayView {
+    return match TypedArrayView.shared(buffer, kind, byte_offset, element_length) {
+        Ok(view) => view,
+        Err(error) => {
+            assert_msg(false, "create TypedArray view: " ++ error.format())
+            return TypedArrayView.detached(kind, 0)
+        },
+    }
+}
+
+fn exclusive_view(kind: TypedArrayKind, length: i64) -> TypedArrayView {
+    return match TypedArrayView.exclusive(kind, length) {
+        Ok(view) => view,
+        Err(error) => {
+            assert_msg(false, "create exclusive TypedArray: " ++ error.format())
+            return TypedArrayView.detached(kind, 0)
+        },
+    }
+}
+
+fn at(index: i64) -> AtomicsValue {
+    return AtomicsValue.integer(index)
+}
+
+fn load(view: TypedArrayView, index: i64) -> i64 {
+    return match Atomics.load(view, at(index)) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "Atomics.load: " ++ error.format())
+            return 0
+        },
+    }
+}
+
+fn store(view: TypedArrayView, index: i64, value: i64) -> i64 {
+    return match Atomics.store(view, at(index), AtomicsValue.integer(value)) {
+        Ok(stored) => stored,
+        Err(error) => {
+            assert_msg(false, "Atomics.store: " ++ error.format())
+            return 0
+        },
+    }
+}
+
+fn store_number(view: TypedArrayView, index: i64, value: f64) -> i64 {
+    return match Atomics.store(view, at(index), AtomicsValue.number(value)) {
+        Ok(stored) => stored,
+        Err(error) => {
+            assert_msg(false, "Atomics.store number: " ++ error.format())
+            return 0
+        },
+    }
+}
+
+fn store_bigint(view: TypedArrayView, index: i64, value: i64) -> i64 {
+    return match Atomics.store(view, at(index), AtomicsValue.bigint(value)) {
+        Ok(stored) => stored,
+        Err(error) => {
+            assert_msg(false, "Atomics.store BigInt: " ++ error.format())
+            return 0
+        },
+    }
+}
+
+fn add(view: TypedArrayView, index: i64, value: i64) -> i64 {
+    return match Atomics.add(view, at(index), AtomicsValue.integer(value)) {
+        Ok(old) => old,
+        Err(error) => {
+            assert_msg(false, "Atomics.add: " ++ error.format())
+            return 0
+        },
+    }
+}
+
+fn sub(view: TypedArrayView, index: i64, value: i64) -> i64 {
+    return match Atomics.sub(view, at(index), AtomicsValue.integer(value)) {
+        Ok(old) => old,
+        Err(error) => {
+            assert_msg(false, "Atomics.sub: " ++ error.format())
+            return 0
+        },
+    }
+}
+
+fn bit_and(view: TypedArrayView, index: i64, value: i64) -> i64 {
+    return match Atomics.and(view, at(index), AtomicsValue.integer(value)) {
+        Ok(old) => old,
+        Err(error) => {
+            assert_msg(false, "Atomics.and: " ++ error.format())
+            return 0
+        },
+    }
+}
+
+fn bit_or(view: TypedArrayView, index: i64, value: i64) -> i64 {
+    return match Atomics.or(view, at(index), AtomicsValue.integer(value)) {
+        Ok(old) => old,
+        Err(error) => {
+            assert_msg(false, "Atomics.or: " ++ error.format())
+            return 0
+        },
+    }
+}
+
+fn bit_xor(view: TypedArrayView, index: i64, value: i64) -> i64 {
+    return match Atomics.xor(view, at(index), AtomicsValue.integer(value)) {
+        Ok(old) => old,
+        Err(error) => {
+            assert_msg(false, "Atomics.xor: " ++ error.format())
+            return 0
+        },
+    }
+}
+
+fn expect_type_error[T](result: Result[T, AtomicsError], label: String) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected TypeError"),
+        Err(error) => assert_eq(error.kind, AtomicsErrorKind.TypeError),
+    }
+}
+
+fn expect_range_error(result: Result[i64, AtomicsError], label: String) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected RangeError"),
+        Err(error) => assert_eq(error.kind, AtomicsErrorKind.RangeError),
+    }
+}
+
+test "Atomics.isLockFree follows ToIntegerOrInfinity" {
+    assert_msg(Atomics.is_lock_free(AtomicsValue.integer(1)) == Ok(true), "size 1")
+    assert_msg(Atomics.is_lock_free(AtomicsValue.integer(2)) == Ok(true), "size 2")
+    assert_msg(Atomics.is_lock_free(AtomicsValue.integer(4)) == Ok(true), "size 4")
+    assert_msg(Atomics.is_lock_free(AtomicsValue.integer(8)) == Ok(true), "size 8")
+    assert_msg(Atomics.is_lock_free(AtomicsValue.integer(3)) == Ok(false), "size 3")
+    assert_msg(Atomics.is_lock_free(AtomicsValue.number(4.9)) == Ok(true),
+        "fractional size truncates",
+    )
+    assert_msg(Atomics.is_lock_free(AtomicsValue.undefined()) == Ok(false),
+        "undefined becomes zero",
+    )
+    expect_type_error(Atomics.is_lock_free(AtomicsValue.bigint(4)), "BigInt size")
+    Atomics.pause()
+}
+
+test "store returns the coerced value while load exposes the element type" {
+    let view = exclusive_view(TypedArrayKind.Int32, 2)
+    defer view.destroy()
+
+    assert_eq(store(view, 0, 4294967295), 4294967295)
+    assert_eq(load(view, 0), -1)
+    assert_eq(store(view, 0, 2147483648), 2147483648)
+    assert_eq(load(view, 0), -2147483648)
+    assert_eq(store_number(view, 1, -1.9), -1)
+    assert_eq(load(view, 1), -1)
+
+    let bytes = exclusive_view(TypedArrayKind.Uint8, 2)
+    defer bytes.destroy()
+    assert_eq(store(bytes, 0, -1), -1)
+    assert_eq(load(bytes, 0), 255)
+    assert_eq(store(bytes, 0, 256), 256)
+    assert_eq(load(bytes, 0), 0)
+
+    let signed_bytes = exclusive_view(TypedArrayKind.Int8, 2)
+    defer signed_bytes.destroy()
+    assert_eq(store(signed_bytes, 0, 255), 255)
+    assert_eq(load(signed_bytes, 0), -1)
+}
+
+test "compareExchange, exchange, and fetch operations" {
+    let view = exclusive_view(TypedArrayKind.Int32, 2)
+    defer view.destroy()
+
+    assert_eq(store(view, 0, 10), 10)
+    let exchange = match Atomics.exchange(view, at(0), AtomicsValue.integer(20)) {
+        Ok(old) => old,
+        Err(error) => {
+            assert_msg(false, error.format())
+            0
+        },
+    }
+    assert_eq(exchange, 10)
+    assert_eq(load(view, 0), 20)
+
+    let cas = match Atomics.compare_exchange(
+        view,
+        at(0),
+        AtomicsValue.integer(20),
+        AtomicsValue.integer(30),
+    ) {
+        Ok(old) => old,
+        Err(error) => {
+            assert_msg(false, error.format())
+            0
+        },
+    }
+    assert_eq(cas, 20)
+    assert_eq(load(view, 0), 30)
+    let failed_cas = match Atomics.compare_exchange(
+        view,
+        at(0),
+        AtomicsValue.integer(20),
+        AtomicsValue.integer(40),
+    ) {
+        Ok(old) => old,
+        Err(error) => {
+            assert_msg(false, error.format())
+            0
+        },
+    }
+    assert_eq(failed_cas, 30)
+    assert_eq(load(view, 0), 30)
+
+    assert_eq(store(view, 1, 100), 100)
+    assert_eq(add(view, 1, 5), 100)
+    assert_eq(load(view, 1), 105)
+    assert_eq(sub(view, 1, 3), 105)
+    assert_eq(load(view, 1), 102)
+    assert_eq(bit_and(view, 1, 0xf0), 102)
+    assert_eq(load(view, 1), 96)
+    assert_eq(bit_or(view, 1, 0x0f), 96)
+    assert_eq(load(view, 1), 111)
+    assert_eq(bit_xor(view, 1, 0x3f), 111)
+    assert_eq(load(view, 1), 80)
+}
+
+test "validation ordering precedes operand coercion" {
+    let view = exclusive_view(TypedArrayKind.Int32, 1)
+    defer view.destroy()
+
+    expect_range_error(
+        Atomics.store(view, at(1), AtomicsValue.bigint(9)),
+        "bad index before BigInt coercion",
+    )
+    expect_range_error(
+        Atomics.add(view, AtomicsValue.integer(-1), AtomicsValue.object(1)),
+        "negative index before object coercion",
+    )
+    expect_type_error(
+        Atomics.store(view, at(0), AtomicsValue.bigint(9)),
+        "Int32Array rejects BigInt value",
+    )
+    expect_type_error(
+        Atomics.store(view, AtomicsValue.bigint(0), AtomicsValue.integer(9)),
+        "BigInt index is TypeError",
+    )
+    expect_type_error(
+        Atomics.store(view.as_detached(), at(0), AtomicsValue.bigint(9)),
+        "detached view before value coercion",
+    )
+
+    let big = exclusive_view(TypedArrayKind.BigInt64, 1)
+    defer big.destroy()
+    expect_type_error(
+        Atomics.store(big, at(0), AtomicsValue.integer(9)),
+        "BigInt64Array rejects Number value",
+    )
+    assert_eq(store_bigint(big, 0, -7), -7)
+    assert_eq(load(big, 0), -7)
+}
+
+test "shared Int8 and Uint16 wrap atomically" {
+    let block = must_block(16)
+    defer {
+        let _ = block.release(1)
+    }
+    let signed = view_of(block, 1, TypedArrayKind.Int8, 0, 4)
+    let unsigned = view_of(block, 2, TypedArrayKind.Uint16, 4, 4)
+
+    assert_eq(store(signed, 0, 255), 255)
+    assert_eq(load(signed, 0), -1)
+    assert_eq(add(signed, 0, 2), -1)
+    assert_eq(load(signed, 0), 1)
+
+    assert_eq(store(unsigned, 0, 65535), 65535)
+    assert_eq(load(unsigned, 0), 65535)
+    assert_eq(add(unsigned, 0, 1), 65535)
+    assert_eq(load(unsigned, 0), 0)
+}
+
+test "four real agents contend on add, sub, bitwise, exchange, and CAS" {
+    let block = must_block(64)
+    let manager = TaskMgr.isolated(4, 32)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let failures = Mutex[i64].create(0)
+    defer failures.destroy()
+
+    let counters = view_of(block, 10, TypedArrayKind.Int32, 0, 8)
+    assert_eq(store(counters, 2, 0xffffffff), 0xffffffff)
+
+    let iterations = 400
+    let mut workers = 0
+    while workers < 4 {
+        let agent = workers + 1
+        let share = block.retain(agent)
+        let worker = view_on_buffer(share.buffer(agent), TypedArrayKind.Int32, 0, 8)
+        let local_failures = failures
+        let worker_mask = 1 << (agent - 1)
+        let inverse_mask = 0xffffffff ^ worker_mask
+        match scope.spawn(move || {
+            let mut count = 0
+            while count < iterations {
+                if Atomics.add(worker, at(0), AtomicsValue.integer(1)).is_err() {
+                    let _ = local_failures.update(|value| { return value + 1 })
+                }
+                if Atomics.sub(worker, at(1), AtomicsValue.integer(1)).is_err() {
+                    let _ = local_failures.update(|value| { return value + 1 })
+                }
+                if Atomics.and(worker, at(2), AtomicsValue.integer(inverse_mask)).is_err() {
+                    let _ = local_failures.update(|value| { return value + 1 })
+                }
+                if Atomics.or(worker, at(3), AtomicsValue.integer(worker_mask)).is_err() {
+                    let _ = local_failures.update(|value| { return value + 1 })
+                }
+                if Atomics.xor(worker, at(4), AtomicsValue.integer(worker_mask)).is_err() {
+                    let _ = local_failures.update(|value| { return value + 1 })
+                }
+                if Atomics.xor(worker, at(4), AtomicsValue.integer(worker_mask)).is_err() {
+                    let _ = local_failures.update(|value| { return value + 1 })
+                }
+                if Atomics.exchange(worker, at(5), AtomicsValue.integer(agent)).is_err() {
+                    let _ = local_failures.update(|value| { return value + 1 })
+                }
+
+                let mut cas_done = false
+                while !cas_done {
+                    let current = match Atomics.load(worker, at(6)) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            let _ = local_failures.update(|value| { return value + 1 })
+                            break
+                        },
+                    }
+                    let previous = match Atomics.compare_exchange(
+                        worker,
+                        at(6),
+                        AtomicsValue.integer(current),
+                        AtomicsValue.integer(current + 1),
+                    ) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            let _ = local_failures.update(|value| { return value + 1 })
+                            break
+                        },
+                    }
+                    if previous == current {
+                        cas_done = true
+                    }
+                }
+                count += 1
+            }
+            let _ = share.release(agent)
+        }) {
+            Ok(_) => {},
+            Err(_) => {
+                let _ = failures.update(|value| { return value + 100 })
+            },
+        }
+        workers += 1
+    }
+
+    assert_eq(scope.join(), 0)
+    assert_eq(failures.get(), 0)
+
+    assert_eq(load(counters, 0), 1600)
+    assert_eq(load(counters, 1), -1600)
+    assert_eq(load(counters, 2), -16)
+    assert_eq(load(counters, 3), 0xf)
+    assert_eq(load(counters, 4), 0)
+    assert_msg(load(counters, 5) >= 1 && load(counters, 5) <= 4,
+        "exchange leaves one of the racing agent values",
+    )
+    assert_eq(load(counters, 6), 1600)
+    assert_eq(block.release(99), 0)
+}
