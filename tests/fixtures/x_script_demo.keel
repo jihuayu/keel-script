@@ -266,6 +266,56 @@ fn concurrent_frozen() -> Result[void, ScriptError] {
     return Ok(void)
 }
 
+fn check_script(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let condition = args.iter_get(0)
+    let label = args.iter_get(1)
+    assert_msg(condition.is_bool() && condition.payload != 0, ctx.realm.atoms.resolve(label.atom_id()))
+    return Ok(ScriptValue.undefined())
+}
+
+fn type_stripping() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    let _ = try rt.register_fn("check", check_script)
+    rt.add_module("./typed-import.ts", "export interface A { n: number } export function runtimeFn(n: number) { return n * 2; }")
+    let _ = try rt.eval(
+        "import type { NeverLoaded } from './missing-types.ts';\n" ++
+        "import { type A, runtimeFn } from './typed-import.ts';\n" ++
+        "interface Constraint { n: number }\n" ++
+        "type Alias<T> = T | undefined;\n" ++
+        "function select<T extends Constraint, U>(item: T): T { return item; }\n" ++
+        "function first(this: Constraint, value: number, next: number): number;\n" ++
+        "function first(this: Constraint, value: string, next: number): string;\n" ++
+        "function first(this: Constraint, value: number | string, next: number) {\n" ++
+        "    return typeof value === 'number' ? value * 10 + next + this.n : value;\n" ++
+        "}\n" ++
+        "abstract class Base<T extends Constraint> {\n" ++
+        "    protected readonly seed: number = 3;\n" ++
+        "    abstract eval(input: T): number;\n" ++
+        "    declare erased: NeverLoaded;\n" ++
+        "}\n" ++
+        "class Box<T extends Constraint> extends Base<T> {\n" ++
+        "    public current: T;\n" ++
+        "    private offset: number = 2;\n" ++
+        "    constructor(input: T) { super(); this.current = input; }\n" ++
+        "    public override eval(input: T): number { return input.n + this.seed + this.offset; }\n" ++
+        "}\n" ++
+        "const point: Alias<A> = { n: 7 } satisfies Constraint;\n" ++
+        "const selected = select<Constraint, A>((point as Constraint)!);\n" ++
+        "const box = new Box<Constraint>(selected);\n" ++
+        "check(selected.n === 7 && box.eval(box.current) === 12, 'generic constraints and class modifiers preserve implementation');\n" ++
+        "check(!Object.hasOwn(box, 'erased') && !Object.hasOwn(Base.prototype, 'eval'), 'declare and abstract members produce no runtime properties');\n" ++
+        "check(first.call({ n: 1 }, 4, 2) === 43 && first('value', 9) === 'value', 'overload headers and fake this preserve argument zero');\n" ++
+        "check(runtimeFn(box.current.n) === 14, 'mixed import keeps the runtime binding');\n" ++
+        "const a = 1, b = 2, c = 5, d = 4, x = 8, y = 11;\n" ++
+        "const typedArrow = (x): number => x + 3;\n" ++
+        "check(a < b && c > d, 'generic-call checkpoint rewinds to relational operators');\n" ++
+        "check(typedArrow(x) === 11 && (true ? (x) : y) === 8 && (false ? (x) : y) === 11,\n" ++
+        "      'typed-arrow checkpoint preserves ternary colon and arrow body');\n"
+    )
+    return Ok(void)
+}
+
 fn run() -> Result[void, ScriptError] {
     let baseline = Audit.read()
     try rule_plugin()
@@ -279,6 +329,8 @@ fn run() -> Result[void, ScriptError] {
     try frozen_compilation()
     baseline.unchanged()
     try concurrent_frozen()
+    baseline.unchanged()
+    try type_stripping()
     baseline.unchanged()
     return Ok(void)
 }
