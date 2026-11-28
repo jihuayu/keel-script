@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { CoroutineRealm } from './coroutine.mjs';
+import { runLuaFixture } from './reference.mjs';
+
+test('nested resumes transfer the executor and preserve nil-bearing result counts', () => {
+    const realm = new CoroutineRealm(100);
+    realm.create('parent');
+    realm.create('child');
+    assert.equal(realm.status('parent'), 'suspended');
+    realm.resume('parent', ['first', null]);
+    assert.deepEqual(realm.receive(), ['first', null]);
+    assert.equal(realm.status('main'), 'normal');
+    assert.equal(realm.status('parent'), 'running');
+    realm.resume('child');
+    assert.equal(realm.status('parent'), 'normal');
+    assert.equal(realm.status('child'), 'running');
+    assert.throws(() => realm.resume('child'), /cannot resume/);
+    assert.throws(() => realm.resume('parent'), /cannot resume/);
+    assert.throws(() => realm.close('parent'), /cannot close/);
+    assert.throws(() => realm.resume('foreign'), /foreign or unknown/);
+    realm.yield(['pause', null], ['lua', 'protected']);
+    assert.equal(realm.status('parent'), 'running');
+    assert.equal(realm.status('child'), 'suspended');
+    assert.deepEqual(realm.receive(), ['pause', null]);
+    realm.resume('child', [null]);
+    assert.deepEqual(realm.receive(), [null]);
+    realm.finish([]);
+    assert.deepEqual(realm.receive(), []);
+    assert.equal(realm.status('child'), 'dead');
+    assert.throws(() => realm.resume('child'), /cannot resume/);
+    realm.finish();
+    assert.equal(realm.status('main'), 'running');
+});
+
+test('yield denial leaves the current state and handoff intact', () => {
+    const realm = new CoroutineRealm(40);
+    realm.create('worker');
+    assert.throws(() => realm.yield(), /cannot yield/);
+    realm.resume('worker', [null]);
+    for (const boundary of ['host', 'islandBorrow', 'messageHandler', 'errorClose', 'explicitClose', 'builtinCallback', 'unknown']) {
+        assert.throws(() => realm.yield(['denied'], [boundary, 'lua']), /cannot yield/);
+        assert.equal(realm.status('worker'), 'running');
+    }
+    assert.throws(() => realm.yield(), /pending handoff/);
+    assert.deepEqual(realm.receive(), [null]);
+    realm.yield();
+    assert.equal(realm.status('worker'), 'suspended');
+});
+
+test('active, normal, suspended, and handoff edges retain all published frame groups', () => {
+    const realm = new CoroutineRealm(250);
+    realm.create('parent');
+    realm.create('child');
+    realm.create('orphan');
+    const fields = ['closure', 'registers', 'varargs', 'openResults', 'upvalues', 'handlers', 'cleanup', 'pending'];
+    const values = [...fields, 'waiting', 'payload', 'orphanValue', 'key', 'value', 'metatable', 'pin'];
+    for (const item of values) realm.defineValue(item);
+    realm.defineValue('table', ['key', 'value', 'metatable']);
+    realm.defineValue('wrap', ['child']);
+    realm.setFrames('parent', [{ registers: ['waiting'] }]);
+    realm.setFrames('child', [Object.fromEntries(fields.map(field => [field, [field]]))]);
+    realm.setFrames('orphan', [{ registers: ['orphanValue'] }]);
+    realm.resume('parent');
+    realm.resume('child', ['payload', null]);
+    const expected = new Set(['main', 'parent', 'child', ...fields, 'waiting', 'payload']);
+    assert.deepEqual(realm.rootsAtSafepoint(), expected);
+    // Publish the arguments at the receiver before releasing the handoff.
+    realm.setFrames('child', [
+        Object.fromEntries(fields.map(field => [field, [field]])),
+        { registers: ['payload'] },
+    ]);
+    realm.receive();
+    assert.deepEqual(realm.rootsAtSafepoint(), expected);
+    realm.yield(['payload', null]);
+    assert.deepEqual(realm.rootsAtSafepoint(), new Set(['main', 'parent', 'waiting', 'payload']));
+    assert.deepEqual(realm.rootsAtSafepoint({ globals: ['wrap', 'table'], pins: ['pin'] }),
+        new Set([...expected, 'wrap', 'table', 'key', 'value', 'metatable', 'pin']));
+    realm.receive();
+});
+
+test('open captures retain the suspended owner and close to the same shared cell', () => {
+    const realm = new CoroutineRealm(100);
+    realm.create('thread');
+    realm.defineValue('initial');
+    realm.defineValue('mutated');
+    realm.setFrames('thread', [{ registers: ['initial'] }]);
+    assert.equal(realm.capture('cell', 'thread', 0, 0), 'cell');
+    assert.equal(realm.capture('second', 'thread', 0, 0), 'cell');
+    realm.defineValue('escaped closure', ['cell']);
+    realm.setFrames('thread', [{ registers: ['mutated'] }]);
+    assert.deepEqual(realm.rootsAtSafepoint({ globals: ['escaped closure'] }),
+        new Set(['main', 'escaped closure', 'cell', 'thread', 'mutated']));
+    assert.deepEqual(realm.close('thread'), [true]);
+    assert.deepEqual(realm.rootsAtSafepoint({ globals: ['escaped closure'] }),
+        new Set(['main', 'escaped closure', 'cell', 'mutated']));
+});
+
+test('failed dead stacks and errors are rooted until close and receiver handoff', () => {
+    const realm = new CoroutineRealm(90);
+    realm.create('thread');
+    realm.defineValue('cleanup');
+    realm.defineValue('error value');
+    realm.setFrames('thread', [{ cleanup: ['cleanup'] }]);
+    realm.resume('thread');
+    realm.fail('error value');
+    assert.equal(realm.status('thread'), 'dead');
+    assert.deepEqual(realm.receive(), ['error value']);
+    assert.deepEqual(realm.rootsAtSafepoint({ globals: ['thread'] }),
+        new Set(['main', 'thread', 'cleanup', 'error value']));
+    assert.deepEqual(realm.close('thread'), [false, 'error value']);
+    assert.deepEqual(realm.rootsAtSafepoint({ globals: ['thread'] }), new Set(['main', 'thread', 'error value']));
+    realm.receive();
+    assert.deepEqual(realm.close('thread'), [true]);
+    assert.deepEqual(realm.rootsAtSafepoint(), new Set(['main']));
+});
+
+test('fuel is shared across resume and yield and aborts before an unpaid transfer', () => {
+    const realm = new CoroutineRealm(6);
+    realm.create('thread');
+    realm.resume('thread', [null]);
+    assert.equal(realm.fuel, 3);
+    realm.receive();
+    realm.yield([null]);
+    assert.equal(realm.fuel, 1);
+    realm.receive();
+    assert.throws(() => realm.resume('thread', [null]), /fuel exhausted/);
+    assert.equal(realm.fuel, 0);
+    assert.equal(realm.status('main'), 'dead');
+    assert.equal(realm.status('thread'), 'dead');
+    assert.deepEqual(realm.receive(), []);
+    assert.throws(() => realm.charge(), /realm stopped/);
+    assert.throws(() => new CoroutineRealm(1).rootsAtSafepoint(), /fuel exhausted/);
+});
+
+test('collection denies missing root publication, outstanding borrows, and dangling roots', () => {
+    for (const snapshot of [{ published: false }, { borrowed: true }]) {
+        const realm = new CoroutineRealm(20);
+        assert.throws(() => realm.rootsAtSafepoint(snapshot), /unsafe safepoint/);
+        assert.throws(() => realm.charge(), /realm stopped/);
+    }
+    assert.throws(() => new CoroutineRealm(20).rootsAtSafepoint({ pins: ['absent'] }), /dangling root/);
+});
+
+test('Lua source fixtures exercise resume, wrap, yield boundaries, close and error paths', () => {
+    runLuaFixture('coroutines');
+});
