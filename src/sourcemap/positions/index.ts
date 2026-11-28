@@ -4,5 +4,6 @@ export * from "./source-map-mapper.ts";
 export * from "./span-table.ts";
 export * from "./span-table-mapper.ts";
 export * from "./text.ts";
+export * from "./type-erasure-mapper.ts";
 export * from "./types.ts";
 export * from "./vlq.ts";
