@@ -64,7 +64,8 @@ impl TsRuntime {
     pub fn add_module(self, specifier: String, source: String) -> void {
         let arena = self.string_arena
         with (mem: arena) {
-            let _ = self.realm.module_sources.insert("" ++ specifier, "" ++ source)
+            let resolved = resolve_module_specifier(".", specifier)
+            let _ = self.realm.module_sources.insert(resolved, "" ++ source)
         }
     }
 
