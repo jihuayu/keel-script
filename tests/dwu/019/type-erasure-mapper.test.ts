@@ -97,6 +97,31 @@ test("TypeErasurePositionMapper prefers source maps when requested", () => {
   assert.equal(mapped?.original.offset, 0);
 });
 
+test("TypeErasurePositionMapper applies its default bias to both paths", () => {
+  const mapper = new TypeErasurePositionMapper({
+    generatedText: "\nconst value = 1;\n",
+    originalText: "interface A {}\nconst value = 1;\n",
+    sourceMap: {
+      version: 3,
+      sources: ["input.ts"],
+      sourcesContent: ["interface A {}\nconst value = 1;\n"],
+      names: [],
+      mappings: ";AAAA,AACA",
+    },
+    prefer: "source-map",
+    bias: "first",
+  });
+
+  assert.deepEqual(
+    {
+      line: mapper.mapGeneratedOffset(1)?.original.line,
+      column: mapper.mapGeneratedOffset(1)?.original.column,
+      offset: mapper.mapGeneratedOffset(1)?.original.offset,
+    },
+    { line: 0, column: 0, offset: 0 },
+  );
+});
+
 test("TypeErasurePositionMapper falls back when spans have a gap", () => {
   const original = "abcdef";
   const generated = "abc";

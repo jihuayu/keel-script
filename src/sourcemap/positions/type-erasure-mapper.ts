@@ -63,6 +63,7 @@ export class TypeErasurePositionMapper {
   readonly sourceIndex: number;
   readonly source: string;
   readonly prefer: PositionMappingKind;
+  readonly defaultBias: PositionBias;
   readonly spanMapper: SpanTablePositionMapper | null;
   readonly sourceMapMapper: SourceMapPositionMapper | null;
 
@@ -87,6 +88,7 @@ export class TypeErasurePositionMapper {
         ? options.originalText
         : new TextIndex(options.originalText);
     this.prefer = options.prefer ?? "span-table";
+    this.defaultBias = options.bias ?? "last";
 
     let mapMapper: SourceMapPositionMapper | null = null;
     if (options.sourceMap !== undefined) {
@@ -109,7 +111,7 @@ export class TypeErasurePositionMapper {
         : new SpanTablePositionMapper(options.spans, {
             generatedText: this.generatedTextIndex,
             originalText: this.originalTextIndex,
-            ...(options.bias === undefined ? {} : { bias: options.bias }),
+            bias: this.defaultBias,
           });
 
     this.source =
@@ -191,8 +193,11 @@ export class TypeErasurePositionMapper {
       this.prefer === "span-table"
         ? this.sourceMapLookup.bind(this)
         : this.spanLookup.bind(this);
-    return primary(generatedOffset, options) ??
-      secondary(generatedOffset, options);
+    const effectiveOptions = {
+      bias: options.bias ?? this.defaultBias,
+    };
+    return primary(generatedOffset, effectiveOptions) ??
+      secondary(generatedOffset, effectiveOptions);
   }
 
   /** Maps zero-based generated line/column coordinates. */
