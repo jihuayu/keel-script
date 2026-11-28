@@ -19,13 +19,16 @@ pub struct TsParser {
     pub cur: TokenCursor,
     pub ast: AstArena,
     pub func_depth: Vec[i64],
+    pub typed_arrow_count: Vec[i64],
 }
 
 impl TsParser {
     pub fn create(cur: TokenCursor, ast: AstArena) -> TsParser {
         let fd = Vec[i64].with_capacity(1)
         fd.push(0)
-        return TsParser { cur: cur, ast: ast, func_depth: fd }
+        let typed_arrows = Vec[i64].with_capacity(1)
+        typed_arrows.push(0)
+        return TsParser { cur: cur, ast: ast, func_depth: fd, typed_arrow_count: typed_arrows }
     }
 
     fn in_top_level(self) -> bool {
@@ -1257,6 +1260,10 @@ impl TsParser {
     }
 
     fn parse_assign_expr(self, allow_in: bool) -> Result[i32, ScriptError] {
+        return self.parse_assignment(allow_in, true)
+    }
+
+    fn parse_assignment(self, allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
         // 1. `yield` / `yield*`
         if self.cur.at_ident("yield") {
             let kw = self.cur.advance()
@@ -1266,7 +1273,7 @@ impl TsParser {
                 is_del = self.cur.eat_kind(TK_STAR)
                 let pk = self.cur.peek().kind
                 if pk != TK_SEMI && pk != TK_RBRACE && pk != TK_RPAREN && pk != TK_RBRACKET && pk != TK_COMMA && pk != TK_COLON && pk != TK_EOF {
-                    arg = try self.parse_assign_expr(allow_in)
+                    arg = try self.parse_assignment(allow_in, allow_typed_arrow)
                 }
             }
             let mut ex = ExprNode.create(EX_YIELD, kw.offset)
@@ -1277,27 +1284,27 @@ impl TsParser {
 
         // 2. Single-ident arrow: `x => ...` or `async x => ...`
         if self.cur.peek().kind == TK_IDENT && self.cur.peek_at(1).kind == TK_ARROW && !self.cur.peek_at(1).newline_before {
-            return self.parse_single_param_arrow(false)
+            return self.parse_single_param_arrow(false, allow_in, allow_typed_arrow)
         }
         if self.cur.at_ident("async") && self.cur.peek_at(1).kind == TK_IDENT && self.cur.peek_at(1).text != "function" &&
            !self.cur.peek_at(1).newline_before && self.cur.peek_at(2).kind == TK_ARROW && !self.cur.peek_at(2).newline_before {
             let _ = self.cur.advance()
-            return self.parse_single_param_arrow(true)
+            return self.parse_single_param_arrow(true, allow_in, allow_typed_arrow)
         }
 
         // 3. Speculative arrow function with `(...) =>`, `<T>(...) =>`, `async (...) =>`, or `async <T>(...) =>`
         if self.cur.at_kind(TK_LPAREN) || self.cur.at_kind(TK_LT) ||
            (self.cur.at_ident("async") && !self.cur.peek_at(1).newline_before && (self.cur.peek_at(1).kind == TK_LPAREN || self.cur.peek_at(1).kind == TK_LT)) {
-            if let Some(arrow_id) = try self.try_parse_arrow_fn(allow_in) {
+            if let Some(arrow_id) = try self.try_parse_arrow_fn(allow_in, allow_typed_arrow) {
                 return Ok(arrow_id)
             }
         }
 
-        let left = try self.parse_cond_expr(allow_in)
+        let left = try self.parse_cond_expr(allow_in, allow_typed_arrow)
         let k = self.cur.peek().kind
         if k >= TK_ASSIGN && k <= TK_NULLISH_EQ {
             let op_tok = self.cur.advance()
-            let rhs = try self.parse_assign_expr(allow_in)
+            let rhs = try self.parse_assignment(allow_in, allow_typed_arrow)
             let lex = self.ast.exprs.iter_get(left as i64)
             if op_tok.kind == TK_ASSIGN && (lex.kind == EX_ARRAY || lex.kind == EX_OBJECT) {
                 let pat = try self.expr_to_assign_pattern(left)
@@ -1315,7 +1322,7 @@ impl TsParser {
         return Ok(left)
     }
 
-    fn parse_single_param_arrow(self, is_async: bool) -> Result[i32, ScriptError] {
+    fn parse_single_param_arrow(self, is_async: bool, allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
         let id_tok = self.cur.advance()
         let _ = self.cur.advance() // `=>`
         let pat = self.ast.add_pat(PatternNode {
@@ -1324,10 +1331,10 @@ impl TsParser {
         })
         let params = Vec[FuncParam].with_capacity(1)
         params.push(FuncParam { pat: pat, default_expr: -1, is_rest: false })
-        return self.finish_arrow_body(id_tok.offset, is_async, params, true)
+        return self.finish_arrow_body(id_tok.offset, is_async, params, allow_in, allow_typed_arrow)
     }
 
-    fn has_arrow_head(self) -> bool {
+    fn has_arrow_head(self, allow_typed_arrow: bool) -> bool {
         let cp = self.cur.save()
         defer self.cur.restore(cp)
         let _ = self.cur.eat_ident("async")
@@ -1337,13 +1344,14 @@ impl TsParser {
         if !self.cur.at_kind(TK_LPAREN) { return false }
         if let Err(_) = self.cur.skip_balanced_delim(TK_LPAREN, TK_RPAREN) { return false }
         if self.cur.eat_kind(TK_COLON) {
-            if let Err(_) = self.cur.skip_type_expr(false) { return false }
+            if !allow_typed_arrow { return false }
+            if let Err(_) = self.cur.skip_type_expr(true) { return false }
         }
         return !self.cur.peek().newline_before && self.cur.at_kind(TK_ARROW)
     }
 
-    fn try_parse_arrow_fn(self, allow_in: bool) -> Result[Option[i32], ScriptError] {
-        if !self.has_arrow_head() { return Ok(None) }
+    fn try_parse_arrow_fn(self, allow_in: bool, allow_typed_arrow: bool) -> Result[Option[i32], ScriptError] {
+        if !self.has_arrow_head(allow_typed_arrow) { return Ok(None) }
         let off = self.cur.peek().offset
         let is_async = self.cur.eat_ident("async")
         if self.cur.at_kind(TK_LT) {
@@ -1351,13 +1359,14 @@ impl TsParser {
         }
         let params = try self.parse_param_list()
         if self.cur.eat_kind(TK_COLON) {
-            try self.cur.skip_type_expr(false)
+            try self.cur.skip_type_expr(true)
+            let _ = self.typed_arrow_count.set(0, self.typed_arrow_count.iter_get(0) + 1)
         }
         let _ = try self.cur.expect_kind(TK_ARROW, "'=>'")
-        return Ok(Some(try self.finish_arrow_body(off, is_async, params, allow_in)))
+        return Ok(Some(try self.finish_arrow_body(off, is_async, params, allow_in, allow_typed_arrow)))
     }
 
-    fn finish_arrow_body(self, off: i32, is_async: bool, params: Vec[FuncParam], allow_in: bool) -> Result[i32, ScriptError] {
+    fn finish_arrow_body(self, off: i32, is_async: bool, params: Vec[FuncParam], allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
         self.enter_func()
         let mut is_expr = false
         let mut body_stmt: i32 = -1
@@ -1366,7 +1375,7 @@ impl TsParser {
             body_stmt = try self.parse_block_stmt()
         } else {
             is_expr = true
-            body_expr = try self.parse_assign_expr(allow_in)
+            body_expr = try self.parse_assignment(allow_in, allow_typed_arrow)
         }
         self.leave_func()
         let fid = self.ast.add_func(FuncDeclData {
@@ -1378,13 +1387,13 @@ impl TsParser {
         return Ok(self.ast.add_expr(ex))
     }
 
-    fn parse_cond_expr(self, allow_in: bool) -> Result[i32, ScriptError] {
+    fn parse_cond_expr(self, allow_in: bool, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
         let cond = try self.parse_coalesce_expr(allow_in)
         if self.cur.eat_kind(TK_QUESTION) {
             let off = self.cur.peek().offset
-            let then_e = try self.parse_assign_expr(true)
+            let then_e = try self.parse_conditional_consequent(allow_typed_arrow)
             let _ = try self.cur.expect_kind(TK_COLON, "':' in conditional expression")
-            let else_e = try self.parse_assign_expr(allow_in)
+            let else_e = try self.parse_assignment(allow_in, allow_typed_arrow)
             let mut ex = ExprNode.create(EX_COND, off)
             ex.a = cond
             ex.b = then_e
@@ -1392,6 +1401,48 @@ impl TsParser {
             return Ok(self.ast.add_expr(ex))
         }
         return Ok(cond)
+    }
+
+    fn parse_conditional_consequent(self, allow_typed_arrow: bool) -> Result[i32, ScriptError] {
+        if !allow_typed_arrow {
+            return self.parse_assignment(true, false)
+        }
+        let cp = self.cur.save()
+        let arrow_count = self.typed_arrow_count.iter_get(0)
+        let depth = self.func_depth.iter_get(0)
+        let has_await = self.ast.has_top_level_await.iter_get(0)
+        let pattern_len = self.ast.patterns.len()
+        let expr_len = self.ast.exprs.len()
+        let stmt_len = self.ast.stmts.len()
+        let func_len = self.ast.funcs.len()
+        let class_len = self.ast.classes.len()
+
+        let result = self.parse_assignment(true, true)
+        if self.cur.at_kind(TK_COLON) || self.typed_arrow_count.iter_get(0) == arrow_count {
+            return result
+        }
+
+        // The colon might belong to the conditional, as in `ok ? (x) : y => y`.
+        match result {
+            Ok(_) => {},
+            Err(_) => {},
+        }
+        self.cur.restore(cp)
+        let _ = self.typed_arrow_count.set(0, arrow_count)
+        let _ = self.func_depth.set(0, depth)
+        let _ = self.ast.has_top_level_await.set(0, has_await)
+        self.discard_nodes_after(self.ast.patterns, pattern_len)
+        self.discard_nodes_after(self.ast.exprs, expr_len)
+        self.discard_nodes_after(self.ast.stmts, stmt_len)
+        self.discard_nodes_after(self.ast.funcs, func_len)
+        self.discard_nodes_after(self.ast.classes, class_len)
+        return self.parse_assignment(true, false)
+    }
+
+    fn discard_nodes_after[T](self, nodes: Vec[T], len: i64) -> void {
+        while nodes.len() > len {
+            let _ = nodes.pop()
+        }
     }
 
     fn parse_coalesce_expr(self, allow_in: bool) -> Result[i32, ScriptError] {
