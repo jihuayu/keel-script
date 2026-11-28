@@ -2897,12 +2897,20 @@ fn resolve_local_zoned(zone: ZoneSpec,
     let mut expected_epoch = 0
     let mut expected_zone_offset = 0
     let mut found_expected = false
+    let mut outside_pin = false
+    let mut expected_outside_pin = false
     let mut index = 0
     while index < offsets.len() {
         let candidate_offset = offsets.iter_get(index)
         let candidate_epoch = nominal_seconds - candidate_offset
-        let actual = offset_at_spec(zone, candidate_epoch) catch |error| {
-            return Err(map_zone_error(error))
+        index += 1
+        // Offset lookup only fails for UTC instants outside the pin.
+        let actual = offset_at_spec(zone, candidate_epoch) catch |_| {
+            outside_pin = true
+            if candidate_offset == expected {
+                expected_outside_pin = true
+            }
+            continue
         }
         if has_expected && candidate_offset == expected && actual == expected {
             expected_epoch = candidate_epoch
@@ -2912,7 +2920,9 @@ fn resolve_local_zoned(zone: ZoneSpec,
         if actual == candidate_offset {
             pair = add_candidate(pair, candidate_epoch, candidate_offset)
         }
-        index += 1
+    }
+    if outside_pin && (pair.count == 0 || (has_expected && expected_outside_pin)) {
+        return Err(map_zone_error(ZoneError.RuleOutOfRange))
     }
     if has_expected {
         if !found_expected {
