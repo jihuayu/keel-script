@@ -57,10 +57,12 @@ impl TsParser {
 
     fn parse_module_item(self) -> Result[Option[i32], ScriptError] {
         if self.cur.at_ident("import") && self.cur.peek_at(1).kind != TK_LPAREN && self.cur.peek_at(1).kind != TK_DOT {
+            let _ = self.ast.is_module.set(0, 1)
             try self.parse_import_decl()
             return Ok(None)
         }
         if self.cur.at_ident("export") {
+            let _ = self.ast.is_module.set(0, 1)
             return self.parse_export_decl()
         }
         return self.parse_stmt()
@@ -278,7 +280,14 @@ impl TsParser {
 
         if self.cur.eat_kind(TK_STAR) {
             if !self.cur.eat_ident("as") {
-                return Err(self.cur.err_here("Star re-exports require a namespace alias"))
+                let _ = try self.expect_contextual("from")
+                let module_spec = (try self.cur.expect_kind(TK_STRING, "module specifier")).text
+                let is_json = try self.parse_optional_import_attributes()
+                try self.cur.expect_semi()
+                self.ast.imports.push(ImportSpecAst {
+                    module_spec: module_spec, imported_name: "*", local_name: "", is_json: is_json, is_namespace: true,
+                })
+                return Ok(None)
             }
             let name = self.cur.peek()
             if name.kind != TK_IDENT && name.kind != TK_STRING {

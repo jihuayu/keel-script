@@ -85,7 +85,6 @@ pub const OP_NEW_REGEXP: u8 = 63
 // Binary & Unary operators (`OP_BINARY` uses `c` as sub-opcode; `OP_UNARY` uses `c` as sub-opcode).
 pub const OP_BINARY: u8 = 64
 pub const OP_UNARY: u8 = 65
-pub const OP_EXPORT_SET: u8 = 66
 pub const OP_IMPORT_GET: u8 = 67
 pub const OP_REST_ARGS: u8 = 68
 pub const OP_ARR_SLICE_REST: u8 = 69
@@ -164,13 +163,19 @@ pub struct ImportBinding {
     pub is_namespace: bool,
 }
 
+pub struct ExportBinding {
+    pub exported_atom: u32,
+    pub local_atom: u32,
+}
+
 pub struct ScriptModule {
     pub name: String,
     pub atoms: AtomTable,
     pub constants: Vec[ScriptValue],
     pub funcs: Vec[CompiledFunc],
     pub imports: Vec[ImportBinding],
-    pub exports: Vec[u32],
+    pub exports: Vec[ExportBinding],
+    pub is_module: bool,
     pub line_map: LineMap,
     pub entry_func: u32,
     pub total_ic_slots: u32,

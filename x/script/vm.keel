@@ -11,6 +11,12 @@ import shape
 import value
 import std.collections.{Vec}
 
+enum ExportResolution {
+    Missing,
+    Ambiguous,
+    Found(ModuleBinding),
+}
+
 enum StepSignal {
     ReturnVal(ScriptValue),
     Suspended(ScriptValue),
@@ -67,30 +73,191 @@ impl RegisterVm {
         let _ = self.call_depth.set(0, d)
     }
 
-    pub fn eval_module(self, mod_idx: u32) -> Result[ScriptValue, ScriptError] {
+    fn link_module(self, mod_idx: u32) -> Result[void, ScriptError] {
         let mut lm = self.realm.modules.iter_get(mod_idx as i64)
-        if lm.evaluated {
-            return Ok(ScriptValue.from_object(lm.exports_obj))
-        }
-        lm.evaluated = true
+        if let Some(err) = lm.failure { return Err(err) }
+        if lm.linked { return Ok(void) }
+        lm.linked = true
         let _ = self.realm.modules.set(mod_idx as i64, lm)
+        let result = self.link_imports(mod_idx, lm)
+        if let Err(err) = result { self.fail_module(mod_idx, err) }
+        return result
+    }
 
-        // Link static imports before running module entry function.
+    fn link_imports(self, mod_idx: u32, lm: LoadedModule) -> Result[void, ScriptError] {
         let mut i = 0
         while i < lm.module.imports.len() {
             let imp = lm.module.imports.iter_get(i)
-            let spec_str = self.realm.atoms.resolve(self.realm.remap_atom(mod_idx, imp.spec_atom))
-            let dep_idx = try self.lang.resolve_import(self, lm.module.name, spec_str, imp.is_json)
-            let _ = try self.eval_module(dep_idx)
-            let dep_mod = self.realm.modules.iter_get(dep_idx as i64)
+            let spec = self.realm.atoms.resolve(self.realm.remap_atom(mod_idx, imp.spec_atom))
+            let dep_idx = try self.lang.resolve_import(self, lm.module.name, spec, imp.is_json)
+            let dep = self.realm.modules.iter_get(dep_idx as i64)
+            lm.dependencies.push(dep_idx)
             let local_atom = self.realm.remap_atom(mod_idx, imp.local_atom)
-            if imp.is_namespace {
-                let _ = self.realm.globals.insert(local_atom as i64, ScriptValue.from_object(dep_mod.exports_obj))
+            let imported_atom = self.realm.remap_atom(mod_idx, imp.imported_atom)
+            if local_atom == ATOM_EMPTY {
+                // A side-effect import has neither a local nor an imported name.
+                if imp.is_namespace && self.realm.atoms.resolve(imported_atom) == "*" {
+                    lm.star_exports.push(dep_idx)
+                }
+            } else if imp.is_namespace {
+                let _ = lm.bindings.insert(local_atom as i64, ScriptValue.from_object(dep.exports_obj))
+                let _ = lm.const_bindings.insert(local_atom as i64, 1)
             } else {
-                let imported_atom = self.realm.remap_atom(mod_idx, imp.imported_atom)
-                let val = try self.get_prop_fast_or_slow(ScriptValue.from_object(dep_mod.exports_obj), imported_atom, -1)
-                let _ = self.realm.globals.insert(local_atom as i64, val)
+                let _ = lm.import_links.insert(local_atom as i64, ModuleBinding { mod_idx: dep_idx, atom: imported_atom })
             }
+            try self.link_module(dep_idx)
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    fn fail_module(self, mod_idx: u32, err: ScriptError) -> void {
+        let mut lm = self.realm.modules.iter_get(mod_idx as i64)
+        lm.failure = Some(err)
+        let _ = self.realm.modules.set(mod_idx as i64, lm)
+    }
+
+    fn resolve_export(self, mod_idx: u32, name: u32, path: Vec[ModuleBinding]) -> ExportResolution {
+        let mut i = 0
+        while i < path.len() {
+            let visited = path.iter_get(i)
+            if visited.mod_idx == mod_idx && visited.atom == name { return ExportResolution.Missing }
+            i += 1
+        }
+        path.push(ModuleBinding { mod_idx: mod_idx, atom: name })
+        defer { let _ = path.pop() }
+        let lm = self.realm.modules.iter_get(mod_idx as i64)
+        i = 0
+        while i < lm.module.exports.len() {
+            let exp = lm.module.exports.iter_get(i)
+            if self.realm.remap_atom(mod_idx, exp.exported_atom) == name {
+                let local = self.realm.remap_atom(mod_idx, exp.local_atom)
+                if let Some(link) = lm.import_links.get(local as i64) {
+                    return self.resolve_export(link.mod_idx, link.atom, path)
+                }
+                return ExportResolution.Found(ModuleBinding { mod_idx: mod_idx, atom: local })
+            }
+            i += 1
+        }
+        if name == ATOM_DEFAULT { return ExportResolution.Missing }
+
+        let mut found: Option[ModuleBinding] = None
+        i = 0
+        while i < lm.star_exports.len() {
+            match self.resolve_export(lm.star_exports.iter_get(i), name, path) {
+                ExportResolution.Missing => {},
+                ExportResolution.Ambiguous => { return ExportResolution.Ambiguous },
+                ExportResolution.Found(candidate) => {
+                    if let Some(previous) = found {
+                        if previous.mod_idx != candidate.mod_idx || previous.atom != candidate.atom {
+                            return ExportResolution.Ambiguous
+                        }
+                    }
+                    found = Some(candidate)
+                },
+            }
+            i += 1
+        }
+        if let Some(binding) = found { return ExportResolution.Found(binding) }
+        return ExportResolution.Missing
+    }
+
+    fn resolve_export_name(self, mod_idx: u32, name: u32) -> ExportResolution {
+        let path = Vec[ModuleBinding].new()
+        defer path.destroy()
+        return self.resolve_export(mod_idx, name, path)
+    }
+
+    fn read_module_binding(self, binding: ModuleBinding) -> ScriptValue {
+        let lm = self.realm.modules.iter_get(binding.mod_idx as i64)
+        return lm.bindings.get(binding.atom as i64) orelse ScriptValue.uninitialized()
+    }
+
+    fn import_error(self, source: ModuleBinding) -> ScriptError {
+        let lm = self.realm.modules.iter_get(source.mod_idx as i64)
+        return ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError",
+            "Module '" ++ lm.module.name ++ "' has no unambiguous export '" ++ self.realm.atoms.resolve(source.atom) ++ "'")
+    }
+
+    fn namespace_value(self, mod_idx: u32, name: u32) -> Result[ScriptValue, ScriptError] {
+        match self.resolve_export_name(mod_idx, name) {
+            ExportResolution.Found(binding) => {
+                let val = self.read_module_binding(binding)
+                if val.is_uninitialized() {
+                    return Err(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError",
+                        "Cannot access '" ++ self.realm.atoms.resolve(name) ++ "' before initialization"))
+                }
+                return Ok(val)
+            },
+            _ => { return Ok(ScriptValue.undefined()) },
+        }
+    }
+
+    fn define_namespace_keys(self, root: u32, source: u32, visited: Vec[u32]) -> Result[void, ScriptError] {
+        let mut i = 0
+        while i < visited.len() {
+            if visited.iter_get(i) == source { return Ok(void) }
+            i += 1
+        }
+        visited.push(source)
+        let lm = self.realm.modules.iter_get(source as i64)
+        let ns = self.realm.modules.iter_get(root as i64).exports_obj
+        i = 0
+        while i < lm.module.exports.len() {
+            let name = self.realm.remap_atom(source, lm.module.exports.iter_get(i).exported_atom)
+            if source == root || name != ATOM_DEFAULT {
+                if let ExportResolution.Found(_) = self.resolve_export_name(root, name) {
+                    try self.realm.define_own_prop(ns, name, ScriptValue.undefined(), PROP_ENUMERABLE)
+                }
+            }
+            i += 1
+        }
+        i = 0
+        while i < lm.star_exports.len() {
+            try self.define_namespace_keys(root, lm.star_exports.iter_get(i), visited)
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    pub fn eval_module(self, mod_idx: u32) -> Result[ScriptValue, ScriptError] {
+        try self.link_module(mod_idx)
+        return self.evaluate_linked_module(mod_idx)
+    }
+
+    fn evaluate_linked_module(self, mod_idx: u32) -> Result[ScriptValue, ScriptError] {
+        let mut lm = self.realm.modules.iter_get(mod_idx as i64)
+        if let Some(err) = lm.failure { return Err(err) }
+        if lm.evaluated { return Ok(ScriptValue.from_object(lm.exports_obj)) }
+        lm.evaluated = true
+        let _ = self.realm.modules.set(mod_idx as i64, lm)
+        let result = self.execute_module(mod_idx, lm)
+        if let Err(err) = result { self.fail_module(mod_idx, err) }
+        return result
+    }
+
+    fn execute_module(self, mod_idx: u32, lm: LoadedModule) -> Result[ScriptValue, ScriptError] {
+        let sources = lm.import_links.values()
+        defer sources.destroy()
+        let mut i = 0
+        while i < sources.len() {
+            let source = sources.iter_get(i)
+            match self.resolve_export_name(source.mod_idx, source.atom) {
+                ExportResolution.Found(_) => {},
+                _ => { return Err(self.import_error(source)) },
+            }
+            i += 1
+        }
+
+        let visited = Vec[u32].new()
+        defer visited.destroy()
+        try self.define_namespace_keys(mod_idx, mod_idx, visited)
+        let mut namespace = self.realm.objects.iter_get(lm.exports_obj as i64)
+        namespace.flags = 0
+        self.realm.update_object(lm.exports_obj, namespace)
+        i = 0
+        while i < lm.dependencies.len() {
+            let _ = try self.evaluate_linked_module(lm.dependencies.iter_get(i))
             i += 1
         }
 
@@ -742,6 +909,9 @@ impl RegisterVm {
         if recv.is_object() {
             let oid = recv.obj_id()
             let obj = self.realm.objects.iter_get(oid as i64)
+            if obj.exotic_kind == EXOTIC_MODULE_NAMESPACE {
+                return self.namespace_value(obj.exotic_idx, key)
+            }
             if obj.exotic_kind != EXOTIC_PROXY {
                 if ic_slot >= 0 {
                     let ic = self.realm.ics.iter_get(ic_slot)
@@ -798,6 +968,20 @@ impl RegisterVm {
             }
         }
         return self.lang.set_prop_slow(self, recv, key, val)
+    }
+
+    fn lookup_name(self, mod_idx: u32, atom: u32) -> Option[ScriptValue] {
+        let lm = self.realm.modules.iter_get(mod_idx as i64)
+        if lm.isolated {
+            if let Some(link) = lm.import_links.get(atom as i64) {
+                if let ExportResolution.Found(binding) = self.resolve_export_name(link.mod_idx, link.atom) {
+                    return Some(self.read_module_binding(binding))
+                }
+                return Some(ScriptValue.uninitialized())
+            }
+            if let Some(val) = lm.bindings.get(atom as i64) { return Some(val) }
+        }
+        return self.realm.globals.get(atom as i64)
     }
 
     fn exec_loop(self, mut frame: ExecFrame, resume_mode: u8, resume_val: ScriptValue) -> Result[StepSignal, ScriptError] {
@@ -978,7 +1162,7 @@ impl RegisterVm {
                 }
             } else if op == OP_GET_GLOBAL {
                 let gatom = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
-                if let Some(gv) = self.realm.globals.get(gatom as i64) {
+                if let Some(gv) = self.lookup_name(frame.mod_idx, gatom) {
                     if gv.is_uninitialized() {
                         pending_err = Some(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot access '" ++ self.realm.atoms.resolve(gatom) ++ "' before initialization"))
                     } else {
@@ -989,7 +1173,7 @@ impl RegisterVm {
                 }
             } else if op == OP_TYPEOF_GLOBAL {
                 let gatom = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
-                if let Some(gv) = self.realm.globals.get(gatom as i64) {
+                if let Some(gv) = self.lookup_name(frame.mod_idx, gatom) {
                     if gv.is_uninitialized() {
                         pending_err = Some(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot access '" ++ self.realm.atoms.resolve(gatom) ++ "' before initialization"))
                     } else {
@@ -1002,18 +1186,25 @@ impl RegisterVm {
             } else if op == OP_DEF_GLOBAL {
                 let gatom = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
                 let val = self.reg_stack.iter_get(ra)
-                let _ = self.realm.globals.insert(gatom as i64, val)
+                let bindings = if lm.isolated { lm.bindings } else { self.realm.globals }
+                let constants = if lm.isolated { lm.const_bindings } else { self.realm.const_globals }
+                let _ = bindings.insert(gatom as i64, val)
                 if ins.b != 0 {
-                    let _ = self.realm.const_globals.insert(gatom as i64, 1)
+                    let _ = constants.insert(gatom as i64, 1)
                 }
             } else if op == OP_SET_GLOBAL {
                 let gatom = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
-                if !self.realm.globals.contains(gatom as i64) {
+                let module_local = lm.isolated && lm.bindings.contains(gatom as i64)
+                let bindings = if module_local { lm.bindings } else { self.realm.globals }
+                let constants = if module_local { lm.const_bindings } else { self.realm.const_globals }
+                if lm.isolated && lm.import_links.contains(gatom as i64) {
+                    pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Assignment to an import binding"))
+                } else if !bindings.contains(gatom as i64) {
                     pending_err = Some(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "'" ++ self.realm.atoms.resolve(gatom) ++ "' is not defined"))
-                } else if (self.realm.const_globals.get(gatom as i64) orelse 0) != 0 {
+                } else if (constants.get(gatom as i64) orelse 0) != 0 {
                     pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Assignment to constant variable"))
                 } else {
-                    let _ = self.realm.globals.insert(gatom as i64, self.reg_stack.iter_get(ra))
+                    let _ = bindings.insert(gatom as i64, self.reg_stack.iter_get(ra))
                 }
             } else if op == OP_GET_UPVAL {
                 let uid = frame.upvals.iter_get(ins.b as i64)
@@ -1585,12 +1776,6 @@ impl RegisterVm {
                         let _ = self.reg_stack.set(ra, ScriptValue.from_object(roid))
                     },
                     Err(e) => { pending_err = Some(e) },
-                }
-            } else if op == OP_EXPORT_SET {
-                let exp_atom = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
-                let val = self.reg_stack.iter_get(ra)
-                if let Err(e) = self.realm.define_own_prop(lm.exports_obj, exp_atom, val, PROP_DEFAULT) {
-                    pending_err = Some(e)
                 }
             } else if op == OP_THROW {
                 let thrown_val = self.reg_stack.iter_get(ra)

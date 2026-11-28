@@ -774,16 +774,24 @@ impl LangSemantics for TsSemantics {
         }
         if is_json || ends_with(specifier, ".json") {
             let parsed_json = try exec_json_parse(vm, src, ScriptValue.undefined())
-            let synth = try compile_ts_module(specifier, "")
+            let synth = try compile_ts_module(specifier, "export default undefined;")
             let midx = try vm.realm.register_module_owned(synth, true)
             let mut lm = vm.realm.modules.iter_get(midx as i64)
-            try vm.realm.define_own_prop(lm.exports_obj, ATOM_DEFAULT, parsed_json, PROP_DEFAULT)
+            let _ = lm.bindings.insert(ATOM_DEFAULT as i64, parsed_json)
+            try vm.realm.define_own_prop(lm.exports_obj, ATOM_DEFAULT, ScriptValue.undefined(), PROP_ENUMERABLE)
+            let mut namespace = vm.realm.objects.iter_get(lm.exports_obj as i64)
+            namespace.flags = 0
+            vm.realm.update_object(lm.exports_obj, namespace)
             lm.evaluated = true
             let _ = vm.realm.modules.set(midx as i64, lm)
             return Ok(midx)
         }
         let compiled = try compile_ts_module(specifier, src)
-        return vm.realm.register_module_owned(compiled, true)
+        let midx = try vm.realm.register_module_owned(compiled, true)
+        let mut lm = vm.realm.modules.iter_get(midx as i64)
+        lm.isolated = true
+        let _ = vm.realm.modules.set(midx as i64, lm)
+        return Ok(midx)
     }
 
     pub fn construct_builtin(self, vm: RegisterVm, builtin_id: i64, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {

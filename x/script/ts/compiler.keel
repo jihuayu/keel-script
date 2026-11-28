@@ -10,12 +10,12 @@ import x.script.{
     ATOM_DEFAULT, ATOM_LENGTH, ATOM_PROTOTYPE, ATOM_RAW, AtomTable,
     BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_STRICT, BIN_MOD, BIN_MUL,
     BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
-    CompiledFunc, ImportBinding, Instr, LineMap,
+    CompiledFunc, ExportBinding, ImportBinding, Instr, LineMap,
     OP_AWAIT, OP_ARR_PUSH, OP_ARR_SLICE_REST, OP_ARR_SPREAD, OP_BINARY,
     OP_CALL, OP_CALL_METHOD, OP_CALL_SPREAD, OP_CHECK_TDZ, OP_CLASS_EXTENDS,
     OP_CLOSE_UPVALS, OP_CLOSURE, OP_CONSTRUCT, OP_CONSTRUCT_SPREAD, OP_COPY_DATA_PROPS,
     OP_DEF_GLOBAL, OP_DEF_PRIVATE, OP_DEFINE_ACCESSOR, OP_DEFINE_PROP,
-    OP_DELETE_ELEM, OP_DELETE_PROP, OP_EXPORT_SET,
+    OP_DELETE_ELEM, OP_DELETE_PROP,
     OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_ITER, OP_GET_PRIVATE, OP_GET_PROP_IC,
     OP_GET_SUPER_PROP, OP_GET_THIS, OP_GET_UPVAL, OP_HAS_PRIVATE,
     OP_ITER_CLOSE, OP_ITER_NEXT, OP_JUMP, OP_JUMP_IF_FALSE, OP_JUMP_IF_NOT_UNDEF,
@@ -92,7 +92,7 @@ pub struct ModuleCompiler {
     pub constants: Vec[ScriptValue],
     pub funcs: Vec[CompiledFunc],
     pub imports: Vec[ImportBinding],
-    pub exports: Vec[u32],
+    pub exports: Vec[ExportBinding],
     pub active_frames: Vec[FuncState],
     pub priv_scopes: Vec[Vec[PrivEntry]],
     pub counters: Vec[i64], // [0]: next_ic_slot, [1]: next_priv_id
@@ -327,8 +327,7 @@ impl ModuleCompiler {
                 try self.initialize_declared_name(fdecl.name, tmp, false, is_script_top, st.offset)
                 if is_script_top && st.is_exported {
                     let name = if st.is_default_export { ATOM_DEFAULT } else { self.atoms.intern(fdecl.name) }
-                    self.exports.push(name)
-                    let _ = self.emit(OP_EXPORT_SET, tmp, 0, 0, name as i64, st.offset)
+                    self.exports.push(ExportBinding { exported_atom: name, local_atom: self.atoms.intern(fdecl.name) })
                 }
             }
             i += 1
@@ -768,10 +767,7 @@ impl ModuleCompiler {
                     while ei < exp_names.len() {
                         let enm = exp_names.iter_get(ei)
                         let eat = self.atoms.intern(enm)
-                        self.exports.push(eat)
-                        let er = self.alloc_reg()
-                        try self.emit_load_named_var(enm, er, st.offset)
-                        let _ = self.emit(OP_EXPORT_SET, er, 0, 0, eat as i64, st.offset)
+                        self.exports.push(ExportBinding { exported_atom: eat, local_atom: eat })
                         ei += 1
                     }
                 }
@@ -785,27 +781,25 @@ impl ModuleCompiler {
                 try self.initialize_declared_name(st.label, cls_reg, false, is_script_top, st.offset)
                 if st.is_exported {
                     let eat = if st.is_default_export { ATOM_DEFAULT } else { self.atoms.intern(st.label) }
-                    self.exports.push(eat)
-                    let _ = self.emit(OP_EXPORT_SET, cls_reg, 0, 0, eat as i64, st.offset)
+                    self.exports.push(ExportBinding { exported_atom: eat, local_atom: self.atoms.intern(st.label) })
                 }
             }
             return Ok(void)
         }
         if st.kind == ST_EXPORT_DEFAULT {
             let r = try self.compile_expr(st.a)
-            self.exports.push(ATOM_DEFAULT)
-            let _ = self.emit(OP_EXPORT_SET, r, 0, 0, ATOM_DEFAULT as i64, st.offset)
+            self.exports.push(ExportBinding { exported_atom: ATOM_DEFAULT, local_atom: ATOM_DEFAULT })
+            let _ = self.emit(OP_DEF_GLOBAL, r, 1, 0, ATOM_DEFAULT as i64, st.offset)
             return Ok(void)
         }
         if st.kind == ST_EXPORT_NAMED {
             let mut ei = 0
             while ei < st.exports.len() {
                 let sp = st.exports.iter_get(ei)
-                let r = self.alloc_reg()
-                try self.emit_load_named_var(sp.local_name, r, st.offset)
-                let eat = self.atoms.intern(sp.exported_name)
-                self.exports.push(eat)
-                let _ = self.emit(OP_EXPORT_SET, r, 0, 0, eat as i64, st.offset)
+                self.exports.push(ExportBinding {
+                    exported_atom: self.atoms.intern(sp.exported_name),
+                    local_atom: self.atoms.intern(sp.local_name),
+                })
                 ei += 1
             }
             return Ok(void)
@@ -2813,6 +2807,7 @@ fn evacuate_compiled_module(raw: ScriptModule) -> ScriptModule {
         funcs: out_funcs,
         imports: out_imports,
         exports: out_exports,
+        is_module: raw.is_module,
         line_map: out_lmap,
         entry_func: raw.entry_func,
         total_ic_slots: raw.total_ic_slots,
@@ -2841,7 +2836,7 @@ pub fn compile_ts_module(file: String, source: String) -> Result[ScriptModule, S
             constants: Vec[ScriptValue].with_capacity(32),
             funcs: Vec[CompiledFunc].with_capacity(8),
             imports: Vec[ImportBinding].new(),
-            exports: Vec[u32].new(),
+            exports: Vec[ExportBinding].new(),
             active_frames: Vec[FuncState].with_capacity(4),
             priv_scopes: Vec[Vec[PrivEntry]].new(),
             counters: ctrs,
@@ -2854,6 +2849,7 @@ pub fn compile_ts_module(file: String, source: String) -> Result[ScriptModule, S
             funcs: mc.funcs,
             imports: mc.imports,
             exports: mc.exports,
+            is_module: ast.is_module.iter_get(0) != 0,
             line_map: lmap,
             entry_func: entry,
             total_ic_slots: mc.counters.iter_get(0) as u32,

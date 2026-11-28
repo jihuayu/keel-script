@@ -27,6 +27,7 @@ pub const EXOTIC_ERROR: u16 = 10
 pub const EXOTIC_REGEXP: u16 = 11
 pub const EXOTIC_PROXY: u16 = 12
 pub const EXOTIC_RAW_JSON: u16 = 13
+pub const EXOTIC_MODULE_NAMESPACE: u16 = 14
 
 pub const PROMISE_PENDING: u8 = 0
 pub const PROMISE_FULFILLED: u8 = 1
@@ -242,13 +243,26 @@ pub struct MicrotaskJob {
     pub resume_susp_obj: i64,
 }
 
+pub struct ModuleBinding {
+    pub mod_idx: u32,
+    pub atom: u32,
+}
+
 pub struct LoadedModule {
     pub module: ScriptModule,
     pub owns_module: bool,
     pub atom_remap: Vec[u32],
     pub ic_base: i64,
     pub exports_obj: u32,
+    pub isolated: bool,
+    pub linked: bool,
     pub evaluated: bool,
+    pub failure: Option[ScriptError],
+    pub bindings: HashMap[i64, ScriptValue],
+    pub const_bindings: HashMap[i64, u8],
+    pub import_links: HashMap[i64, ModuleBinding],
+    pub dependencies: Vec[u32],
+    pub star_exports: Vec[u32],
 }
 
 pub struct SandboxLimits {
@@ -543,6 +557,9 @@ impl Realm {
     }
 
     pub fn register_module_owned(self, module: ScriptModule, owns: bool) -> Result[u32, ScriptError] {
+        errdefer { if owns { module.destroy() } }
+        let idx = self.modules.len() as u32
+        let exports_obj = try self.alloc_object_with_proto(-1, EXOTIC_MODULE_NAMESPACE, idx)
         let remap = Vec[u32].with_capacity(module.atoms.strings.len())
         let mut i = 0
         while i < module.atoms.strings.len() {
@@ -556,16 +573,23 @@ impl Realm {
             self.ics.push(InlineCache { shape_id: -1, slot: -1 })
             k += 1
         }
-        let exports_obj = try self.alloc_ordinary()
-        let idx = self.modules.len() as u32
         let mod_name = module.name
+        let isolated = module.is_module
         self.modules.push(LoadedModule {
             module: module,
             owns_module: owns,
             atom_remap: remap,
             ic_base: ic_base,
             exports_obj: exports_obj,
+            isolated: isolated,
+            linked: false,
             evaluated: false,
+            failure: None,
+            bindings: HashMap[i64, ScriptValue].new(),
+            const_bindings: HashMap[i64, u8].new(),
+            import_links: HashMap[i64, ModuleBinding].new(),
+            dependencies: Vec[u32].new(),
+            star_exports: Vec[u32].new(),
         })
         if mod_name != "" {
             let _ = self.module_by_name.insert(mod_name, idx as i64)
@@ -662,7 +686,18 @@ impl Realm {
         }
         i = 0
         while i < self.modules.len() {
-            self.push_mark_val(work, ScriptValue.from_object(self.modules.iter_get(i).exports_obj))
+            let lm = self.modules.iter_get(i)
+            self.push_mark_val(work, ScriptValue.from_object(lm.exports_obj))
+            if let Some(err) = lm.failure {
+                self.push_mark_val(work, err.thrown)
+            }
+            let values = lm.bindings.values()
+            let mut j = 0
+            while j < values.len() {
+                self.push_mark_val(work, values.iter_get(j))
+                j += 1
+            }
+            values.destroy()
             i += 1
         }
         i = self.counter(CNT_MICROTASK_HEAD)
@@ -1035,6 +1070,16 @@ impl Realm {
             let owns = lm.owns_module
             let m = lm.module
             remap.destroy()
+            let bindings = lm.bindings
+            let const_bindings = lm.const_bindings
+            let import_links = lm.import_links
+            let dependencies = lm.dependencies
+            let star_exports = lm.star_exports
+            bindings.destroy()
+            const_bindings.destroy()
+            import_links.destroy()
+            dependencies.destroy()
+            star_exports.destroy()
             if owns {
                 m.destroy()
             }

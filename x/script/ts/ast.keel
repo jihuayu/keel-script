@@ -219,12 +219,15 @@ pub struct AstArena {
     pub imports: Vec[ImportSpecAst],
     pub root_stmts: Vec[i32],
     pub has_top_level_await: Vec[u8],
+    pub is_module: Vec[u8],
 }
 
 impl AstArena {
     pub fn create() -> AstArena {
         let tla = Vec[u8].with_capacity(1)
         tla.push(0)
+        let is_module = Vec[u8].with_capacity(1)
+        is_module.push(0)
         return AstArena {
             patterns: Vec[PatternNode].with_capacity(32),
             exprs: Vec[ExprNode].with_capacity(128),
@@ -234,6 +237,7 @@ impl AstArena {
             imports: Vec[ImportSpecAst].with_capacity(8),
             root_stmts: Vec[i32].with_capacity(32),
             has_top_level_await: tla,
+            is_module: is_module,
         }
     }
 
