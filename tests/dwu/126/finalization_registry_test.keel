@@ -1,0 +1,580 @@
+//! Test262-style FinalizationRegistry registration, cancellation, cleanup,
+//! job-drain, and reentrancy cases.
+
+package dwu.weak_refs_test
+
+import std.collections.{Vec}
+
+import builtins.weak_refs.{
+    CleanupEntry,
+    FINALIZATION_REGISTRY_CLEANUP_SOME_LENGTH,
+    FINALIZATION_REGISTRY_CLEANUP_SOME_NAME,
+    FINALIZATION_REGISTRY_LENGTH,
+    FINALIZATION_REGISTRY_NAME,
+    FINALIZATION_REGISTRY_REGISTER_LENGTH,
+    FINALIZATION_REGISTRY_REGISTER_NAME,
+    FINALIZATION_REGISTRY_TO_STRING_TAG,
+    FINALIZATION_REGISTRY_UNREGISTER_LENGTH,
+    FINALIZATION_REGISTRY_UNREGISTER_NAME,
+    FinalizationJobQueue,
+    FinalizationRegistry,
+    PropertyDescriptor,
+    WeakRef,
+    WeakRefsError,
+    WeakRefsErrorKind,
+    WeakValue,
+    finalization_registry_cleanup_some_descriptor,
+    finalization_registry_length_descriptor,
+    finalization_registry_name_descriptor,
+    finalization_registry_prototype_descriptor,
+    finalization_registry_register_descriptor,
+    finalization_registry_to_string_tag_descriptor,
+    finalization_registry_unregister_descriptor,
+}
+import vm.weak_liveness.{ObjectId, WeakLiveness}
+
+fn noop(_entry: CleanupEntry) -> void {}
+
+fn expect_registry_error(result: Result[FinalizationRegistry, WeakRefsError],
+    label: String,
+) -> void {
+    match result {
+        Ok(registry) => {
+            registry.destroy()
+            assert_msg(false, label ++ ": expected TypeError")
+        },
+        Err(error) => {
+            assert_msg(error.kind == WeakRefsErrorKind.TypeError, label ++ ": wrong error kind")
+            assert_msg(error.name == "TypeError", label ++ ": wrong error name")
+        },
+    }
+}
+
+fn expect_register_error(result: Result[void, WeakRefsError], label: String) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected TypeError"),
+        Err(error) => {
+            assert_msg(error.kind == WeakRefsErrorKind.TypeError, label ++ ": wrong error kind")
+            assert_msg(error.name == "TypeError", label ++ ": wrong error name")
+        },
+    }
+}
+
+fn expect_unregister_error(result: Result[i64, WeakRefsError], label: String) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected TypeError"),
+        Err(error) => {
+            assert_msg(error.kind == WeakRefsErrorKind.TypeError, label ++ ": wrong error kind")
+            assert_msg(error.name == "TypeError", label ++ ": wrong error name")
+        },
+    }
+}
+
+fn registry_ok(heap: WeakLiveness,
+    result: Result[FinalizationRegistry, WeakRefsError],
+    label: String,
+) -> FinalizationRegistry {
+    return result catch |error| {
+        assert_msg(false, label ++ ": " ++ error.format())
+        return FinalizationRegistry.with_callback(heap, noop) catch |_| {
+            assert_msg(false, "unreachable FinalizationRegistry test fallback")
+            return registry_ok(heap, result, label)
+        }
+    }
+}
+
+fn register_ok(registry: FinalizationRegistry,
+    target: WeakValue,
+    held_value: WeakValue,
+    token: Option[WeakValue],
+    label: String,
+) -> void {
+    match registry.register(target, held_value, token) {
+        Ok(_) => {},
+        Err(error) => assert_msg(false, label ++ ": " ++ error.format()),
+    }
+}
+
+fn unregister_ok(registry: FinalizationRegistry, token: WeakValue, label: String) -> i64 {
+    return registry.unregister(token) catch |error| {
+        assert_msg(false, label ++ ": " ++ error.format())
+        return -1
+    }
+}
+
+fn weak_ref_ok(heap: WeakLiveness, target: ObjectId, label: String) -> WeakRef {
+    return WeakRef.from_object(heap, target) catch |error| {
+        assert_msg(false, label ++ ": " ++ error.format())
+        return WeakRef.from_symbol(heap, 0) catch |_| {
+            assert_msg(false, "unreachable WeakRef fallback")
+            return weak_ref_ok(heap, target, label)
+        }
+    }
+}
+
+fn held_integer(entry: CleanupEntry) -> i64 {
+    return match entry.held_value {
+        WeakValue.Integer(value) => value,
+        _ => -1,
+    }
+}
+
+fn expect_readonly_property(descriptor: PropertyDescriptor,
+    expected_configurable: bool,
+    label: String,
+) -> void {
+    assert_msg(!descriptor.writable, label ++ ": must not be writable")
+    assert_msg(!descriptor.enumerable, label ++ ": must not be enumerable")
+    assert_msg(descriptor.configurable == expected_configurable,
+        label ++ ": configurable mismatch",
+    )
+}
+
+fn expect_method_property(descriptor: PropertyDescriptor, label: String) -> void {
+    assert_msg(descriptor.writable, label ++ ": method must be writable")
+    assert_msg(!descriptor.enumerable, label ++ ": method must not be enumerable")
+    assert_msg(descriptor.configurable, label ++ ": method must be configurable")
+}
+
+test "FinalizationRegistry constructor and property metadata" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+
+    expect_registry_error(FinalizationRegistry.new(heap, None), "missing callback")
+
+    let registry = registry_ok(
+        heap,
+        FinalizationRegistry.with_callback(heap, noop),
+        "callable callback",
+    )
+    defer registry.destroy()
+    assert_msg(registry.is_alive(), "registry host handle is live")
+
+    assert_eq(FINALIZATION_REGISTRY_NAME, "FinalizationRegistry")
+    assert_eq(FINALIZATION_REGISTRY_LENGTH, 1)
+    assert_eq(FINALIZATION_REGISTRY_REGISTER_NAME, "register")
+    assert_eq(FINALIZATION_REGISTRY_REGISTER_LENGTH, 2)
+    assert_eq(FINALIZATION_REGISTRY_UNREGISTER_NAME, "unregister")
+    assert_eq(FINALIZATION_REGISTRY_UNREGISTER_LENGTH, 1)
+    assert_eq(FINALIZATION_REGISTRY_CLEANUP_SOME_NAME, "cleanupSome")
+    assert_eq(FINALIZATION_REGISTRY_CLEANUP_SOME_LENGTH, 0)
+    assert_eq(FINALIZATION_REGISTRY_TO_STRING_TAG, "FinalizationRegistry")
+
+    expect_readonly_property(finalization_registry_prototype_descriptor(), false,
+        "FinalizationRegistry.prototype",
+    )
+    expect_readonly_property(finalization_registry_name_descriptor(), true,
+        "FinalizationRegistry.name",
+    )
+    expect_readonly_property(finalization_registry_length_descriptor(), true,
+        "FinalizationRegistry.length",
+    )
+    expect_readonly_property(finalization_registry_to_string_tag_descriptor(), true,
+        "FinalizationRegistry.prototype[Symbol.toStringTag]",
+    )
+    expect_method_property(finalization_registry_register_descriptor(),
+        "FinalizationRegistry.prototype.register",
+    )
+    expect_method_property(finalization_registry_unregister_descriptor(),
+        "FinalizationRegistry.prototype.unregister",
+    )
+    expect_method_property(finalization_registry_cleanup_some_descriptor(),
+        "FinalizationRegistry.prototype.cleanupSome",
+    )
+}
+
+test "register rejects primitive targets, tokens, and self-held leaks" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let registry = registry_ok(
+        heap,
+        FinalizationRegistry.with_callback(heap, noop),
+        "negative registry",
+    )
+    defer registry.destroy()
+
+    let target = heap.new_object()
+    let held = heap.new_object()
+
+    expect_register_error(
+        registry.register(WeakValue.integer(1), WeakValue.integer(2), None),
+        "primitive target",
+    )
+    expect_register_error(
+        registry.register(WeakValue.symbol(3), WeakValue.integer(2), None),
+        "symbol target",
+    )
+    expect_register_error(
+        registry.register(WeakValue.object(ObjectId.invalid()), WeakValue.integer(2), None),
+        "stale target",
+    )
+    expect_register_error(
+        registry.register(
+            WeakValue.object(target),
+            WeakValue.integer(2),
+            Some(WeakValue.string("token")),
+        ),
+        "primitive token",
+    )
+    expect_register_error(
+        registry.register(
+            WeakValue.object(target),
+            WeakValue.integer(2),
+            Some(WeakValue.object(ObjectId.invalid())),
+        ),
+        "stale token",
+    )
+    expect_register_error(
+        registry.register(WeakValue.object(target), WeakValue.object(target), None),
+        "target used as heldValue",
+    )
+    assert_eq(registry.cell_count(), 0)
+    assert_eq(registry.pending_count(), 0)
+
+    register_ok(registry, WeakValue.object(target), WeakValue.integer(7), None,
+        "primitive held value",
+    )
+    register_ok(registry, WeakValue.object(target), WeakValue.object(held), None,
+        "object held value",
+    )
+    assert_eq(registry.cell_count(), 2)
+    assert_eq(registry.pending_count(), 2)
+}
+
+test "cleanup delivers once and keeps an object heldValue during reentrant GC" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let observations = Vec[i64].new()
+    defer observations.destroy()
+    let registry = registry_ok(
+        heap,
+        FinalizationRegistry.new(
+            heap,
+            Some(|entry: CleanupEntry| -> void {
+                match entry.held_value {
+                    WeakValue.Object(held) => {
+                        let driver = entry.registry.driver()
+                        let _ = driver.collect_garbage()
+                        observations.push(if driver.is_alive(held) { 1 } else { 0 })
+                    },
+                    _ => observations.push(-1),
+                }
+            }),
+        ),
+        "cleanup registry",
+    )
+    defer registry.destroy()
+
+    let target = heap.new_object()
+    let held = heap.new_object()
+    register_ok(
+        registry,
+        WeakValue.object(target),
+        WeakValue.object(held),
+        None,
+        "object held registration",
+    )
+
+    let report = registry.collect_garbage()
+    assert_eq(report.cleanup_cells_queued, 1)
+    assert_eq(registry.queued_count(), 1)
+    assert_msg(!heap.is_alive(target), "target reclaimed before cleanup")
+    assert_msg(heap.is_alive(held), "queued held object remains rooted")
+
+    assert_eq(registry.cleanup_some(None, -1), 1)
+    assert_eq(observations.len(), 1)
+    assert_eq(observations.iter_get(0), 1)
+    assert_eq(registry.delivered_count(), 1)
+    assert_eq(registry.cell_count(), 0)
+    assert_eq(registry.cleanup_some(None, -1), 0)
+    assert_eq(observations.len(), 1)
+
+    let after_delivery = registry.collect_garbage()
+    assert_eq(after_delivery.reclaimed, 1)
+    assert_msg(!heap.is_alive(held), "held object root ends with callback")
+}
+
+test "unregister cancels pending cells before enqueue" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let calls = Vec[i64].new()
+    defer calls.destroy()
+    let registry = registry_ok(
+        heap,
+        FinalizationRegistry.new(
+            heap,
+            Some(|entry: CleanupEntry| -> void {
+                calls.push(held_integer(entry))
+            }),
+        ),
+        "pending cancellation registry",
+    )
+    defer registry.destroy()
+
+    let target = heap.new_object()
+    let token = heap.new_object()
+    assert_msg(heap.pin_root(target), "pin pending target")
+    assert_msg(heap.pin_root(token), "pin pending token")
+    register_ok(
+        registry,
+        WeakValue.object(target),
+        WeakValue.integer(10),
+        Some(WeakValue.object(token)),
+        "pending registration",
+    )
+
+    assert_eq(unregister_ok(registry, WeakValue.object(token), "pending unregister"), 1)
+    assert_eq(registry.pending_count(), 0)
+    assert_eq(registry.canceled_count(), 1)
+    assert_eq(registry.drain(), 0)
+    assert_eq(calls.len(), 0)
+    assert_eq(unregister_ok(registry, WeakValue.object(token), "repeat unregister"), 0)
+    expect_unregister_error(registry.unregister(WeakValue.string("token")),
+        "primitive unregister token",
+    )
+
+    assert_msg(heap.unpin_root(target), "unpin pending target")
+    assert_msg(heap.unpin_root(token), "unpin pending token")
+    let _ = registry.collect_garbage()
+}
+
+test "unregister cancels queued cells and releases their held object" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let calls = Vec[i64].new()
+    defer calls.destroy()
+    let registry = registry_ok(
+        heap,
+        FinalizationRegistry.new(
+            heap,
+            Some(|entry: CleanupEntry| -> void {
+                calls.push(held_integer(entry))
+            }),
+        ),
+        "queued cancellation registry",
+    )
+    defer registry.destroy()
+
+    let target = heap.new_object()
+    let held = heap.new_object()
+    let token = heap.new_object()
+    assert_msg(heap.pin_root(token), "pin queued token")
+    register_ok(
+        registry,
+        WeakValue.object(target),
+        WeakValue.object(held),
+        Some(WeakValue.object(token)),
+        "queued registration",
+    )
+
+    let queued = registry.collect_garbage()
+    assert_eq(queued.cleanup_cells_queued, 1)
+    assert_eq(registry.queued_count(), 1)
+    assert_msg(heap.is_alive(held), "queued held object rooted before cancellation")
+
+    assert_eq(unregister_ok(registry, WeakValue.object(token), "queued unregister"), 1)
+    assert_eq(registry.queued_count(), 0)
+    assert_eq(registry.canceled_count(), 1)
+    assert_eq(registry.drain(), 0)
+    assert_eq(calls.len(), 0)
+
+    let released = registry.collect_garbage()
+    assert_eq(released.reclaimed, 1)
+    assert_msg(!heap.is_alive(held), "canceled held object is collectible")
+
+    assert_msg(heap.unpin_root(token), "unpin queued token")
+}
+
+test "multiple registries finalize the same target independently" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let delivered = Vec[i64].new()
+    defer delivered.destroy()
+    let first = registry_ok(
+        heap,
+        FinalizationRegistry.new(
+            heap,
+            Some(|entry: CleanupEntry| -> void {
+                delivered.push(held_integer(entry))
+            }),
+        ),
+        "first registry",
+    )
+    defer first.destroy()
+    let second = registry_ok(
+        heap,
+        FinalizationRegistry.new(
+            heap,
+            Some(|entry: CleanupEntry| -> void {
+                delivered.push(held_integer(entry))
+            }),
+        ),
+        "second registry",
+    )
+    defer second.destroy()
+
+    let target = heap.new_object()
+    register_ok(first, WeakValue.object(target), WeakValue.integer(1), None,
+        "first registration",
+    )
+    register_ok(second, WeakValue.object(target), WeakValue.integer(2), None,
+        "second registration",
+    )
+    assert_eq(first.pending_count(), 1)
+    assert_eq(second.pending_count(), 1)
+
+    let report = first.collect_garbage()
+    assert_eq(report.cleanup_cells_queued, 2)
+    assert_eq(first.queued_count(), 1)
+    assert_eq(second.queued_count(), 1)
+
+    assert_eq(first.drain(), 1)
+    assert_eq(second.drain(), 1)
+    assert_eq(delivered.len(), 2)
+    assert_eq(delivered.iter_get(0), 1)
+    assert_eq(delivered.iter_get(1), 2)
+    assert_eq(first.delivered_count(), 1)
+    assert_eq(second.delivered_count(), 1)
+}
+
+test "cleanup callbacks can unregister, register, and allocate reentrantly" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let token = heap.new_object()
+    assert_msg(heap.pin_root(token), "pin reentrant token")
+    let seen = Vec[i64].new()
+    defer seen.destroy()
+
+    let registry = registry_ok(
+        heap,
+        FinalizationRegistry.new(
+            heap,
+            Some(|entry: CleanupEntry| -> void {
+                let held = held_integer(entry)
+                seen.push(held)
+                if held == 1 {
+                    let canceled = unregister_ok(
+                        entry.registry,
+                        WeakValue.object(token),
+                        "reentrant unregister",
+                    )
+                    assert_eq(canceled, 1)
+                    let driver = entry.registry.driver()
+                    let replacement_target = driver.new_object()
+                    register_ok(
+                        entry.registry,
+                        WeakValue.object(replacement_target),
+                        WeakValue.integer(2),
+                        None,
+                        "reentrant register",
+                    )
+
+                    let weak_target = driver.new_object()
+                    let weak_ref = weak_ref_ok(driver, weak_target, "reentrant WeakRef")
+                    let _ = weak_ref.deref()
+                    weak_ref.destroy()
+
+                    let nested = registry_ok(
+                        driver,
+                        FinalizationRegistry.with_callback(driver, noop),
+                        "reentrant registry",
+                    )
+                    nested.destroy()
+
+                    let _ = entry.registry.collect_garbage()
+                    let _ = entry.registry.cleanup_some(None, 1)
+                }
+            }),
+        ),
+        "reentrant registry",
+    )
+    defer registry.destroy()
+
+    let first_target = heap.new_object()
+    let token_target = heap.new_object()
+    register_ok(
+        registry,
+        WeakValue.object(first_target),
+        WeakValue.integer(1),
+        None,
+        "first reentrant cell",
+    )
+    register_ok(
+        registry,
+        WeakValue.object(token_target),
+        WeakValue.integer(99),
+        Some(WeakValue.object(token)),
+        "token reentrant cell",
+    )
+
+    let queued = registry.collect_garbage()
+    assert_eq(queued.cleanup_cells_queued, 2)
+    assert_eq(registry.queued_count(), 2)
+
+    assert_eq(registry.cleanup_some(None, -1), 1)
+    assert_eq(seen.len(), 2)
+    assert_eq(seen.iter_get(0), 1)
+    assert_eq(seen.iter_get(1), 2)
+    assert_eq(registry.delivered_count(), 2)
+    assert_eq(registry.canceled_count(), 1)
+    assert_eq(registry.queued_count(), 0)
+    assert_eq(registry.cell_count(), 0)
+
+    assert_msg(heap.unpin_root(token), "unpin reentrant token")
+}
+
+test "FinalizationJobQueue drains in deterministic enqueue order" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let seen = Vec[i64].new()
+    defer seen.destroy()
+    let first = registry_ok(
+        heap,
+        FinalizationRegistry.new(
+            heap,
+            Some(|entry: CleanupEntry| -> void {
+                seen.push(held_integer(entry))
+            }),
+        ),
+        "queue first registry",
+    )
+    defer first.destroy()
+    let second = registry_ok(
+        heap,
+        FinalizationRegistry.new(
+            heap,
+            Some(|entry: CleanupEntry| -> void {
+                seen.push(held_integer(entry))
+            }),
+        ),
+        "queue second registry",
+    )
+    defer second.destroy()
+
+    let first_target = heap.new_object()
+    let second_target = heap.new_object()
+    register_ok(first, WeakValue.object(first_target), WeakValue.integer(7), None,
+        "queue first registration",
+    )
+    register_ok(second, WeakValue.object(second_target), WeakValue.integer(8), None,
+        "queue second registration",
+    )
+
+    let queue = FinalizationJobQueue.new(heap)
+    defer queue.destroy()
+    assert_msg(queue.enqueue(first), "enqueue first registry")
+    assert_msg(queue.enqueue(second), "enqueue second registry")
+    assert_msg(!queue.enqueue(first), "deduplicate registry enqueue")
+    assert_eq(queue.count(), 2)
+    assert_msg(queue.contains(first), "queue contains first")
+    assert_eq(queue.drain(0), 0)
+
+    assert_eq(queue.drain_after_collection(-1), 2)
+    assert_eq(seen.len(), 2)
+    assert_eq(seen.iter_get(0), 7)
+    assert_eq(seen.iter_get(1), 8)
+    assert_eq(first.delivered_count(), 1)
+    assert_eq(second.delivered_count(), 1)
+    assert_eq(first.drain(), 0)
+    assert_eq(second.drain(), 0)
+}

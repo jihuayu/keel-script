@@ -1,0 +1,586 @@
+//! ECMAScript FinalizationRegistry construction, registration, cancellation,
+//! and explicit host cleanup.
+
+package builtins.weak_refs
+
+import std.collections.{Vec}
+
+import errors.{WeakRefsError}
+import value.{WeakValue}
+import vm.weak_liveness.{
+    CleanupRecord,
+    GcReport,
+    ObjectId,
+    ObjectKind,
+    WeakLiveness,
+    same_object,
+}
+
+const COUNTER_NEXT_CELL_ID: i64 = 0
+const COUNTER_ACTIVE_CALLS: i64 = 1
+const COUNTER_DESTROY_REQUESTED: i64 = 2
+const COUNTER_DESTROYED: i64 = 3
+const COUNTER_DELIVERED: i64 = 4
+const COUNTER_CANCELED: i64 = 5
+const COUNTER_COUNT: i64 = 6
+
+pub type FinalizationCallback = fn(CleanupEntry) -> void
+
+pub enum RegistryCellState {
+    Pending,
+    Queued,
+    Delivered,
+    Canceled,
+}
+
+pub struct CleanupEntry {
+    pub held_value: WeakValue,
+    pub target: WeakValue,
+    pub unregister_token: Option[ObjectId],
+    pub registry: FinalizationRegistry,
+}
+
+struct RegistryCell {
+    pub id: i64,
+    pub target: ObjectId,
+    pub held_value: WeakValue,
+    pub token: Option[ObjectId],
+    pub state: RegistryCellState,
+}
+
+struct FinalizationState {
+    heap: WeakLiveness,
+    object_ids: Vec[ObjectId],
+    default_callback: FinalizationCallback,
+    overrides: Vec[Option[FinalizationCallback]],
+    cells: Vec[RegistryCell],
+    counters: Vec[i64],
+}
+
+fn fresh_counters() -> Vec[i64] {
+    let counters = Vec[i64].with_capacity(COUNTER_COUNT)
+    let mut index = 0
+    while index < COUNTER_COUNT {
+        counters.push(0)
+        index += 1
+    }
+    return counters
+}
+
+impl FinalizationState {
+    fn counter(self, slot: i64) -> i64 {
+        return self.counters.iter_get(slot)
+    }
+
+    fn set_counter(self, slot: i64, value: i64) -> void {
+        let _ = self.counters.set(slot, value)
+    }
+
+    fn bump(self, slot: i64, delta: i64) -> void {
+        self.set_counter(slot, self.counter(slot) + delta)
+    }
+
+    fn object(self) -> ObjectId {
+        return self.object_ids.iter_get(0)
+    }
+
+    fn set_object(self, object: ObjectId) -> void {
+        let _ = self.object_ids.set(0, object)
+    }
+
+    fn is_destroyed(self) -> bool {
+        return self.counter(COUNTER_DESTROYED) != 0
+    }
+
+    fn active_calls(self) -> i64 {
+        return self.counter(COUNTER_ACTIVE_CALLS)
+    }
+
+    fn destroy_requested(self) -> bool {
+        return self.counter(COUNTER_DESTROY_REQUESTED) != 0
+    }
+
+    fn find_cell(self, cell_id: i64) -> i64 {
+        let mut index = 0
+        while index < self.cells.len() {
+            if self.cells.iter_get(index).id == cell_id {
+                return index
+            }
+            index += 1
+        }
+        return -1
+    }
+
+    fn remove_cell(self, cell_id: i64) -> bool {
+        let index = self.find_cell(cell_id)
+        if index < 0 {
+            return false
+        }
+        let _ = self.cells.remove(index)
+        return true
+    }
+
+    fn current_callback(self) -> FinalizationCallback {
+        if self.overrides.len() > 0 {
+            let top = self.overrides.iter_get(self.overrides.len() - 1)
+            if let Some(callback) = top {
+                return callback
+            }
+        }
+        return self.default_callback
+    }
+
+    fn refresh_states(self) -> void {
+        if self.is_destroyed() {
+            return
+        }
+        let mut index = 0
+        while index < self.cells.len() {
+            let mut cell = self.cells.iter_get(index)
+            if cell.state == RegistryCellState.Pending &&
+            !self.heap.is_alive(cell.target) {
+                cell.state = RegistryCellState.Queued
+                let _ = self.cells.set(index, cell)
+            }
+            index += 1
+        }
+    }
+
+    fn deliver(self, record: CleanupRecord) -> void {
+        if self.is_destroyed() || self.destroy_requested() {
+            return
+        }
+        let index = self.find_cell(record.held_value)
+        if index < 0 {
+            return
+        }
+
+        let mut cell = self.cells.iter_get(index)
+        cell.state = RegistryCellState.Delivered
+        let _ = self.cells.set(index, cell)
+        self.bump(COUNTER_DELIVERED, 1)
+
+        let callback = self.current_callback()
+        let entry = CleanupEntry {
+            held_value: cell.held_value,
+            target: WeakValue.object(cell.target),
+            unregister_token: cell.token,
+            registry: FinalizationRegistry { state: self },
+        }
+        callback(entry)
+        let _ = self.remove_cell(cell.id)
+    }
+
+    fn finish_destroy(self) -> void {
+        if self.is_destroyed() {
+            return
+        }
+        self.set_counter(COUNTER_DESTROYED, 1)
+        let _ = self.heap.unpin_root(self.object())
+        let cells = self.cells
+        let overrides = self.overrides
+        cells.destroy()
+        overrides.destroy()
+    }
+
+    fn mark_canceled(self, token: ObjectId) -> i64 {
+        let mut canceled = 0
+        let mut index = 0
+        while index < self.cells.len() {
+            let cell = self.cells.iter_get(index)
+            let matches = match cell.token {
+                Some(candidate) => same_object(candidate, token),
+                None => false,
+            }
+            if matches && (cell.state == RegistryCellState.Pending ||
+                cell.state == RegistryCellState.Queued) {
+                    let _ = self.cells.remove(index)
+                    canceled += 1
+                } else {
+                    index += 1
+                }
+        }
+        self.bump(COUNTER_CANCELED, canceled)
+        return canceled
+    }
+}
+
+pub struct FinalizationRegistry {
+    state: FinalizationState,
+}
+
+impl FinalizationRegistry {
+    /// `callback` models the constructor's required callable argument. `None`
+    /// is the non-callable case and throws TypeError.
+    pub fn new(heap: WeakLiveness,
+        callback: Option[FinalizationCallback],
+    ) -> Result[FinalizationRegistry, WeakRefsError] {
+        let cleanup = match callback {
+            Some(callback) => callback,
+            None => {
+                return Err(WeakRefsError.type_error(
+                    "FinalizationRegistry requires a callable cleanup callback",
+                ))
+            },
+        }
+
+        let state = FinalizationState {
+            heap: heap,
+            object_ids: Vec[ObjectId].with_capacity(1),
+            default_callback: cleanup,
+            overrides: Vec[Option[FinalizationCallback]].with_capacity(4),
+            cells: Vec[RegistryCell].with_capacity(8),
+            counters: fresh_counters(),
+        }
+        state.object_ids.push(ObjectId.invalid())
+
+        let object = heap.new_finalization_registry(
+            |_driver: WeakLiveness, record: CleanupRecord| -> void {
+                state.deliver(record)
+            },
+        )
+        state.set_object(object)
+        let _ = heap.pin_root(object)
+        return Ok(FinalizationRegistry { state: state })
+    }
+
+    pub fn with_callback(heap: WeakLiveness,
+        callback: FinalizationCallback,
+    ) -> Result[FinalizationRegistry, WeakRefsError] {
+        return FinalizationRegistry.new(heap, Some(callback))
+    }
+
+    pub fn handle(self) -> ObjectId {
+        return self.state.object()
+    }
+
+    pub fn driver(self) -> WeakLiveness {
+        return self.state.heap
+    }
+
+    pub fn is_alive(self) -> bool {
+        return self.state.heap.is_alive(self.state.object())
+    }
+
+    /// Register a target and held value. Targets and unregister tokens must be
+    /// live objects; a target may not be its own held object.
+    pub fn register(self,
+        target: WeakValue,
+        held_value: WeakValue,
+        unregister_token: Option[WeakValue],
+    ) -> Result[void, WeakRefsError] {
+        if self.state.is_destroyed() {
+            return Err(WeakRefsError.type_error("FinalizationRegistry is detached"))
+        }
+
+        let target_object = match target {
+            WeakValue.Object(object) => object,
+            _ => {
+                return Err(WeakRefsError.type_error(
+                    "FinalizationRegistry target must be an object",
+                ))
+            },
+        }
+        if !self.state.heap.is_alive(target_object) {
+            return Err(WeakRefsError.type_error(
+                "FinalizationRegistry target must be a live object",
+            ))
+        }
+
+        let token_object: Option[ObjectId] = match unregister_token {
+            None => None,
+            Some(WeakValue.Object(object)) => {
+                if !self.state.heap.is_alive(object) {
+                    return Err(WeakRefsError.type_error(
+                        "FinalizationRegistry unregisterToken must be a live object",
+                    ))
+                }
+                Some(object)
+            },
+            Some(_) => {
+                return Err(WeakRefsError.type_error(
+                    "FinalizationRegistry unregisterToken must be an object",
+                ))
+            },
+        }
+
+        let held_object: Option[ObjectId] = match held_value {
+            WeakValue.Object(object) => {
+                if !self.state.heap.is_alive(object) {
+                    return Err(WeakRefsError.type_error(
+                        "FinalizationRegistry heldValue object must be live",
+                    ))
+                }
+                if same_object(object, target_object) {
+                    return Err(WeakRefsError.type_error(
+                        "FinalizationRegistry target and heldValue must not be the same object",
+                    ))
+                }
+                Some(object)
+            },
+            _ => None,
+        }
+
+        let cell_id = self.state.counter(COUNTER_NEXT_CELL_ID)
+        self.state.set_counter(COUNTER_NEXT_CELL_ID, cell_id + 1)
+        let registered = match held_object {
+            Some(held) => self.state.heap.register_with_object(
+                self.state.object(),
+                target_object,
+                cell_id,
+                Some(held),
+                token_object,
+            ),
+            None => self.state.heap.register(
+                self.state.object(),
+                target_object,
+                cell_id,
+                token_object,
+            ),
+        }
+        if !registered {
+            return Err(WeakRefsError.type_error("FinalizationRegistry registration failed"))
+        }
+
+        self.state.cells.push(RegistryCell {
+            id: cell_id,
+            target: target_object,
+            held_value: held_value,
+            token: token_object,
+            state: RegistryCellState.Pending,
+        })
+        return Ok(void)
+    }
+
+    pub fn register_object(self,
+        target: ObjectId,
+        held_value: WeakValue,
+        unregister_token: Option[ObjectId],
+    ) -> Result[void, WeakRefsError] {
+        let token: Option[WeakValue] = match unregister_token {
+            Some(object) => Some(WeakValue.object(object)),
+            None => None,
+        }
+        return self.register(WeakValue.object(target), held_value, token)
+    }
+
+    /// Cancel every pending or queued cell carrying `unregister_token`.
+    pub fn unregister(self, unregister_token: WeakValue) -> Result[i64, WeakRefsError] {
+        if self.state.is_destroyed() {
+            return Ok(0)
+        }
+        let token_object = match unregister_token {
+            WeakValue.Object(object) => {
+                if !self.state.heap.is_alive(object) {
+                    return Ok(0)
+                }
+                object
+            },
+            _ => {
+                return Err(WeakRefsError.type_error(
+                    "FinalizationRegistry unregisterToken must be an object",
+                ))
+            },
+        }
+        let canceled = self.state.heap.unregister_in(self.state.object(), token_object)
+        if canceled > 0 {
+            let _ = self.state.mark_canceled(token_object)
+        }
+        return Ok(canceled)
+    }
+
+    pub fn unregister_object(self,
+        unregister_token: ObjectId,
+    ) -> Result[i64, WeakRefsError] {
+        return self.unregister(WeakValue.object(unregister_token))
+    }
+
+    /// Run queued cleanup work. The candidate set is snapshotted by the VM
+    /// before callbacks run; cells queued reentrantly are deferred to a later
+    /// call. A supplied callback applies only to this invocation.
+    pub fn cleanup_some(self,
+        callback: Option[FinalizationCallback],
+        limit: i64,
+    ) -> i64 {
+        if limit == 0 || self.state.is_destroyed() {
+            return 0
+        }
+        self.state.refresh_states()
+        self.state.bump(COUNTER_ACTIVE_CALLS, 1)
+        self.state.overrides.push(callback)
+        defer {
+            let _ = self.state.overrides.pop()
+            self.state.bump(COUNTER_ACTIVE_CALLS, -1)
+            if self.state.active_calls() == 0 && self.state.destroy_requested() {
+                self.state.finish_destroy()
+            }
+        }
+        return self.state.heap.cleanup_some(self.state.object(), limit)
+    }
+
+    pub fn cleanupSome(self,
+        callback: Option[FinalizationCallback],
+        limit: i64,
+    ) -> i64 {
+        return self.cleanup_some(callback, limit)
+    }
+
+    pub fn cleanup_with(self, callback: FinalizationCallback, limit: i64) -> i64 {
+        return self.cleanup_some(Some(callback), limit)
+    }
+
+    pub fn drain(self) -> i64 {
+        return self.cleanup_some(None, -1)
+    }
+
+    pub fn collect_garbage(self) -> GcReport {
+        let report = self.state.heap.collect_garbage()
+        self.state.refresh_states()
+        return report
+    }
+
+    pub fn end_job(self) -> i64 {
+        return self.state.heap.end_job()
+    }
+
+    pub fn pending_count(self) -> i64 {
+        if self.state.is_destroyed() {
+            return 0
+        }
+        self.state.refresh_states()
+        let mut count = 0
+        let mut index = 0
+        while index < self.state.cells.len() {
+            if self.state.cells.iter_get(index).state == RegistryCellState.Pending {
+                count += 1
+            }
+            index += 1
+        }
+        return count
+    }
+
+    pub fn queued_count(self) -> i64 {
+        if self.state.is_destroyed() {
+            return 0
+        }
+        self.state.refresh_states()
+        let mut count = 0
+        let mut index = 0
+        while index < self.state.cells.len() {
+            if self.state.cells.iter_get(index).state == RegistryCellState.Queued {
+                count += 1
+            }
+            index += 1
+        }
+        return count
+    }
+
+    pub fn cell_count(self) -> i64 {
+        if self.state.is_destroyed() {
+            return 0
+        }
+        return self.state.cells.len()
+    }
+
+    pub fn delivered_count(self) -> i64 {
+        return self.state.counter(COUNTER_DELIVERED)
+    }
+
+    pub fn canceled_count(self) -> i64 {
+        return self.state.counter(COUNTER_CANCELED)
+    }
+
+    /// Release the builtin host root. Destruction requested from inside a
+    /// cleanup callback is deferred until the active drain unwinds.
+    pub fn destroy(self) -> void {
+        if self.state.is_destroyed() {
+            return
+        }
+        if self.state.active_calls() > 0 {
+            self.state.set_counter(COUNTER_DESTROY_REQUESTED, 1)
+            return
+        }
+        self.state.finish_destroy()
+    }
+}
+
+/// Deterministic host job queue. Registries are drained in enqueue order after
+/// an explicit collection; no wall-clock or allocator-triggered work is used.
+pub struct FinalizationJobQueue {
+    heap: WeakLiveness,
+    registries: Vec[ObjectId],
+}
+
+impl FinalizationJobQueue {
+    pub fn new(heap: WeakLiveness) -> FinalizationJobQueue {
+        return FinalizationJobQueue {
+            heap: heap,
+            registries: Vec[ObjectId].with_capacity(4),
+        }
+    }
+
+    pub fn enqueue(self, registry: FinalizationRegistry) -> bool {
+        let object = registry.handle()
+        if !self.heap.is_alive(object) ||
+        self.heap.kind_of(object) != Some(ObjectKind.FinalizationRegistry) {
+            return false
+        }
+        let mut index = 0
+        while index < self.registries.len() {
+            if same_object(self.registries.iter_get(index), object) {
+                return false
+            }
+            index += 1
+        }
+        self.registries.push(object)
+        return true
+    }
+
+    pub fn contains(self, registry: FinalizationRegistry) -> bool {
+        let object = registry.handle()
+        let mut index = 0
+        while index < self.registries.len() {
+            if same_object(self.registries.iter_get(index), object) {
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn count(self) -> i64 {
+        return self.registries.len()
+    }
+
+    pub fn drain(self, limit: i64) -> i64 {
+        if limit == 0 {
+            return 0
+        }
+        let snapshot_count = self.registries.len()
+        let mut delivered = 0
+        let mut index = 0
+        while index < snapshot_count {
+            if limit >= 0 && delivered >= limit {
+                break
+            }
+            let remaining = if limit < 0 { -1 } else { limit - delivered }
+            let object = self.registries.iter_get(index)
+            delivered += self.heap.cleanup_some(object, remaining)
+            index += 1
+        }
+        return delivered
+    }
+
+    pub fn drain_after_collection(self, limit: i64) -> i64 {
+        let _ = self.heap.collect_garbage()
+        return self.drain(limit)
+    }
+
+    pub fn end_job(self) -> i64 {
+        return self.heap.end_job()
+    }
+
+    pub fn destroy(self) -> void {
+        self.registries.destroy()
+    }
+}
