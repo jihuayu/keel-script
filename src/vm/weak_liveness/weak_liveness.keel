@@ -86,7 +86,19 @@ impl CleanupRecord {
 
 pub type CleanupCallback = fn(WeakLiveness, CleanupRecord) -> void
 
+/// Capability the host keeps private when it creates a managed registry.
+pub struct ManagedCleanupOwner {
+    id: u64,
+}
+
+impl ManagedCleanupOwner {
+    pub fn new() -> ManagedCleanupOwner {
+        return ManagedCleanupOwner { id: unsafe { keel_mem_next_id() } }
+    }
+}
+
 pub struct CleanupLifecycle {
+    pub owner: ManagedCleanupOwner,
     pub enter: fn() -> bool,
     pub leave: fn(ObjectId) -> void,
     /// Synchronize a managed cell around any cleanup callback, including overrides.
@@ -732,18 +744,26 @@ impl WeakLiveness {
         held_object: Option[ObjectId],
         token: Option[ObjectId],
     ) -> bool {
-        return self.register_cleanup_cell(registry, target, held_value, held_object, token, false)
+        return self.register_cleanup_cell(registry, target, held_value, held_object, token, None)
     }
 
-    /// Register a host-owned cell identified by a registry-local ID.
+    /// Register a cell under the owner supplied when the registry was created.
     pub fn register_managed_cell(self,
         registry: ObjectId,
+        owner: ManagedCleanupOwner,
         target: ObjectId,
         cell_id: i64,
         held_object: Option[ObjectId],
         token: Option[ObjectId],
     ) -> bool {
-        return self.register_cleanup_cell(registry, target, cell_id, held_object, token, true)
+        return self.register_cleanup_cell(
+            registry,
+            target,
+            cell_id,
+            held_object,
+            token,
+            Some(owner),
+        )
     }
 
     fn register_cleanup_cell(self,
@@ -752,7 +772,7 @@ impl WeakLiveness {
         held_value: i64,
         held_object: Option[ObjectId],
         token: Option[ObjectId],
-        managed: bool,
+        managed_owner: Option[ManagedCleanupOwner],
     ) -> bool {
         if !self.is_alive(registry) || !self.is_alive(target) {
             return false
@@ -762,8 +782,11 @@ impl WeakLiveness {
             return false
         }
         let _ = slot.cleanup_callback orelse { return false }
-        if managed {
-            let _ = slot.cleanup_lifecycle orelse { return false }
+        if let Some(owner) = managed_owner {
+            let lifecycle = slot.cleanup_lifecycle orelse { return false }
+            if lifecycle.owner.id != owner.id {
+                return false
+            }
         }
         if let Some(held) = held_object {
             if !self.is_alive(held) {
@@ -785,7 +808,7 @@ impl WeakLiveness {
             held_object: held_object,
             token: token,
             state: CleanupState.Pending,
-            managed: managed,
+            managed: managed_owner != None,
         })
         return true
     }

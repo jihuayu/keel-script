@@ -31,7 +31,7 @@ import builtins.weak_refs.{
     finalization_registry_to_string_tag_descriptor,
     finalization_registry_unregister_descriptor,
 }
-import vm.weak_liveness.{CleanupRecord, ObjectId, WeakLiveness, same_object}
+import vm.weak_liveness.{CleanupRecord, ManagedCleanupOwner, ObjectId, WeakLiveness, same_object}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
@@ -461,6 +461,47 @@ test "raw VM held values cannot cancel or deliver a builtin cell with the same I
     assert_eq(seen.iter_get(0), 42)
     assert_eq(registry.delivered_count(), 1)
     assert_eq(registry.cell_count(), 0)
+    assert_eq(heap.cleanup_cell_count(), 0)
+}
+
+test "a foreign managed registration cannot take over a builtin cell ID" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let seen = Vec[i64].new()
+    defer seen.destroy()
+    let registry = registry_ok(heap, FinalizationRegistry.with_callback(heap, |entry: CleanupEntry| -> void {
+        seen.push(held_integer(entry))
+    },
+    ), "managed cell collision registry",
+    )
+    defer registry.destroy()
+
+    register_ok(registry, WeakValue.object(heap.new_object()), WeakValue.integer(42), None,
+        "register builtin cell",
+    )
+    let builtin_cell = heap.cleanup_cell_at(0) orelse {
+        assert_msg(false, "expected the registered builtin cell")
+        return
+    }
+    let foreign_owner = ManagedCleanupOwner.new()
+    let foreign_target = heap.new_object()
+    let token = heap.new_object()
+    assert_msg(!heap.register_managed_cell(registry.handle(), foreign_owner, foreign_target,
+        builtin_cell.held_value, None, Some(token),
+    ), "foreign owner cannot register a live builtin cell ID",
+    )
+    assert_msg(!heap.register_managed_cell(registry.handle(), foreign_owner, foreign_target,
+        builtin_cell.held_value + 1, None, Some(token),
+    ), "foreign owner cannot claim an unused builtin cell ID",
+    )
+    assert_eq(heap.unregister_in(registry.handle(), token), 0)
+
+    let _ = heap.collect_garbage()
+    assert_eq(registry.drain(), 1)
+    assert_eq(seen.len(), 1)
+    assert_eq(seen.iter_get(0), 42)
+    assert_eq(registry.delivered_count(), 1)
+    assert_eq(registry.canceled_count(), 0)
     assert_eq(heap.cleanup_cell_count(), 0)
 }
 

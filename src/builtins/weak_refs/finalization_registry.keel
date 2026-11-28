@@ -12,6 +12,7 @@ import vm.weak_liveness.{
     CleanupLifecycle,
     CleanupRecord,
     GcReport,
+    ManagedCleanupOwner,
     ObjectId,
     ObjectKind,
     WeakLiveness,
@@ -52,6 +53,7 @@ struct RegistryCell {
 
 struct FinalizationState {
     heap: WeakLiveness,
+    owner: ManagedCleanupOwner,
     cells: Vec[RegistryCell],
     counters: Vec[i64],
 }
@@ -203,6 +205,7 @@ impl FinalizationRegistry {
 
         let state = FinalizationState {
             heap: heap,
+            owner: ManagedCleanupOwner.new(),
             cells: Vec[RegistryCell].with_capacity(8),
             counters: fresh_counters(),
         }
@@ -211,6 +214,7 @@ impl FinalizationRegistry {
                 state.call_cleanup(record, cleanup)
             },
             CleanupLifecycle {
+                owner: state.owner,
                 enter: || -> bool {
                     if state.is_destroyed() {
                         return false
@@ -323,6 +327,7 @@ impl FinalizationRegistry {
         self.state.set_counter(COUNTER_NEXT_CELL_ID, cell_id + 1)
         let registered = self.state.heap.register_managed_cell(
             self.object,
+            self.state.owner,
             target_object,
             cell_id,
             held_object,
