@@ -259,6 +259,45 @@ fn test_decoder_cleanup_on_truncation() -> void {
     println("decoder cleanup truncation ok")
 }
 
+fn test_decoder_oom_recovery() -> void {
+    let fixture = load_fixture() catch |_| {
+        assert_msg(false, "load fixture for allocation failures")
+        return
+    }
+    defer fixture.destroy()
+
+    let audit = LeakAudit.read()
+    let before = allocation_count()
+    let decoded = decode_bytecode(fixture) catch |_| {
+        assert_msg(false, "baseline decode for allocation failures")
+        return
+    }
+    let attempts = allocation_count() - before
+    decoded.destroy()
+    assert_msg(attempts > 0, "baseline decode must allocate")
+
+    let mut fail_after: i64 = 0
+    while fail_after < attempts {
+        arm_allocation_failure(fail_after)
+        let result = decode_bytecode(fixture)
+        let hit = allocation_failure_hit()
+        disarm_allocation_failure()
+        assert_msg(hit, "allocation failure injection did not fire")
+        match result {
+            Ok(module) => module.destroy(),
+            Err(error) => {
+                assert_msg(
+                    error.code() == "out_of_memory",
+                    "decoder allocation failure: got " ++ error.code(),
+                )
+            },
+        }
+        fail_after += 1
+    }
+    audit.unchanged("decoder allocation failure cleanup")
+    println("decoder allocation failure recovery ok")
+}
+
 fn test_corruption_rejection() -> void {
     let fixture = load_fixture() catch |_| {
         assert_msg(false, "load fixture for corruption")
@@ -508,6 +547,7 @@ fn main() -> i64 {
     test_golden_fixture()
     test_truncation_rejection()
     test_decoder_cleanup_on_truncation()
+    test_decoder_oom_recovery()
     test_corruption_rejection()
     test_declared_limits()
     test_encoder_validation()

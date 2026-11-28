@@ -2,7 +2,7 @@
 
 package bytecode.wire_format
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{ByteBuffer, BytesErr}
 import std.collections.{Vec}
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
 import std.text.{byte_at, byte_len}
@@ -92,7 +92,12 @@ impl WireReader {
             }
             index += 1
         }
-        let text = bytes.to_str() catch |_| { return Err(WireError.InvalidUtf8) }
+        let text = bytes.to_str() catch |error| {
+            return match error {
+                BytesErr.OutOfMemory => Err(WireError.OutOfMemory),
+                _ => Err(WireError.InvalidUtf8),
+            }
+        }
         self.position = start + length
         return Ok(text)
     }
@@ -784,7 +789,12 @@ fn read_layout(input: ByteBuffer, policy: DecodePolicy) -> Result[WireLayout, Wi
         return Err(WireError.InvalidHeader)
     }
 
-    let sections = Vec[SectionEntry].with_capacity(SECTION_COUNT)
+    let sections = match Vec[SectionEntry].try_owned_with_capacity(SECTION_COUNT) {
+        Some(value) => value,
+        None => {
+            return Err(WireError.OutOfMemory)
+        },
+    }
     errdefer sections.destroy()
     let mut previous_end = PAYLOAD_OFFSET
     let mut index = 0
@@ -910,7 +920,12 @@ fn decode_constants(
     if count > reader.remaining() {
         return Err(WireError.Truncated)
     }
-    let constants = Vec[Constant].with_capacity(count)
+    let constants = match Vec[Constant].try_owned_with_capacity(count) {
+        Some(value) => value,
+        None => {
+            return Err(WireError.OutOfMemory)
+        },
+    }
     errdefer constants.destroy()
     let mut index = 0
     while index < count {
@@ -988,7 +1003,12 @@ fn decode_functions(
         return Err(WireError.Truncated)
     }
 
-    let functions = Vec[WireFunction].with_capacity(count)
+    let functions = match Vec[WireFunction].try_owned_with_capacity(count) {
+        Some(value) => value,
+        None => {
+            return Err(WireError.OutOfMemory)
+        },
+    }
     errdefer destroy_functions(functions)
     let mut function_index = 0
     while function_index < count {
@@ -1026,7 +1046,12 @@ fn decode_functions(
             return Err(WireError.InvalidCode)
         }
 
-        let instructions = Vec[Instruction].with_capacity(instruction_count)
+        let instructions = match Vec[Instruction].try_owned_with_capacity(instruction_count) {
+            Some(value) => value,
+            None => {
+                return Err(WireError.OutOfMemory)
+            },
+        }
         errdefer instructions.destroy()
         let mut instruction_index = 0
         while instruction_index < instruction_count {
