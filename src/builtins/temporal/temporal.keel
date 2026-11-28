@@ -6,7 +6,7 @@ import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 
 import date_math.{
-    MAX_ISO_YEAR, MIN_ISO_YEAR,
+    MAX_EPOCH_DAYS, MAX_ISO_YEAR, MIN_ISO_YEAR, MIN_PLAIN_DATE_DAYS,
     NANOS_PER_DAY, NANOS_PER_HOUR, NANOS_PER_MICROSECOND, NANOS_PER_MILLISECOND,
     NANOS_PER_MINUTE, NANOS_PER_SECOND, SECONDS_PER_DAY,
     add_days, add_years_months, civil_from_days, compare_dates, day_of_year,
@@ -1525,13 +1525,19 @@ fn date_from_fields(year: i64, month: i64, day: i64,
     if !valid_date(year, month, day) {
         return Err(temporal_error(TemporalErrorKind.InvalidDate, "invalid ISO date"))
     }
+    let days = days_from_civil(year, month, day)
+    if days < MIN_PLAIN_DATE_DAYS || days > MAX_EPOCH_DAYS {
+        return Err(temporal_error(TemporalErrorKind.OutOfRange,
+            "plain date is outside the supported range",
+        ))
+    }
     return Ok(PlainDate {
         year: year, month: month, day: day, calendar: checked_calendar,
     })
 }
 
 fn date_add_fields(year: i64, month: i64, day: i64,
-    duration: Duration, overflow: Overflow,
+    duration: Duration, carry_days: i128, overflow: Overflow,
 ) -> Result[PlainDate, TemporalError] {
     let adjusted = add_years_months(year, month, day,
         duration.years, duration.months, overflow_constrains(overflow),
@@ -1545,7 +1551,7 @@ fn date_add_fields(year: i64, month: i64, day: i64,
             "date arithmetic is outside the supported range",
         ))
     }
-    let day_delta = (duration.weeks as i128) * 7 + duration.days as i128
+    let day_delta = (duration.weeks as i128) * 7 + duration.days as i128 + carry_days
     let final_date = add_days(adjusted.year, adjusted.month, adjusted.day, day_delta) orelse {
         return Err(temporal_error(TemporalErrorKind.OutOfRange,
             "date arithmetic is outside the supported range",
@@ -1746,7 +1752,7 @@ impl PlainDate {
     pub fn add_with_overflow(self, duration: Duration,
         overflow: Overflow,
     ) -> Result[PlainDate, TemporalError] {
-        return date_add_fields(self.year, self.month, self.day, duration, overflow)
+        return date_add_fields(self.year, self.month, self.day, duration, 0, overflow)
     }
 
     pub fn subtract(self, duration: Duration) -> Result[PlainDate, TemporalError] {
@@ -1757,7 +1763,7 @@ impl PlainDate {
         overflow: Overflow,
     ) -> Result[PlainDate, TemporalError] {
         return date_add_fields(self.year, self.month, self.day,
-            duration.negated(), overflow,
+            duration.negated(), 0, overflow,
         )
     }
 
@@ -2086,7 +2092,7 @@ fn date_time_from_fields(year: i64, month: i64, day: i64,
     let time = try PlainTime.from_fields(hour, minute, second,
         millisecond, microsecond, nanosecond, date.calendar,
     )
-    return Ok(PlainDateTime {
+    return checked_plain_date_time(PlainDateTime {
         year: date.year, month: date.month, day: date.day,
         hour: time.hour, minute: time.minute, second: time.second,
         millisecond: time.millisecond, microsecond: time.microsecond,
@@ -2101,6 +2107,18 @@ fn date_time_local_nanoseconds(value: PlainDateTime) -> i128 {
     return (date_seconds + clock) * NANOS_PER_SECOND +
     value.millisecond as i128 * NANOS_PER_MILLISECOND +
     value.microsecond as i128 * NANOS_PER_MICROSECOND + value.nanosecond as i128
+}
+
+fn checked_plain_date_time(value: PlainDateTime) -> Result[PlainDateTime, TemporalError] {
+    // Local times can extend almost one day past either instant limit.
+    let nanoseconds = date_time_local_nanoseconds(value)
+    if nanoseconds <= min_epoch_nanoseconds() - NANOS_PER_DAY ||
+    nanoseconds >= max_epoch_nanoseconds() + NANOS_PER_DAY {
+        return Err(temporal_error(TemporalErrorKind.OutOfRange,
+            "plain date-time is outside the supported range",
+        ))
+    }
+    return Ok(value)
 }
 
 fn date_time_from_local_nanoseconds(value: i128) -> PlainDateTime {
@@ -2211,26 +2229,16 @@ impl PlainDateTime {
     pub fn add_with_overflow(self, duration: Duration,
         overflow: Overflow,
     ) -> Result[PlainDateTime, TemporalError] {
-        let date_part = try date_add_fields(self.year, self.month, self.day,
-            duration, overflow,
-        )
-        let time_delta = try duration_time_nanoseconds(Duration.new(0, 0, 0, 0,
-            duration.hours, duration.minutes, duration.seconds,
-            duration.milliseconds, duration.microseconds, duration.nanoseconds,
-        ))
+        let time_delta = try duration_time_nanoseconds(duration)
         let time_ns = time_nanoseconds(self.hour, self.minute, self.second,
             self.millisecond, self.microsecond, self.nanosecond,
         ) + time_delta
         let carry_days = floor_div_i128(time_ns, NANOS_PER_DAY)
-        let final_date = add_days(date_part.year, date_part.month, date_part.day,
-            carry_days,
-        ) orelse {
-            return Err(temporal_error(TemporalErrorKind.OutOfRange,
-                "date-time arithmetic is outside the supported range",
-            ))
-        }
+        let final_date = try date_add_fields(self.year, self.month, self.day,
+            duration, carry_days, overflow,
+        )
         let final_time = time_from_day_nanoseconds(time_ns)
-        return Ok(PlainDateTime {
+        return checked_plain_date_time(PlainDateTime {
             year: final_date.year, month: final_date.month, day: final_date.day,
             hour: final_time.hour, minute: final_time.minute,
             second: final_time.second, millisecond: final_time.millisecond,
@@ -2269,7 +2277,7 @@ impl PlainDateTime {
                 other.to_plain_date(), largest,
             )
             let mut candidate_date = try date_add_fields(self.year, self.month, self.day,
-                date_part, Overflow.Constrain,
+                date_part, 0, Overflow.Constrain,
             )
             let mut candidate = PlainDateTime {
                 year: candidate_date.year, month: candidate_date.month,
@@ -2282,7 +2290,7 @@ impl PlainDateTime {
             date_time_local_nanoseconds(other) {
                 let adjusted = try date_add_fields(candidate_date.year,
                     candidate_date.month, candidate_date.day,
-                    Duration.new(0, 0, 0, -1, 0, 0, 0, 0, 0, 0), Overflow.Constrain,
+                    Duration.new(0, 0, 0, -1, 0, 0, 0, 0, 0, 0), 0, Overflow.Constrain,
                 )
                 candidate = PlainDateTime {
                     year: adjusted.year, month: adjusted.month, day: adjusted.day,
@@ -2328,7 +2336,7 @@ impl PlainDateTime {
         }
         let increment = try duration_unit_nanoseconds(unit)
         let rounded = try round_i128(date_time_local_nanoseconds(self), increment, mode)
-        return Ok(date_time_from_local_nanoseconds(rounded))
+        return checked_plain_date_time(date_time_from_local_nanoseconds(rounded))
     }
 
     pub fn to_string(self) -> String {

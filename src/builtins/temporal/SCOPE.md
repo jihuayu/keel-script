@@ -8,8 +8,10 @@ clock, the host `TZ` environment variable, or a host time-zone database.
 
 - Only the ISO 8601 calendar is accepted.  The canonical identifier is
   `iso8601`; calendar annotations with any other value are rejected.
-- Gregorian proleptic dates are supported from 100,000,000 days before the Unix
-  epoch through 100,000,000 days after it, matching Temporal's instant range.
+- Instants span 100,000,000 days on either side of the Unix epoch.
+  Plain dates span `-271821-04-19` through `+275760-09-13`, inclusive.
+  Plain date-times span the same dates, beginning one nanosecond after
+  midnight on the first day and ending at the last nanosecond of the final day.
 - Expanded years use a sign and at least six digits when formatted.  Four-digit
   unsigned years are used for 0000 through 9999.
 

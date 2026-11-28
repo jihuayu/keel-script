@@ -13,6 +13,7 @@ pub const NANOS_PER_HOUR: i128 = 60 * NANOS_PER_MINUTE
 pub const NANOS_PER_DAY: i128 = 24 * NANOS_PER_HOUR
 pub const SECONDS_PER_DAY: i64 = 86400
 pub const MAX_EPOCH_DAYS: i64 = 100000000
+pub const MIN_PLAIN_DATE_DAYS: i64 = -MAX_EPOCH_DAYS - 1
 pub const MIN_ISO_YEAR: i64 = -999999
 pub const MAX_ISO_YEAR: i64 = 999999
 
@@ -279,7 +280,7 @@ pub fn add_years_months(year: i64, month: i64, day: i64, years: i64, months: i64
 
 pub fn add_days(year: i64, month: i64, day: i64, delta: i128) -> Option[IsoDate] {
     let total = days_from_civil(year, month, day) as i128 + delta
-    if total < - (MAX_EPOCH_DAYS as i128) || total > MAX_EPOCH_DAYS as i128 {
+    if total < MIN_PLAIN_DATE_DAYS as i128 || total > MAX_EPOCH_DAYS as i128 {
         return None
     }
     return Some(civil_from_days(total as i64))

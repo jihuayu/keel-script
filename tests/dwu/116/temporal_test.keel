@@ -149,6 +149,59 @@ fn test_calendar_overflow() -> void {
     assert_eq(difference.days, 1)
 }
 
+fn test_plain_ranges() -> void {
+    match PlainDate.new(300000, 1, 1) {
+        Ok(_) => assert_msg(false, "out-of-range plain date must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
+    }
+    match PlainDateTime.from_string("+300000-01-01T00:00") {
+        Ok(_) => assert_msg(false, "out-of-range plain date-time must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
+    }
+    let first_date = PlainDate.from_string("-271821-04-19") catch |err| {
+        assert_msg(false, "minimum plain date: " ++ err.format())
+        return
+    }
+    let same_date = first_date.add(Duration.zero()) catch |err| {
+        assert_msg(false, "minimum plain date plus zero: " ++ err.format())
+        return
+    }
+    assert_eq(same_date.to_string(), "-271821-04-19")
+    let day = Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+    match first_date.subtract(day) {
+        Ok(_) => assert_msg(false, "date arithmetic past the minimum must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
+    }
+
+    match PlainDateTime.new(-271821, 4, 19, 0, 0, 0, 0, 0, 0) {
+        Ok(_) => assert_msg(false, "midnight on the first plain date must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
+    }
+    let first = PlainDateTime.from_string("-271821-04-19T00:00:00.000000001") catch |err| {
+        assert_msg(false, "minimum plain date-time: " ++ err.format())
+        return
+    }
+    let same = first.add(Duration.zero()) catch |err| {
+        assert_msg(false, "minimum plain date-time plus zero: " ++ err.format())
+        return
+    }
+    assert_msg(same.equals(first), "minimum plain date-time is preserved")
+    match first.round_with("second", RoundingMode.Floor) {
+        Ok(_) => assert_msg(false, "rounding past the minimum must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
+    }
+
+    let last = PlainDateTime.from_string("+275760-09-13T23:59:59.999999999") catch |err| {
+        assert_msg(false, "maximum plain date-time: " ++ err.format())
+        return
+    }
+    let nanosecond = Duration.new(0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+    match last.add(nanosecond) {
+        Ok(_) => assert_msg(false, "date-time arithmetic past the maximum must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
+    }
+}
+
 fn test_plain_types() -> void {
     let time = PlainTime.from_string("12:34:56.123456789") catch |err| {
         assert_msg(false, "plain time: " ++ err.format())
@@ -546,6 +599,8 @@ fn main() -> i64 {
     println("expanded years and annotations ok")
     test_calendar_overflow()
     println("calendar overflow ok")
+    test_plain_ranges()
+    println("plain ranges ok")
     test_plain_types()
     println("plain types ok")
     test_new_york_gap()
@@ -570,6 +625,6 @@ fn main() -> i64 {
     println("duration grammar ok")
     test_plain_time_difference_units()
     println("plain-time difference units ok")
-    println("DWU 116: 15 groups passed, 0 skipped")
+    println("DWU 116: 16 groups passed, 0 skipped")
     return 0
 }
