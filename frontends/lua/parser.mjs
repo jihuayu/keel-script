@@ -2,6 +2,8 @@ import { createNode, isAssignable } from './ast.mjs';
 import { LuaParseError, positionAt } from './errors.mjs';
 import { TokenType, tokenize } from './lexer.mjs';
 
+export { LuaParseError, LuaSyntaxError } from './errors.mjs';
+
 const MAX_LOCAL_VARIABLES = 200;
 const MAX_FUNCTION_DEPTH = 200;
 
@@ -830,3 +832,4 @@ export function parseTokens(tokens, options = {}) {
 
 export const parseChunk = parse;
 export const parseLua = parse;
+export const LuaParser = Parser;

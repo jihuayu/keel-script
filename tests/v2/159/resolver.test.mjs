@@ -440,6 +440,12 @@ test('active local and upvalue limits match Lua 5.4.8', () => {
             return function() return ${references} end
         end`;
     assert.throws(() => resolve(source), { code: 'too-many-upvalues' });
+    const within = `local ${rootNames.slice(0, 56).join(',')}
+        local function f()
+            local ${parentNames.join(',')}
+            return function() return ${[...rootNames.slice(0, 56), ...parentNames].join(',')} end
+        end`;
+    assert.doesNotThrow(() => resolve(within));
 });
 
 test('resolution is idempotent and exposes one AST-returning API', () => {

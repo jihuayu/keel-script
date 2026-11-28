@@ -70,6 +70,7 @@ test('parses all Lua statement forms into typed AST nodes', () => {
         [['x', 'const'], ['y', 'close']]);
     assert.equal(chunk.body[3].body.type, 'Block');
     assert.equal(chunk.body[6].branches.length, 2);
+    assert.equal(chunk.body[6].branches[0].type, 'IfBranch');
     assert.equal(chunk.body[6].elseBody.type, 'Block');
     assert.equal(chunk.body[7].variable.name, 'i');
     assert.equal(chunk.body[8].names.length, 2);
@@ -342,6 +343,17 @@ test('parser errors expose phase, source location and near token', () => {
         assert.equal(error.column, 8);
         assert.equal(error.near, ')');
         assert.match(error.message, /^chunk\.lua:2:8:/);
+    }
+});
+
+test('invalid assignment errors point at the offending target span', () => {
+    try {
+        parse('(a)\n=\n1');
+        assert.fail('expected parse failure');
+    } catch (error) {
+        assert.equal(error.code, 'invalid-lvalue');
+        assert.equal(error.line, 1);
+        assert.equal(error.column, 1);
     }
 });
 

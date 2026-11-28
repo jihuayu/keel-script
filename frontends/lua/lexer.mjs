@@ -1,5 +1,7 @@
 import { LuaLexError, makeSpan } from './errors.mjs';
 
+export { LuaLexError, LuaSyntaxError } from './errors.mjs';
+
 export const TokenType = Object.freeze({
     EOF: 'eof',
     NAME: 'name',
@@ -682,3 +684,4 @@ export function tokenizeWithComments(source, options = {}) {
 
 export const tokenizeLua = tokenize;
 export const lex = tokenize;
+export const LuaLexer = Lexer;

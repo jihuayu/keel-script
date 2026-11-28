@@ -2,6 +2,8 @@ import { createNode, isExpandableExpression } from './ast.mjs';
 import { LuaResolveError } from './errors.mjs';
 import { parse } from './parser.mjs';
 
+export { LuaResolveError, LuaSyntaxError } from './errors.mjs';
+
 const MAX_LOCAL_VARIABLES = 200;
 const MAX_UPVALUES = 255;
 
@@ -203,6 +205,8 @@ export class Resolver {
             function: info,
             functionId: info.id,
             localIndex: info.locals.length,
+            index: info.locals.length,
+            slot: info.locals.length,
             activeIndex: info.activeCount + 1,
             captured: false,
             captureCount: 0,
@@ -786,6 +790,8 @@ export class Resolver {
                 }
                 node.closeProtocol = true;
                 node.closeValueIndex = 3;
+                node.closeValue = node.expressions[3] ?? null;
+                node.consumedWidth = 4;
                 this.resolveStatements(node.body.body, loopBlock);
                 this.leaveBlock(loopBlock);
                 return;
@@ -923,6 +929,8 @@ export class Resolver {
             function: root,
             functionId: root.id,
             localIndex: -1,
+            index: 0,
+            slot: 0,
             activeIndex: 0,
             captured: false,
             captureCount: 0,
@@ -1010,3 +1018,6 @@ export function analyze(input, options = {}) {
 }
 
 export const resolveAst = resolve;
+export const resolveLua = resolve;
+export const analyzeLua = resolve;
+export const LuaResolver = Resolver;
