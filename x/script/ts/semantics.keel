@@ -14,7 +14,7 @@ import x.script.{
     BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_LOOSE, BIN_EQ_STRICT,
     BIN_GE, BIN_GT, BIN_IN, BIN_INSTANCEOF, BIN_LE, BIN_LT, BIN_MOD, BIN_MUL,
     BIN_NE_LOOSE, BIN_NE_STRICT, BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
-    CNT_INTRINSIC_PROMISE_RESOLVE, CNT_PROTO_ARRAY, CNT_PROTO_ARRAYBUFFER, CNT_PROTO_BOOLEAN, CNT_PROTO_ERROR,
+    CNT_INTRINSIC_PROMISE_ADOPT, CNT_INTRINSIC_PROMISE_RESOLVE, CNT_PROTO_ARRAY, CNT_PROTO_ARRAYBUFFER, CNT_PROTO_BOOLEAN, CNT_PROTO_ERROR,
     CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_FUNCTION, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
     CNT_PROTO_NUMBER, CNT_PROTO_OBJECT, CNT_PROTO_PROMISE, CNT_PROTO_REGEXP,
     CNT_PROTO_SET, CNT_PROTO_STRING, CNT_PROTO_UINT8ARRAY, CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
@@ -1019,7 +1019,7 @@ impl LangSemantics for TsSemantics {
         }
 
         // 8. Promise & Async helpers
-        if builtin_id >= BI_PROMISE_CTOR && builtin_id <= BI_PROMISE_THENABLE_JOB {
+        if builtin_id >= BI_PROMISE_CTOR && builtin_id <= BI_PROMISE_ADOPT {
             return dispatch_promise_builtin(self, vm, builtin_id, this_val, args, nf_cell)
         }
 
@@ -2668,7 +2668,7 @@ fn wrap_ts_promise(vm: RegisterVm, value: ScriptValue) -> Result[u32, ScriptErro
         return Ok(value.obj_id())
     }
     let promise = try vm.alloc_promise_object()
-    try resolve_ts_promise(vm, promise, value)
+    try vm.resolve_promise(promise, value)
     return Ok(promise)
 }
 
@@ -2685,10 +2685,14 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
             try vm.set_prop_fast_or_slow(state, ATOM_DONE, ScriptValue.from_bool(true), -1)
         }
         if bid == BI_PROMISE_RESOLVE_FN {
-            try resolve_ts_promise(vm, nf_cell.aux_i64 as u32, arg_at(args, 0))
+            try vm.resolve_promise(nf_cell.aux_i64 as u32, arg_at(args, 0))
         } else {
             try vm.settle_promise(nf_cell.aux_i64 as u32, false, arg_at(args, 0))
         }
+        return Ok(ScriptValue.undefined())
+    }
+    if bid == BI_PROMISE_ADOPT {
+        try resolve_ts_promise(vm, arg_at(args, 0).obj_id(), arg_at(args, 1))
         return Ok(ScriptValue.undefined())
     }
     if bid == BI_PROMISE_THENABLE_JOB {
@@ -2734,7 +2738,7 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
         while i < args.len() { rest.push(args.iter_get(i)); i += 1 }
         let call_res = vm.call_value(cb, ScriptValue.undefined(), rest)
         match call_res {
-            Ok(val) => { try resolve_ts_promise(vm, pid, val) },
+            Ok(val) => { try vm.resolve_promise(pid, val) },
             Err(err) => { try reject_promise_with_error(vm, pid, err) },
         }
         return Ok(ScriptValue.from_object(pid))
@@ -3875,6 +3879,8 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     let resolve = try realm.alloc_native_fn("resolve", BI_PROMISE_RESOLVE, -1)
     try realm.define_own_prop(prom_ctor, ATOM_RESOLVE, ScriptValue.from_object(resolve), PROP_METHOD)
     realm.set_counter(CNT_INTRINSIC_PROMISE_RESOLVE, resolve as i64)
+    let adopt = try realm.alloc_native_fn("", BI_PROMISE_ADOPT, -1)
+    realm.set_counter(CNT_INTRINSIC_PROMISE_ADOPT, adopt as i64)
     try put_method(realm, prom_ctor, "reject", BI_PROMISE_REJECT)
     try put_method(realm, prom_ctor, "all", BI_PROMISE_ALL)
     try put_method(realm, prom_ctor, "race", BI_PROMISE_RACE)

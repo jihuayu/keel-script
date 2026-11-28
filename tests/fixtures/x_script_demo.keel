@@ -705,6 +705,15 @@ fn promises_binary() -> Result[void, ScriptError] {
         "try { await Promise.try(() => { throw failure; }); } catch (error) { rejection = error; }\n" ++
         "check(rejection === failure && await Promise.try(async (a, b) => a + await Promise.resolve(b), 20, 22) === 42,\n" ++
         "      'Promise.try catches sync throws, forwards arguments and adopts async results');\n" ++
+        "const thenable = { then(resolve) { resolve(42); } };\n" ++
+        "const badThenable = { then(resolve, reject) { reject(failure); resolve(0); } };\n" ++
+        "async function adopt(value) { return value; }\n" ++
+        "check(await Promise.resolve(0).then(() => thenable) === 42 && await adopt(thenable) === 42, 'reactions and async returns both adopt callable thenables');\n" ++
+        "let reactionError, asyncError, getterError;\n" ++
+        "try { await Promise.resolve(0).then(() => badThenable); } catch (e) { reactionError = e; }\n" ++
+        "try { await adopt(badThenable); } catch (e) { asyncError = e; }\n" ++
+        "try { await adopt({ get then() { throw failure; } }); } catch (e) { getterError = e; }\n" ++
+        "check(reactionError === failure && asyncError === failure && getterError === failure, 'thenable rejection and lookup errors propagate by identity');\n" ++
         "const items = await Array.fromAsync([Promise.resolve(4), 7], async (value, index) => (await Promise.resolve(value)) + index);\n" ++
         "check(items.join(',') === '4,8', 'Array.fromAsync awaits inputs and each mapper result in order');\n" ++
         "\n" ++

@@ -538,6 +538,19 @@ impl RegisterVm {
         return self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_PROMISE), EXOTIC_PROMISE, pidx)
     }
 
+    pub fn resolve_promise(self, promise: u32, value: ScriptValue) -> Result[void, ScriptError] {
+        let adopt = self.realm.counter(CNT_INTRINSIC_PROMISE_ADOPT)
+        if adopt < 0 || !value.is_object() || self.realm.objects.iter_get(value.obj_id() as i64).exotic_kind == EXOTIC_PROMISE {
+            return self.settle_promise(promise, true, value)
+        }
+        let args = Vec[ScriptValue].with_capacity(2)
+        defer args.destroy()
+        args.push(ScriptValue.from_object(promise))
+        args.push(value)
+        let _ = try self.call_value(ScriptValue.from_object(adopt as u32), ScriptValue.undefined(), args)
+        return Ok(void)
+    }
+
     pub fn settle_promise(self, promise_obj_id: u32, fulfill: bool, value: ScriptValue) -> Result[void, ScriptError] {
         let obj = self.realm.get_object(promise_obj_id) orelse { return Ok(void) }
         if obj.exotic_kind != EXOTIC_PROMISE { return Ok(void) }
@@ -545,7 +558,7 @@ impl RegisterVm {
         if cell.state != PROMISE_PENDING {
             return Ok(void)
         }
-        // Thenable adoption when fulfilling with another Promise / thenable object.
+        // Adopt native promises here. The language hook handles other thenables.
         if fulfill && value.is_object() {
             if value.obj_id() == promise_obj_id {
                 let self_err = try self.lang.make_runtime_error_val(self, ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Chaining cycle detected for promise"))
@@ -627,6 +640,9 @@ impl RegisterVm {
                 }
                 continue
             }
+            let roots = self.realm.pinned_roots
+            if job.child_promise >= 0 { roots.push(ScriptValue.from_object(job.child_promise as u32)) }
+            defer { if job.child_promise >= 0 { let _ = roots.pop() } }
             let args = Vec[ScriptValue].with_capacity(1)
             args.push(job.arg)
             let call_res = self.call_value(job.handler, ScriptValue.undefined(), args)
@@ -634,7 +650,7 @@ impl RegisterVm {
             match call_res {
                 Ok(out) => {
                     if job.child_promise >= 0 {
-                        try self.settle_promise(job.child_promise as u32, true, out)
+                        try self.resolve_promise(job.child_promise as u32, out)
                     }
                 },
                 Err(err) => {
@@ -745,6 +761,9 @@ impl RegisterVm {
     }
 
     fn resume_async_frame(self, susp_obj_id: u32, sent: ScriptValue, is_throw: bool) -> Result[void, ScriptError] {
+        let roots = self.realm.pinned_roots
+        roots.push(ScriptValue.from_object(susp_obj_id))
+        defer { let _ = roots.pop() }
         let obj = self.realm.objects.iter_get(susp_obj_id as i64)
         let sp = self.realm.suspended.iter_get(obj.exotic_idx as i64)
         let promise_id = sp.async_promise_obj as u32
@@ -753,7 +772,7 @@ impl RegisterVm {
             Ok(sig) => {
                 match sig {
                     StepSignal.ReturnVal(v) => {
-                        try self.settle_promise(promise_id, true, v)
+                        try self.resolve_promise(promise_id, v)
                     },
                     StepSignal.Suspended(awaited_val) => {
                         let wrapped_id = try self.wrap_into_promise(awaited_val)
