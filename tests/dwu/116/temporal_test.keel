@@ -198,6 +198,18 @@ fn test_reverse_calendar_differences() -> void {
         return
     }
     assert_msg(reached_date.equals(date_end), "reverse date difference adds back")
+    let date_since = date_start.since_with_largest(date_end, DurationUnit.Month) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(date_since.to_string(), "P29D")
+    let date_since_forward = date_end.since_with_largest(
+        date_start, DurationUnit.Month,
+    ) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(date_since_forward.to_string(), "-P1M")
 
     let start = PlainDateTime.from_string("2024-02-29T10:00") catch |err| {
         assert_msg(false, err.format())
@@ -217,6 +229,21 @@ fn test_reverse_calendar_differences() -> void {
         return
     }
     assert_msg(reached.equals(end), "reverse date-time difference adds back")
+    let since = start.since_with_largest(end, DurationUnit.Month) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(since.to_string(), "P28DT22H")
+
+    let same_clock = PlainDateTime.from_string("2024-01-31T10:00") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let same_clock_since = start.since_with_largest(same_clock, DurationUnit.Month) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(same_clock_since.to_string(), "P29D")
 }
 
 fn test_plain_ranges() -> void {

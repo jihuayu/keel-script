@@ -1786,13 +1786,17 @@ impl PlainDate {
     }
 
     pub fn since(self, other: PlainDate) -> Result[Duration, TemporalError] {
-        return date_until_duration(other, self, DurationUnit.Day)
+        return self.since_with_largest(other, DurationUnit.Day)
     }
 
     pub fn since_with_largest(self, other: PlainDate,
         largest: DurationUnit,
     ) -> Result[Duration, TemporalError] {
-        return date_until_duration(other, self, largest)
+        if !unit_is_calendar(largest) {
+            return other.until_with_largest(self, largest)
+        }
+        let difference = try self.until_with_largest(other, largest)
+        return Ok(difference.negated())
     }
 
     pub fn to_plain_date_time(self, time: PlainTime) -> Result[PlainDateTime, TemporalError] {
@@ -2296,13 +2300,17 @@ impl PlainDateTime {
     }
 
     pub fn since(self, other: PlainDateTime) -> Result[Duration, TemporalError] {
-        return other.until(self)
+        return self.since_with_largest(other, DurationUnit.Day)
     }
 
     pub fn since_with_largest(self, other: PlainDateTime,
         largest: DurationUnit,
     ) -> Result[Duration, TemporalError] {
-        return other.until_with_largest(self, largest)
+        if !unit_is_calendar(largest) {
+            return other.until_with_largest(self, largest)
+        }
+        let difference = try self.until_with_largest(other, largest)
+        return Ok(difference.negated())
     }
 
     pub fn round(self, smallest_unit: String) -> Result[PlainDateTime, TemporalError] {
@@ -3409,13 +3417,17 @@ impl ZonedDateTime {
     }
 
     pub fn since(self, other: ZonedDateTime) -> Result[Duration, TemporalError] {
-        return other.until(self)
+        return self.since_with_largest(other, DurationUnit.Hour)
     }
 
     pub fn since_with_largest(self, other: ZonedDateTime,
         largest: DurationUnit,
     ) -> Result[Duration, TemporalError] {
-        return other.until_with_largest(self, largest)
+        if !unit_is_calendar(largest) {
+            return other.until_with_largest(self, largest)
+        }
+        let difference = try self.until_with_largest(other, largest)
+        return Ok(difference.negated())
     }
 
     pub fn round(self, smallest_unit: String) -> Result[ZonedDateTime, TemporalError] {
