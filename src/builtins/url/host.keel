@@ -4,6 +4,7 @@ package builtins.url
 
 import std.collections.{Vec}
 
+import unicode_normalization.{normalize_nfc, normalize_nfd}
 import url_encoding.{
     EncodeSet, ascii_lower, ascii_lower_text, byte_slice, find_byte, hex_value, is_digit,
     is_hex, label_to_ascii, lower_scalar, percent_decode_lenient, percent_encode, prefix_at,
@@ -69,218 +70,20 @@ fn is_combining_mark(code: i64) -> bool {
     (code >= 0xfe20 && code <= 0xfe2f)
 }
 
-fn compose_hangul(left: i64, right: i64) -> i64 {
-    let l_base = 0x1100
-    let v_base = 0x1161
-    let t_base = 0x11a7
-    let s_base = 0xac00
-    let l_count = 19
-    let v_count = 21
-    let t_count = 28
-    let n_count = v_count * t_count
-    let s_count = l_count * n_count
-    if left >= l_base && left < l_base + l_count && right >= v_base &&
-    right < v_base + v_count {
-        return s_base + (left - l_base) * n_count + (right - v_base) * t_count
-    }
-    if left >= s_base && left < s_base + s_count && (left - s_base) % t_count == 0 &&
-    right > t_base && right < t_base + t_count {
-        return left + right - t_base
-    }
-    return 0
-}
-
-fn compose_latin(base: i64, mark: i64) -> i64 {
-    if base == 0x61 && mark == 0x0300 { return 0x00e0 }
-    if base == 0x61 && mark == 0x0301 { return 0x00e1 }
-    if base == 0x61 && mark == 0x0302 { return 0x00e2 }
-    if base == 0x61 && mark == 0x0303 { return 0x00e3 }
-    if base == 0x61 && mark == 0x0308 { return 0x00e4 }
-    if base == 0x61 && mark == 0x030a { return 0x00e5 }
-    if base == 0x63 && mark == 0x0327 { return 0x00e7 }
-    if base == 0x65 && mark == 0x0300 { return 0x00e8 }
-    if base == 0x65 && mark == 0x0301 { return 0x00e9 }
-    if base == 0x65 && mark == 0x0302 { return 0x00ea }
-    if base == 0x65 && mark == 0x0308 { return 0x00eb }
-    if base == 0x69 && mark == 0x0300 { return 0x00ec }
-    if base == 0x69 && mark == 0x0301 { return 0x00ed }
-    if base == 0x69 && mark == 0x0302 { return 0x00ee }
-    if base == 0x69 && mark == 0x0308 { return 0x00ef }
-    if base == 0x6e && mark == 0x0303 { return 0x00f1 }
-    if base == 0x6f && mark == 0x0300 { return 0x00f2 }
-    if base == 0x6f && mark == 0x0301 { return 0x00f3 }
-    if base == 0x6f && mark == 0x0302 { return 0x00f4 }
-    if base == 0x6f && mark == 0x0303 { return 0x00f5 }
-    if base == 0x6f && mark == 0x0308 { return 0x00f6 }
-    if base == 0x75 && mark == 0x0300 { return 0x00f9 }
-    if base == 0x75 && mark == 0x0301 { return 0x00fa }
-    if base == 0x75 && mark == 0x0302 { return 0x00fb }
-    if base == 0x75 && mark == 0x0308 { return 0x00fc }
-    if base == 0x79 && mark == 0x0301 { return 0x00fd }
-    if base == 0x79 && mark == 0x0308 { return 0x00ff }
-    if base == 0x61 && mark == 0x0304 { return 0x0101 }
-    if base == 0x61 && mark == 0x0306 { return 0x0103 }
-    if base == 0x61 && mark == 0x0328 { return 0x0105 }
-    if base == 0x63 && mark == 0x0301 { return 0x0107 }
-    if base == 0x63 && mark == 0x0302 { return 0x0109 }
-    if base == 0x63 && mark == 0x0307 { return 0x010b }
-    if base == 0x63 && mark == 0x030c { return 0x010d }
-    if base == 0x64 && mark == 0x030c { return 0x010f }
-    if base == 0x65 && mark == 0x0304 { return 0x0113 }
-    if base == 0x65 && mark == 0x0306 { return 0x0115 }
-    if base == 0x65 && mark == 0x0307 { return 0x0117 }
-    if base == 0x65 && mark == 0x0328 { return 0x0119 }
-    if base == 0x65 && mark == 0x030c { return 0x011b }
-    if base == 0x67 && mark == 0x0302 { return 0x011d }
-    if base == 0x67 && mark == 0x0306 { return 0x011f }
-    if base == 0x67 && mark == 0x0307 { return 0x0121 }
-    if base == 0x67 && mark == 0x0327 { return 0x0123 }
-    if base == 0x68 && mark == 0x0302 { return 0x0125 }
-    if base == 0x69 && mark == 0x0303 { return 0x0129 }
-    if base == 0x69 && mark == 0x0304 { return 0x012b }
-    if base == 0x69 && mark == 0x0306 { return 0x012d }
-    if base == 0x69 && mark == 0x0328 { return 0x012f }
-    if base == 0x6a && mark == 0x0302 { return 0x0135 }
-    if base == 0x6b && mark == 0x0327 { return 0x0137 }
-    if base == 0x6c && mark == 0x0301 { return 0x013a }
-    if base == 0x6c && mark == 0x0327 { return 0x013c }
-    if base == 0x6c && mark == 0x030c { return 0x013e }
-    if base == 0x6e && mark == 0x0301 { return 0x0144 }
-    if base == 0x6e && mark == 0x0327 { return 0x0146 }
-    if base == 0x6e && mark == 0x030c { return 0x0148 }
-    if base == 0x6f && mark == 0x0304 { return 0x014d }
-    if base == 0x6f && mark == 0x0306 { return 0x014f }
-    if base == 0x6f && mark == 0x030b { return 0x0151 }
-    if base == 0x72 && mark == 0x0301 { return 0x0155 }
-    if base == 0x72 && mark == 0x0327 { return 0x0157 }
-    if base == 0x72 && mark == 0x030c { return 0x0159 }
-    if base == 0x73 && mark == 0x0301 { return 0x015b }
-    if base == 0x73 && mark == 0x0302 { return 0x015d }
-    if base == 0x73 && mark == 0x0327 { return 0x015f }
-    if base == 0x73 && mark == 0x030c { return 0x0161 }
-    if base == 0x74 && mark == 0x0327 { return 0x0163 }
-    if base == 0x74 && mark == 0x030c { return 0x0165 }
-    if base == 0x75 && mark == 0x0303 { return 0x0169 }
-    if base == 0x75 && mark == 0x0304 { return 0x016b }
-    if base == 0x75 && mark == 0x0306 { return 0x016d }
-    if base == 0x75 && mark == 0x030a { return 0x016f }
-    if base == 0x75 && mark == 0x030b { return 0x0171 }
-    if base == 0x75 && mark == 0x0328 { return 0x0173 }
-    if base == 0x77 && mark == 0x0302 { return 0x0175 }
-    if base == 0x79 && mark == 0x0302 { return 0x0177 }
-    if base == 0x7a && mark == 0x0301 { return 0x017a }
-    if base == 0x7a && mark == 0x0307 { return 0x017c }
-    if base == 0x7a && mark == 0x030c { return 0x017e }
-    if base == 0x6f && mark == 0x031b { return 0x01a1 }
-    if base == 0x75 && mark == 0x031b { return 0x01b0 }
-    if base == 0x61 && mark == 0x030c { return 0x01ce }
-    if base == 0x69 && mark == 0x030c { return 0x01d0 }
-    if base == 0x6f && mark == 0x030c { return 0x01d2 }
-    if base == 0x75 && mark == 0x030c { return 0x01d4 }
-    if base == 0x67 && mark == 0x030c { return 0x01e7 }
-    if base == 0x6b && mark == 0x030c { return 0x01e9 }
-    if base == 0x6f && mark == 0x0328 { return 0x01eb }
-    if base == 0x6a && mark == 0x030c { return 0x01f0 }
-    if base == 0x67 && mark == 0x0301 { return 0x01f5 }
-    if base == 0x6e && mark == 0x0300 { return 0x01f9 }
-    if base == 0x61 && mark == 0x030f { return 0x0201 }
-    if base == 0x61 && mark == 0x0311 { return 0x0203 }
-    if base == 0x65 && mark == 0x030f { return 0x0205 }
-    if base == 0x65 && mark == 0x0311 { return 0x0207 }
-    if base == 0x69 && mark == 0x030f { return 0x0209 }
-    if base == 0x69 && mark == 0x0311 { return 0x020b }
-    if base == 0x6f && mark == 0x030f { return 0x020d }
-    if base == 0x6f && mark == 0x0311 { return 0x020f }
-    if base == 0x72 && mark == 0x030f { return 0x0211 }
-    if base == 0x72 && mark == 0x0311 { return 0x0213 }
-    if base == 0x75 && mark == 0x030f { return 0x0215 }
-    if base == 0x75 && mark == 0x0311 { return 0x0217 }
-    if base == 0x73 && mark == 0x0326 { return 0x0219 }
-    if base == 0x74 && mark == 0x0326 { return 0x021b }
-    if base == 0x68 && mark == 0x030c { return 0x021f }
-    if base == 0x61 && mark == 0x0307 { return 0x0227 }
-    if base == 0x65 && mark == 0x0327 { return 0x0229 }
-    if base == 0x6f && mark == 0x0307 { return 0x022f }
-    if base == 0x79 && mark == 0x0304 { return 0x0233 }
-    if base == 0x0438 && mark == 0x0306 { return 0x0439 }
-    if base == 0x0435 && mark == 0x0308 { return 0x0451 }
-    if base == 0x3b1 && mark == 0x0301 { return 0x03ac }
-    if base == 0x3b5 && mark == 0x0301 { return 0x03ad }
-    if base == 0x3b7 && mark == 0x0301 { return 0x03ae }
-    if base == 0x3b9 && mark == 0x0301 { return 0x03af }
-    if base == 0x3bf && mark == 0x0301 { return 0x03cc }
-    if base == 0x3c5 && mark == 0x0301 { return 0x03cd }
-    if base == 0x3c9 && mark == 0x0301 { return 0x03ce }
-    if base == 0x3b9 && mark == 0x0308 { return 0x03ca }
-    if base == 0x3c5 && mark == 0x0308 { return 0x03cb }
-    return 0
-}
-
-fn compose_domain_pair(left: i64, right: i64) -> i64 {
-    let hangul = compose_hangul(left, right)
-    if hangul != 0 {
-        return hangul
-    }
-    return compose_latin(left, right)
-}
-
-fn normalize_domain_nfc(raw: String) -> String {
-    let scalars = Vec[i64].create()
-    defer scalars.destroy()
-    let mut index = 0
-    while index < text_len(raw) {
-        let step = scalar_at(raw, index)
-        scalars.push(step.code)
-        index += step.width
-    }
-    let normalized = Vec[i64].with_capacity(scalars.len())
-    defer normalized.destroy()
-    index = 0
-    while index < scalars.len() {
-        let code = scalars.iter_get(index)
-        if normalized.len() > 0 {
-            let last = normalized.len() - 1
-            let composed = compose_domain_pair(normalized.iter_get(last), code)
-            if composed != 0 {
-                let _ = normalized.set(last, composed)
-                index += 1
-                continue
-            }
-        }
-        normalized.push(code)
-        index += 1
-    }
-    let buffer = new_buffer()
-    defer free_buffer(buffer)
-    index = 0
-    while index < normalized.len() {
-        push_scalar(buffer, normalized.iter_get(index))
-        index += 1
-    }
-    return snapshot(buffer)
-}
-
 fn map_domain_input(raw: String) -> String {
+    // Decompose before mapping so equivalent inputs get the same case mapping.
+    let decomposed = normalize_nfd(raw)
     let buffer = new_buffer()
     defer free_buffer(buffer)
     let mut index = 0
-    while index < text_len(raw) {
-        let step = scalar_at(raw, index)
+    while index < text_len(decomposed) {
+        let step = scalar_at(decomposed, index)
         if step.code == 0x3002 || step.code == 0xff0e || step.code == 0xff61 {
             push_byte(buffer, 46)
         } else if step.code == 0x00ad {
             let _ = step.code
         } else if step.code >= 0xff01 && step.code <= 0xff5e {
             push_scalar(buffer, lower_scalar(step.code - 0xfee0))
-        } else if step.code == 0x212a {
-            push_byte(buffer, 107)
-        } else if step.code == 0x212b {
-            push_scalar(buffer, 0xe5)
-        } else if step.code == 0x2126 {
-            push_scalar(buffer, 0x3c9)
-        } else if step.code == 0x0130 {
-            push_byte(buffer, 105)
-            push_scalar(buffer, 0x307)
         } else if step.code == 0x017f {
             push_byte(buffer, 115)
         } else if step.code == 0x00b5 {
@@ -292,7 +95,7 @@ fn map_domain_input(raw: String) -> String {
         }
         index += step.width
     }
-    return normalize_domain_nfc(snapshot(buffer))
+    return normalize_nfc(snapshot(buffer))
 }
 
 pub fn domain_to_ascii(raw: String) -> Result[String, String] {

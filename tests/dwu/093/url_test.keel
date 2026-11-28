@@ -588,6 +588,48 @@ test "canonically equivalent Unicode hosts share an ASCII form" {
     check_error("https://́a.com/", UrlErrorKind.InvalidHost)
 }
 
+fn check_domain_host(label: String, ascii_label: String) -> void {
+    let input = "https://" ++ label ++ ".example/"
+    let url = URL.parse(input) catch |error| {
+        assert_msg(false, input ++ " unexpectedly failed: " ++ error.format())
+        return
+    }
+    let expected_host = ascii_label ++ ".example"
+    let expected_origin = "https://" ++ expected_host
+    assert_msg(url.host_text() == expected_host, input ++ " expected host " ++ expected_host)
+    assert_msg(url.origin() == expected_origin, input ++ " expected origin " ++ expected_origin)
+}
+
+test "recursive canonical decomposition yields one domain host and origin" {
+    // U+1EBF and U+0065 U+0302 U+0301, plus the uppercase forms.
+    check_domain_host("ế", "xn--ilg")
+    check_domain_host("ế", "xn--ilg")
+    check_domain_host("Ế", "xn--ilg")
+    check_domain_host("Ế", "xn--ilg")
+    // Domain mapping removes U+00AD before the final composition.
+    check_domain_host("ê­́", "xn--ilg")
+}
+
+test "domain normalization orders combining classes and respects blocking" {
+    // U+0331 has class 220 and can move before the two class-230 accents.
+    check_domain_host("ế̱", "xn--yta122l")
+    check_domain_host("ế̱", "xn--yta122l")
+    check_domain_host("ế̱", "xn--yta122l")
+    // Class-230 U+030B blocks composition of e with U+0302.
+    check_domain_host("e̋̂", "xn--e-zbb0a")
+    // Hebrew marks U+05C1, U+05BC, U+05B8 reorder by their classes.
+    check_domain_host("שָּׁ", "xn--gdbip1n")
+    check_domain_host("שָּׁ", "xn--gdbip1n")
+}
+
+test "domain normalization composes Hangul and honors composition exclusions" {
+    check_domain_host("각", "xn--p39a")
+    check_domain_host("각", "xn--p39a")
+    // U+0958 is excluded from composition and encodes as U+0915 U+093C.
+    check_domain_host("क़", "xn--11b2f")
+    check_domain_host("क़", "xn--11b2f")
+}
+
 test "IPv4-in-IPv6 must terminate the full address without leading zeros" {
     check_parse("http://[::1.2.3.4]/", "http://[::102:304]/")
     check_parse("http://[1:2:3:4:5:6:1.2.3.4]/", "http://[1:2:3:4:5:6:102:304]/")

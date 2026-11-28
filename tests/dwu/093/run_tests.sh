@@ -44,6 +44,8 @@ before="$(git status --porcelain --untracked-files=all -- src/builtins/url tests
 echo "==> Checking formatting"
 "$compiler" fmt --check \
     src/builtins/url/url_encoding.keel \
+    src/builtins/url/unicode_normalization.keel \
+    src/builtins/url/unicode_normalization_data.keel \
     src/builtins/url/host.keel \
     src/builtins/url/search_params.keel \
     src/builtins/url/url.keel \
