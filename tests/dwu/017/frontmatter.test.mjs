@@ -254,3 +254,15 @@ body line`;
   assert.equal(extracted.bodyStartLine, 7);
   assert.equal(extracted.body, "body line");
 });
+
+test("explicit null does not stand in for absent collection metadata", () => {
+  for (const field of ["negative", "flags", "features", "includes", "locale"]) {
+    for (const value of ["null", "~"]) {
+      expectCorpusError(
+        () => parseFrontmatter(`/*---\n${field}: ${value}\n---*/`),
+        "ERR_TEST262_FRONTMATTER",
+        new RegExp(`'${field}' must be`),
+      );
+    }
+  }
+});

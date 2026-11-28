@@ -606,13 +606,13 @@ function stringList(data, key, {
   allowEmpty = true,
   optional = true,
 } = {}) {
-  const value = data[key];
-  if (value === undefined || value === null) {
+  if (!Object.hasOwn(data, key)) {
     if (!optional) {
       fail(`'${key}' is required`, { source: sourceName });
     }
     return [];
   }
+  const value = data[key];
   if (!Array.isArray(value)) {
     fail(`'${key}' must be an array`, { source: sourceName });
   }
@@ -642,7 +642,7 @@ function stringList(data, key, {
   });
 }
 
-function normalizeFlags(data, sourceName, knownFlags) {
+function normalizeFlags(data, sourceName, knownFlags, mutuallyExclusiveFlags) {
   const flags = stringList(data, "flags", {
     known: knownFlags,
     sourceName,
@@ -653,6 +653,14 @@ function normalizeFlags(data, sourceName, knownFlags) {
   }
   if (selected.has("raw") && (selected.has("onlyStrict") || selected.has("noStrict"))) {
     fail("'raw' cannot be combined with a strictness flag", { source: sourceName });
+  }
+  for (const group of mutuallyExclusiveFlags) {
+    const conflicts = group.filter((flag) => selected.has(flag));
+    if (conflicts.length > 1) {
+      fail(`flags ${conflicts.map((flag) => `'${flag}'`).join(", ")} are mutually exclusive`, {
+        source: sourceName,
+      });
+    }
   }
   return flags;
 }
@@ -676,9 +684,9 @@ function normalizeIncludes(data, sourceName, knownHarness) {
 }
 
 function normalizeNegative(data, sourceName) {
+  if (!Object.hasOwn(data, "negative")) return null;
   const value = data.negative;
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "object" || Array.isArray(value)) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
     fail("'negative' must be a mapping with phase and type", { source: sourceName });
   }
 
@@ -701,6 +709,7 @@ export function normalizeCaseMetadata(data, {
   sourceName = "<input>",
   knownFeatures = null,
   knownFlags = DEFAULT_FLAGS,
+  mutuallyExclusiveFlags = [],
   knownHarness = null,
 } = {}) {
   if (data === null || typeof data !== "object" || Array.isArray(data)) {
@@ -730,7 +739,7 @@ export function normalizeCaseMetadata(data, {
       known: featureSet,
       sourceName,
     }),
-    flags: normalizeFlags(data, sourceName, flagSet),
+    flags: normalizeFlags(data, sourceName, flagSet, mutuallyExclusiveFlags),
     includes: normalizeIncludes(data, sourceName, harnessSet),
     negative: normalizeNegative(data, sourceName),
     locale: stringList(data, "locale", {
@@ -744,6 +753,7 @@ export function parseFrontmatter(source, {
   sourceName = "<input>",
   knownFeatures = null,
   knownFlags = DEFAULT_FLAGS,
+  mutuallyExclusiveFlags = [],
   knownHarness = null,
 } = {}) {
   const extracted = extractFrontmatter(source, { sourceName });
@@ -755,6 +765,7 @@ export function parseFrontmatter(source, {
     sourceName,
     knownFeatures,
     knownFlags,
+    mutuallyExclusiveFlags,
     knownHarness,
   });
   return { ...extracted, data, metadata };

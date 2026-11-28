@@ -678,6 +678,7 @@ export function buildCorpus({
       sourceName: relativePath,
       knownFeatures,
       knownFlags: manifest.flags.known,
+      mutuallyExclusiveFlags: manifest.flags.mutuallyExclusive,
       knownHarness,
     });
     return {

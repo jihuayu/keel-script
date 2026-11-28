@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { filterCases } from "../../../tools/test262_corpus/lib/filter.mjs";
 import {
   DEFAULT_MANIFEST_PATH,
+  buildCorpus,
   loadCorpus,
   loadManifest,
   parseFeatureCatalog,
@@ -254,4 +255,21 @@ test("the CLI validates and filters the pinned corpus", () => {
     "es2025/promise/try-async.js",
     "es2025/promise/try-sync.js",
   ]);
+});
+
+test("the corpus loader enforces manifest flag groups", (t) => {
+  const corpusDir = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-test262-flags-"));
+  t.after(() => fs.rmSync(corpusDir, { recursive: true, force: true }));
+
+  const manifest = structuredClone(loadManifest());
+  manifest.flags.mutuallyExclusive.push(["async", "generated", "module"]);
+  const casePath = path.join(corpusDir, "case.js");
+  fs.writeFileSync(casePath, "/*---\nflags: [module]\n---*/\n");
+  assert.deepEqual(buildCorpus({ manifest, corpusDir }).cases[0].flags, ["module"]);
+
+  fs.writeFileSync(casePath, "/*---\nflags: [generated, module]\n---*/\n");
+  assert.throws(() => buildCorpus({ manifest, corpusDir }), {
+    code: "ERR_TEST262_FRONTMATTER",
+    message: /'generated', 'module' are mutually exclusive/,
+  });
 });
