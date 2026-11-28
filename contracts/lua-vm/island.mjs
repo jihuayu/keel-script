@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { copyVerifiedModule } from './bytecode.mjs';
 
 const I64_MIN = -(1n << 63n);
@@ -8,8 +9,20 @@ function requireRule(condition, code) {
 }
 
 function shape(value, ...keys) {
-    return value !== null && typeof value === 'object' && !Array.isArray(value)
-        && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+    return Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+}
+
+function requireDataProperties(value) {
+    for (const key of Reflect.ownKeys(value)) {
+        const property = Object.getOwnPropertyDescriptor(value, key);
+        requireRule(Object.hasOwn(property, 'value'), 'snapshot accessor');
+    }
+}
+
+function arrayLength(value, error) {
+    requireRule(!types.isProxy(value), 'snapshot proxy');
+    requireRule(Array.isArray(value), error);
+    return value.length;
 }
 
 function copyScalar(node) {
@@ -64,30 +77,43 @@ export function copySnapshot(input, budget = 4096) {
         budget -= cost;
     }
 
-    function copy(node, depth) {
+    function copy(node, depth, isKey = false) {
         requireRule(depth <= 32, 'snapshot depth');
         charge(1);
-        if (node?.tag === 'bytes' && typeof node.value === 'string') charge(Math.ceil(node.value.length / 2));
-        if (node?.tag !== 'table') return copyScalar(node);
-        requireRule(shape(node, 'tag', 'entries') && Array.isArray(node.entries), 'table schema');
+        requireRule(!types.isProxy(node), 'snapshot proxy');
+        requireRule(node !== null && typeof node === 'object' && !Array.isArray(node), 'denied value');
+        requireDataProperties(node);
+        const tag = Object.hasOwn(node, 'tag') ? node.tag : undefined;
+        if (tag === 'bytes' && Object.hasOwn(node, 'value') && typeof node.value === 'string') {
+            charge(Math.ceil(node.value.length / 2));
+        }
+        if (tag !== 'table') return copyScalar(node);
+        requireRule(!isKey, 'denied key');
+        requireRule(shape(node, 'tag', 'entries'), 'table schema');
+        const entries = node.entries;
+        const length = arrayLength(entries, 'table schema');
         requireRule(!active.has(node), 'cyclic table');
         const cached = copies.get(node);
         if (cached) {
             requireRule(depth + cached.height <= 32, 'snapshot depth');
             return cached.result;
         }
-        charge(node.entries.length);
+        charge(length);
+        requireDataProperties(entries);
         const result = { tag: 'table', entries: [] };
         const keys = new Set();
         let height = 0;
         active.add(node);
-        for (const entry of node.entries) {
-            requireRule(Array.isArray(entry) && entry.length === 2, 'entry schema');
-            const [key, value] = entry;
-            requireRule(key?.tag !== 'table', 'denied key');
-            const canonical = tableKey(copy(key, depth + 1));
+        for (let index = 0; index < length; index += 1) {
+            requireRule(Object.hasOwn(entries, index), 'entry schema');
+            const entry = entries[index];
+            requireRule(arrayLength(entry, 'entry schema') === 2, 'entry schema');
+            requireDataProperties(entry);
+            requireRule(Object.hasOwn(entry, 0) && Object.hasOwn(entry, 1), 'entry schema');
+            const canonical = tableKey(copy(entry[0], depth + 1, true));
             const signature = JSON.stringify(canonical);
             requireRule(!keys.has(signature), 'duplicate key');
+            const value = entry[1];
             const item = copy(value, depth + 1);
             requireRule(item.tag !== 'nil', 'nil table entry');
             keys.add(signature);
@@ -129,9 +155,9 @@ export class Islands {
     }
 
     writeMutable(token, owner, value, budget) {
-        const current = this.#owned(token, owner);
+        this.#owned(token, owner);
         const next = copySnapshot(value, budget);
-        current.value = next;
+        this.#owned(token, owner).value = next;
     }
 
     moveMutable(token, owner, recipient) {

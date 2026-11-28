@@ -89,6 +89,40 @@ test('mutable crossing is transactional and move or freeze consumes the old owne
     assert.deepEqual(islands.readFrozen(share, 'data'), table([bytes('6b'), bytes('00ff')]));
 });
 
+test('mutable writes reject snapshot accessors and proxies without reading them', () => {
+    const islands = new Islands();
+    const token = islands.createMutable('owner', bool(false));
+    const unexpectedRead = () => assert.fail('snapshot read called user code');
+    const accessor = (object, key) => Object.defineProperty(object, key, {
+        enumerable: true,
+        get: unexpectedRead,
+    });
+    const proxy = value => new Proxy(value, {
+        get: unexpectedRead,
+        ownKeys: unexpectedRead,
+        getOwnPropertyDescriptor: unexpectedRead,
+    });
+
+    const withAccessors = [
+        accessor(bool(true), 'tag'),
+        accessor(table(), 'entries'),
+        table([i64('1'), accessor(bool(true), 'value')]),
+        table(accessor([i64('1'), bool(true)], 0)),
+        { tag: 'table', entries: accessor([[i64('1'), bool(true)]], 0) },
+    ];
+    for (const value of withAccessors) {
+        assert.throws(() => islands.writeMutable(token, 'owner', value), { message: 'snapshot accessor' });
+    }
+    for (const value of [proxy(nil), { tag: 'table', entries: proxy([]) },
+        table(proxy([i64('1'), bool(true)])), table([proxy(i64('1')), bool(true)]),
+        table([i64('1'), proxy(bool(true))])]) {
+        assert.throws(() => islands.writeMutable(token, 'owner', value), { message: 'snapshot proxy' });
+    }
+    assert.deepEqual(islands.readMutable(token, 'owner'), bool(false));
+    islands.writeMutable(token, 'owner', bool(true));
+    assert.deepEqual(islands.readMutable(token, 'owner'), bool(true));
+});
+
 function moduleBuilder() {
     return {
         format: 'lua-vm/0.5.0',
