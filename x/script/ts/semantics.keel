@@ -827,16 +827,14 @@ impl LangSemantics for TsSemantics {
         if builtin_id == BI_PROMISE_CTOR {
             let executor = arg_at(args, 0)
             let pid = try vm.alloc_promise_object()
-            let res_fn = try make_promise_Capabilities_fn(vm, pid, true)
-            let rej_fn = try make_promise_Capabilities_fn(vm, pid, false)
+            let resolvers = try make_promise_resolvers(vm, pid)
             let eargs = Vec[ScriptValue].with_capacity(2)
-            eargs.push(res_fn)
-            eargs.push(rej_fn)
+            defer eargs.destroy()
+            eargs.push(resolvers.resolve)
+            eargs.push(resolvers.reject)
             let exec_res = vm.call_value(executor, ScriptValue.undefined(), eargs)
-            eargs.destroy()
             if let Err(err) = exec_res {
-                let jerr = try vm.error_to_js_val(err)
-                try vm.settle_promise(pid, false, jerr)
+                try reject_from_callback_error(vm, resolvers.reject, err)
             }
             return Ok(ScriptValue.from_object(pid))
         }
@@ -1012,7 +1010,7 @@ impl LangSemantics for TsSemantics {
         }
 
         // 8. Promise & Async helpers
-        if builtin_id >= BI_PROMISE_CTOR && builtin_id <= BI_ARRAY_FROM_ASYNC_STEP {
+        if builtin_id >= BI_PROMISE_CTOR && builtin_id <= BI_PROMISE_THENABLE_JOB {
             return dispatch_promise_builtin(self, vm, builtin_id, this_val, args, nf_cell)
         }
 
@@ -2128,11 +2126,11 @@ fn from_async_source(vm: RegisterVm, items: ScriptValue) -> Result[FromAsyncSour
 fn exec_array_from_async(vm: RegisterVm, items: ScriptValue, map_fn: ScriptValue, this_arg: ScriptValue) -> Result[ScriptValue, ScriptError] {
     let promise = try vm.alloc_promise_object()
     let started = start_array_from_async(vm, promise, items, map_fn, this_arg)
-    if let Err(err) = started { try reject_array_from_async(vm, promise, err) }
+    if let Err(err) = started { try reject_promise_with_error(vm, promise, err) }
     return Ok(ScriptValue.from_object(promise))
 }
 
-fn reject_array_from_async(vm: RegisterVm, promise: u32, err: ScriptError) -> Result[void, ScriptError] {
+fn reject_promise_with_error(vm: RegisterVm, promise: u32, err: ScriptError) -> Result[void, ScriptError] {
     if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
         return Err(err)
     }
@@ -2188,7 +2186,7 @@ fn queue_from_async_input(vm: RegisterVm, st: ScriptValue, promise: u32, arr: Sc
 
 fn await_from_async_value(vm: RegisterVm, st: ScriptValue, value: ScriptValue, callback: ScriptValue) -> Result[void, ScriptError] {
     let rejection = try vm.get_prop_fast_or_slow(st, ATOM_REJECT, -1)
-    let pending = try vm.wrap_into_promise(value)
+    let pending = try wrap_ts_promise(vm, value)
     vm.attach_promise_reaction(pending, callback, rejection, -1, -1)
     return Ok(void)
 }
@@ -2615,20 +2613,98 @@ fn make_aux_native_fn(vm: RegisterVm, bid: i64, aux_i64: i64, aux_val: ScriptVal
     return Ok(ScriptValue.from_object(fn_oid))
 }
 
+struct PromiseResolvers {
+    resolve: ScriptValue,
+    reject: ScriptValue,
+}
+
+fn make_promise_resolvers(vm: RegisterVm, promise: u32) -> Result[PromiseResolvers, ScriptError] {
+    let oid = try vm.realm.alloc_ordinary()
+    let state = ScriptValue.from_object(oid)
+    try vm.realm.define_own_prop(oid, ATOM_PROMISE, ScriptValue.from_object(promise), PROP_DEFAULT)
+    try vm.realm.define_own_prop(oid, ATOM_DONE, ScriptValue.from_bool(false), PROP_DEFAULT)
+    return Ok(PromiseResolvers {
+        resolve: try make_aux_native_fn(vm, BI_PROMISE_RESOLVE_FN, promise as i64, state),
+        reject: try make_aux_native_fn(vm, BI_PROMISE_REJECT_FN, promise as i64, state),
+    })
+}
+
+fn reject_from_callback_error(vm: RegisterVm, reject: ScriptValue, err: ScriptError) -> Result[void, ScriptError] {
+    if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+        return Err(err)
+    }
+    let args = Vec[ScriptValue].with_capacity(1)
+    defer args.destroy()
+    args.push(try vm.error_to_js_val(err))
+    let _ = try vm.call_value(reject, ScriptValue.undefined(), args)
+    return Ok(void)
+}
+
+fn resolve_ts_promise(vm: RegisterVm, promise: u32, value: ScriptValue) -> Result[void, ScriptError] {
+    if value.is_object() && vm.realm.objects.iter_get(value.obj_id() as i64).exotic_kind != EXOTIC_PROMISE {
+        let then = vm.get_prop_fast_or_slow(value, ATOM_THEN, -1) catch |err| {
+            return reject_promise_with_error(vm, promise, err)
+        }
+        if is_callable_obj(vm.realm, then) {
+            let state = try vm.realm.alloc_ordinary()
+            try vm.realm.define_own_prop(state, ATOM_VALUE, value, PROP_DEFAULT)
+            try vm.realm.define_own_prop(state, ATOM_THEN, then, PROP_DEFAULT)
+            try vm.realm.define_own_prop(state, ATOM_PROMISE, ScriptValue.from_object(promise), PROP_DEFAULT)
+            let job = try make_aux_native_fn(vm, BI_PROMISE_THENABLE_JOB, 0, ScriptValue.from_object(state))
+            vm.realm.enqueue_microtask(MicrotaskJob {
+                handler: job, arg: ScriptValue.undefined(), is_rejection: false, child_promise: -1, resume_susp_obj: -1,
+            })
+            return Ok(void)
+        }
+    }
+    return vm.settle_promise(promise, true, value)
+}
+
+fn wrap_ts_promise(vm: RegisterVm, value: ScriptValue) -> Result[u32, ScriptError] {
+    if value.is_object() && vm.realm.objects.iter_get(value.obj_id() as i64).exotic_kind == EXOTIC_PROMISE {
+        return Ok(value.obj_id())
+    }
+    let promise = try vm.alloc_promise_object()
+    try resolve_ts_promise(vm, promise, value)
+    return Ok(promise)
+}
+
 fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {
     if bid == BI_PROMISE_CTOR {
         return sem.construct_builtin(vm, bid, args, nf_cell)
     }
-    if bid == BI_PROMISE_RESOLVE_FN {
-        try vm.settle_promise(nf_cell.aux_i64 as u32, true, arg_at(args, 0))
+    if bid == BI_PROMISE_RESOLVE_FN || bid == BI_PROMISE_REJECT_FN {
+        let state = nf_cell.aux_val
+        let obj = vm.realm.objects.iter_get(state.obj_id() as i64)
+        if obj.exotic_kind != EXOTIC_PROMISE {
+            let called = try vm.get_prop_fast_or_slow(state, ATOM_DONE, -1)
+            if called.payload != 0 { return Ok(ScriptValue.undefined()) }
+            try vm.set_prop_fast_or_slow(state, ATOM_DONE, ScriptValue.from_bool(true), -1)
+        }
+        if bid == BI_PROMISE_RESOLVE_FN {
+            try resolve_ts_promise(vm, nf_cell.aux_i64 as u32, arg_at(args, 0))
+        } else {
+            try vm.settle_promise(nf_cell.aux_i64 as u32, false, arg_at(args, 0))
+        }
         return Ok(ScriptValue.undefined())
     }
-    if bid == BI_PROMISE_REJECT_FN {
-        try vm.settle_promise(nf_cell.aux_i64 as u32, false, arg_at(args, 0))
+    if bid == BI_PROMISE_THENABLE_JOB {
+        let state = nf_cell.aux_val
+        let value = try vm.get_prop_fast_or_slow(state, ATOM_VALUE, -1)
+        let then = try vm.get_prop_fast_or_slow(state, ATOM_THEN, -1)
+        let promise = try vm.get_prop_fast_or_slow(state, ATOM_PROMISE, -1)
+        let resolvers = try make_promise_resolvers(vm, promise.obj_id())
+        let args = Vec[ScriptValue].with_capacity(2)
+        defer args.destroy()
+        args.push(resolvers.resolve)
+        args.push(resolvers.reject)
+        if let Err(err) = vm.call_value(then, value, args) {
+            try reject_from_callback_error(vm, resolvers.reject, err)
+        }
         return Ok(ScriptValue.undefined())
     }
     if bid == BI_PROMISE_RESOLVE {
-        return Ok(ScriptValue.from_object(try vm.wrap_into_promise(arg_at(args, 0))))
+        return Ok(ScriptValue.from_object(try wrap_ts_promise(vm, arg_at(args, 0))))
     }
     if bid == BI_PROMISE_REJECT {
         let pid = try vm.alloc_promise_object()
@@ -2638,12 +2714,11 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
     if bid == BI_PROMISE_WITH_RESOLVERS {
         // ES2024 `Promise.withResolvers()`
         let pid = try vm.alloc_promise_object()
-        let res_fn = try make_promise_Capabilities_fn(vm, pid, true)
-        let rej_fn = try make_promise_Capabilities_fn(vm, pid, false)
+        let resolvers = try make_promise_resolvers(vm, pid)
         let out_id = try vm.realm.alloc_ordinary()
         try vm.realm.define_own_prop(out_id, ATOM_PROMISE, ScriptValue.from_object(pid), PROP_DEFAULT)
-        try vm.realm.define_own_prop(out_id, ATOM_RESOLVE, res_fn, PROP_DEFAULT)
-        try vm.realm.define_own_prop(out_id, ATOM_REJECT, rej_fn, PROP_DEFAULT)
+        try vm.realm.define_own_prop(out_id, ATOM_RESOLVE, resolvers.resolve, PROP_DEFAULT)
+        try vm.realm.define_own_prop(out_id, ATOM_REJECT, resolvers.reject, PROP_DEFAULT)
         return Ok(ScriptValue.from_object(out_id))
     }
     if bid == BI_PROMISE_TRY {
@@ -2651,19 +2726,13 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
         let pid = try vm.alloc_promise_object()
         let cb = arg_at(args, 0)
         let rest = Vec[ScriptValue].new()
+        defer rest.destroy()
         let mut i = 1
         while i < args.len() { rest.push(args.iter_get(i)); i += 1 }
         let call_res = vm.call_value(cb, ScriptValue.undefined(), rest)
-        rest.destroy()
         match call_res {
-            Ok(val) => { try vm.settle_promise(pid, true, val) },
-            Err(err) => {
-                if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
-                    return Err(err)
-                }
-                let jerr = try vm.error_to_js_val(err)
-                try vm.settle_promise(pid, false, jerr)
-            },
+            Ok(val) => { try resolve_ts_promise(vm, pid, val) },
+            Err(err) => { try reject_promise_with_error(vm, pid, err) },
         }
         return Ok(ScriptValue.from_object(pid))
     }
@@ -2828,7 +2897,7 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
         let state = nf_cell.aux_val
         let promise = try vm.get_prop_fast_or_slow(state, ATOM_PROMISE, -1)
         let result = continue_array_from_async(vm, state, promise.obj_id(), nf_cell.aux_i64 == 1, arg_at(args, 0))
-        if let Err(err) = result { try reject_array_from_async(vm, promise.obj_id(), err) }
+        if let Err(err) = result { try reject_promise_with_error(vm, promise.obj_id(), err) }
         return Ok(ScriptValue.undefined())
     }
     return Ok(ScriptValue.undefined())
