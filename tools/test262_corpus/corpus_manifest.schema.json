@@ -1,0 +1,249 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "corpus_manifest.schema.json",
+  "title": "Kovar Test262 corpus manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "upstream",
+    "license",
+    "harness",
+    "featureCatalog",
+    "flags",
+    "corpus"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schema": {
+      "const": "kovar.test262-corpus-manifest.v1"
+    },
+    "upstream": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "commit",
+        "ref",
+        "capturedAt"
+      ],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "capturedAt": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        }
+      }
+    },
+    "license": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spdx",
+        "copyright",
+        "url",
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "spdx": {
+          "type": "string",
+          "minLength": 1
+        },
+        "copyright": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "path": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        }
+      }
+    },
+    "harness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "standard",
+        "files",
+        "expectedDigest"
+      ],
+      "properties": {
+        "root": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "standard": {
+          "$ref": "#/$defs/sortedUniqueStrings"
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "path",
+              "sha256",
+              "upstreamPath"
+            ],
+            "properties": {
+              "path": {
+                "$ref": "#/$defs/javascriptPath"
+              },
+              "sha256": {
+                "$ref": "#/$defs/sha256Hex"
+              },
+              "upstreamPath": {
+                "$ref": "#/$defs/javascriptPath"
+              }
+            }
+          }
+        },
+        "expectedDigest": {
+          "$ref": "#/$defs/taggedSha256"
+        }
+      }
+    },
+    "featureCatalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "path",
+        "sourceSha256",
+        "tags",
+        "extensions"
+      ],
+      "properties": {
+        "source": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "path": {
+          "$ref": "#/$defs/relativePath"
+        },
+        "sourceSha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "tags": {
+          "$ref": "#/$defs/sortedUniqueStrings"
+        },
+        "extensions": {
+          "$ref": "#/$defs/sortedUniqueStrings"
+        }
+      }
+    },
+    "flags": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "known",
+        "mutuallyExclusive"
+      ],
+      "properties": {
+        "known": {
+          "$ref": "#/$defs/sortedUniqueStrings"
+        },
+        "mutuallyExclusive": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "corpus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "root",
+        "includeExtensions",
+        "excludeNamePrefixes",
+        "excludeNameSuffixes",
+        "shards",
+        "expectedDigest"
+      ],
+      "properties": {
+        "root": {
+          "$ref": "#/$defs/corpusRoot"
+        },
+        "includeExtensions": {
+          "$ref": "#/$defs/sortedUniqueStrings"
+        },
+        "excludeNamePrefixes": {
+          "$ref": "#/$defs/sortedUniqueStrings"
+        },
+        "excludeNameSuffixes": {
+          "$ref": "#/$defs/sortedUniqueStrings"
+        },
+        "shards": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        },
+        "expectedDigest": {
+          "$ref": "#/$defs/taggedSha256"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "taggedSha256": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.?(?:/|$)).+$"
+    },
+    "corpusRoot": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*\\\\).+$"
+    },
+    "javascriptPath": {
+      "type": "string",
+      "pattern": "^(?!/)(?!.*\\\\)(?!.*(?:^|/)\\.\\.?(?:/|$)).+\\.js$"
+    },
+    "sortedUniqueStrings": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  }
+}
