@@ -381,6 +381,14 @@ function executionPlan(testCase) {
   };
 }
 
+function isGapEligible(execution, diagnostic) {
+  return !execution.spawnError &&
+    !execution.timedOut &&
+    (execution.code === 1 || execution.code === 2) &&
+    diagnostic !== null &&
+    diagnostic.phase !== null;
+}
+
 function classifyExecution(testCase, execution) {
   const diagnostic = diagnosticFor(execution.stderr);
   let outcome = "pass";
@@ -420,8 +428,10 @@ function classifyExecution(testCase, execution) {
     if (outcome === "pass") {
       outcome = "unexpected-pass";
       reason = "case marked as an expected gap now passes; update the expectation";
-    } else {
+    } else if (isGapEligible(execution, diagnostic)) {
       outcome = "gap";
+    } else {
+      reason = `expected gap not applied to infrastructure failure: ${reason}`;
     }
   }
   return { ...execution, diagnostic, outcome, reason };
@@ -440,8 +450,8 @@ async function executeCase(binary, testCase, timeoutMs) {
     return {
       ...testCase,
       ...execution,
-      outcome: testCase.expectedGap ? "gap" : "fail",
-      reason: testCase.expectedGap ? testCase.parseError : testCase.parseError,
+      outcome: "fail",
+      reason: testCase.parseError,
       diagnostic: null,
     };
   }
@@ -474,7 +484,7 @@ async function executeCase(binary, testCase, timeoutMs) {
         spawnError: null,
         timeoutMs,
         diagnostic: null,
-        outcome: testCase.expectedGap ? "gap" : "fail",
+        outcome: "fail",
         reason: `missing harness include(s): ${missingIncludes.join(", ")}`,
       };
     }
@@ -915,6 +925,7 @@ if (IS_MAIN) {
 export {
   classifyExecution,
   executionPlan,
+  executeCase,
   isFixtureEntry,
   parseFrontmatter,
   walkJavaScriptFiles,

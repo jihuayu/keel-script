@@ -26,7 +26,9 @@ written as a normal positive test and annotated with:
 
 The runner reports the case as `GAP` while preserving the real failing
 diagnostic. A case marked as a gap that starts passing is reported as
-`UNEXPECTED PASS` and fails `--strict`.
+`UNEXPECTED PASS` and fails `--strict`. Only evaluator execution failures are
+eligible for `GAP`; missing metadata or harness files, spawn errors, timeouts,
+and evaluator infrastructure exits remain `FAIL`.
 
 ## Running
 

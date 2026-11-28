@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   classifyExecution,
   executionPlan,
+  executeCase,
   isFixtureEntry,
   parseFrontmatter,
   walkJavaScriptFiles,
@@ -84,4 +85,63 @@ test("resolution negatives require a resolution-phase diagnostic", () => {
     stderr: "PHASE:resolution\nERR:SyntaxError:SyntaxError:missing export\n",
   });
   assert.equal(resolutionFailure.outcome, "pass");
+});
+
+test("expected gaps only absorb evaluator failures with phase diagnostics", () => {
+  const testCase = { negative: null, expectedGap: true, gapReason: "known gap" };
+  const execution = {
+    code: 1,
+    stdout: "",
+    stderr: "PHASE:runtime\nERR:ReferenceError:ReferenceError:missing feature\n",
+    timedOut: false,
+    spawnError: null,
+    timeoutMs: 1000,
+  };
+
+  assert.equal(classifyExecution(testCase, execution).outcome, "gap");
+
+  const spawnFailure = classifyExecution(testCase, {
+    ...execution,
+    stderr: "",
+    spawnError: new Error("spawn failed"),
+  });
+  assert.equal(spawnFailure.outcome, "fail");
+  assert.match(spawnFailure.reason, /infrastructure failure/);
+
+  const timeoutFailure = classifyExecution(testCase, {
+    ...execution,
+    stderr: "",
+    timedOut: true,
+  });
+  assert.equal(timeoutFailure.outcome, "fail");
+  assert.match(timeoutFailure.reason, /infrastructure failure/);
+
+  const evaluatorInfrastructureFailure = classifyExecution(testCase, {
+    ...execution,
+    code: 4,
+    stderr: "PHASE:runtime\nERR:IOError:HostError:cannot read module\n",
+  });
+  assert.equal(evaluatorInfrastructureFailure.outcome, "fail");
+  assert.match(evaluatorInfrastructureFailure.reason, /infrastructure failure/);
+});
+
+test("metadata and harness failures are not converted to expected gaps", async () => {
+  const parseFailure = await executeCase("/unused", {
+    absolutePath: "/unused",
+    relativePath: "parse-error.js",
+    expectedGap: true,
+    parseError: "missing Test262 YAML frontmatter",
+  }, 1000);
+  assert.equal(parseFailure.outcome, "fail");
+
+  const missingHarness = await executeCase("/unused", {
+    absolutePath: "/unused",
+    relativePath: "missing-harness.js",
+    expectedGap: true,
+    parseError: null,
+    flags: [],
+    includes: ["missing-harness.js"],
+    harnessDir: path.join(os.tmpdir(), "keel-test262-missing-harness"),
+  }, 1000);
+  assert.equal(missingHarness.outcome, "fail");
 });
