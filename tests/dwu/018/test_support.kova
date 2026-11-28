@@ -1,0 +1,374 @@
+//! Shared fixture parsing and mutation helpers for the KBC1 acceptance tests.
+
+package dwu.wire_format_test
+
+import std.bytes.{ByteBuffer}
+import std.fs.{OsFs}
+import std.text.{trim_ascii}
+
+import bytecode.wire_format.wire_format.{
+    BytecodeModule,
+    Constant,
+    DecodePolicy,
+    Instruction,
+    ResourceLimits,
+    SourceIdentity,
+    Vec,
+    WireFunction,
+    decode_bytecode,
+    decode_bytecode_with_policy,
+}
+
+pub const FIXTURE_KC_PATH: String = "tests/fixtures/golden_basic.kbc"
+pub const FIXTURE_HEX_PATH: String = "tests/fixtures/golden_basic.hex"
+pub const FIXTURE_BYTES: i64 = 464
+pub const SOURCE_TEXT: String = "fn main() { return 42 }\n"
+pub const SOURCE_URI: String = "file:///tests/dwu/018/golden/main.kov"
+pub const SOURCE_SHA256: String = "494ee380a05346da4070e7bf4e31f0f00955235bbd4dce37657bf4847e328ae5"
+
+pub fn golden_limits() -> ResourceLimits {
+    return ResourceLimits {
+        max_stack: 16,
+        max_locals: 8,
+        max_constants: 8,
+        max_instructions: 16,
+        max_recursion: 4,
+        max_memory_bytes: 1048576,
+    }
+}
+
+fn fixture_source() -> SourceIdentity {
+    return SourceIdentity {
+        uri: SOURCE_URI,
+        sha256_hex: SOURCE_SHA256,
+        source_length: 24,
+    }
+}
+
+pub fn empty_module() -> BytecodeModule {
+    return BytecodeModule.create(
+        fixture_source(),
+        golden_limits(),
+        Vec[Constant].with_capacity(0),
+        Vec[WireFunction].with_capacity(0),
+    )
+}
+
+pub fn golden_module() -> BytecodeModule {
+    let constants = Vec[Constant].with_capacity(6)
+    constants.push(Constant.Int(42))
+    constants.push(Constant.Float(1.5))
+    constants.push(Constant.Text("kovar"))
+    constants.push(Constant.Undefined)
+    constants.push(Constant.Null)
+    constants.push(Constant.Bool(true))
+
+    let main_code = Vec[Instruction].with_capacity(3)
+    main_code.push(Instruction.make(4, 0, 0, 0, 42))
+    main_code.push(Instruction.make(7, 1, 0, 0, 0))
+    main_code.push(Instruction.make(52, 1, 0, 0, 0))
+
+    let helper_code = Vec[Instruction].with_capacity(2)
+    helper_code.push(Instruction.make(64, 0, 1, 0, 0))
+    helper_code.push(Instruction.make(52, 0, 0, 0, 0))
+
+    let functions = Vec[WireFunction].with_capacity(2)
+    functions.push(WireFunction.create("main", 0, 2, 4, main_code))
+    functions.push(WireFunction.create("helper", 2, 3, 6, helper_code))
+    return BytecodeModule.create(fixture_source(), golden_limits(), constants, functions)
+}
+
+pub fn round_trip_module() -> BytecodeModule {
+    let source_result = SourceIdentity.from_text(
+        "file:///tests/dwu/018/round-trip/main.kov",
+        SOURCE_TEXT,
+    )
+    let source = match source_result {
+        Ok(value) => value,
+        Err(_) => {
+            assert_msg(false, "round-trip source identity")
+            return empty_module()
+        },
+    }
+    let limits = ResourceLimits {
+        max_stack: 32,
+        max_locals: 16,
+        max_constants: 16,
+        max_instructions: 32,
+        max_recursion: 8,
+        max_memory_bytes: 2097152,
+    }
+    let constants = Vec[Constant].with_capacity(10)
+    constants.push(Constant.Undefined)
+    constants.push(Constant.Null)
+    constants.push(Constant.Bool(false))
+    constants.push(Constant.Bool(true))
+    constants.push(Constant.Int(-9223372036854775807 - 1))
+    constants.push(Constant.Int(9223372036854775807))
+    constants.push(Constant.Float(-0.0))
+    constants.push(Constant.Float(0.0 / 0.0))
+    constants.push(Constant.Text(""))
+    constants.push(Constant.Text("Kovar \u{03c0}"))
+
+    let empty_code = Vec[Instruction].with_capacity(0)
+    let main_code = Vec[Instruction].with_capacity(2)
+    main_code.push(Instruction {
+        opcode: 4,
+        flags: 7,
+        a: 65535,
+        b: 32768,
+        c: 1,
+        imm: -1,
+    })
+    main_code.push(Instruction.make(52, 0, 0, 0, 0))
+
+    let functions = Vec[WireFunction].with_capacity(2)
+    functions.push(WireFunction {
+        name: "noop",
+        flags: 3,
+        param_count: 0,
+        local_count: 0,
+        max_stack: 1,
+        code: empty_code,
+    })
+    functions.push(WireFunction.create("main", 0, 2, 4, main_code))
+    return BytecodeModule.create(source, limits, constants, functions)
+}
+
+pub fn load_fixture() -> Result[ByteBuffer, i64] {
+    let fs = OsFs.open(".") catch |_| { return Err(1) }
+    defer fs.destroy()
+    let data = fs.read_bytes(FIXTURE_KC_PATH, 1048576) catch |_| { return Err(2) }
+    return Ok(data)
+}
+
+pub fn load_fixture_hex() -> Result[String, i64] {
+    let fs = OsFs.open(".") catch |_| { return Err(1) }
+    defer fs.destroy()
+    let text = fs.read_to_string(FIXTURE_HEX_PATH, 1048576) catch |_| { return Err(2) }
+    return Ok(trim_ascii(text))
+}
+
+pub fn expect_decode_error(input: ByteBuffer, label: String) -> void {
+    match decode_bytecode(input) {
+        Ok(module) => {
+            module.destroy()
+            assert_msg(false, label ++ ": decoder accepted invalid input")
+        },
+        Err(_) => {},
+    }
+}
+
+pub fn expect_decode_error_code(input: ByteBuffer, label: String, expected: String) -> void {
+    match decode_bytecode(input) {
+        Ok(module) => {
+            module.destroy()
+            assert_msg(false, label ++ ": decoder accepted invalid input")
+        },
+        Err(error) => {
+            assert_msg(
+                error.code() == expected,
+                label ++ ": got " ++ error.code() ++ ", expected " ++ expected,
+            )
+        },
+    }
+}
+
+pub fn expect_policy_error(input: ByteBuffer, policy: DecodePolicy, label: String) -> void {
+    match decode_bytecode_with_policy(input, policy) {
+        Ok(module) => {
+            module.destroy()
+            assert_msg(false, label ++ ": decoder accepted input beyond policy")
+        },
+        Err(_) => {},
+    }
+}
+
+pub fn read_u8_at(input: ByteBuffer, index: i64) -> u8 {
+    return input.at(index) orelse {
+        assert_msg(false, "byte index out of range")
+        0
+    }
+}
+
+pub fn read_u16_at(input: ByteBuffer, index: i64) -> u16 {
+    return (read_u8_at(input, index) as u16) | ((read_u8_at(input, index + 1) as u16) << 8)
+}
+
+pub fn read_u32_at(input: ByteBuffer, index: i64) -> u32 {
+    return (read_u8_at(input, index) as u32) |
+    ((read_u8_at(input, index + 1) as u32) << 8) |
+    ((read_u8_at(input, index + 2) as u32) << 16) |
+    ((read_u8_at(input, index + 3) as u32) << 24)
+}
+
+pub fn read_u64_at(input: ByteBuffer, index: i64) -> u64 {
+    return (read_u32_at(input, index) as u64) | ((read_u32_at(input, index + 4) as u64) << 32)
+}
+
+pub fn clone_bytes(input: ByteBuffer) -> ByteBuffer {
+    return input.slice(0, input.len()) catch |_| {
+        assert_msg(false, "clone fixture")
+        input
+    }
+}
+
+pub fn with_u8(input: ByteBuffer, index: i64, value: u8) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    copy.set(index, value) catch |_| {
+        assert_msg(false, "patch byte")
+    }
+    return copy
+}
+
+pub fn with_u16(input: ByteBuffer, index: i64, value: u16) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    let mut offset = 0
+    while offset < 2 {
+        copy.set(index + offset, ((value >> ((offset * 8) as u16)) & 255) as u8) catch |_| {
+            assert_msg(false, "patch u16")
+        }
+        offset += 1
+    }
+    return copy
+}
+
+pub fn with_u32(input: ByteBuffer, index: i64, value: u32) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    let mut offset = 0
+    while offset < 4 {
+        copy.set(index + offset, ((value >> ((offset * 8) as u32)) & 255) as u8) catch |_| {
+            assert_msg(false, "patch u32")
+        }
+        offset += 1
+    }
+    return copy
+}
+
+pub fn with_u64(input: ByteBuffer, index: i64, value: u64) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    let mut offset = 0
+    while offset < 8 {
+        copy.set(index + offset, ((value >> ((offset * 8) as u64)) & 255) as u8) catch |_| {
+            assert_msg(false, "patch u64")
+        }
+        offset += 1
+    }
+    return copy
+}
+
+pub fn with_appended_byte(input: ByteBuffer, value: u8) -> ByteBuffer {
+    let output = ByteBuffer.with_capacity(input.len() + 1) catch |_| {
+        assert_msg(false, "allocate appended fixture")
+        return clone_bytes(input)
+    }
+    output.append_bytes(input) catch |_| {
+        assert_msg(false, "append fixture bytes")
+    }
+    output.push_byte(value) catch |_| {
+        assert_msg(false, "append fixture byte")
+    }
+    return output
+}
+
+pub fn truncated(input: ByteBuffer, length: i64) -> ByteBuffer {
+    if length < 0 || length > input.len() {
+        assert_msg(false, "truncate fixture")
+        return clone_bytes(input)
+    }
+    return input.slice(0, length) catch |_| {
+        assert_msg(false, "slice fixture")
+        clone_bytes(input)
+    }
+}
+
+pub fn section_offset(input: ByteBuffer, index: i64) -> i64 {
+    return read_u32_at(input, 32 + index * 24 + 4) as i64
+}
+
+pub fn section_size(input: ByteBuffer, index: i64) -> i64 {
+    return read_u32_at(input, 32 + index * 24 + 8) as i64
+}
+
+pub fn section_end(input: ByteBuffer, index: i64) -> i64 {
+    return section_offset(input, index) + section_size(input, index)
+}
+
+pub fn limits_field_offset(input: ByteBuffer, index: i64) -> i64 {
+    return section_offset(input, 1) + index * 4
+}
+
+pub fn source_uri_offset(input: ByteBuffer) -> i64 {
+    return section_offset(input, 0) + 4
+}
+
+pub fn constant_tag_offset(input: ByteBuffer, target: i64) -> i64 {
+    let mut position = section_offset(input, 2) + 4
+    let mut index = 0
+    while index < target {
+        let tag = read_u8_at(input, position)
+        if tag <= 3 {
+            position += 1
+        } else if tag == 4 || tag == 5 {
+            position += 9
+        } else if tag == 6 {
+            position += 5 + (read_u32_at(input, position + 1) as i64)
+        } else {
+            assert_msg(false, "unknown constant tag in fixture")
+            return position
+        }
+        index += 1
+    }
+    return position
+}
+
+pub fn function_descriptor_offset(input: ByteBuffer, target: i64) -> i64 {
+    let mut position = section_offset(input, 3) + 4
+    let mut index = 0
+    while index < target {
+        let name_length = read_u32_at(input, position) as i64
+        position += 4 + name_length + 24
+        index += 1
+    }
+    return position
+}
+
+pub fn function_name_length_offset(input: ByteBuffer, index: i64) -> i64 {
+    return function_descriptor_offset(input, index)
+}
+
+pub fn function_reserved_offset(input: ByteBuffer, index: i64) -> i64 {
+    let descriptor = function_descriptor_offset(input, index)
+    let name_length = read_u32_at(input, descriptor) as i64
+    return descriptor + 4 + name_length + 2
+}
+
+pub fn function_max_stack_offset(input: ByteBuffer, index: i64) -> i64 {
+    let descriptor = function_descriptor_offset(input, index)
+    let name_length = read_u32_at(input, descriptor) as i64
+    return descriptor + 4 + name_length + 12
+}
+
+pub fn function_code_offset_offset(input: ByteBuffer, index: i64) -> i64 {
+    let descriptor = function_descriptor_offset(input, index)
+    let name_length = read_u32_at(input, descriptor) as i64
+    return descriptor + 4 + name_length + 16
+}
+
+pub fn function_instruction_count_offset(input: ByteBuffer, index: i64) -> i64 {
+    let descriptor = function_descriptor_offset(input, index)
+    let name_length = read_u32_at(input, descriptor) as i64
+    return descriptor + 4 + name_length + 20
+}
+
+pub fn first_padding_offset(input: ByteBuffer) -> i64 {
+    let mut index = 0
+    while index + 1 < 5 {
+        let end = section_end(input, index)
+        if section_offset(input, index + 1) > end {
+            return end
+        }
+        index += 1
+    }
+    return -1
+}

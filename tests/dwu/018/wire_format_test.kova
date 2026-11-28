@@ -1,0 +1,474 @@
+//! Acceptance tests for the canonical KBC1 bytecode wire format.
+
+package dwu.wire_format_test
+
+import std.bytes.{ByteBuffer}
+import std.text.{repeat}
+
+import bytecode.wire_format.wire_format.{
+    BytecodeModule,
+    DecodePolicy,
+    ResourceLimits,
+    SourceIdentity,
+    decode_bytecode,
+    encode_bytecode,
+    encode_bytecode_hex,
+}
+import test_support
+
+fn expect_encode_error(module: BytecodeModule, label: String, expected: String) -> void {
+    match encode_bytecode(module) {
+        Ok(bytes) => {
+            bytes.destroy()
+            assert_msg(false, label ++ ": encoder accepted invalid module")
+        },
+        Err(error) => {
+            assert_msg(
+                error.code() == expected,
+                label ++ ": got " ++ error.code() ++ ", expected " ++ expected,
+            )
+        },
+    }
+}
+
+fn reject_u8(fixture: ByteBuffer, index: i64, value: u8, label: String, expected: String) -> void {
+    let bad = with_u8(fixture, index, value)
+    expect_decode_error_code(bad, label, expected)
+    bad.destroy()
+}
+
+fn reject_u16(
+    fixture: ByteBuffer,
+    index: i64,
+    value: u16,
+    label: String,
+    expected: String,
+) -> void {
+    let bad = with_u16(fixture, index, value)
+    expect_decode_error_code(bad, label, expected)
+    bad.destroy()
+}
+
+fn reject_u32(
+    fixture: ByteBuffer,
+    index: i64,
+    value: u32,
+    label: String,
+    expected: String,
+) -> void {
+    let bad = with_u32(fixture, index, value)
+    expect_decode_error_code(bad, label, expected)
+    bad.destroy()
+}
+
+fn reject_u64(
+    fixture: ByteBuffer,
+    index: i64,
+    value: u64,
+    label: String,
+    expected: String,
+) -> void {
+    let bad = with_u64(fixture, index, value)
+    expect_decode_error_code(bad, label, expected)
+    bad.destroy()
+}
+
+fn test_source_identity() -> void {
+    let source = ByteBuffer.from_str(SOURCE_TEXT) catch |_| {
+        assert_msg(false, "allocate source bytes")
+        return
+    }
+    defer source.destroy()
+    let identity = SourceIdentity.from_source(SOURCE_URI, source) catch |_| {
+        assert_msg(false, "create source identity")
+        return
+    }
+    assert_msg(identity.uri == SOURCE_URI, "source identity URI")
+    assert_msg(identity.sha256_hex == SOURCE_SHA256, "source identity SHA-256")
+    assert_msg(identity.source_length == 24, "source identity length")
+    assert_msg(identity.matches(source), "source identity verification")
+
+    let bad_uri = SourceIdentity.from_text("bad uri", SOURCE_TEXT)
+    assert_msg(bad_uri.is_err(), "reject non-ASCII URI")
+    let bad_digest = SourceIdentity.from_digest(SOURCE_URI, repeat("A", 64), 24)
+    assert_msg(bad_digest.is_err(), "reject non-canonical SHA-256 spelling")
+    println("source identity ok")
+}
+
+fn test_round_trip() -> void {
+    let module = round_trip_module()
+    let encoded = encode_bytecode(module) catch |error| {
+        println("round-trip encode failed: " ++ error.code())
+        module.destroy()
+        assert_msg(false, "round-trip encode")
+        return
+    }
+    assert_msg(encoded.len() > 152, "round-trip artifact has payload")
+    assert_msg(read_u8_at(encoded, 0) == 0x4b && read_u8_at(encoded, 1) == 0x42 &&
+        read_u8_at(encoded, 2) == 0x43 && read_u8_at(encoded, 3) == 0x31, "round-trip magic",
+    )
+    assert_msg(read_u16_at(encoded, 4) == 1 && read_u16_at(encoded, 6) == 0, "round-trip version")
+    assert_msg(read_u32_at(encoded, 8) == 0, "round-trip header flags")
+    assert_msg(read_u16_at(encoded, 12) == 5, "round-trip section count")
+    assert_msg(read_u16_at(encoded, 14) == 24, "round-trip directory entry size")
+    assert_msg((read_u32_at(encoded, 16) as i64) == encoded.len(), "round-trip file size")
+    assert_msg(read_u32_at(encoded, 20) == 32, "round-trip directory offset")
+    assert_msg(read_u32_at(encoded, 24) == 152, "round-trip payload offset")
+    assert_msg(read_u32_at(encoded, 28) == 0, "round-trip header reserved")
+
+    let decoded = decode_bytecode(encoded) catch |error| {
+        println("round-trip decode failed: " ++ error.code())
+        encoded.destroy()
+        module.destroy()
+        assert_msg(false, "round-trip decode")
+        return
+    }
+    assert_msg(decoded.same_as(module), "round-trip model equality")
+    let recoded = encode_bytecode(decoded) catch |error| {
+        println("round-trip re-encode failed: " ++ error.code())
+        decoded.destroy()
+        encoded.destroy()
+        module.destroy()
+        assert_msg(false, "round-trip re-encode")
+        return
+    }
+    assert_msg(recoded.eq(encoded), "round-trip byte determinism")
+
+    recoded.destroy()
+    decoded.destroy()
+    encoded.destroy()
+    module.destroy()
+    println("round trip ok")
+}
+
+fn test_golden_fixture() -> void {
+    let fixture = load_fixture() catch |_| {
+        assert_msg(false, "load golden fixture")
+        return
+    }
+    defer fixture.destroy()
+    let fixture_hex = load_fixture_hex() catch |_| {
+        assert_msg(false, "load golden hex fixture")
+        return
+    }
+    assert_msg(fixture.len() == FIXTURE_BYTES, "golden fixture byte size")
+    assert_msg(read_u32_at(fixture, 16) as i64 == FIXTURE_BYTES, "golden header file size")
+
+    let decoded = decode_bytecode(fixture) catch |error| {
+        println("golden decode failed: " ++ error.code())
+        assert_msg(false, "golden decode")
+        return
+    }
+    let expected = golden_module()
+    assert_msg(decoded.same_as(expected), "golden fixture model")
+    assert_msg(decoded.source.sha256_hex == SOURCE_SHA256, "golden source digest")
+    assert_msg(decoded.source.source_length == 24, "golden source length")
+    assert_msg(decoded.constants.len() == 6, "golden constant count")
+    assert_msg(decoded.functions.len() == 2, "golden function count")
+    assert_msg(decoded.functions.iter_get(0).name == "main", "golden main function")
+    assert_msg(decoded.functions.iter_get(1).name == "helper", "golden helper function")
+    assert_msg(decoded.limits.max_memory_bytes == 1048576, "golden memory limit")
+
+    let encoded = encode_bytecode(decoded) catch |error| {
+        println("golden re-encode failed: " ++ error.code())
+        expected.destroy()
+        decoded.destroy()
+        assert_msg(false, "golden re-encode")
+        return
+    }
+    assert_msg(encoded.eq(fixture), "golden fixture round-trip bytes")
+    let encoded_hex = encode_bytecode_hex(decoded) catch |_| {
+        assert_msg(false, "golden encode hex")
+        encoded.destroy()
+        expected.destroy()
+        decoded.destroy()
+        return
+    }
+    assert_msg(encoded_hex == fixture_hex, "golden hexadecimal fixture")
+
+    let source = ByteBuffer.from_str(SOURCE_TEXT) catch |_| {
+        assert_msg(false, "allocate golden source")
+        encoded.destroy()
+        expected.destroy()
+        decoded.destroy()
+        return
+    }
+    assert_msg(decoded.source.matches(source), "golden fixture source identity")
+
+    source.destroy()
+    encoded.destroy()
+    expected.destroy()
+    decoded.destroy()
+    println("golden fixture ok")
+}
+
+fn test_truncation_rejection() -> void {
+    let fixture = load_fixture() catch |_| {
+        assert_msg(false, "load fixture for truncation")
+        return
+    }
+    defer fixture.destroy()
+    let mut length = 0
+    while length < fixture.len() {
+        let short = truncated(fixture, length)
+        expect_decode_error(short, "truncated fixture")
+        short.destroy()
+        length += 1
+    }
+    println("truncation rejection ok")
+}
+
+fn test_corruption_rejection() -> void {
+    let fixture = load_fixture() catch |_| {
+        assert_msg(false, "load fixture for corruption")
+        return
+    }
+    defer fixture.destroy()
+
+    reject_u8(fixture, 0, 0x58, "bad magic", "bad_magic")
+    reject_u16(fixture, 4, 2, "unsupported major", "unsupported_version")
+    reject_u16(fixture, 6, 1, "unsupported minor", "unsupported_version")
+    reject_u32(fixture, 8, 1, "header flags", "invalid_header")
+    reject_u16(fixture, 12, 4, "section count", "invalid_header")
+    reject_u16(fixture, 14, 20, "directory entry size", "invalid_header")
+    reject_u32(fixture, 20, 36, "directory offset", "invalid_header")
+    reject_u32(fixture, 24, 156, "payload offset", "invalid_header")
+    reject_u32(fixture, 28, 1, "header reserved", "invalid_header")
+
+    reject_u16(fixture, 32, 2, "directory kind order", "invalid_directory")
+    reject_u16(fixture, 34, 1, "directory entry flags", "invalid_directory")
+    reject_u32(fixture, 44, 1, "directory reserved32", "invalid_directory")
+    reject_u64(fixture, 48, 1, "directory reserved64", "invalid_directory")
+    reject_u32(fixture, 36, 153, "section misalignment", "section_misaligned")
+    reject_u32(fixture, 60, 152, "section overlap", "section_overlap")
+    reject_u32(fixture, 136, 65535, "section out of bounds", "section_out_of_bounds")
+
+    let padding = first_padding_offset(fixture)
+    assert_msg(padding >= 0, "golden fixture contains alignment padding")
+    reject_u8(fixture, padding, 1, "non-zero padding", "invalid_padding")
+
+    let trailing = with_appended_byte(fixture, 0)
+    expect_decode_error_code(trailing, "trailing garbage", "trailing_garbage")
+    trailing.destroy()
+
+    reject_u32(fixture, 16, 465, "file size exceeds bytes", "truncated")
+    reject_u32(fixture, 16, 4294967295, "file size overflow", "limit_exceeded")
+    reject_u32(
+        fixture,
+        32 + 4 * 24 + 8,
+        4294967295,
+        "section size overflow",
+        "section_out_of_bounds",
+    )
+
+    reject_u8(
+        fixture,
+        constant_tag_offset(fixture, 0),
+        127,
+        "unknown constant tag",
+        "invalid_constant",
+    )
+    reject_u64(
+        fixture,
+        constant_tag_offset(fixture, 1) + 1,
+        0x7ff8000000000001,
+        "non-canonical NaN",
+        "invalid_float",
+    )
+    reject_u8(
+        fixture,
+        constant_tag_offset(fixture, 2) + 5,
+        255,
+        "invalid UTF-8 constant",
+        "invalid_utf8",
+    )
+    reject_u8(fixture, source_uri_offset(fixture), 32, "invalid URI byte", "invalid_uri")
+
+    reject_u16(
+        fixture,
+        function_reserved_offset(fixture, 0),
+        1,
+        "function reserved",
+        "invalid_function",
+    )
+    reject_u32(
+        fixture,
+        function_code_offset_offset(fixture, 1),
+        1,
+        "function code misalignment",
+        "invalid_code",
+    )
+    reject_u32(
+        fixture,
+        function_instruction_count_offset(fixture, 1),
+        1,
+        "unclaimed instruction",
+        "invalid_code",
+    )
+    reject_u32(
+        fixture,
+        function_instruction_count_offset(fixture, 1),
+        4294967295,
+        "instruction count overflow",
+        "limit_exceeded",
+    )
+    reject_u32(
+        fixture,
+        function_max_stack_offset(fixture, 1),
+        17,
+        "function exceeds declared stack",
+        "limit_exceeded",
+    )
+    println("corruption rejection ok")
+}
+
+fn test_declared_limits() -> void {
+    let fixture = load_fixture() catch |_| {
+        assert_msg(false, "load fixture for limits")
+        return
+    }
+    defer fixture.destroy()
+
+    reject_u32(fixture, limits_field_offset(fixture, 0), 0, "zero stack limit", "invalid_limits")
+    reject_u32(
+        fixture,
+        limits_field_offset(fixture, 0),
+        3,
+        "stack limit below function",
+        "limit_exceeded",
+    )
+    reject_u32(
+        fixture,
+        limits_field_offset(fixture, 1),
+        2,
+        "locals limit below function",
+        "limit_exceeded",
+    )
+    reject_u32(
+        fixture,
+        limits_field_offset(fixture, 2),
+        5,
+        "constant limit below pool",
+        "limit_exceeded",
+    )
+    reject_u32(
+        fixture,
+        limits_field_offset(fixture, 3),
+        4,
+        "instruction limit below code",
+        "limit_exceeded",
+    )
+    reject_u32(
+        fixture,
+        limits_field_offset(fixture, 4),
+        0,
+        "zero recursion limit",
+        "invalid_limits",
+    )
+    reject_u32(fixture, limits_field_offset(fixture, 5), 1, "limits reserved", "invalid_limits")
+    reject_u64(fixture, limits_field_offset(fixture, 6), 0, "zero memory limit", "invalid_limits")
+    reject_u64(
+        fixture,
+        limits_field_offset(fixture, 6),
+        0xffffffffffffffff,
+        "excess memory limit",
+        "invalid_limits",
+    )
+
+    let base = DecodePolicy.canonical()
+    let file_policy = DecodePolicy {
+        max_file_bytes: fixture.len() - 1,
+        max_constants: base.max_constants,
+        max_functions: base.max_functions,
+        max_instructions: base.max_instructions,
+        max_string_bytes: base.max_string_bytes,
+    }
+    expect_policy_error(fixture, file_policy, "policy file cap")
+    let constant_policy = DecodePolicy {
+        max_file_bytes: base.max_file_bytes,
+        max_constants: 5,
+        max_functions: base.max_functions,
+        max_instructions: base.max_instructions,
+        max_string_bytes: base.max_string_bytes,
+    }
+    expect_policy_error(fixture, constant_policy, "policy constant cap")
+    let function_policy = DecodePolicy {
+        max_file_bytes: base.max_file_bytes,
+        max_constants: base.max_constants,
+        max_functions: 1,
+        max_instructions: base.max_instructions,
+        max_string_bytes: base.max_string_bytes,
+    }
+    expect_policy_error(fixture, function_policy, "policy function cap")
+    let instruction_policy = DecodePolicy {
+        max_file_bytes: base.max_file_bytes,
+        max_constants: base.max_constants,
+        max_functions: base.max_functions,
+        max_instructions: 4,
+        max_string_bytes: base.max_string_bytes,
+    }
+    expect_policy_error(fixture, instruction_policy, "policy instruction cap")
+    let string_policy = DecodePolicy {
+        max_file_bytes: base.max_file_bytes,
+        max_constants: base.max_constants,
+        max_functions: base.max_functions,
+        max_instructions: base.max_instructions,
+        max_string_bytes: 4,
+    }
+    expect_policy_error(fixture, string_policy, "policy string cap")
+    println("declared limits ok")
+}
+
+fn test_encoder_validation() -> void {
+    let mut invalid_uri = golden_module()
+    invalid_uri.source.uri = "bad uri"
+    expect_encode_error(invalid_uri, "encode invalid URI", "invalid_uri")
+    invalid_uri.destroy()
+
+    let mut invalid_digest = golden_module()
+    invalid_digest.source.sha256_hex = repeat("A", 64)
+    expect_encode_error(invalid_digest, "encode invalid digest", "invalid_header")
+    invalid_digest.destroy()
+
+    let mut invalid_limits = golden_module()
+    invalid_limits.limits.max_stack = 0
+    expect_encode_error(invalid_limits, "encode invalid limits", "invalid_limits")
+    invalid_limits.destroy()
+
+    let mut too_few_constants = golden_module()
+    too_few_constants.limits.max_constants = 5
+    expect_encode_error(too_few_constants, "encode constant limit", "limit_exceeded")
+    too_few_constants.destroy()
+
+    let mut too_few_instructions = golden_module()
+    too_few_instructions.limits.max_instructions = 4
+    expect_encode_error(too_few_instructions, "encode instruction limit", "limit_exceeded")
+    too_few_instructions.destroy()
+
+    let mut stack_overflow = golden_module()
+    let mut function = stack_overflow.functions.iter_get(1)
+    function.max_stack = 17
+    let _ = stack_overflow.functions.set(1, function)
+    expect_encode_error(stack_overflow, "encode stack limit", "limit_exceeded")
+    stack_overflow.destroy()
+
+    let mut empty_name = golden_module()
+    let mut named = empty_name.functions.iter_get(0)
+    named.name = ""
+    let _ = empty_name.functions.set(0, named)
+    expect_encode_error(empty_name, "encode empty function name", "invalid_function")
+    empty_name.destroy()
+    println("encoder validation ok")
+}
+
+fn main() -> i64 {
+    test_source_identity()
+    test_round_trip()
+    test_golden_fixture()
+    test_truncation_rejection()
+    test_corruption_rejection()
+    test_declared_limits()
+    test_encoder_validation()
+    println("KBC1 wire-format acceptance tests passed")
+    return 0
+}
