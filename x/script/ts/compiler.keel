@@ -326,9 +326,9 @@ impl ModuleCompiler {
                 let _ = self.emit(OP_CLOSURE, tmp, 0, 0, fn_idx as i64, st.offset)
                 try self.initialize_declared_name(fdecl.name, tmp, false, is_script_top, st.offset)
                 if is_script_top && st.is_exported {
-                    let gatom = self.atoms.intern(fdecl.name)
-                    self.exports.push(gatom)
-                    let _ = self.emit(OP_EXPORT_SET, tmp, 0, 0, gatom as i64, st.offset)
+                    let name = if st.is_default_export { ATOM_DEFAULT } else { self.atoms.intern(fdecl.name) }
+                    self.exports.push(name)
+                    let _ = self.emit(OP_EXPORT_SET, tmp, 0, 0, name as i64, st.offset)
                 }
             }
             i += 1
@@ -784,7 +784,7 @@ impl ModuleCompiler {
             if st.label != "" {
                 try self.initialize_declared_name(st.label, cls_reg, false, is_script_top, st.offset)
                 if st.is_exported {
-                    let eat = self.atoms.intern(st.label)
+                    let eat = if st.is_default_export { ATOM_DEFAULT } else { self.atoms.intern(st.label) }
                     self.exports.push(eat)
                     let _ = self.emit(OP_EXPORT_SET, cls_reg, 0, 0, eat as i64, st.offset)
                 }

@@ -196,6 +196,7 @@ pub struct StmtNode {
     pub kind: u8,
     pub var_kind: u8,
     pub is_exported: bool,
+    pub is_default_export: bool,
     pub is_for_await: bool,
     pub offset: i32,
     pub label: String,
@@ -289,7 +290,7 @@ impl ExprNode {
 impl StmtNode {
     pub fn create(kind: u8, offset: i32) -> StmtNode {
         return StmtNode {
-            kind: kind, var_kind: 0, is_exported: false, is_for_await: false,
+            kind: kind, var_kind: 0, is_exported: false, is_default_export: false, is_for_await: false,
             offset: offset, label: "", a: -1, b: -1, c: -1, d: -1,
             stmts: Vec[i32].new(), decls: Vec[VarDeclarator].new(),
             cases: Vec[SwitchCase].new(), exports: Vec[ExportSpec].new(),

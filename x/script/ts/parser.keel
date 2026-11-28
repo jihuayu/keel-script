@@ -13,6 +13,7 @@ import x.script.{
     ScriptError,
 }
 import std.collections.{Vec}
+import std.fmt.{fmt_i64}
 
 pub struct TsParser {
     pub cur: TokenCursor,
@@ -93,9 +94,7 @@ impl TsParser {
             let spec = self.cur.advance().text
             let is_json = try self.parse_optional_import_attributes()
             try self.cur.expect_semi()
-            self.ast.imports.push(ImportSpecAst {
-                module_spec: spec, imported_name: "", local_name: "", is_json: is_json, is_namespace: true,
-            })
+            self.record_side_effect_import(spec, is_json)
             return Ok(void)
         }
 
@@ -109,6 +108,7 @@ impl TsParser {
             let _ = self.cur.eat_kind(TK_COMMA)
         }
 
+        let mut has_named_imports = false
         if self.cur.eat_kind(TK_STAR) {
             let _ = try self.expect_contextual("as")
             let ns_local = (try self.cur.expect_kind(TK_IDENT, "namespace binding")).text
@@ -116,6 +116,7 @@ impl TsParser {
                 module_spec: "", imported_name: "*", local_name: ns_local, is_json: false, is_namespace: true,
             })
         } else if self.cur.eat_kind(TK_LBRACE) {
+            has_named_imports = true
             while !self.cur.at_kind(TK_RBRACE) && !self.cur.at_kind(TK_EOF) {
                 let mut is_type_only = false
                 if self.is_type_only_specifier() {
@@ -143,6 +144,10 @@ impl TsParser {
         let is_json = try self.parse_optional_import_attributes()
         try self.cur.expect_semi()
 
+        if pending.len() == 0 {
+            if !has_named_imports { return Err(self.cur.err_here("Expected import clause")) }
+            self.record_side_effect_import(spec_str, is_json)
+        }
         let mut i = 0
         while i < pending.len() {
             let mut item = pending.iter_get(i)
@@ -152,6 +157,12 @@ impl TsParser {
             i += 1
         }
         return Ok(void)
+    }
+
+    fn record_side_effect_import(self, module_spec: String, is_json: bool) -> void {
+        self.ast.imports.push(ImportSpecAst {
+            module_spec: module_spec, imported_name: "", local_name: "", is_json: is_json, is_namespace: true,
+        })
     }
 
     fn is_type_only_specifier(self) -> bool {
@@ -229,13 +240,27 @@ impl TsParser {
         }
 
         if self.cur.eat_ident("default") {
-            if self.cur.at_ident("function") || (self.cur.at_ident("async") && self.cur.peek_at(1).text == "function" && !self.cur.peek_at(1).newline_before) {
+            let is_async = self.cur.at_ident("async") && self.cur.peek_at(1).text == "function" && !self.cur.peek_at(1).newline_before
+            if self.cur.at_ident("function") || is_async {
+                let mut name_pos = if is_async { 2 } else { 1 }
+                if self.cur.peek_at(name_pos).kind == TK_STAR { name_pos += 1 }
+                if self.cur.peek_at(name_pos).kind == TK_IDENT {
+                    if is_async { let _ = self.cur.advance() }
+                    return Ok(self.mark_default_export(try self.parse_func_stmt(is_async)))
+                }
                 let expr_id = try self.parse_func_expr_or_decl(false)
                 let mut st = StmtNode.create(ST_EXPORT_DEFAULT, off)
                 st.a = expr_id
                 return Ok(Some(self.ast.add_stmt(st)))
             }
+            if self.cur.at_ident("abstract") && self.cur.peek_at(1).text == "class" {
+                let _ = self.cur.advance()
+            }
             if self.cur.at_ident("class") {
+                let name = self.cur.peek_at(1)
+                if name.kind == TK_IDENT && name.text != "extends" && name.text != "implements" {
+                    return Ok(self.mark_default_export(try self.parse_class_stmt()))
+                }
                 let expr_id = try self.parse_class_expr_or_decl(false)
                 let mut st = StmtNode.create(ST_EXPORT_DEFAULT, off)
                 st.a = expr_id
@@ -245,6 +270,28 @@ impl TsParser {
             try self.cur.expect_semi()
             let mut st = StmtNode.create(ST_EXPORT_DEFAULT, off)
             st.a = expr_id
+            return Ok(Some(self.ast.add_stmt(st)))
+        }
+
+        if self.cur.eat_kind(TK_STAR) {
+            if !self.cur.eat_ident("as") {
+                return Err(self.cur.err_here("Star re-exports require a namespace alias"))
+            }
+            let name = self.cur.peek()
+            if name.kind != TK_IDENT && name.kind != TK_STRING {
+                return Err(self.cur.err_here("Expected namespace export name"))
+            }
+            let _ = self.cur.advance()
+            let _ = try self.expect_contextual("from")
+            let module_spec = (try self.cur.expect_kind(TK_STRING, "module specifier")).text
+            let is_json = try self.parse_optional_import_attributes()
+            try self.cur.expect_semi()
+            let local = self.reexport_binding(off, 0)
+            self.ast.imports.push(ImportSpecAst {
+                module_spec: module_spec, imported_name: "*", local_name: local, is_json: is_json, is_namespace: true,
+            })
+            let mut st = StmtNode.create(ST_EXPORT_NAMED, off)
+            st.exports.push(ExportSpec { local_name: local, exported_name: name.text })
             return Ok(Some(self.ast.add_stmt(st)))
         }
 
@@ -267,27 +314,25 @@ impl TsParser {
                 if !self.cur.eat_kind(TK_COMMA) { break }
             }
             let _ = try self.cur.expect_kind(TK_RBRACE, "'}' after export list")
-            let mut reexport_from = ""
-            let mut is_json = false
             if self.cur.eat_ident("from") {
-                reexport_from = (try self.cur.expect_kind(TK_STRING, "module specifier")).text
-                is_json = try self.parse_optional_import_attributes()
-            }
-            try self.cur.expect_semi()
-            if reexport_from != "" {
+                let module_spec = (try self.cur.expect_kind(TK_STRING, "module specifier")).text
+                let is_json = try self.parse_optional_import_attributes()
+                if specs.len() == 0 {
+                    self.record_side_effect_import(module_spec, is_json)
+                }
                 let mut si = 0
                 while si < specs.len() {
                     let sp = specs.iter_get(si)
+                    let local = self.reexport_binding(off, si)
                     self.ast.imports.push(ImportSpecAst {
-                        module_spec: reexport_from,
-                        imported_name: sp.local_name,
-                        local_name: sp.local_name,
-                        is_json: is_json,
-                        is_namespace: false,
+                        module_spec: module_spec, imported_name: sp.local_name, local_name: local,
+                        is_json: is_json, is_namespace: false,
                     })
+                    let _ = specs.set(si, ExportSpec { local_name: local, exported_name: sp.exported_name })
                     si += 1
                 }
             }
+            try self.cur.expect_semi()
             let mut st = StmtNode.create(ST_EXPORT_NAMED, off)
             st.exports = specs
             return Ok(Some(self.ast.add_stmt(st)))
@@ -300,6 +345,20 @@ impl TsParser {
             return Ok(Some(decl_id))
         }
         return Ok(None)
+    }
+
+    fn mark_default_export(self, stmt_id: Option[i32]) -> Option[i32] {
+        if let Some(id) = stmt_id {
+            let mut st = self.ast.stmts.iter_get(id as i64)
+            st.is_exported = true
+            st.is_default_export = true
+            let _ = self.ast.stmts.set(id as i64, st)
+        }
+        return stmt_id
+    }
+
+    fn reexport_binding(self, offset: i32, index: i64) -> String {
+        return "#reexport_" ++ self.cur.file ++ ":" ++ fmt_i64(offset as i64) ++ ":" ++ fmt_i64(index)
     }
 
     fn expect_contextual(self, word: String) -> Result[Token, ScriptError] {
