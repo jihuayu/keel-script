@@ -1,0 +1,598 @@
+//! Adversarial conformance tests for VM shared-memory ordering primitives.
+
+package dwu.shared_memory_test
+
+import std.collections.{Vec}
+import std.sync.{Mutex}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+import vm.shared_memory.{
+    AsyncWait,
+    SharedBlock,
+    SharedMemoryError,
+    SharedMemoryErrorKind,
+    SharedEvent,
+    SharedEventKind,
+    WaitOutcome,
+    hash_events,
+    proves_publication,
+}
+
+fn expect_error[T](
+    result: Result[T, SharedMemoryError],
+    expected: SharedMemoryErrorKind,
+    label: String,
+) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected an error"),
+        Err(error) => {
+            assert_msg(
+                error.kind == expected,
+                label ++ ": got " ++ error.format(),
+            )
+        },
+    }
+}
+
+fn expect_wait(
+    result: Result[WaitOutcome, SharedMemoryError],
+    expected: WaitOutcome,
+    label: String,
+) -> void {
+    match result {
+        Ok(outcome) => {
+            assert_msg(outcome == expected, label ++ ": waiter outcome mismatch")
+        },
+        Err(error) => {
+            assert_msg(false, label ++ ": " ++ error.format())
+        },
+    }
+}
+
+fn test_refcount_lifecycle() -> Result[void, SharedMemoryError] {
+    let block = try SharedBlock.create(16, 32)
+    let view = block.buffer(0)
+    try view.store(0, 0x11223344, 4)
+
+    let first = block.retain(1)
+    let second = block.retain(2)
+    let third = block.retain(3)
+    assert_msg(block.ref_count() == 4, "three retains join the owner reference")
+    assert_msg(first.ref_count() == 4, "copies share one refcount")
+
+    assert_msg(third.release(3) == 3, "out-of-order release leaves three refs")
+    assert_msg(view.load(0, 4) == Ok(0x11223344), "payload survives a peer release")
+    assert_msg(first.release(1) == 2, "second release leaves two refs")
+    assert_msg(second.release(2) == 1, "last peer release leaves the owner")
+    assert_msg(block.ref_count() == 1, "owner keeps the block alive")
+    assert_msg(view.load(0, 4) == Ok(0x11223344), "payload is intact before final release")
+    assert_msg(block.release(99) == 0, "final reference destroys the block exactly once")
+    return Ok(void)
+}
+
+fn test_alignment_and_bounds() -> Result[void, SharedMemoryError] {
+    expect_error(
+        SharedBlock.create(-1, 0),
+        SharedMemoryErrorKind.InvalidLength,
+        "negative initial length",
+    )
+    expect_error(SharedBlock.create(8, 7), SharedMemoryErrorKind.InvalidLength, "max below initial")
+
+    let block = try SharedBlock.create(24, 24)
+    let view = block.buffer(7)
+    defer {
+        let _ = block.release(7)
+    }
+
+    expect_error(view.load(1, 2), SharedMemoryErrorKind.Alignment, "two-byte alignment")
+    expect_error(view.load(2, 4), SharedMemoryErrorKind.Alignment, "four-byte alignment")
+    expect_error(view.load(4, 8), SharedMemoryErrorKind.Alignment, "eight-byte alignment")
+    expect_error(view.load(-4, 4), SharedMemoryErrorKind.OutOfBounds, "negative offset")
+    expect_error(view.load(24, 4), SharedMemoryErrorKind.OutOfBounds, "past view end")
+    expect_error(view.load(0, 3), SharedMemoryErrorKind.InvalidWidth, "invalid width")
+    expect_error(view.store(1, 1, 2), SharedMemoryErrorKind.Alignment, "store alignment")
+    expect_error(
+        view.compare_exchange(2, 0, 1, 4),
+        SharedMemoryErrorKind.Alignment,
+        "CAS alignment",
+    )
+    expect_error(
+        view.exchange(0, 1, 3),
+        SharedMemoryErrorKind.InvalidWidth,
+        "exchange width",
+    )
+    expect_error(view.notify(24, 1), SharedMemoryErrorKind.OutOfBounds, "notify bounds")
+
+    let middle = try view.slice(2, 10)
+    assert_msg(middle.byte_offset() == 2 && middle.byte_length() == 8, "slice descriptor")
+    expect_error(middle.load(0, 4), SharedMemoryErrorKind.Alignment, "slice local alignment")
+    expect_error(middle.load(2, 4), SharedMemoryErrorKind.Alignment, "slice base alignment")
+    expect_error(middle.load(8, 4), SharedMemoryErrorKind.OutOfBounds, "slice bounds")
+    let aligned = try view.slice(4, 12)
+    assert_msg(aligned.load(0, 4) == Ok(0), "an aligned slice accepts a word")
+    assert_msg(aligned.load(4, 4) == Ok(0), "aligned slice tail")
+    expect_error(
+        view.slice(10, 4),
+        SharedMemoryErrorKind.OutOfBounds,
+        "slice reverse range",
+    )
+    return Ok(void)
+}
+
+fn test_grow_and_slice_safety() -> Result[void, SharedMemoryError] {
+    let block = try SharedBlock.create(8, 20)
+    let root_view = block.buffer(11)
+    let old_view = try root_view.slice(0, 8)
+    let descriptor = block.descriptor()
+    assert_msg(descriptor.initial_byte_length == 8, "descriptor initial length is immutable")
+    assert_msg(descriptor.max_byte_length == 20 && descriptor.growable, "descriptor max length")
+
+    try block.grow(12, 12)
+    assert_msg(block.byte_length() == 12, "grow updates the backing length")
+    assert_msg(root_view.byte_length() == 12, "a root buffer observes SharedArrayBuffer growth")
+    assert_msg(old_view.byte_length() == 8, "an existing view remains fixed across grow")
+    assert_msg(old_view.block_byte_length() == 12, "old view observes backing growth")
+    try old_view.store(0, 0x55, 1)
+    assert_msg(old_view.load(0, 1) == Ok(0x55), "old view remains valid inside its range")
+    expect_error(old_view.load(8, 4), SharedMemoryErrorKind.OutOfBounds, "old view grows not")
+
+    let grown = block.buffer(13)
+    assert_msg(grown.byte_length() == 12, "new view sees grown length")
+    try grown.store(8, 0x1234, 4)
+    assert_msg(grown.load(8, 4) == Ok(0x1234), "grown tail is zeroed and writable")
+    try root_view.grow(16, 12)
+    assert_msg(root_view.byte_length() == 16, "root buffer grow updates its own length")
+    assert_msg(grown.byte_length() == 16, "all root buffer copies observe growth")
+    try grown.store(12, 0x5678, 4)
+    assert_msg(grown.load(12, 4) == Ok(0x5678), "second grown tail is writable")
+    assert_msg(
+        block.grow(21, 13) == Err(SharedMemoryError {
+            kind: SharedMemoryErrorKind.InvalidLength,
+            message: "new byte length exceeds maxByteLength",
+        }),
+        "grow rejects lengths above maxByteLength",
+    )
+    expect_error(block.grow(8, 13), SharedMemoryErrorKind.InvalidLength, "grow cannot shrink")
+
+    let fixed = try SharedBlock.create_exact(4)
+    expect_error(fixed.grow(8, 14), SharedMemoryErrorKind.InvalidLength, "fixed block grow")
+    assert_msg(fixed.release(14) == 0, "fixed block release")
+    assert_msg(block.release(13) == 0, "growable block release")
+    return Ok(void)
+}
+
+fn test_atomic_operations() -> Result[void, SharedMemoryError] {
+    let block = try SharedBlock.create(64, 64)
+    let view = block.buffer(20)
+    defer {
+        let _ = block.release(20)
+    }
+
+    try view.store(0, 0xffffffff, 4)
+    assert_msg(view.load(0, 4) == Ok(0xffffffff), "unsigned four-byte load")
+    try view.store(0, -1, 1)
+    assert_msg(view.load(0, 1) == Ok(0xff), "narrow stores truncate")
+    assert_msg(view.add(0, 1, 1) == Ok(0xff), "add returns the previous value")
+    assert_msg(view.load(0, 1) == Ok(0), "narrow add wraps")
+
+    try view.store(8, 0x12345678, 4)
+    assert_msg(view.exchange(8, 0x0badf00d, 4) == Ok(0x12345678), "exchange old value")
+    assert_msg(view.load(8, 4) == Ok(0x0badf00d), "exchange publishes replacement")
+
+    match view.compare_exchange(8, 0x0badf00d, 42, 4) {
+        Ok(result) => {
+            assert_msg(result.swapped && result.value == 0x0badf00d, "CAS succeeds")
+        },
+        Err(error) => assert_msg(false, "CAS success: " ++ error.format()),
+    }
+    match view.compare_exchange(8, 7, 9, 4) {
+        Ok(result) => {
+            assert_msg(!result.swapped && result.value == 42, "CAS failure returns current")
+        },
+        Err(error) => assert_msg(false, "CAS failure: " ++ error.format()),
+    }
+
+    try view.store(16, 0xf0f0, 2)
+    assert_msg(view.and(16, 0x0ff0, 2) == Ok(0xf0f0), "and previous value")
+    assert_msg(view.load(16, 2) == Ok(0x00f0), "and result")
+    assert_msg(view.or(16, 0x0f00, 2) == Ok(0x00f0), "or previous value")
+    assert_msg(view.load(16, 2) == Ok(0x0ff0), "or result")
+    assert_msg(view.xor(16, 0xffff, 2) == Ok(0x0ff0), "xor previous value")
+    assert_msg(view.load(16, 2) == Ok(0xf00f), "xor result")
+    assert_msg(view.sub(16, 0x10, 2) == Ok(0xf00f), "sub previous value")
+    assert_msg(view.load(16, 2) == Ok(0xefff), "sub result")
+
+    try view.store(24, -9223372036854775807, 8)
+    assert_msg(
+        view.sub(24, 2, 8) == Ok(-9223372036854775807),
+        "wide subtraction returns old value",
+    )
+    assert_msg(view.load(24, 8) == Ok(9223372036854775807), "wide subtraction wraps")
+    return Ok(void)
+}
+
+fn deterministic_trace_hash() -> Result[u64, SharedMemoryError] {
+    let block = try SharedBlock.create(32, 32)
+    let first = block.buffer(1)
+    let second = block.buffer(2)
+    try first.store(0, 1, 8)
+    try second.add(0, 4, 8)
+    try first.compare_exchange(0, 5, 9, 8)
+    try second.write_payload(8, 0xfeed, 4)
+    try first.read_payload(8, 4)
+    try second.store(16, 0xaa, 1)
+    try first.exchange(16, 0x55, 1)
+    let hash = block.trace_hash()
+    let _ = block.release(2)
+    return Ok(hash)
+}
+
+fn test_deterministic_trace() -> Result[void, SharedMemoryError] {
+    let first = try deterministic_trace_hash()
+    let second = try deterministic_trace_hash()
+    assert_msg(first == second, "fixed agent schedule yields a deterministic trace hash")
+
+    let block = try SharedBlock.create(8, 8)
+    let view = block.buffer(3)
+    try view.store(0, 1, 4)
+    try view.add(0, 2, 4)
+    try view.store_release(4, 3, 4)
+    let _ = try view.load_acquire(4, 4)
+    let events = block.events()
+    defer events.destroy()
+    assert_msg(hash_events(events) == block.trace_hash(), "event snapshot hash matches")
+    assert_msg(events.len() >= 5, "trace records create, store, RMW, release and acquire")
+    let mut saw_release = false
+    let mut saw_acquire = false
+    let mut index = 0
+    while index < events.len() {
+        let event = events.iter_get(index)
+        if event.kind.is_release_edge() {
+            saw_release = true
+        }
+        if event.kind.is_acquire_edge() {
+            saw_acquire = true
+        }
+        index += 1
+    }
+    assert_msg(saw_release && saw_acquire, "trace exposes release/acquire edges")
+    assert_msg(block.release(3) == 0, "trace block release")
+    return Ok(void)
+}
+
+fn test_concurrent_rmw_and_cas() -> Result[void, SharedMemoryError] {
+    let block = try SharedBlock.create(32, 32)
+    let base = block.buffer(0)
+    try base.store(0, 0, 8)
+    try base.store(8, 0, 8)
+
+    let manager = TaskMgr.isolated(4, 64)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let failures = Mutex[i64].create(0)
+    defer failures.destroy()
+
+    let mut spawned = 0
+    while spawned < 4 {
+        let agent = spawned + 1
+        let share = block.retain(agent)
+        let worker = share.buffer(agent)
+        match scope.spawn(move || {
+            let mut increment = 0
+            while increment < 400 {
+                match worker.add(0, 1, 8) {
+                    Ok(_) => {},
+                    Err(_) => {
+                        let _ = failures.update(|value| { return value + 1 })
+                    },
+                }
+                increment += 1
+            }
+
+            let mut successes = 0
+            while successes < 100 {
+                let current = match worker.load(8, 8) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        let _ = failures.update(|value| { return value + 1000 })
+                        break
+                    },
+                }
+                match worker.compare_exchange(8, current, current + 1, 8) {
+                    Ok(result) => {
+                        if result.swapped {
+                            successes += 1
+                        }
+                    },
+                    Err(_) => {
+                        let _ = failures.update(|value| { return value + 1000000 })
+                        break
+                    },
+                }
+            }
+            let _ = share.release(agent)
+        }) {
+            Ok(_) => {},
+            Err(_) => {
+                let _ = failures.update(|value| { return value + 1000000000 })
+            },
+        }
+        spawned += 1
+    }
+
+    assert_msg(scope.join() == 0, "RMW worker scope joins")
+    assert_msg(failures.get() == 0, "all concurrent atomic calls succeed")
+    assert_msg(base.load(0, 8) == Ok(1600), "fetch-add total is linearizable")
+    assert_msg(base.load(8, 8) == Ok(400), "CAS total is linearizable")
+    assert_msg(block.ref_count() == 1, "all agent references released")
+    assert_msg(block.release(99) == 0, "contention block release")
+    return Ok(void)
+}
+
+fn test_waiter_notify_and_timeout() -> Result[void, SharedMemoryError] {
+    let block = try SharedBlock.create(16, 16)
+    let view = block.buffer(0)
+    try view.store(0, 0, 4)
+    try view.store(4, 0, 4)
+
+    let manager = TaskMgr.isolated(2, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let outcome = Mutex[i64].create(-1)
+    defer outcome.destroy()
+
+    let waiter_block = block.retain(31)
+    let waiter_view = waiter_block.buffer(31)
+    match scope.spawn(move || {
+        let code = match waiter_view.wait(0, 0, -1) {
+            Ok(result) => {
+                if result == WaitOutcome.Notified { 1 } else { 2 }
+            },
+            Err(_) => 3,
+        }
+        let _ = outcome.update(|_| { return code })
+        let _ = waiter_block.release(31)
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "blocking waiter spawn"),
+    }
+
+    let deadline = monotonic_now_ns() + 5000000000
+    while view.waiter_count() == 0 && monotonic_now_ns() < deadline {}
+    assert_msg(view.waiter_count() == 1, "waiter registered before notify")
+    try view.store_release(0, 1, 4)
+    assert_msg(view.notify(0, 1) == Ok(1), "notify wakes one exact-address waiter")
+    assert_msg(view.notify(0, 1) == Ok(0), "double notify has no stolen wakeup")
+    assert_msg(scope.join() == 0, "waiter scope joins")
+    assert_msg(outcome.get() == 1, "waiter observes notification")
+    assert_msg(view.waiter_count() == 0, "notify drains the waiter queue")
+
+    let started = monotonic_now_ns()
+    expect_wait(view.wait(4, 0, 2000000), WaitOutcome.TimedOut, "blocking timeout")
+    assert_msg(
+        monotonic_now_ns() - started >= 1000000,
+        "blocking waiter does not spin past its deadline",
+    )
+    assert_msg(view.waiter_count() == 0, "timeout removes its waiter")
+    assert_msg(view.notify(4, 1) == Ok(0), "late notify cannot resurrect a timeout")
+    expect_wait(view.wait(4, 1, -1), WaitOutcome.NotEqual, "expected-value mismatch")
+    assert_msg(block.release(30) == 0, "waiter block release")
+    return Ok(void)
+}
+
+fn test_wait_async_and_cancel() -> Result[void, SharedMemoryError] {
+    let block = try SharedBlock.create(16, 16)
+    let view = block.buffer(40)
+    defer {
+        let _ = block.release(40)
+    }
+    try view.store(0, 0, 4)
+    try view.store(4, 0, 4)
+
+    let not_equal = try view.wait_async(0, 1, -1)
+    assert_msg(not_equal == AsyncWait.NotEqual, "waitAsync reports immediate mismatch")
+
+    let waiter = match try view.wait_async(0, 0, -1) {
+        AsyncWait.Pending(pending) => pending,
+        _ => {
+            assert_msg(false, "waitAsync enters pending state")
+            return Err(SharedMemoryError {
+                kind: SharedMemoryErrorKind.InvalidState,
+                message: "waitAsync did not return a waiter",
+            })
+        },
+    }
+    assert_msg(waiter.poll() == WaitOutcome.Pending, "waitAsync poll remains pending")
+    try view.store_release(0, 1, 4)
+    assert_msg(view.notify(0, 1) == Ok(1), "notify an async waiter")
+    assert_msg(waiter.poll() == WaitOutcome.Notified, "async waiter sees notification")
+    waiter.destroy()
+
+    let cancel_waiter = match try view.wait_async(4, 0, -1) {
+        AsyncWait.Pending(pending) => pending,
+        _ => {
+            assert_msg(false, "cancel waiter registration")
+            return Err(SharedMemoryError {
+                kind: SharedMemoryErrorKind.InvalidState,
+                message: "cancel waiter did not become pending",
+            })
+        },
+    }
+    assert_msg(cancel_waiter.cancel(), "explicit cancellation removes the waiter")
+    assert_msg(cancel_waiter.poll() == WaitOutcome.Canceled, "canceled waiter is terminal")
+    assert_msg(view.notify(4, 1) == Ok(0), "canceled waiter is not notified")
+    cancel_waiter.destroy()
+
+    let timed_waiter = match try view.wait_async(4, 0, 1000000) {
+        AsyncWait.Pending(pending) => pending,
+        _ => {
+            assert_msg(false, "timed waiter registration")
+            return Err(SharedMemoryError {
+                kind: SharedMemoryErrorKind.InvalidState,
+                message: "timed waiter did not become pending",
+            })
+        },
+    }
+    while timed_waiter.poll() == WaitOutcome.Pending {}
+    assert_msg(timed_waiter.poll() == WaitOutcome.TimedOut, "waitAsync timeout is terminal")
+    assert_msg(view.notify(4, 1) == Ok(0), "timeout removed the async waiter")
+    timed_waiter.destroy()
+
+    try view.store(8, 0, 4)
+    let expired_waiter = match try view.wait_async(8, 0, 1000000) {
+        AsyncWait.Pending(pending) => pending,
+        _ => {
+            assert_msg(false, "expired waiter registration")
+            return Err(SharedMemoryError {
+                kind: SharedMemoryErrorKind.InvalidState,
+                message: "expired waiter did not become pending",
+            })
+        },
+    }
+    while monotonic_now_ns() < expired_waiter.deadline_ns() {}
+    assert_msg(
+        view.notify(8, 1) == Ok(0),
+        "notify prunes a waiter whose timeout won the race",
+    )
+    assert_msg(expired_waiter.poll() == WaitOutcome.TimedOut, "expired waiter stays timed out")
+    expired_waiter.destroy()
+    return Ok(void)
+}
+
+fn test_refcount_agents() -> Result[void, SharedMemoryError] {
+    let block = try SharedBlock.create(16, 16)
+    let base = block.buffer(0)
+    try base.store(0, 0x4b1d, 8)
+
+    let manager = TaskMgr.isolated(4, 32)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let failures = Mutex[i64].create(0)
+    defer failures.destroy()
+
+    let mut spawned = 0
+    while spawned < 8 {
+        let agent = spawned + 1
+        let share = block.retain(agent)
+        let worker = share.buffer(agent)
+        match scope.spawn(move || {
+            if worker.load(0, 8) != Ok(0x4b1d) {
+                let _ = failures.update(|value| { return value + 1 })
+            }
+            let _ = share.release(agent)
+        }) {
+            Ok(_) => {},
+            Err(_) => {
+                let _ = failures.update(|value| { return value + 100 })
+            },
+        }
+        spawned += 1
+    }
+
+    assert_msg(scope.join() == 0, "refcount agent scope joins")
+    assert_msg(failures.get() == 0, "agents read a live backing store before release")
+    assert_msg(block.ref_count() == 1, "arbitrary agent teardown leaves the owner")
+    assert_msg(base.load(0, 8) == Ok(0x4b1d), "zero UAF after all agents drop")
+    assert_msg(block.release(99) == 0, "multi-agent block release")
+    return Ok(void)
+}
+
+fn test_happens_before_publication() -> Result[void, SharedMemoryError] {
+    let block = try SharedBlock.create(32, 32)
+    let base = block.buffer(0)
+    try base.store(0, 0, 4)
+    try base.write_payload(8, 0, 4)
+
+    let manager = TaskMgr.isolated(2, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let observed = Mutex[i64].create(-1)
+    defer observed.destroy()
+
+    let reader = base.retain(52)
+    match scope.spawn(move || {
+        let code = match reader.wait(0, 0, -1) {
+            Ok(WaitOutcome.Notified) => {
+                let flag = match reader.load_acquire(0, 4) {
+                    Ok(value) => value,
+                    Err(_) => -1,
+                }
+                let payload = match reader.read_payload(8, 4) {
+                    Ok(value) => value,
+                    Err(_) => -2,
+                }
+                (flag << 32) | (payload & 0xffffffff)
+            },
+            _ => -3,
+        }
+        let _ = observed.update(|_| { return code })
+        let _ = reader.release(52)
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "publication reader spawn"),
+    }
+
+    let deadline = monotonic_now_ns() + 5000000000
+    while base.waiter_count() == 0 && monotonic_now_ns() < deadline {}
+    assert_msg(base.waiter_count() == 1, "reader is parked on the publication flag")
+
+    let writer = base.as_agent(51)
+    try writer.write_payload(8, 0x12345678, 4)
+    try writer.store_release(0, 1, 4)
+    assert_msg(writer.notify(0, 1) == Ok(1), "publisher notifies the reader")
+    assert_msg(scope.join() == 0, "publication scope joins")
+    assert_msg(
+        observed.get() == ((1 << 32) | 0x12345678),
+        "reader observes payload after acquire load",
+    )
+
+    let events = base.events()
+    assert_msg(
+        proves_publication(events, 0, 8, 4),
+        "trace proves payload-write < release-store < acquire-load < payload-read",
+    )
+    assert_msg(hash_events(events) == base.trace_hash(), "publication trace hash")
+    events.destroy()
+    assert_msg(block.release(50) == 0, "publication block release")
+    return Ok(void)
+}
+
+fn run_one(
+    name: String,
+    test: fn() -> Result[void, SharedMemoryError],
+) -> i64 {
+    return match test () {
+        Ok(_) => {
+            println("[PASS] " ++ name)
+            0
+        },
+        Err(error) => {
+            println("[FAIL] " ++ name ++ ": " ++ error.format())
+            1
+        },
+    }
+}
+
+fn main() -> i64 {
+    let mut failures = 0
+    failures += run_one("refcount lifecycle", test_refcount_lifecycle)
+    failures += run_one("alignment and bounds", test_alignment_and_bounds)
+    failures += run_one("grow and slice safety", test_grow_and_slice_safety)
+    failures += run_one("atomic load/store/CAS/RMW", test_atomic_operations)
+    failures += run_one("deterministic trace", test_deterministic_trace)
+    failures += run_one("concurrent RMW and CAS", test_concurrent_rmw_and_cas)
+    failures += run_one("waiter notify and timeout", test_waiter_notify_and_timeout)
+    failures += run_one("waitAsync and cancel", test_wait_async_and_cancel)
+    failures += run_one("multi-agent refcount teardown", test_refcount_agents)
+    failures += run_one("happens-before publication", test_happens_before_publication)
+    if failures != 0 {
+        println("DWU-114 failed")
+        return 1
+    }
+    println("DWU-114: 10 passed, 0 skipped, 0 failed")
+    return 0
+}

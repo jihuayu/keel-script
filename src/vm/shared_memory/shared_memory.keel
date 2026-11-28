@@ -1,0 +1,1582 @@
+//! SharedArrayBuffer-style backing blocks, SeqCst atomics, and waiter queues.
+//!
+//! The backing block is serialized by one cooperative mutex. Atomic operations
+//! and waiter registration share that mutex, so every atomic operation has one
+//! total order and a notify cannot slip between an expected-value check and a
+//! waiter's enqueue. `SharedBuffer` is a fixed, non-owning view; retain the
+//! `SharedBlock` once per simulated or real agent before sharing the view.
+
+package vm.shared_memory
+
+import std.collections.{Vec}
+import std.sync.{CoMutex, Completion, SyncErr}
+import std.task.{monotonic_now_ns}
+
+pub const SHARED_META_REFS: i64 = 0
+pub const SHARED_META_ALIVE: i64 = 1
+pub const SHARED_META_LENGTH: i64 = 2
+pub const SHARED_META_MAX_LENGTH: i64 = 3
+pub const SHARED_META_GROWABLE: i64 = 4
+pub const SHARED_META_INITIAL_LENGTH: i64 = 5
+pub const SHARED_META_NEXT_WAITER: i64 = 6
+pub const SHARED_META_NEXT_EVENT: i64 = 7
+pub const SHARED_META_WORDS: i64 = 8
+
+const WAIT_PENDING: i64 = 0
+const WAIT_NOTIFIED: i64 = 1
+const WAIT_TIMED_OUT: i64 = 2
+const WAIT_CANCELED: i64 = 3
+const WAIT_CLOSED: i64 = 4
+
+const WAIT_SIGNAL_OK: i64 = 1
+const WAIT_SIGNAL_TIMEOUT: i64 = 2
+const WAIT_SIGNAL_CANCELED: i64 = 3
+const WAIT_SIGNAL_CLOSED: i64 = 4
+
+pub enum SharedMemoryErrorKind {
+    InvalidWidth,
+    Alignment,
+    OutOfBounds,
+    InvalidLength,
+    NotGrowable,
+    Closed,
+    InvalidState,
+}
+
+pub struct SharedMemoryError {
+    pub kind: SharedMemoryErrorKind,
+    pub message: String,
+}
+
+impl SharedMemoryError {
+    pub fn name(self) -> String {
+        return match self.kind {
+            SharedMemoryErrorKind.InvalidWidth => "TypeError",
+            SharedMemoryErrorKind.InvalidLength => "RangeError",
+            SharedMemoryErrorKind.NotGrowable => "TypeError",
+            SharedMemoryErrorKind.Closed => "Error",
+            SharedMemoryErrorKind.InvalidState => "Error",
+            _ => "RangeError",
+        }
+    }
+
+    pub fn code(self) -> String {
+        return match self.kind {
+            SharedMemoryErrorKind.InvalidWidth => "invalid_width",
+            SharedMemoryErrorKind.Alignment => "misaligned_offset",
+            SharedMemoryErrorKind.OutOfBounds => "out_of_bounds",
+            SharedMemoryErrorKind.InvalidLength => "invalid_length",
+            SharedMemoryErrorKind.NotGrowable => "not_growable",
+            SharedMemoryErrorKind.Closed => "closed",
+            SharedMemoryErrorKind.InvalidState => "invalid_state",
+        }
+    }
+
+    pub fn format(self) -> String {
+        return self.name() ++ ": " ++ self.message ++ " [" ++ self.code() ++ "]"
+    }
+}
+
+fn memory_error(kind: SharedMemoryErrorKind, message: String) -> SharedMemoryError {
+    return SharedMemoryError { kind: kind, message: message }
+}
+
+pub enum SharedEventKind {
+    Create,
+    Retain,
+    Release,
+    Destroy,
+    Grow,
+    Slice,
+    PayloadWrite,
+    PayloadRead,
+    AtomicLoad,
+    AtomicStore,
+    CompareExchange,
+    Exchange,
+    FetchAdd,
+    FetchSub,
+    FetchAnd,
+    FetchOr,
+    FetchXor,
+    WaitEnqueue,
+    WaitNotEqual,
+    WaitNotify,
+    WaitTimeout,
+    WaitCancel,
+    WaitClosed,
+}
+
+impl SharedEventKind {
+    pub fn name(self) -> String {
+        return match self {
+            SharedEventKind.Create => "create",
+            SharedEventKind.Retain => "retain",
+            SharedEventKind.Release => "release",
+            SharedEventKind.Destroy => "destroy",
+            SharedEventKind.Grow => "grow",
+            SharedEventKind.Slice => "slice",
+            SharedEventKind.PayloadWrite => "payload-write",
+            SharedEventKind.PayloadRead => "payload-read",
+            SharedEventKind.AtomicLoad => "atomic-load",
+            SharedEventKind.AtomicStore => "atomic-store",
+            SharedEventKind.CompareExchange => "compare-exchange",
+            SharedEventKind.Exchange => "exchange",
+            SharedEventKind.FetchAdd => "fetch-add",
+            SharedEventKind.FetchSub => "fetch-sub",
+            SharedEventKind.FetchAnd => "fetch-and",
+            SharedEventKind.FetchOr => "fetch-or",
+            SharedEventKind.FetchXor => "fetch-xor",
+            SharedEventKind.WaitEnqueue => "wait-enqueue",
+            SharedEventKind.WaitNotEqual => "wait-not-equal",
+            SharedEventKind.WaitNotify => "wait-notify",
+            SharedEventKind.WaitTimeout => "wait-timeout",
+            SharedEventKind.WaitCancel => "wait-cancel",
+            SharedEventKind.WaitClosed => "wait-closed",
+        }
+    }
+
+    pub fn is_release_edge(self) -> bool {
+        return self == SharedEventKind.AtomicStore ||
+        self == SharedEventKind.CompareExchange ||
+        self == SharedEventKind.Exchange ||
+        self == SharedEventKind.FetchAdd ||
+        self == SharedEventKind.FetchSub ||
+        self == SharedEventKind.FetchAnd ||
+        self == SharedEventKind.FetchOr ||
+        self == SharedEventKind.FetchXor
+    }
+
+    pub fn is_acquire_edge(self) -> bool {
+        return self == SharedEventKind.AtomicLoad ||
+        self == SharedEventKind.CompareExchange ||
+        self == SharedEventKind.Exchange ||
+        self == SharedEventKind.FetchAdd ||
+        self == SharedEventKind.FetchSub ||
+        self == SharedEventKind.FetchAnd ||
+        self == SharedEventKind.FetchOr ||
+        self == SharedEventKind.FetchXor
+    }
+}
+
+fn event_kind_code(kind: SharedEventKind) -> u64 {
+    return match kind {
+        SharedEventKind.Create => 1,
+        SharedEventKind.Retain => 2,
+        SharedEventKind.Release => 3,
+        SharedEventKind.Destroy => 4,
+        SharedEventKind.Grow => 5,
+        SharedEventKind.Slice => 6,
+        SharedEventKind.PayloadWrite => 7,
+        SharedEventKind.PayloadRead => 8,
+        SharedEventKind.AtomicLoad => 9,
+        SharedEventKind.AtomicStore => 10,
+        SharedEventKind.CompareExchange => 11,
+        SharedEventKind.Exchange => 12,
+        SharedEventKind.FetchAdd => 13,
+        SharedEventKind.FetchSub => 14,
+        SharedEventKind.FetchAnd => 15,
+        SharedEventKind.FetchOr => 16,
+        SharedEventKind.FetchXor => 17,
+        SharedEventKind.WaitEnqueue => 18,
+        SharedEventKind.WaitNotEqual => 19,
+        SharedEventKind.WaitNotify => 20,
+        SharedEventKind.WaitTimeout => 21,
+        SharedEventKind.WaitCancel => 22,
+        SharedEventKind.WaitClosed => 23,
+    }
+}
+
+pub struct SharedEvent {
+    pub seq: i64,
+    pub kind: SharedEventKind,
+    pub agent: i64,
+    pub offset: i64,
+    pub width: i64,
+    pub value: i64,
+    pub auxiliary: i64,
+}
+
+pub enum WaitOutcome {
+    Pending,
+    NotEqual,
+    Notified,
+    TimedOut,
+    Canceled,
+    Closed,
+}
+
+pub struct Compared {
+    pub value: i64,
+    pub swapped: bool,
+}
+
+pub struct SharedDescriptor {
+    pub initial_byte_length: i64,
+    pub max_byte_length: i64,
+    pub growable: bool,
+}
+
+struct WaitRecord {
+    id: i64,
+    agent: i64,
+    offset: i64,
+    state: Vec[i64],
+    completion: Completion,
+    deadline_ns: i64,
+}
+
+struct SharedCore {
+    gate: CoMutex,
+    header: Vec[i64],
+    data: Vec[u8],
+    waiters: Vec[WaitRecord],
+    events: Vec[SharedEvent],
+}
+
+fn valid_width(width: i64) -> bool {
+    return width == 1 || width == 2 || width == 4 || width == 8
+}
+
+fn width_mask(width: i64) -> u64 {
+    if width == 8 {
+        return 0xffffffffffffffff
+    }
+    if width == 4 {
+        return 0xffffffff
+    }
+    if width == 2 {
+        return 0xffff
+    }
+    return 0xff
+}
+
+fn normalize_width(value: i64, width: i64) -> i64 {
+    if width == 8 {
+        return value
+    }
+    return (value as u64 & width_mask(width)) as i64
+}
+
+fn read_word(bytes: Vec[u8], offset: i64, width: i64) -> i64 {
+    let mut value: u64 = 0
+    let mut index = 0
+    while index < width {
+        let byte = bytes.index_get(offset + index) as u64
+        value |= byte << ((index * 8) as u64)
+        index += 1
+    }
+    return value as i64
+}
+
+fn write_word(bytes: Vec[u8], offset: i64, width: i64, value: i64) -> void {
+    let bits = value as u64
+    let mut index = 0
+    while index < width {
+        let byte = ((bits >> ((index * 8) as u64)) & 0xff) as u8
+        let _ = bytes.set(offset + index, byte)
+        index += 1
+    }
+}
+
+fn validate_width(width: i64) -> Result[void, SharedMemoryError] {
+    if !valid_width(width) {
+        return Err(memory_error(
+            SharedMemoryErrorKind.InvalidWidth,
+            "atomic width must be 1, 2, 4, or 8 bytes",
+        ))
+    }
+    return Ok(void)
+}
+
+fn validate_access(
+    byte_length: i64,
+    offset: i64,
+    width: i64,
+) -> Result[void, SharedMemoryError] {
+    try validate_width(width)
+    if offset < 0 {
+        return Err(memory_error(
+            SharedMemoryErrorKind.OutOfBounds,
+            "offset must be non-negative",
+        ))
+    }
+    if (offset & (width - 1)) != 0 {
+        return Err(memory_error(
+            SharedMemoryErrorKind.Alignment,
+            "offset must be naturally aligned to the access width",
+        ))
+    }
+    if offset > byte_length || width > byte_length - offset {
+        return Err(memory_error(
+            SharedMemoryErrorKind.OutOfBounds,
+            "atomic access exceeds the backing or view length",
+        ))
+    }
+    return Ok(void)
+}
+
+fn validate_length(
+    initial_length: i64,
+    max_byte_length: i64,
+) -> Result[void, SharedMemoryError] {
+    if initial_length < 0 || max_byte_length < 0 {
+        return Err(memory_error(
+            SharedMemoryErrorKind.InvalidLength,
+            "byte lengths must be non-negative",
+        ))
+    }
+    if max_byte_length < initial_length {
+        return Err(memory_error(
+            SharedMemoryErrorKind.InvalidLength,
+            "maxByteLength must be at least the initial byte length",
+        ))
+    }
+    return Ok(void)
+}
+
+fn wait_outcome_from_word(word: i64) -> WaitOutcome {
+    if word == WAIT_PENDING {
+        return WaitOutcome.Pending
+    }
+    if word == WAIT_NOTIFIED {
+        return WaitOutcome.Notified
+    }
+    if word == WAIT_TIMED_OUT {
+        return WaitOutcome.TimedOut
+    }
+    if word == WAIT_CANCELED {
+        return WaitOutcome.Canceled
+    }
+    if word == WAIT_CLOSED {
+        return WaitOutcome.Closed
+    }
+    return WaitOutcome.TimedOut
+}
+
+impl SharedCore {
+    fn create(initial_length: i64, max_byte_length: i64) -> SharedCore {
+        let gate = CoMutex.create()
+        let header = Vec[i64].with_capacity(SHARED_META_WORDS)
+        header.push(1)
+        header.push(1)
+        header.push(initial_length)
+        header.push(max_byte_length)
+        header.push(if max_byte_length > initial_length { 1 } else { 0 })
+        header.push(initial_length)
+        header.push(1)
+        header.push(0)
+
+        let data = Vec[u8].with_capacity(initial_length)
+        let mut index = 0
+        while index < initial_length {
+            data.push(0)
+            index += 1
+        }
+
+        let core = SharedCore {
+            gate: gate,
+            header: header,
+            data: data,
+            waiters: Vec[WaitRecord].with_capacity(4),
+            events: Vec[SharedEvent].with_capacity(16),
+        }
+        core.log(SharedEventKind.Create, 0, 0, 0, max_byte_length, initial_length)
+        return core
+    }
+
+    fn meta_word(self, index: i64) -> i64 {
+        return self.header.index_get(index)
+    }
+
+    fn set_meta_word(self, index: i64, value: i64) -> void {
+        let _ = self.header.set(index, value)
+    }
+
+    fn log(
+        self,
+        kind: SharedEventKind,
+        agent: i64,
+        offset: i64,
+        width: i64,
+        value: i64,
+        auxiliary: i64,
+    ) -> void {
+        let seq = self.meta_word(SHARED_META_NEXT_EVENT)
+        self.set_meta_word(SHARED_META_NEXT_EVENT, seq + 1)
+        self.events.push(SharedEvent {
+            seq: seq,
+            kind: kind,
+            agent: agent,
+            offset: offset,
+            width: width,
+            value: value,
+            auxiliary: auxiliary,
+        })
+    }
+
+    fn destroy_resources(self) -> void {
+        let waiters = self.waiters
+        let data = self.data
+        let events = self.events
+        let header = self.header
+        let gate = self.gate
+        waiters.destroy()
+        data.destroy()
+        events.destroy()
+        header.destroy()
+        gate.destroy()
+    }
+
+    fn retain_ref(self, agent: i64) -> i64 {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.meta_word(SHARED_META_ALIVE) == 0 {
+            return -1
+        }
+        let refs = self.meta_word(SHARED_META_REFS) + 1
+        self.set_meta_word(SHARED_META_REFS, refs)
+        self.log(SharedEventKind.Retain, agent, 0, 0, refs, 0)
+        return refs
+    }
+
+    fn release_ref(self, agent: i64) -> i64 {
+        self.gate.lock()
+        if self.meta_word(SHARED_META_ALIVE) == 0 {
+            self.gate.unlock()
+            return -1
+        }
+        let refs = self.meta_word(SHARED_META_REFS)
+        if refs <= 0 {
+            self.gate.unlock()
+            return -1
+        }
+        let remaining = refs - 1
+        if remaining > 0 {
+            self.set_meta_word(SHARED_META_REFS, remaining)
+            self.log(SharedEventKind.Release, agent, 0, 0, remaining, 0)
+            self.gate.unlock()
+            return remaining
+        }
+
+        self.set_meta_word(SHARED_META_REFS, 0)
+        self.set_meta_word(SHARED_META_ALIVE, 0)
+        self.log(SharedEventKind.Release, agent, 0, 0, 0, 0)
+        self.log(SharedEventKind.Destroy, agent, 0, 0, 0, 0)
+        self.gate.unlock()
+        self.destroy_resources()
+        return 0
+    }
+
+    fn grow(self, agent: i64, new_length: i64) -> Result[void, SharedMemoryError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.meta_word(SHARED_META_ALIVE) == 0 {
+            return Err(memory_error(SharedMemoryErrorKind.Closed, "shared block is closed"))
+        }
+        let current = self.meta_word(SHARED_META_LENGTH)
+        let maximum = self.meta_word(SHARED_META_MAX_LENGTH)
+        if new_length < current {
+            return Err(memory_error(
+                SharedMemoryErrorKind.InvalidLength,
+                "SharedArrayBuffer cannot shrink",
+            ))
+        }
+        if new_length > maximum {
+            return Err(memory_error(
+                SharedMemoryErrorKind.InvalidLength,
+                "new byte length exceeds maxByteLength",
+            ))
+        }
+        if new_length == current {
+            self.log(SharedEventKind.Grow, agent, 0, 0, new_length, current)
+            return Ok(void)
+        }
+        if self.meta_word(SHARED_META_GROWABLE) == 0 {
+            return Err(memory_error(
+                SharedMemoryErrorKind.NotGrowable,
+                "SharedArrayBuffer was created with a fixed byte length",
+            ))
+        }
+
+        self.data.reserve(new_length)
+        while self.data.len() < new_length {
+            self.data.push(0)
+        }
+        self.set_meta_word(SHARED_META_LENGTH, new_length)
+        self.log(SharedEventKind.Grow, agent, 0, 0, new_length, current)
+        return Ok(void)
+    }
+
+    fn atomic_load(
+        self,
+        agent: i64,
+        offset: i64,
+        width: i64,
+    ) -> Result[i64, SharedMemoryError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.meta_word(SHARED_META_ALIVE) == 0 {
+            return Err(memory_error(SharedMemoryErrorKind.Closed, "shared block is closed"))
+        }
+        try validate_access(self.meta_word(SHARED_META_LENGTH), offset, width)
+        let value = read_word(self.data, offset, width)
+        self.log(SharedEventKind.AtomicLoad, agent, offset, width, value, 0)
+        return Ok(value)
+    }
+
+    fn atomic_store(
+        self,
+        agent: i64,
+        offset: i64,
+        width: i64,
+        value: i64,
+    ) -> Result[void, SharedMemoryError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.meta_word(SHARED_META_ALIVE) == 0 {
+            return Err(memory_error(SharedMemoryErrorKind.Closed, "shared block is closed"))
+        }
+        try validate_access(self.meta_word(SHARED_META_LENGTH), offset, width)
+        let stored = normalize_width(value, width)
+        write_word(self.data, offset, width, stored)
+        self.log(SharedEventKind.AtomicStore, agent, offset, width, stored, 0)
+        return Ok(void)
+    }
+
+    fn compare_exchange(
+        self,
+        agent: i64,
+        offset: i64,
+        width: i64,
+        expected: i64,
+        replacement: i64,
+    ) -> Result[Compared, SharedMemoryError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.meta_word(SHARED_META_ALIVE) == 0 {
+            return Err(memory_error(SharedMemoryErrorKind.Closed, "shared block is closed"))
+        }
+        try validate_access(self.meta_word(SHARED_META_LENGTH), offset, width)
+        let old = read_word(self.data, offset, width)
+        let wanted = normalize_width(expected, width)
+        let swapped = old == wanted
+        if swapped {
+            write_word(self.data, offset, width, normalize_width(replacement, width))
+        }
+        let swapped_word = if swapped { 1 } else { 0 }
+        self.log(
+            SharedEventKind.CompareExchange,
+            agent,
+            offset,
+            width,
+            old,
+            swapped_word,
+        )
+        return Ok(Compared { value: old, swapped: swapped })
+    }
+
+    fn swap_at(
+        self,
+        agent: i64,
+        offset: i64,
+        width: i64,
+        value: i64,
+    ) -> Result[i64, SharedMemoryError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.meta_word(SHARED_META_ALIVE) == 0 {
+            return Err(memory_error(SharedMemoryErrorKind.Closed, "shared block is closed"))
+        }
+        try validate_access(self.meta_word(SHARED_META_LENGTH), offset, width)
+        let old = read_word(self.data, offset, width)
+        write_word(self.data, offset, width, normalize_width(value, width))
+        self.log(SharedEventKind.Exchange, agent, offset, width, old, value)
+        return Ok(old)
+    }
+
+    fn fetch_rmw(
+        self,
+        kind: SharedEventKind,
+        agent: i64,
+        offset: i64,
+        width: i64,
+        operand: i64,
+    ) -> Result[i64, SharedMemoryError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.meta_word(SHARED_META_ALIVE) == 0 {
+            return Err(memory_error(SharedMemoryErrorKind.Closed, "shared block is closed"))
+        }
+        try validate_access(self.meta_word(SHARED_META_LENGTH), offset, width)
+        let old = read_word(self.data, offset, width)
+        let next = match kind {
+            SharedEventKind.FetchAdd => normalize_width(old.wrapping_add(operand), width),
+            SharedEventKind.FetchSub => normalize_width(old.wrapping_sub(operand), width),
+            SharedEventKind.FetchAnd => normalize_width(old & operand, width),
+            SharedEventKind.FetchOr => normalize_width(old | operand, width),
+            SharedEventKind.FetchXor => normalize_width(old ^ operand, width),
+            _ => old,
+        }
+        write_word(self.data, offset, width, next)
+        self.log(kind, agent, offset, width, old, operand)
+        return Ok(old)
+    }
+
+    fn payload_write(
+        self,
+        agent: i64,
+        offset: i64,
+        width: i64,
+        value: i64,
+    ) -> Result[void, SharedMemoryError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.meta_word(SHARED_META_ALIVE) == 0 {
+            return Err(memory_error(SharedMemoryErrorKind.Closed, "shared block is closed"))
+        }
+        try validate_access(self.meta_word(SHARED_META_LENGTH), offset, width)
+        write_word(self.data, offset, width, normalize_width(value, width))
+        self.log(SharedEventKind.PayloadWrite, agent, offset, width, value, 0)
+        return Ok(void)
+    }
+
+    fn payload_read(
+        self,
+        agent: i64,
+        offset: i64,
+        width: i64,
+    ) -> Result[i64, SharedMemoryError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.meta_word(SHARED_META_ALIVE) == 0 {
+            return Err(memory_error(SharedMemoryErrorKind.Closed, "shared block is closed"))
+        }
+        try validate_access(self.meta_word(SHARED_META_LENGTH), offset, width)
+        let value = read_word(self.data, offset, width)
+        self.log(SharedEventKind.PayloadRead, agent, offset, width, value, 0)
+        return Ok(value)
+    }
+
+    fn find_waiter(self, id: i64) -> i64 {
+        let mut index = 0
+        while index < self.waiters.len() {
+            if self.waiters.index_get(index).id == id {
+                return index
+            }
+            index += 1
+        }
+        return -1
+    }
+
+    fn prune_expired_locked(self, now_ns: i64) -> void {
+        let mut index = 0
+        while index < self.waiters.len() {
+            let record = self.waiters.index_get(index)
+            if record.deadline_ns > 0 && now_ns >= record.deadline_ns {
+                let _ = record.state.set(0, WAIT_TIMED_OUT)
+                self.log(
+                    SharedEventKind.WaitTimeout,
+                    record.agent,
+                    record.offset,
+                    0,
+                    record.deadline_ns,
+                    0,
+                )
+                record.completion.complete()
+                let _ = self.waiters.remove(index)
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    fn register_wait_locked(
+        self,
+        agent: i64,
+        offset: i64,
+        width: i64,
+        expected: i64,
+        state: Vec[i64],
+        completion: Completion,
+        deadline_ns: i64,
+    ) -> Result[WaitOutcome, SharedMemoryError] {
+        try validate_access(self.meta_word(SHARED_META_LENGTH), offset, width)
+        let current = read_word(self.data, offset, width)
+        if current != normalize_width(expected, width) {
+            self.log(
+                SharedEventKind.WaitNotEqual,
+                agent,
+                offset,
+                width,
+                current,
+                expected,
+            )
+            return Ok(WaitOutcome.NotEqual)
+        }
+        let id = self.meta_word(SHARED_META_NEXT_WAITER)
+        self.set_meta_word(SHARED_META_NEXT_WAITER, id + 1)
+        let _ = state.set(1, id)
+        self.set_meta_word(SHARED_META_REFS, self.meta_word(SHARED_META_REFS) + 1)
+        self.waiters.push(WaitRecord {
+            id: id,
+            agent: agent,
+            offset: offset,
+            state: state,
+            completion: completion,
+            deadline_ns: deadline_ns,
+        })
+        self.log(SharedEventKind.WaitEnqueue, agent, offset, width, current, id)
+        return Ok(WaitOutcome.Notified)
+    }
+
+    fn finish_wait_locked(
+        self,
+        id: i64,
+        agent: i64,
+        state: Vec[i64],
+        signal: i64,
+        offset: i64,
+    ) -> WaitOutcome {
+        let index = self.find_waiter(id)
+        if index >= 0 {
+            let record = self.waiters.index_get(index)
+            let _ = self.waiters.remove(index)
+            if signal == WAIT_SIGNAL_OK {
+                let _ = state.set(0, WAIT_NOTIFIED)
+                self.log(SharedEventKind.WaitNotify, agent, offset, 0, id, 0)
+            } else if signal == WAIT_SIGNAL_CLOSED {
+                let _ = state.set(0, WAIT_CLOSED)
+                self.log(SharedEventKind.WaitClosed, agent, offset, 0, id, 0)
+            } else if signal == WAIT_SIGNAL_CANCELED {
+                let _ = state.set(0, WAIT_CANCELED)
+                self.log(SharedEventKind.WaitCancel, agent, offset, 0, id, 0)
+            } else {
+                let _ = state.set(0, WAIT_TIMED_OUT)
+                self.log(
+                    SharedEventKind.WaitTimeout,
+                    agent,
+                    offset,
+                    0,
+                    record.deadline_ns,
+                    0,
+                )
+            }
+        }
+
+        let word = state.index_get(0)
+        if word == WAIT_PENDING {
+            let _ = state.set(0, WAIT_TIMED_OUT)
+            return WaitOutcome.TimedOut
+        }
+        return wait_outcome_from_word(word)
+    }
+
+    fn wait(
+        self,
+        agent: i64,
+        offset: i64,
+        width: i64,
+        expected: i64,
+        timeout_ns: i64,
+    ) -> Result[WaitOutcome, SharedMemoryError] {
+        try validate_width(width)
+        let state = Vec[i64].with_capacity(2)
+        state.push(WAIT_PENDING)
+        state.push(-1)
+        let completion = Completion.create()
+
+        let now = monotonic_now_ns()
+        let mut deadline_ns = 0
+        if timeout_ns >= 0 {
+            deadline_ns = now.saturating_add(timeout_ns)
+        }
+
+        self.gate.lock()
+        let registered = self.register_wait_locked(
+            agent,
+            offset,
+            width,
+            expected,
+            state,
+            completion,
+            deadline_ns,
+        )
+        self.gate.unlock()
+        let registration = registered catch |error| {
+            completion.destroy()
+            state.destroy()
+            return Err(error)
+        }
+        if registration == WaitOutcome.NotEqual {
+            completion.destroy()
+            state.destroy()
+            return Ok(WaitOutcome.NotEqual)
+        }
+
+        let mut signal = WAIT_SIGNAL_TIMEOUT
+        if timeout_ns < 0 {
+            signal = match completion.wait() {
+                Ok(_) => WAIT_SIGNAL_OK,
+                Err(SyncErr.Canceled) => WAIT_SIGNAL_CANCELED,
+                Err(_) => WAIT_SIGNAL_TIMEOUT,
+            }
+        } else if timeout_ns > 0 {
+            signal = match completion.wait_until(deadline_ns) {
+                Ok(_) => WAIT_SIGNAL_OK,
+                Err(SyncErr.Canceled) => WAIT_SIGNAL_CANCELED,
+                Err(_) => WAIT_SIGNAL_TIMEOUT,
+            }
+        }
+
+        self.gate.lock()
+        let outcome = self.finish_wait_locked(
+            state.index_get(1),
+            agent,
+            state,
+            signal,
+            offset,
+        )
+        self.gate.unlock()
+        completion.destroy()
+        state.destroy()
+        let _ = self.release_ref(agent)
+        return Ok(outcome)
+    }
+
+    fn notify(self, agent: i64, offset: i64, count: i64) -> Result[i64, SharedMemoryError] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let length = self.meta_word(SHARED_META_LENGTH)
+        if offset < 0 || offset >= length {
+            return Err(memory_error(
+                SharedMemoryErrorKind.OutOfBounds,
+                "notify offset is outside the backing block",
+            ))
+        }
+        if count <= 0 {
+            return Ok(0)
+        }
+
+        self.prune_expired_locked(monotonic_now_ns())
+        let mut notified = 0
+        let mut index = 0
+        while index < self.waiters.len() && notified < count {
+            let record = self.waiters.index_get(index)
+            if record.offset == offset {
+                let _ = record.state.set(0, WAIT_NOTIFIED)
+                self.log(
+                    SharedEventKind.WaitNotify,
+                    agent,
+                    offset,
+                    0,
+                    record.id,
+                    notified,
+                )
+                record.completion.complete()
+                let _ = self.waiters.remove(index)
+                notified += 1
+            } else {
+                index += 1
+            }
+        }
+        return Ok(notified)
+    }
+
+    fn cancel_waiter(self, agent: i64, id: i64, offset: i64) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let index = self.find_waiter(id)
+        if index < 0 {
+            return false
+        }
+        let record = self.waiters.index_get(index)
+        let _ = record.state.set(0, WAIT_CANCELED)
+        self.log(SharedEventKind.WaitCancel, agent, offset, 0, id, 0)
+        record.completion.complete()
+        let _ = self.waiters.remove(index)
+        return true
+    }
+
+    fn expire_waiter(self, agent: i64, id: i64, offset: i64, now_ns: i64) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let index = self.find_waiter(id)
+        if index < 0 {
+            return false
+        }
+        let record = self.waiters.index_get(index)
+        if record.deadline_ns <= 0 || now_ns < record.deadline_ns {
+            return false
+        }
+        let _ = record.state.set(0, WAIT_TIMED_OUT)
+        self.log(
+            SharedEventKind.WaitTimeout,
+            agent,
+            offset,
+            0,
+            record.deadline_ns,
+            0,
+        )
+        record.completion.complete()
+        let _ = self.waiters.remove(index)
+        return true
+    }
+}
+
+pub struct SharedBlock {
+    core: SharedCore,
+}
+
+impl SharedBlock {
+    pub fn create(
+        initial_byte_length: i64,
+        max_byte_length: i64,
+    ) -> Result[SharedBlock, SharedMemoryError] {
+        try validate_length(initial_byte_length, max_byte_length)
+        return Ok(SharedBlock {
+            core: SharedCore.create(initial_byte_length, max_byte_length),
+        })
+    }
+
+    pub fn create_exact(byte_length: i64) -> Result[SharedBlock, SharedMemoryError] {
+        return SharedBlock.create(byte_length, byte_length)
+    }
+
+    pub fn retain(self, agent: i64) -> SharedBlock {
+        let _ = self.core.retain_ref(agent)
+        return self
+    }
+
+    pub fn release(self, agent: i64) -> i64 {
+        return self.core.release_ref(agent)
+    }
+
+    pub fn buffer(self, agent: i64) -> SharedBuffer {
+        return SharedBuffer {
+            block: self,
+            offset: 0,
+            root: true,
+            view_length: self.byte_length(),
+            agent: agent,
+        }
+    }
+
+    pub fn descriptor(self) -> SharedDescriptor {
+        self.core.gate.lock()
+        defer self.core.gate.unlock()
+        return SharedDescriptor {
+            initial_byte_length: self.core.meta_word(SHARED_META_INITIAL_LENGTH),
+            max_byte_length: self.core.meta_word(SHARED_META_MAX_LENGTH),
+            growable: self.core.meta_word(SHARED_META_GROWABLE) != 0,
+        }
+    }
+
+    pub fn byte_length(self) -> i64 {
+        self.core.gate.lock()
+        defer self.core.gate.unlock()
+        return self.core.meta_word(SHARED_META_LENGTH)
+    }
+
+    pub fn max_byte_length(self) -> i64 {
+        self.core.gate.lock()
+        defer self.core.gate.unlock()
+        return self.core.meta_word(SHARED_META_MAX_LENGTH)
+    }
+
+    pub fn is_growable(self) -> bool {
+        self.core.gate.lock()
+        defer self.core.gate.unlock()
+        return self.core.meta_word(SHARED_META_GROWABLE) != 0
+    }
+
+    pub fn ref_count(self) -> i64 {
+        self.core.gate.lock()
+        defer self.core.gate.unlock()
+        return self.core.meta_word(SHARED_META_REFS)
+    }
+
+    pub fn is_alive(self) -> bool {
+        self.core.gate.lock()
+        defer self.core.gate.unlock()
+        return self.core.meta_word(SHARED_META_ALIVE) != 0
+    }
+
+    pub fn grow(self, new_byte_length: i64, agent: i64) -> Result[void, SharedMemoryError] {
+        return self.core.grow(agent, new_byte_length)
+    }
+
+    pub fn waiter_count(self) -> i64 {
+        self.core.gate.lock()
+        defer self.core.gate.unlock()
+        return self.core.waiters.len()
+    }
+
+    pub fn event_count(self) -> i64 {
+        self.core.gate.lock()
+        defer self.core.gate.unlock()
+        return self.core.events.len()
+    }
+
+    pub fn events(self) -> Vec[SharedEvent] {
+        self.core.gate.lock()
+        defer self.core.gate.unlock()
+        return self.core.events.clone()
+    }
+
+    pub fn event_at(self, index: i64) -> Option[SharedEvent] {
+        self.core.gate.lock()
+        defer self.core.gate.unlock()
+        return self.core.events.get(index)
+    }
+
+    pub fn trace_hash(self) -> u64 {
+        self.core.gate.lock()
+        defer self.core.gate.unlock()
+        return hash_events(self.core.events)
+    }
+}
+
+pub struct SharedBuffer {
+    block: SharedBlock,
+    offset: i64,
+    root: bool,
+    view_length: i64,
+    agent: i64,
+}
+
+impl SharedBuffer {
+    pub fn byte_offset(self) -> i64 {
+        return self.offset
+    }
+
+    pub fn byte_length(self) -> i64 {
+        if self.root {
+            return self.block.byte_length()
+        }
+        return self.view_length
+    }
+
+    pub fn agent_id(self) -> i64 {
+        return self.agent
+    }
+
+    pub fn as_agent(self, agent: i64) -> SharedBuffer {
+        return SharedBuffer {
+            block: self.block,
+            offset: self.offset,
+            root: self.root,
+            view_length: self.view_length,
+            agent: agent,
+        }
+    }
+
+    pub fn retain(self, agent: i64) -> SharedBuffer {
+        let retained = self.block.retain(agent)
+        return SharedBuffer {
+            block: retained,
+            offset: self.offset,
+            root: self.root,
+            view_length: self.view_length,
+            agent: agent,
+        }
+    }
+
+    pub fn release(self, agent: i64) -> i64 {
+        return self.block.release(agent)
+    }
+
+    pub fn grow(self, new_byte_length: i64, agent: i64) -> Result[void, SharedMemoryError] {
+        return self.block.grow(new_byte_length, agent)
+    }
+
+    pub fn descriptor(self) -> SharedDescriptor {
+        return self.block.descriptor()
+    }
+
+    pub fn block_byte_length(self) -> i64 {
+        return self.block.byte_length()
+    }
+
+    pub fn max_byte_length(self) -> i64 {
+        return self.block.max_byte_length()
+    }
+
+    pub fn is_growable(self) -> bool {
+        return self.block.is_growable()
+    }
+
+    pub fn ref_count(self) -> i64 {
+        return self.block.ref_count()
+    }
+
+    fn absolute(self, offset: i64, width: i64) -> Result[i64, SharedMemoryError] {
+        try validate_width(width)
+        let current = self.byte_length()
+        if (offset & (width - 1)) != 0 {
+            return Err(memory_error(
+                SharedMemoryErrorKind.Alignment,
+                "offset must be aligned within the SharedBuffer view",
+            ))
+        }
+        if offset < 0 || offset > current || width > current - offset {
+            return Err(memory_error(
+                SharedMemoryErrorKind.OutOfBounds,
+                "access exceeds this SharedBuffer view",
+            ))
+        }
+        return Ok(self.offset + offset)
+    }
+
+    fn absolute_one(self, offset: i64) -> Result[i64, SharedMemoryError] {
+        if offset < 0 || offset >= self.byte_length() {
+            return Err(memory_error(
+                SharedMemoryErrorKind.OutOfBounds,
+                "offset is outside this SharedBuffer view",
+            ))
+        }
+        return Ok(self.offset + offset)
+    }
+
+    pub fn slice(
+        self,
+        begin: i64,
+        end: i64,
+    ) -> Result[SharedBuffer, SharedMemoryError] {
+        let current = self.byte_length()
+        if begin < 0 || end < begin || end > current {
+            return Err(memory_error(
+                SharedMemoryErrorKind.OutOfBounds,
+                "slice indices are outside the view",
+            ))
+        }
+        self.block.core.gate.lock()
+        self.block.core.log(
+            SharedEventKind.Slice,
+            self.agent,
+            self.offset + begin,
+            end - begin,
+            self.offset,
+            current,
+        )
+        self.block.core.gate.unlock()
+        return Ok(SharedBuffer {
+            block: self.block,
+            offset: self.offset + begin,
+            root: false,
+            view_length: end - begin,
+            agent: self.agent,
+        })
+    }
+
+    pub fn load(
+        self,
+        offset: i64,
+        width: i64,
+    ) -> Result[i64, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.atomic_load(self.agent, address, width)
+    }
+
+    pub fn load_acquire(self, offset: i64, width: i64) -> Result[i64, SharedMemoryError] {
+        return self.load(offset, width)
+    }
+
+    pub fn store(
+        self,
+        offset: i64,
+        value: i64,
+        width: i64,
+    ) -> Result[void, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.atomic_store(self.agent, address, width, value)
+    }
+
+    pub fn store_release(
+        self,
+        offset: i64,
+        value: i64,
+        width: i64,
+    ) -> Result[void, SharedMemoryError] {
+        return self.store(offset, value, width)
+    }
+
+    pub fn compare_exchange(
+        self,
+        offset: i64,
+        expected: i64,
+        replacement: i64,
+        width: i64,
+    ) -> Result[Compared, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.compare_exchange(
+            self.agent,
+            address,
+            width,
+            expected,
+            replacement,
+        )
+    }
+
+    pub fn exchange(
+        self,
+        offset: i64,
+        value: i64,
+        width: i64,
+    ) -> Result[i64, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.swap_at(self.agent, address, width, value)
+    }
+
+    pub fn add(self, offset: i64, value: i64, width: i64) -> Result[i64, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.fetch_rmw(
+            SharedEventKind.FetchAdd,
+            self.agent,
+            address,
+            width,
+            value,
+        )
+    }
+
+    pub fn sub(self, offset: i64, value: i64, width: i64) -> Result[i64, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.fetch_rmw(
+            SharedEventKind.FetchSub,
+            self.agent,
+            address,
+            width,
+            value,
+        )
+    }
+
+    pub fn and(self, offset: i64, value: i64, width: i64) -> Result[i64, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.fetch_rmw(
+            SharedEventKind.FetchAnd,
+            self.agent,
+            address,
+            width,
+            value,
+        )
+    }
+
+    pub fn or(self, offset: i64, value: i64, width: i64) -> Result[i64, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.fetch_rmw(
+            SharedEventKind.FetchOr,
+            self.agent,
+            address,
+            width,
+            value,
+        )
+    }
+
+    pub fn xor(self, offset: i64, value: i64, width: i64) -> Result[i64, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.fetch_rmw(
+            SharedEventKind.FetchXor,
+            self.agent,
+            address,
+            width,
+            value,
+        )
+    }
+
+    pub fn write_payload(
+        self,
+        offset: i64,
+        value: i64,
+        width: i64,
+    ) -> Result[void, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.payload_write(self.agent, address, width, value)
+    }
+
+    pub fn read_payload(self, offset: i64, width: i64) -> Result[i64, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.payload_read(self.agent, address, width)
+    }
+
+    pub fn wait(
+        self,
+        offset: i64,
+        expected: i64,
+        timeout_ns: i64,
+    ) -> Result[WaitOutcome, SharedMemoryError] {
+        return self.wait_width(offset, expected, 4, timeout_ns)
+    }
+
+    pub fn wait_width(
+        self,
+        offset: i64,
+        expected: i64,
+        width: i64,
+        timeout_ns: i64,
+    ) -> Result[WaitOutcome, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        return self.block.core.wait(self.agent, address, width, expected, timeout_ns)
+    }
+
+    pub fn wait_async(
+        self,
+        offset: i64,
+        expected: i64,
+        timeout_ns: i64,
+    ) -> Result[AsyncWait, SharedMemoryError] {
+        return self.wait_async_width(offset, expected, 4, timeout_ns)
+    }
+
+    pub fn wait_async_width(
+        self,
+        offset: i64,
+        expected: i64,
+        width: i64,
+        timeout_ns: i64,
+    ) -> Result[AsyncWait, SharedMemoryError] {
+        let address = try self.absolute(offset, width)
+        try validate_width(width)
+        let state = Vec[i64].with_capacity(2)
+        state.push(WAIT_PENDING)
+        state.push(-1)
+        let completion = Completion.create()
+        let now = monotonic_now_ns()
+        let mut deadline_ns = 0
+        if timeout_ns >= 0 {
+            deadline_ns = now.saturating_add(timeout_ns)
+        }
+
+        self.block.core.gate.lock()
+        let registered = self.block.core.register_wait_locked(
+            self.agent,
+            address,
+            width,
+            expected,
+            state,
+            completion,
+            deadline_ns,
+        )
+        self.block.core.gate.unlock()
+        let registration = registered catch |error| {
+            completion.destroy()
+            state.destroy()
+            return Err(error)
+        }
+        if registration == WaitOutcome.NotEqual {
+            completion.destroy()
+            state.destroy()
+            return Ok(AsyncWait.NotEqual)
+        }
+
+        let consumed = Vec[i64].with_capacity(1)
+        consumed.push(0)
+        return Ok(AsyncWait.Pending(SharedWaiter {
+            core: self.block.core,
+            id: state.index_get(1),
+            offset: address,
+            width: width,
+            agent: self.agent,
+            deadline_ns: deadline_ns,
+            state: state,
+            completion: completion,
+            consumed: consumed,
+        }))
+    }
+
+    pub fn notify(self, offset: i64, count: i64) -> Result[i64, SharedMemoryError] {
+        let address = try self.absolute_one(offset)
+        return self.block.core.notify(self.agent, address, count)
+    }
+
+    pub fn waiter_count(self) -> i64 {
+        return self.block.waiter_count()
+    }
+
+    pub fn event_count(self) -> i64 {
+        return self.block.event_count()
+    }
+
+    pub fn events(self) -> Vec[SharedEvent] {
+        return self.block.events()
+    }
+
+    pub fn trace_hash(self) -> u64 {
+        return self.block.trace_hash()
+    }
+}
+
+pub enum AsyncWait {
+    NotEqual,
+    Pending(SharedWaiter),
+    TimedOut,
+    Canceled,
+    Closed,
+}
+
+pub struct SharedWaiter {
+    core: SharedCore,
+    id: i64,
+    offset: i64,
+    width: i64,
+    agent: i64,
+    deadline_ns: i64,
+    state: Vec[i64],
+    completion: Completion,
+    consumed: Vec[i64],
+}
+
+impl SharedWaiter {
+    pub fn id(self) -> i64 {
+        return self.id
+    }
+
+    pub fn offset(self) -> i64 {
+        return self.offset
+    }
+
+    pub fn deadline_ns(self) -> i64 {
+        return self.deadline_ns
+    }
+
+    fn is_consumed(self) -> bool {
+        return self.consumed.index_get(0) != 0
+    }
+
+    fn retire(self) -> void {
+        if self.is_consumed() {
+            return
+        }
+        let _ = self.consumed.set(0, 1)
+        let _ = self.core.release_ref(self.agent)
+    }
+
+    pub fn poll(self) -> WaitOutcome {
+        if self.is_consumed() {
+            return wait_outcome_from_word(self.state.index_get(0))
+        }
+        let _ = self.core.expire_waiter(
+            self.agent,
+            self.id,
+            self.offset,
+            monotonic_now_ns(),
+        )
+        let word = self.state.index_get(0)
+        if word != WAIT_PENDING {
+            self.retire()
+        }
+        return wait_outcome_from_word(word)
+    }
+
+    pub fn wait(self) -> WaitOutcome {
+        if self.is_consumed() {
+            return wait_outcome_from_word(self.state.index_get(0))
+        }
+        let mut signal = WAIT_SIGNAL_TIMEOUT
+        if self.deadline_ns == 0 {
+            signal = match self.completion.wait() {
+                Ok(_) => WAIT_SIGNAL_OK,
+                Err(SyncErr.Canceled) => WAIT_SIGNAL_CANCELED,
+                Err(_) => WAIT_SIGNAL_TIMEOUT,
+            }
+        } else {
+            signal = match self.completion.wait_until(self.deadline_ns) {
+                Ok(_) => WAIT_SIGNAL_OK,
+                Err(SyncErr.Canceled) => WAIT_SIGNAL_CANCELED,
+                Err(_) => WAIT_SIGNAL_TIMEOUT,
+            }
+        }
+        self.core.gate.lock()
+        let outcome = self.core.finish_wait_locked(
+            self.id,
+            self.agent,
+            self.state,
+            signal,
+            self.offset,
+        )
+        self.core.gate.unlock()
+        self.retire()
+        return outcome
+    }
+
+    pub fn cancel(self) -> bool {
+        if self.is_consumed() {
+            return false
+        }
+        let canceled = self.core.cancel_waiter(self.agent, self.id, self.offset)
+        self.retire()
+        return canceled
+    }
+
+    pub fn destroy(self) -> void {
+        let phase = self.consumed.index_get(0)
+        if phase == 2 {
+            return
+        }
+        if phase == 0 {
+            let _ = self.cancel()
+        }
+        let _ = self.consumed.set(0, 2)
+        let completion = self.completion
+        let state = self.state
+        let consumed = self.consumed
+        completion.destroy()
+        state.destroy()
+        consumed.destroy()
+    }
+}
+
+pub fn hash_events(events: Vec[SharedEvent]) -> u64 {
+    let mut hash: u64 = 1469598103934665603
+    let mut index = 0
+    while index < events.len() {
+        let event = events.iter_get(index)
+        hash = (hash ^ (event.seq as u64)).wrapping_mul(1099511628211)
+        hash = (hash ^ event_kind_code(event.kind)).wrapping_mul(1099511628211)
+        hash = (hash ^ (event.agent as u64)).wrapping_mul(1099511628211)
+        hash = (hash ^ (event.offset as u64)).wrapping_mul(1099511628211)
+        hash = (hash ^ (event.width as u64)).wrapping_mul(1099511628211)
+        hash = (hash ^ (event.value as u64)).wrapping_mul(1099511628211)
+        hash = (hash ^ (event.auxiliary as u64)).wrapping_mul(1099511628211)
+        index += 1
+    }
+    return hash
+}
+
+// The trace is written while payload and atomics share one total order. This
+// predicate accepts the canonical publication sequence
+// payload-write -> atomic-store -> atomic-load -> payload-read.
+pub fn proves_publication(
+    events: Vec[SharedEvent],
+    flag_offset: i64,
+    payload_offset: i64,
+    width: i64,
+) -> bool {
+    let mut wrote_payload = false
+    let mut stored_flag = false
+    let mut loaded_flag = false
+    let mut index = 0
+    while index < events.len() {
+        let event = events.iter_get(index)
+        if !wrote_payload &&
+        event.kind == SharedEventKind.PayloadWrite &&
+        event.offset == payload_offset {
+            wrote_payload = true
+        } else if wrote_payload && !stored_flag &&
+        event.kind == SharedEventKind.AtomicStore &&
+        event.offset == flag_offset &&
+        event.width == width {
+            stored_flag = true
+        } else if stored_flag && !loaded_flag &&
+        event.kind == SharedEventKind.AtomicLoad &&
+        event.offset == flag_offset &&
+        event.width == width {
+            loaded_flag = true
+        } else if loaded_flag &&
+        event.kind == SharedEventKind.PayloadRead &&
+        event.offset == payload_offset {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
