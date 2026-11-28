@@ -1,0 +1,159 @@
+//! ECMAScript `/v` Unicode property resolution over the pinned Unicode 16 data.
+
+package regexp.v_sets
+
+import std.collections.{Vec}
+import std.unicode.properties.{
+    PropertyKind, canonical_value, property, property_kind, ranges, string_sequence,
+    string_sequence_count,
+}
+
+import codepoints.{byte_len, find_byte, slice}
+import sets.{ClassSet, SetRange, from_parts}
+
+pub enum PropertyError {
+    Unknown,
+    InvalidValue,
+    InvalidExplicitProperty,
+    StringPropertyComplement,
+}
+
+fn split_once_at(text: String, separator: i64) -> Option[(String, String)] {
+    let index = find_byte(text, separator, 0)
+    if index < 0 {
+        return None
+    }
+    return Some((slice(text, 0, index), slice(text, index + 1, byte_len(text))))
+}
+
+fn ranges_for(property_name: String, value: String) -> Option[ClassSet] {
+    let mut walk = ranges(property_name, value) orelse {
+        return None
+    }
+    let values = Vec[SetRange].with_capacity(64)
+    while true {
+        match walk.next() {
+            Some(range) => {
+                values.push(SetRange { first: range.first, last: range.last })
+            },
+            None => { break },
+        }
+    }
+    return Some(from_parts(values, Vec[String].new()))
+}
+
+fn strings_for(property_name: String) -> Option[ClassSet] {
+    let count = string_sequence_count(property_name) orelse {
+        return None
+    }
+    let values = Vec[String].with_capacity(count)
+    let mut index = 0
+    while index < count {
+        let sequence = string_sequence(property_name, index) orelse {
+            values.destroy()
+            return None
+        }
+        values.push(sequence)
+        index += 1
+    }
+    return Some(from_parts(Vec[SetRange].new(), values))
+}
+
+pub fn is_property_of_strings(name: String) -> bool {
+    let kind = property_kind(name) orelse {
+        return false
+    }
+    return kind == PropertyKind.String
+}
+
+pub fn lone_property(
+    name: String,
+    negated: bool,
+    ignore_case: bool,
+) -> Result[ClassSet, PropertyError] {
+    if canonical_value("General_Category", name) != None {
+        let set = ranges_for("General_Category", name) orelse {
+            return Err(PropertyError.InvalidValue)
+        }
+        let folded = if ignore_case { set.case_fold() } else { set }
+        return Ok(folded)
+    }
+
+    let resolved = property(name) orelse {
+        return Err(PropertyError.Unknown)
+    }
+    let kind = resolved.kind()
+    if kind == PropertyKind.String {
+        if negated {
+            return Err(PropertyError.StringPropertyComplement)
+        }
+        let set = strings_for(name) orelse {
+            return Err(PropertyError.InvalidValue)
+        }
+        let folded = if ignore_case { set.case_fold() } else { set }
+        return Ok(folded)
+    }
+    if kind == PropertyKind.Binary {
+        let set = ranges_for(name, "Yes") orelse {
+            return Err(PropertyError.InvalidValue)
+        }
+        let folded = if ignore_case { set.case_fold() } else { set }
+        return Ok(folded)
+    }
+    return Err(PropertyError.Unknown)
+}
+
+pub fn explicit_property(
+    name: String,
+    value: String,
+    negated: bool,
+    ignore_case: bool,
+) -> Result[ClassSet, PropertyError] {
+    let kind = property_kind(name) orelse {
+        return Err(PropertyError.Unknown)
+    }
+    if kind != PropertyKind.Enumerated && kind != PropertyKind.ScriptExtensions {
+        return Err(PropertyError.InvalidExplicitProperty)
+    }
+    let set = ranges_for(name, value) orelse {
+        return Err(PropertyError.InvalidValue)
+    }
+    let folded = if ignore_case { set.case_fold() } else { set }
+    if negated {
+        return match folded.complement_with_mode(ignore_case) {
+            Ok(value) => Ok(value),
+            Err(_) => Err(PropertyError.InvalidValue),
+        }
+    }
+    return Ok(folded)
+}
+
+pub fn property_expression(
+    body: String,
+    negated: bool,
+    ignore_case: bool,
+) -> Result[ClassSet, PropertyError] {
+    if body == "" {
+        return Err(PropertyError.Unknown)
+    }
+    match split_once_at(body, 61) {
+        Some(parts) => {
+            let name = parts.0
+            let value = parts.1
+            if name == "" || value == "" {
+                return Err(PropertyError.InvalidValue)
+            }
+            return explicit_property(name, value, negated, ignore_case)
+        },
+        None => {
+            let set = try lone_property(body, negated, ignore_case)
+            if negated {
+                return match set.complement_with_mode(ignore_case) {
+                    Ok(value) => Ok(value),
+                    Err(_) => Err(PropertyError.InvalidValue),
+                }
+            }
+            return Ok(set)
+        },
+    }
+}

@@ -1,0 +1,680 @@
+//! DWU 091 vectors for ECMAScript RegExp `/v` class sets.
+
+package tests.dwu_091
+
+import std.collections.{Vec}
+import std.unicode.properties.{
+    UNICODE_VERSION, dataset_sha256, is_string_property, string_sequence_count,
+}
+
+import regexp.v_sets.casefold.{simple_fold, simple_fold_string}
+import regexp.v_sets.codepoints.{slice}
+import regexp.v_sets.parser.{
+    ParseErrorKind, parse_class_set, validate_class_set,
+}
+import regexp.v_sets.sets.{
+    ClassSet, SetRange, all_code_points, empty, from_code_point, from_parts, from_range,
+}
+
+fn must_parse(source: String, flags: String) -> ClassSet {
+    return parse_class_set(source, flags) catch |error| {
+        assert_msg(false, "parse failed for " ++ source ++ ": " ++ error.message())
+        return empty()
+    }
+}
+
+fn expect_error(source: String, flags: String, kind: ParseErrorKind, label: String) -> void {
+    match parse_class_set(source, flags) {
+        Err(error) => {
+            if error.kind != kind {
+                assert_msg(false, label ++ ": " ++ source ++ ": " ++ error.message())
+            }
+        },
+        Ok(set) => {
+            set.destroy()
+            assert_msg(false, label ++ ": accepted " ++ source)
+        },
+    }
+}
+
+fn require_code(set: ClassSet, code: i64, expected: bool, label: String) -> void {
+    if set.contains_code_point(code) != expected {
+        assert_msg(false, label)
+    }
+}
+
+fn require_string(set: ClassSet, text: String, expected: bool, label: String) -> void {
+    if set.contains_string(text) != expected {
+        assert_msg(false, label)
+    }
+}
+
+fn require_caseless_code(set: ClassSet, code: i64, expected: bool, label: String) -> void {
+    if set.contains_code_point_caseless(code) != expected {
+        assert_msg(false, label)
+    }
+}
+
+fn check_unescaped_pair(pair: String) -> void {
+    expect_error(
+        "[a" ++ pair ++ "b]",
+        "v",
+        ParseErrorKind.UnescapedDoublePunctuator,
+        "reserved double punctuator",
+    )
+}
+
+fn check_escaped_pair(pair: String) -> void {
+    let source = "[a\\" ++ slice(pair, 0, 1) ++ "\\" ++ slice(pair, 1, 2) ++ "b]"
+    let parsed = must_parse(source, "v")
+    defer parsed.destroy()
+    require_string(parsed, slice(pair, 0, 1), true, "escaped double punctuator")
+}
+
+test "range and string representation is normalized" {
+    let ranges = Vec[SetRange].with_capacity(4)
+    ranges.push(SetRange { first: 0x41, last: 0x43 })
+    ranges.push(SetRange { first: 0x42, last: 0x44 })
+    ranges.push(SetRange { first: 0x46, last: 0x46 })
+    ranges.push(SetRange { first: 0x45, last: 0x45 })
+    let strings = Vec[String].with_capacity(4)
+    strings.push("bc")
+    strings.push("a")
+    strings.push("bc")
+    strings.push("")
+    let set = from_parts(ranges, strings)
+    defer set.destroy()
+    assert_eq(set.range_len(), 2)
+    assert_eq(set.string_len(), 2)
+    require_code(set, 0x41, true, "normalized range start")
+    require_code(set, 0x46, true, "normalized adjacent range")
+    require_code(set, 0x47, false, "normalized range end")
+    require_code(set, 0x61, true, "single-code-point string normalized to range")
+    require_string(set, "bc", true, "deduplicated multi-code-point string")
+    require_string(set, "", true, "empty class string")
+}
+
+test "set algebra covers union intersection subtraction and complement" {
+    let left = must_parse("[a-c]", "v")
+    let right = must_parse("[c-e]", "v")
+    let union = left.union(right)
+    defer union.destroy()
+    assert_eq(union.range_len(), 1)
+    require_code(union, 0x61, true, "union first")
+    require_code(union, 0x65, true, "union last")
+
+    let lower = must_parse("[[a-z]&&[d-f]]", "v")
+    defer lower.destroy()
+    assert_eq(lower.range_len(), 1)
+    require_code(lower, 0x63, false, "intersection below")
+    require_code(lower, 0x64, true, "intersection first")
+    require_code(lower, 0x66, true, "intersection last")
+    require_code(lower, 0x67, false, "intersection above")
+
+    let source_ranges = Vec[SetRange].with_capacity(1)
+    source_ranges.push(SetRange { first: 0, last: 10 })
+    let source = from_parts(source_ranges, Vec[String].new())
+    let cut_ranges = Vec[SetRange].with_capacity(2)
+    cut_ranges.push(SetRange { first: 0, last: 2 })
+    cut_ranges.push(SetRange { first: 5, last: 7 })
+    let cut = from_parts(cut_ranges, Vec[String].new())
+    let difference = source.subtraction(cut)
+    defer difference.destroy()
+    assert_eq(difference.range_len(), 2)
+    require_code(difference, 0, false, "subtraction first cut")
+    require_code(difference, 3, true, "subtraction first remainder")
+    require_code(difference, 4, true, "subtraction first remainder end")
+    require_code(difference, 5, false, "subtraction middle cut")
+    require_code(difference, 8, true, "subtraction tail")
+    require_code(difference, 10, true, "subtraction tail end")
+
+    let empty_set = empty()
+    let all = empty_set.complement() catch |_| {
+        assert_msg(false, "empty complement")
+        return
+    }
+    defer all.destroy()
+    assert_eq(all.range_len(), 1)
+    require_code(all, 0, true, "complement lower bound")
+    require_code(all, 0x10ffff, true, "complement upper bound")
+
+    let gaps = must_parse("[\\x00-\\x40\\x42-\\u{10FFFF}]", "v")
+    let middle = gaps.complement() catch |_| {
+        assert_msg(false, "gap complement")
+        return
+    }
+    defer middle.destroy()
+    assert_eq(middle.range_len(), 1)
+    require_code(middle, 0x41, true, "complement gap")
+    require_code(middle, 0x40, false, "complement gap before")
+    require_code(middle, 0x42, false, "complement gap after")
+}
+
+test "string algebra and complement validation" {
+    let left = must_parse("[\\q{ab|cd|x}]", "v")
+    let right = must_parse("[\\q{cd|ef|}]", "v")
+    let common = left.intersection(right)
+    defer common.destroy()
+    assert_eq(common.string_len(), 1)
+    require_string(common, "cd", true, "string intersection")
+    require_string(common, "ab", false, "string intersection miss")
+
+    let removed = must_parse("[\\q{ab|cd|x}]", "v")
+    let remove = must_parse("[\\q{cd|}]", "v")
+    let difference = removed.subtraction(remove)
+    defer difference.destroy()
+    assert_eq(difference.string_len(), 1)
+    require_string(difference, "ab", true, "string subtraction keep")
+    require_string(difference, "cd", false, "string subtraction remove")
+    require_string(difference, "x", true, "single-codepoint string became range")
+
+    let with_string = must_parse("[a\\q{bc}]", "v")
+    match with_string.complement() {
+        Err(_) => {},
+        Ok(set) => {
+            set.destroy()
+            assert_msg(false, "complement with strings must fail")
+        },
+    }
+}
+
+test "union nested classes and negation" {
+    let adjacent = must_parse("[a-cx-z]", "v")
+    defer adjacent.destroy()
+    assert_eq(adjacent.range_len(), 2)
+    require_code(adjacent, 0x64, false, "range adjacency gap")
+
+    let nested = must_parse("[a[b-d]e]", "v")
+    defer nested.destroy()
+    assert_eq(nested.range_len(), 1)
+    require_code(nested, 0x61, true, "nested union first")
+    require_code(nested, 0x65, true, "nested union last")
+
+    let negated = must_parse("[^a]", "v")
+    defer negated.destroy()
+    assert_eq(negated.range_len(), 2)
+    require_code(negated, 0x61, false, "negated member")
+    require_code(negated, 0x62, true, "negated nonmember")
+
+    let empty_class = must_parse("[]", "v")
+    defer empty_class.destroy()
+    assert_eq(empty_class.is_empty(), true)
+
+    let negated_empty = must_parse("[^]", "v")
+    defer negated_empty.destroy()
+    assert_eq(negated_empty.range_len(), 1)
+    require_code(negated_empty, 0, true, "negated empty lower")
+    require_code(negated_empty, 0x10ffff, true, "negated empty upper")
+
+    let intersection = must_parse("[a&&b&&c]", "v")
+    defer intersection.destroy()
+    assert_eq(intersection.is_empty(), true)
+
+    let subtraction = must_parse("[a--b--c]", "v")
+    defer subtraction.destroy()
+    require_code(subtraction, 0x61, true, "subtraction chain")
+    require_code(subtraction, 0x62, false, "subtraction chain cut")
+}
+
+test "mixed operators and range operands are rejected" {
+    expect_error("[a&&b--c]", "v", ParseErrorKind.MixedSetOperators, "mix intersection subtraction")
+    expect_error("[a--b&&c]", "v", ParseErrorKind.MixedSetOperators, "mix subtraction intersection")
+    expect_error("[ab&&c]", "v", ParseErrorKind.MixedSetOperators, "union then intersection")
+    expect_error("[a&&bc]", "v", ParseErrorKind.MixedSetOperators, "intersection then union")
+    expect_error("[[a]&&[b]--[c]]", "v", ParseErrorKind.MixedSetOperators, "nested mix")
+    expect_error(
+        "[a-z&&[def]]",
+        "v",
+        ParseErrorKind.InvalidSetOperand,
+        "range intersection operand",
+    )
+    expect_error(
+        "[a-z--[aeiou]]",
+        "v",
+        ParseErrorKind.InvalidSetOperand,
+        "range subtraction operand",
+    )
+}
+
+test "class string disjunctions" {
+    let strings = must_parse("[\\q{ab|cd|}]", "v")
+    defer strings.destroy()
+    assert_eq(strings.string_len(), 3)
+    require_string(strings, "ab", true, "q first alternative")
+    require_string(strings, "cd", true, "q second alternative")
+    require_string(strings, "", true, "q empty alternative")
+    require_string(strings, "abc", false, "q exact match only")
+
+    let empty_q = must_parse("[\\q{}]", "v")
+    defer empty_q.destroy()
+    assert_eq(empty_q.string_len(), 1)
+    require_string(empty_q, "", true, "q empty string")
+
+    let singles = must_parse("[\\q{a|b}]", "v")
+    defer singles.destroy()
+    assert_eq(singles.string_len(), 0)
+    require_code(singles, 0x61, true, "q single a")
+    require_code(singles, 0x62, true, "q single b")
+
+    let escaped = must_parse("[\\q{a\\-b|c\\|d|e\\{f}]", "v")
+    defer escaped.destroy()
+    require_string(escaped, "a-b", true, "q escaped dash")
+    require_string(escaped, "c|d", true, "q escaped pipe")
+    require_string(escaped, "e{f", true, "q escaped brace")
+
+    expect_error("[\\q{ab", "v", ParseErrorKind.UnclosedStringDisjunction, "q unclosed")
+    expect_error(
+        "[\\q{a!!b}]",
+        "v",
+        ParseErrorKind.UnescapedDoublePunctuator,
+        "q double punctuator",
+    )
+    expect_error("[\\q{a[b}]", "v", ParseErrorKind.InvalidSetOperand, "q nested bracket")
+    expect_error("[\\q{\\q{}}]", "v", ParseErrorKind.InvalidEscape, "q nested disjunction")
+}
+
+test "negated classes reject static string content" {
+    expect_error("[^\\q{ab}]", "v", ParseErrorKind.NegatedStringClass, "top negated string")
+    expect_error("[^\\q{}]", "v", ParseErrorKind.NegatedStringClass, "top negated empty string")
+    expect_error("[[^\\q{ab}]]", "v", ParseErrorKind.NegatedStringClass, "nested negated string")
+    expect_error(
+        "[^[\\q{ab}&&\\q{ac}]]",
+        "v",
+        ParseErrorKind.NegatedStringClass,
+        "static intersection strings",
+    )
+    expect_error(
+        "[^[\\q{ab}--\\q{ab}]]",
+        "v",
+        ParseErrorKind.NegatedStringClass,
+        "static subtraction strings",
+    )
+
+    let single = must_parse("[^\\q{a}]", "v")
+    defer single.destroy()
+    require_code(single, 0x61, false, "single-code-point q is not string content")
+    require_code(single, 0x62, true, "single-code-point q complement")
+
+    let disjoint = must_parse("[^[\\q{a}&&\\q{ab}]]", "v")
+    defer disjoint.destroy()
+    require_code(disjoint, 0x61, true, "single-code-point operand has no string content")
+}
+
+test "class-set syntax and reserved doubles can be escaped" {
+    let mut source = "["
+    source = source ++ "\\("
+    source = source ++ "\\)"
+    source = source ++ "\\["
+    source = source ++ "\\]"
+    source = source ++ "\\{"
+    source = source ++ "\\}"
+    source = source ++ "\\/"
+    source = source ++ "\\-"
+    source = source ++ "\\\\"
+    source = source ++ "\\|"
+    source = source ++ "]"
+    let escaped = must_parse(source, "v")
+    defer escaped.destroy()
+    require_string(escaped, "(", true, "escaped left paren")
+    require_string(escaped, ")", true, "escaped right paren")
+    require_string(escaped, "[", true, "escaped left bracket")
+    require_string(escaped, "]", true, "escaped right bracket")
+    require_string(escaped, "{", true, "escaped left brace")
+    require_string(escaped, "}", true, "escaped right brace")
+    require_string(escaped, "/", true, "escaped slash")
+    require_string(escaped, "-", true, "escaped dash")
+    require_string(escaped, "\\", true, "escaped backslash")
+    require_string(escaped, "|", true, "escaped pipe")
+
+    let doubled = [
+        "!!",
+        "##",
+        "$$",
+        "%%",
+        "**",
+        "++",
+        ",,",
+        "..",
+        "::",
+        ";;",
+        "<<",
+        "==",
+        ">>",
+        "??",
+        "@@",
+        "^^",
+        "``",
+        "~~",
+    ]
+    for pair in doubled {
+        check_unescaped_pair(pair)
+        check_escaped_pair(pair)
+    }
+
+    let ampersands = must_parse("[a\\&\\&b]", "v")
+    defer ampersands.destroy()
+    require_string(ampersands, "&", true, "escaped ampersand")
+    let dashes = must_parse("[a\\-\\-b]", "v")
+    defer dashes.destroy()
+    require_string(dashes, "-", true, "escaped dash run")
+
+    expect_error("[(]", "v", ParseErrorKind.InvalidSetOperand, "raw left paren")
+    expect_error("[/]", "v", ParseErrorKind.InvalidSetOperand, "raw slash")
+    expect_error("[a-]", "v", ParseErrorKind.InvalidRange, "trailing dash")
+    expect_error("[-a]", "v", ParseErrorKind.InvalidSetOperand, "leading dash")
+    expect_error("[a-b-c]", "v", ParseErrorKind.InvalidSetOperand, "second range dash")
+}
+
+test "character escapes and ranges" {
+    let ranges = must_parse("[a-cx-z]", "v")
+    defer ranges.destroy()
+    assert_eq(ranges.range_len(), 2)
+    require_code(ranges, 0x61, true, "range a")
+    require_code(ranges, 0x63, true, "range c")
+    require_code(ranges, 0x64, false, "range gap")
+    require_code(ranges, 0x7a, true, "range z")
+
+    let hex = must_parse("[\\x41-\\x5A]", "v")
+    defer hex.destroy()
+    require_code(hex, 0x41, true, "hex range first")
+    require_code(hex, 0x5a, true, "hex range last")
+
+    let controls = must_parse("[\\cA\\t\\n\\r\\f\\v\\b\\0]", "v")
+    defer controls.destroy()
+    require_code(controls, 1, true, "control escape")
+    require_code(controls, 9, true, "tab escape")
+    require_code(controls, 10, true, "newline escape")
+    require_code(controls, 11, true, "vertical tab escape")
+    require_code(controls, 12, true, "form feed escape")
+    require_code(controls, 13, true, "carriage return escape")
+    require_code(controls, 8, true, "backspace class escape")
+    require_code(controls, 0, true, "nul escape")
+
+    let astral = must_parse("[\\u{1F600}-\\u{1F64F}]", "v")
+    defer astral.destroy()
+    require_code(astral, 0x1f600, true, "astral range first")
+    require_code(astral, 0x1f64f, true, "astral range last")
+
+    let surrogate_pair = must_parse("[\\uD83D\\uDE00]", "v")
+    defer surrogate_pair.destroy()
+    require_code(surrogate_pair, 0x1f600, true, "surrogate pair escape")
+
+    let lone_surrogate = must_parse("[\\uD800]", "v")
+    defer lone_surrogate.destroy()
+    require_code(lone_surrogate, 0xd800, true, "lone surrogate escape")
+
+    expect_error("[z-a]", "v", ParseErrorKind.InvalidRange, "descending range")
+    expect_error("[a-\\d]", "v", ParseErrorKind.InvalidEscape, "class escape range endpoint")
+    expect_error("[\\x4]", "v", ParseErrorKind.InvalidEscape, "short hex escape")
+    expect_error("[\\u{110000}]", "v", ParseErrorKind.InvalidEscape, "escape beyond Unicode")
+    expect_error("[\\01]", "v", ParseErrorKind.InvalidEscape, "legacy decimal escape")
+    expect_error("[\\z]", "v", ParseErrorKind.InvalidEscape, "invalid identity escape")
+}
+
+test "parser flags and structural validation" {
+    expect_error("[a]", "", ParseErrorKind.InvalidFlags, "missing v")
+    expect_error("[a]", "u", ParseErrorKind.InvalidFlags, "u without v")
+    expect_error("[a]", "uv", ParseErrorKind.InvalidFlags, "u and v")
+    expect_error("[a]", "vx", ParseErrorKind.InvalidFlags, "unknown flag")
+    expect_error("[a]", "vv", ParseErrorKind.InvalidFlags, "duplicate flag")
+    expect_error("[a]", "vI", ParseErrorKind.InvalidFlags, "case-sensitive flag names")
+    expect_error("a", "v", ParseErrorKind.MissingClass, "missing class")
+    expect_error("[a]x", "v", ParseErrorKind.TrailingData, "trailing data")
+    expect_error("[a", "v", ParseErrorKind.UnclosedClass, "unclosed class")
+    expect_error("[a&&]", "v", ParseErrorKind.EmptyOperand, "empty intersection operand")
+    expect_error("[a--]", "v", ParseErrorKind.EmptyOperand, "empty subtraction operand")
+    expect_error("[a&&b&&]", "v", ParseErrorKind.EmptyOperand, "empty chained intersection operand")
+    expect_error("[a--b--]", "v", ParseErrorKind.EmptyOperand, "empty chained subtraction operand")
+    expect_error("[a&&[b]--c]", "v", ParseErrorKind.MixedSetOperators, "mix after consumed operand")
+    expect_error("[a&&&b]", "v", ParseErrorKind.UnescapedDoublePunctuator, "triple ampersand")
+
+    let accepted = must_parse("[a]", "vims")
+    defer accepted.destroy()
+    let valid = validate_class_set("[a-z]", "v")
+    match valid {
+        Ok(_) => {},
+        Err(error) => assert_msg(false, error.message()),
+    }
+}
+
+test "code point Unicode properties" {
+    let ascii = must_parse("[\\p{ASCII}]", "v")
+    defer ascii.destroy()
+    require_code(ascii, 0x41, true, "ASCII member")
+    require_code(ascii, 0x80, false, "ASCII nonmember")
+
+    let not_ascii = must_parse("[\\P{ASCII}]", "v")
+    defer not_ascii.destroy()
+    require_code(not_ascii, 0x41, false, "ASCII complement member")
+    require_code(not_ascii, 0x80, true, "ASCII complement nonmember")
+
+    let upper = must_parse("[\\p{gc=Lu}]", "v")
+    defer upper.destroy()
+    require_code(upper, 0x41, true, "Lu member")
+    require_code(upper, 0x61, false, "Lu nonmember")
+
+    let letters = must_parse("[\\p{General_Category=Letter}]", "v")
+    defer letters.destroy()
+    require_code(letters, 0x41, true, "Letter member")
+    require_code(letters, 0x30, false, "Letter nonmember")
+
+    let lone_letter = must_parse("[\\p{L}]", "v")
+    defer lone_letter.destroy()
+    require_code(lone_letter, 0x3b1, true, "lone GC group")
+
+    let greek = must_parse("[\\p{Script=Greek}]", "v")
+    defer greek.destroy()
+    require_code(greek, 0x3b1, true, "Greek script")
+    require_code(greek, 0x41, false, "Latin is not Greek")
+
+    let hiragana_extension = must_parse("[\\p{Script_Extensions=Hiragana}]", "v")
+    defer hiragana_extension.destroy()
+    require_code(hiragana_extension, 0x30fc, true, "Hiragana script extension")
+
+    let emoji = must_parse("[\\p{Emoji}]", "v")
+    defer emoji.destroy()
+    require_code(emoji, 0x1fae9, true, "Unicode 16 Emoji addition")
+    require_code(emoji, 0x41, false, "ASCII is not Emoji")
+
+    let todhri = must_parse("[\\p{sc=Todhri}]", "v")
+    defer todhri.destroy()
+    require_code(todhri, 0x105c0, true, "Unicode 16 Todhri script")
+
+    let not_upper = must_parse("[\\P{gc=Lu}]", "v")
+    defer not_upper.destroy()
+    require_code(not_upper, 0x41, false, "Lu complement member")
+    require_code(not_upper, 0x61, true, "Lu complement nonmember")
+
+    expect_error(
+        "[\\p{Emoji=Yes}]",
+        "v",
+        ParseErrorKind.InvalidProperty,
+        "explicit binary property",
+    )
+    expect_error(
+        "[\\p{gc}]",
+        "v",
+        ParseErrorKind.InvalidProperty,
+        "enumerated property without value",
+    )
+    expect_error("[\\p{Script=NoSuchScript}]", "v", ParseErrorKind.InvalidProperty, "unknown value")
+    expect_error("[\\p{NoSuchProperty}]", "v", ParseErrorKind.InvalidProperty, "unknown property")
+    expect_error("[\\p{}]", "v", ParseErrorKind.InvalidProperty, "empty property")
+}
+
+test "Unicode 16 properties of strings" {
+    let names = [
+        "Basic_Emoji",
+        "Emoji_Keycap_Sequence",
+        "RGI_Emoji_Modifier_Sequence",
+        "RGI_Emoji_Flag_Sequence",
+        "RGI_Emoji_Tag_Sequence",
+        "RGI_Emoji_ZWJ_Sequence",
+        "RGI_Emoji",
+    ]
+    for name in names {
+        assert_eq(is_string_property(name), true)
+        let source = "[\\p{" ++ name ++ "}]"
+        let parsed = must_parse(source, "v")
+        defer parsed.destroy()
+        assert_eq(parsed.string_len() > 0, true)
+        expect_error(
+            "[\\P{" ++ name ++ "}]",
+            "v",
+            ParseErrorKind.PropertyOfStringsComplement,
+            "property of strings complement",
+        )
+    }
+    assert_eq(string_sequence_count("RGI_Emoji"), Some(3790))
+
+    let flag = must_parse("[\\p{RGI_Emoji_Flag_Sequence}]", "v")
+    defer flag.destroy()
+    require_string(flag, "🇨🇳", true, "RGI flag sequence")
+    require_string(flag, "A", false, "non-emoji string")
+
+    let keycap = must_parse("[\\p{Emoji_Keycap_Sequence}]", "v")
+    defer keycap.destroy()
+    require_string(keycap, "#️⃣", true, "keycap sequence")
+
+    let modifier = must_parse("[\\p{RGI_Emoji_Modifier_Sequence}]", "v")
+    defer modifier.destroy()
+    require_string(modifier, "👍🏽", true, "modifier sequence")
+
+    let tag = must_parse("[\\p{RGI_Emoji_Tag_Sequence}]", "v")
+    defer tag.destroy()
+    require_string(tag, "🏴󠁧󠁢󠁳󠁣󠁴󠁿", true, "tag sequence")
+
+    let zwj = must_parse("[\\p{RGI_Emoji_ZWJ_Sequence}]", "v")
+    defer zwj.destroy()
+    require_string(zwj, "👨‍👩‍👧‍👦", true, "ZWJ sequence")
+
+    let basic = must_parse("[\\p{Basic_Emoji}]", "v")
+    defer basic.destroy()
+    require_string(basic, "©️", true, "basic emoji sequence")
+
+    let combined = must_parse("[\\p{RGI_Emoji}]", "v")
+    defer combined.destroy()
+    require_string(combined, "🇨🇳", true, "RGI flag member")
+    require_string(combined, "#️⃣", true, "RGI keycap member")
+    require_string(combined, "👨‍👩‍👧‍👦", true, "RGI ZWJ member")
+    require_string(combined, "plain text", false, "RGI nonmember")
+}
+
+test "Unicode 16 simple case folding" {
+    assert_eq(simple_fold(0x41), 0x61)
+    assert_eq(simple_fold(0x1e9e), 0xdf)
+    assert_eq(simple_fold(0x17f), 0x73)
+    assert_eq(simple_fold(0x212a), 0x6b)
+    assert_eq(simple_fold(0x2126), 0x3c9)
+    assert_eq(simple_fold(0x130), 0x130)
+    assert_eq(simple_fold(0x1c89), 0x1c8a)
+    assert_eq(simple_fold_string("MASSE"), "masse")
+    assert_eq(simple_fold_string("ẞ"), "ß")
+}
+
+test "iv canonicalization and closure" {
+    let kelvin = must_parse("[K]", "iv")
+    defer kelvin.destroy()
+    assert_eq(kelvin.range_len(), 1)
+    require_code(kelvin, 0x6b, true, "iv canonical target")
+    require_code(kelvin, 0x4b, false, "iv canonical excludes preimage")
+    require_caseless_code(kelvin, 0x4b, true, "iv folds query K")
+    require_caseless_code(kelvin, 0x212a, true, "iv folds Kelvin sign")
+    let kelvin_closure = kelvin.clone().case_fold_closure()
+    defer kelvin_closure.destroy()
+    require_code(kelvin_closure, 0x4b, true, "closure adds K")
+    require_code(kelvin_closure, 0x212a, true, "closure adds Kelvin sign")
+
+    let letters = must_parse("[A-Z]", "iv")
+    defer letters.destroy()
+    assert_eq(letters.range_len(), 1)
+    require_code(letters, 0x61, true, "folded uppercase range start")
+    require_code(letters, 0x7a, true, "folded uppercase range end")
+    require_caseless_code(letters, 0x41, true, "folded uppercase query")
+
+    let alternating = must_parse("[\\u{100}-\\u{10D}]", "iv")
+    defer alternating.destroy()
+    assert_eq(alternating.range_len(), 7)
+    require_code(alternating, 0x100, false, "canonical even code point")
+    require_code(alternating, 0x101, true, "canonical odd code point")
+    require_code(alternating, 0x10c, false, "canonical even code point end")
+    require_code(alternating, 0x10d, true, "canonical odd code point end")
+    require_caseless_code(alternating, 0x100, true, "query folds to canonical odd")
+    let alternating_closure = alternating.clone().case_fold_closure()
+    defer alternating_closure.destroy()
+    assert_eq(alternating_closure.range_len(), 1)
+    require_code(alternating_closure, 0x100, true, "closure recovers even code points")
+
+    let sharp_s = must_parse("[\\u{1E9E}]", "iv")
+    defer sharp_s.destroy()
+    require_code(sharp_s, 0xdf, true, "capital sharp s folds to small")
+    require_caseless_code(sharp_s, 0x1e9e, true, "capital sharp s query")
+
+    let dotted_i = must_parse("[\\u{0130}]", "iv")
+    defer dotted_i.destroy()
+    require_code(dotted_i, 0x130, true, "dotted capital i has no simple fold")
+    require_caseless_code(dotted_i, 0x69, false, "dotted capital i is not ASCII i")
+
+    let string_fold = must_parse("[\\q{ẞx}]", "iv")
+    defer string_fold.destroy()
+    assert_eq(string_fold.string_len(), 1)
+    require_string(string_fold, "ßx", true, "canonical string element")
+    if !string_fold.contains_string_caseless("ẞx") {
+        assert_msg(false, "string query canonicalization")
+    }
+}
+
+test "iv set operations and property folding" {
+    let intersection = must_parse("[[A-Z]&&[a-z]]", "iv")
+    defer intersection.destroy()
+    require_caseless_code(intersection, 0x41, true, "iv intersection uppercase")
+    require_caseless_code(intersection, 0x7a, true, "iv intersection lowercase")
+
+    let subtraction = must_parse("[[a-z]--[A]]", "iv")
+    defer subtraction.destroy()
+    require_caseless_code(subtraction, 0x61, false, "iv subtraction folded cut")
+    require_caseless_code(subtraction, 0x62, true, "iv subtraction remainder")
+    require_caseless_code(subtraction, 0x42, true, "iv subtraction uppercase remainder")
+
+    let negated = must_parse("[^A]", "iv")
+    defer negated.destroy()
+    require_caseless_code(negated, 0x41, false, "iv negated uppercase")
+    require_caseless_code(negated, 0x61, false, "iv negated lowercase")
+    require_caseless_code(negated, 0x42, true, "iv negated other uppercase")
+    require_caseless_code(negated, 0x62, true, "iv negated other lowercase")
+
+    let upper_property = must_parse("[\\p{Lu}]", "iv")
+    defer upper_property.destroy()
+    require_caseless_code(upper_property, 0x61, true, "iv Lu matches lowercase")
+    require_caseless_code(upper_property, 0x41, true, "iv Lu matches uppercase")
+
+    let not_upper = must_parse("[\\P{Lu}]", "iv")
+    defer not_upper.destroy()
+    require_caseless_code(not_upper, 0x41, false, "iv not-Lu uppercase")
+    require_caseless_code(not_upper, 0x61, false, "iv not-Lu lowercase")
+    require_caseless_code(not_upper, 0x31, true, "iv not-Lu digit")
+}
+
+test "Unicode 16 dataset alignment" {
+    assert_eq(UNICODE_VERSION, "16.0.0")
+    if dataset_sha256() !=
+    "2a6f2d6a242e53bbfb7bc3a9fcf5dfcf7182cbcb798abf9465412565d64f0515" {
+        assert_msg(false, "Unicode 16 dataset digest")
+    }
+    assert_eq(string_sequence_count("Emoji_Keycap_Sequence"), Some(12))
+    assert_eq(string_sequence_count("RGI_Emoji"), Some(3790))
+
+    let all = all_code_points()
+    defer all.destroy()
+    assert_eq(all.range_len(), 1)
+    require_code(all, 0, true, "all code points lower")
+    require_code(all, 0x10ffff, true, "all code points upper")
+
+    let singleton = from_code_point(0x41)
+    defer singleton.destroy()
+    assert_eq(singleton.range_len(), 1)
+
+    let bounded = from_range(0x10ffff, 0x10ffff)
+    defer bounded.destroy()
+    require_code(bounded, 0x10ffff, true, "maximum code point")
+}

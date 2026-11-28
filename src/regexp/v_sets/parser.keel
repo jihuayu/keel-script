@@ -1,0 +1,671 @@
+//! ECMAScript RegExp `/v` (UnicodeSets) character-class parser.
+
+package regexp.v_sets
+
+import std.collections.{Vec}
+
+import codepoints.{
+    byte_at, byte_len, from_code_points, scalar_at, slice,
+}
+import sets.{
+    ClassSet, SetRange, from_code_point, from_parts, from_range, from_strings,
+}
+import unicode.{PropertyError, property_expression}
+
+pub enum ParseErrorKind {
+    InvalidFlags,
+    MissingClass,
+    TrailingData,
+    UnclosedClass,
+    UnclosedStringDisjunction,
+    EmptyOperand,
+    InvalidEscape,
+    InvalidRange,
+    InvalidSetOperand,
+    MixedSetOperators,
+    UnescapedDoublePunctuator,
+    NegatedStringClass,
+    PropertyOfStringsComplement,
+    InvalidProperty,
+}
+
+pub struct ParseError {
+    pub kind: ParseErrorKind,
+    pub offset: i64,
+}
+
+impl ParseError {
+    pub fn message(self) -> String {
+        return match self.kind {
+            ParseErrorKind.InvalidFlags => "The /v flag is required",
+            ParseErrorKind.MissingClass => "A character class is required",
+            ParseErrorKind.TrailingData => "Unexpected data after the character class",
+            ParseErrorKind.UnclosedClass => "Unclosed character class",
+            ParseErrorKind.UnclosedStringDisjunction => "Unclosed class string disjunction",
+            ParseErrorKind.EmptyOperand => "Missing class-set operand",
+            ParseErrorKind.InvalidEscape => "Invalid class-set escape",
+            ParseErrorKind.InvalidRange => "Invalid character range",
+            ParseErrorKind.InvalidSetOperand => "A range cannot be an operand of && or --",
+            ParseErrorKind.MixedSetOperators => "Cannot mix class-set operators at one level",
+            ParseErrorKind.UnescapedDoublePunctuator => "Unescaped reserved double punctuator",
+            ParseErrorKind.NegatedStringClass => "A negated class cannot contain strings",
+            ParseErrorKind.PropertyOfStringsComplement => "A property of strings cannot be complemented",
+            ParseErrorKind.InvalidProperty => "Invalid Unicode property",
+        }
+    }
+}
+
+struct ParsedSet {
+    set: ClassSet,
+    may_strings: bool,
+}
+
+struct UnionTerm {
+    parsed: ParsedSet,
+    is_range: bool,
+}
+
+struct ClassParser {
+    source: String,
+    length: i64,
+    pos: i64,
+    ignore_case: bool,
+}
+
+fn is_double_punctuator(first: i64, second: i64) -> bool {
+    if first != second {
+        return false
+    }
+    return first == 33 || first == 35 || first == 36 || first == 37 ||
+    first == 38 || first == 42 || first == 43 || first == 44 ||
+    first == 46 || first == 58 || first == 59 || first == 60 ||
+    first == 61 || first == 62 || first == 63 || first == 64 ||
+    first == 94 || first == 96 || first == 126
+}
+
+fn is_class_set_syntax(code: i64) -> bool {
+    return code == 40 || code == 41 || code == 91 || code == 93 ||
+    code == 123 || code == 125 || code == 47 || code == 45 ||
+    code == 92 || code == 124
+}
+
+fn is_reserved_punctuator(code: i64) -> bool {
+    return code == 38 || code == 45 || code == 33 || code == 35 ||
+    code == 37 || code == 44 || code == 58 || code == 59 ||
+    code == 60 || code == 61 || code == 62 || code == 64 ||
+    code == 96 || code == 126
+}
+
+fn is_identity_escape(code: i64) -> bool {
+    return code == 94 || code == 36 || code == 92 || code == 46 ||
+    code == 42 || code == 43 || code == 63 || code == 40 ||
+    code == 41 || code == 91 || code == 93 || code == 123 ||
+    code == 125 || code == 124 || code == 47
+}
+
+fn hex_value(code: i64) -> i64 {
+    if code >= 48 && code <= 57 {
+        return code - 48
+    }
+    if code >= 65 && code <= 70 {
+        return code - 55
+    }
+    if code >= 97 && code <= 102 {
+        return code - 87
+    }
+    return -1
+}
+
+fn flag_bit(code: i64) -> i64 {
+    return match code {
+        100 => 1,
+        103 => 2,
+        105 => 4,
+        109 => 8,
+        115 => 16,
+        117 => 32,
+        118 => 64,
+        121 => 128,
+        _ => -1,
+    }
+}
+
+fn parse_flags(flags: String) -> Result[bool, ParseError] {
+    let mut mask = 0
+    let mut index = 0
+    while index < byte_len(flags) {
+        let bit = flag_bit(byte_at(flags, index))
+        if bit < 0 || (mask & bit) != 0 {
+            return Err(ParseError { kind: ParseErrorKind.InvalidFlags, offset: 0 })
+        }
+        mask |= bit
+        index += 1
+    }
+    if (mask & 64) == 0 || (mask & 32) != 0 {
+        return Err(ParseError { kind: ParseErrorKind.InvalidFlags, offset: 0 })
+    }
+    return Ok((mask & 4) != 0)
+}
+
+fn folded_single(code: i64, ignore_case: bool) -> ClassSet {
+    let set = from_code_point(code)
+    if ignore_case {
+        return set.case_fold()
+    }
+    return set
+}
+
+fn folded_range(first: i64, last: i64, ignore_case: bool) -> ClassSet {
+    let set = from_range(first, last)
+    if ignore_case {
+        return set.case_fold()
+    }
+    return set
+}
+
+fn ascii_word_set() -> ClassSet {
+    let ranges = Vec[SetRange].with_capacity(4)
+    ranges.push(SetRange { first: 48, last: 57 })
+    ranges.push(SetRange { first: 65, last: 90 })
+    ranges.push(SetRange { first: 95, last: 95 })
+    ranges.push(SetRange { first: 97, last: 122 })
+    return from_parts(ranges, Vec[String].new())
+}
+
+fn ascii_digit_set() -> ClassSet {
+    return from_range(48, 57)
+}
+
+fn ecmascript_space_set() -> ClassSet {
+    let ranges = Vec[SetRange].with_capacity(12)
+    ranges.push(SetRange { first: 9, last: 13 })
+    ranges.push(SetRange { first: 32, last: 32 })
+    ranges.push(SetRange { first: 0xa0, last: 0xa0 })
+    ranges.push(SetRange { first: 0x1680, last: 0x1680 })
+    ranges.push(SetRange { first: 0x2000, last: 0x200a })
+    ranges.push(SetRange { first: 0x2028, last: 0x2029 })
+    ranges.push(SetRange { first: 0x202f, last: 0x202f })
+    ranges.push(SetRange { first: 0x205f, last: 0x205f })
+    ranges.push(SetRange { first: 0x3000, last: 0x3000 })
+    ranges.push(SetRange { first: 0xfeff, last: 0xfeff })
+    return from_parts(ranges, Vec[String].new())
+}
+
+impl ClassParser {
+    fn peek(self) -> i64 {
+        return byte_at(self.source, self.pos)
+    }
+
+    fn peek_next(self) -> i64 {
+        return byte_at(self.source, self.pos + 1)
+    }
+
+    fn at_end(self) -> bool {
+        return self.pos >= self.length
+    }
+
+    fn advance(mut self, count: i64) -> void {
+        self.pos += count
+    }
+
+    fn starts_with_pair(self, first: i64, second: i64) -> bool {
+        return self.peek() == first && self.peek_next() == second
+    }
+
+    fn fail(self, kind: ParseErrorKind) -> ParseError {
+        return ParseError { kind: kind, offset: self.pos }
+    }
+
+    fn read_hex_digits(mut self, count: i64) -> Result[i64, ParseError] {
+        let mut value = 0
+        let mut index = 0
+        while index < count {
+            let digit = hex_value(self.peek())
+            if digit < 0 {
+                return Err(self.fail(ParseErrorKind.InvalidEscape))
+            }
+            value = (value << 4) | digit
+            self.advance(1)
+            index += 1
+        }
+        return Ok(value)
+    }
+
+    fn parse_unicode_escape(mut self) -> Result[i64, ParseError] {
+        if self.peek() == 123 {
+            self.advance(1)
+            let mut value = 0
+            let mut digits = 0
+            while self.peek() != 125 {
+                let digit = hex_value(self.peek())
+                if digit < 0 || digits >= 6 {
+                    return Err(self.fail(ParseErrorKind.InvalidEscape))
+                }
+                value = (value << 4) | digit
+                digits += 1
+                self.advance(1)
+            }
+            if digits == 0 || value > 0x10ffff {
+                return Err(self.fail(ParseErrorKind.InvalidEscape))
+            }
+            self.advance(1)
+            return Ok(value)
+        }
+
+        let value = try self.read_hex_digits(4)
+        if value >= 0xd800 && value <= 0xdbff {
+            if self.starts_with_pair(92, 117) {
+                let mut trail = 0
+                let mut valid = true
+                let mut index = 0
+                while index < 4 {
+                    let digit = hex_value(byte_at(self.source, self.pos + 2 + index))
+                    if digit < 0 {
+                        valid = false
+                        break
+                    }
+                    trail = (trail << 4) | digit
+                    index += 1
+                }
+                if valid && trail >= 0xdc00 && trail <= 0xdfff {
+                    self.advance(6)
+                    return Ok(0x10000 + ((value - 0xd800) << 10) + (trail - 0xdc00))
+                }
+            }
+            return Ok(value)
+        }
+        return Ok(value)
+    }
+
+    fn parse_class_character(mut self) -> Result[i64, ParseError] {
+        let code = self.peek()
+        if code < 0 {
+            return Err(self.fail(ParseErrorKind.InvalidEscape))
+        }
+        if code == 92 {
+            self.advance(1)
+            let escaped = self.peek()
+            if escaped < 0 {
+                return Err(self.fail(ParseErrorKind.InvalidEscape))
+            }
+            self.advance(1)
+            if escaped == 98 {
+                return Ok(8)
+            }
+            if escaped == 102 {
+                return Ok(12)
+            }
+            if escaped == 110 {
+                return Ok(10)
+            }
+            if escaped == 114 {
+                return Ok(13)
+            }
+            if escaped == 116 {
+                return Ok(9)
+            }
+            if escaped == 118 {
+                return Ok(11)
+            }
+            if escaped == 99 {
+                let letter = self.peek()
+                if (letter >= 65 && letter <= 90) || (letter >= 97 && letter <= 122) {
+                    self.advance(1)
+                    return Ok(letter & 0x1f)
+                }
+                return Err(self.fail(ParseErrorKind.InvalidEscape))
+            }
+            if escaped == 48 {
+                let next = self.peek()
+                if next >= 48 && next <= 57 {
+                    return Err(self.fail(ParseErrorKind.InvalidEscape))
+                }
+                return Ok(0)
+            }
+            if escaped == 120 {
+                return self.read_hex_digits(2)
+            }
+            if escaped == 117 {
+                return self.parse_unicode_escape()
+            }
+            if is_reserved_punctuator(escaped) || is_identity_escape(escaped) {
+                return Ok(escaped)
+            }
+            return Err(self.fail(ParseErrorKind.InvalidEscape))
+        }
+        if is_class_set_syntax(code) {
+            return Err(self.fail(ParseErrorKind.InvalidSetOperand))
+        }
+        if is_double_punctuator(code, self.peek_next()) {
+            return Err(self.fail(ParseErrorKind.UnescapedDoublePunctuator))
+        }
+        let scalar = scalar_at(self.source, self.pos)
+        if scalar.width <= 0 {
+            return Err(self.fail(ParseErrorKind.InvalidEscape))
+        }
+        self.advance(scalar.width)
+        return Ok(scalar.code)
+    }
+
+    fn parse_string_disjunction(mut self) -> Result[ParsedSet, ParseError] {
+        if self.peek() != 113 || self.peek_next() != 123 {
+            return Err(self.fail(ParseErrorKind.InvalidEscape))
+        }
+        self.advance(2)
+        let values = Vec[String].with_capacity(2)
+        let mut current = Vec[i64].with_capacity(4)
+        while true {
+            if self.at_end() {
+                current.destroy()
+                values.destroy()
+                return Err(self.fail(ParseErrorKind.UnclosedStringDisjunction))
+            }
+            if self.peek() == 125 {
+                values.push(from_code_points(current))
+                self.advance(1)
+                break
+            }
+            if self.peek() == 124 {
+                values.push(from_code_points(current))
+                current = Vec[i64].with_capacity(4)
+                self.advance(1)
+                continue
+            }
+            let character = self.parse_class_character() catch |error| {
+                current.destroy()
+                values.destroy()
+                return Err(error)
+            }
+            current.push(character)
+        }
+        let raw = from_strings(values)
+        let set = if self.ignore_case { raw.case_fold() } else { raw }
+        return Ok(ParsedSet { set: set, may_strings: set.string_len() > 0 })
+    }
+
+    fn parse_property(mut self) -> Result[ParsedSet, ParseError] {
+        let negated = self.peek() == 80
+        self.advance(1)
+        if self.peek() != 123 {
+            return Err(self.fail(ParseErrorKind.InvalidProperty))
+        }
+        self.advance(1)
+        let start = self.pos
+        while !self.at_end() && self.peek() != 125 {
+            if self.peek() == 92 || self.peek() == 123 {
+                return Err(self.fail(ParseErrorKind.InvalidProperty))
+            }
+            self.advance(1)
+        }
+        if self.at_end() {
+            return Err(self.fail(ParseErrorKind.InvalidProperty))
+        }
+        let body = slice(self.source, start, self.pos)
+        self.advance(1)
+        let set = property_expression(body, negated, self.ignore_case) catch |error| {
+            return Err(match error {
+                PropertyError.StringPropertyComplement => {
+                    self.fail(ParseErrorKind.PropertyOfStringsComplement)
+                },
+                _ => self.fail(ParseErrorKind.InvalidProperty),
+            })
+        }
+        return Ok(ParsedSet { set: set, may_strings: set.string_len() > 0 })
+    }
+
+    fn parse_class_escape(mut self) -> Result[ParsedSet, ParseError] {
+        let escaped = self.peek()
+        self.advance(1)
+        let base = if escaped == 100 || escaped == 68 {
+            ascii_digit_set()
+        } else if escaped == 119 || escaped == 87 {
+            ascii_word_set()
+        } else {
+            ecmascript_space_set()
+        }
+        let canonical = if self.ignore_case { base.case_fold() } else { base }
+        if escaped == 68 || escaped == 87 || escaped == 83 {
+            let complement = canonical.complement_with_mode(self.ignore_case) catch |_| {
+                return Err(self.fail(ParseErrorKind.InvalidEscape))
+            }
+            return Ok(ParsedSet { set: complement, may_strings: false })
+        }
+        return Ok(ParsedSet { set: canonical, may_strings: false })
+    }
+
+    fn parse_nested_class(mut self) -> Result[ParsedSet, ParseError] {
+        self.advance(1)
+        let negated = self.peek() == 94
+        if negated {
+            self.advance(1)
+        }
+        let contents = try self.parse_contents()
+        if self.peek() != 93 {
+            contents.set.destroy()
+            return Err(self.fail(ParseErrorKind.UnclosedClass))
+        }
+        self.advance(1)
+        if negated {
+            if contents.may_strings {
+                contents.set.destroy()
+                return Err(self.fail(ParseErrorKind.NegatedStringClass))
+            }
+            let complement = contents.set.complement_with_mode(self.ignore_case) catch |_| {
+                return Err(self.fail(ParseErrorKind.InvalidSetOperand))
+            }
+            return Ok(ParsedSet { set: complement, may_strings: false })
+        }
+        return Ok(contents)
+    }
+
+    fn parse_operand(mut self) -> Result[ParsedSet, ParseError] {
+        let code = self.peek()
+        if code < 0 || code == 93 {
+            return Err(self.fail(ParseErrorKind.EmptyOperand))
+        }
+        if code == 91 {
+            return self.parse_nested_class()
+        }
+        if code == 92 {
+            let escaped = self.peek_next()
+            if escaped == 113 {
+                self.advance(1)
+                return self.parse_string_disjunction()
+            }
+            if escaped == 112 || escaped == 80 {
+                self.advance(1)
+                return self.parse_property()
+            }
+            if escaped == 100 || escaped == 68 || escaped == 115 ||
+            escaped == 83 || escaped == 119 || escaped == 87 {
+                self.advance(1)
+                return self.parse_class_escape()
+            }
+        }
+        let character = try self.parse_class_character()
+        return Ok(ParsedSet {
+            set: folded_single(character, self.ignore_case),
+            may_strings: false,
+        })
+    }
+
+    fn parse_union_term(mut self) -> Result[UnionTerm, ParseError] {
+        let code = self.peek()
+        if code == 91 {
+            let parsed = try self.parse_nested_class()
+            return Ok(UnionTerm { parsed: parsed, is_range: false })
+        }
+        if code == 92 {
+            let escaped = self.peek_next()
+            if escaped == 113 || escaped == 112 || escaped == 80 ||
+            escaped == 100 || escaped == 68 || escaped == 115 ||
+            escaped == 83 || escaped == 119 || escaped == 87 {
+                let parsed = try self.parse_operand()
+                return Ok(UnionTerm { parsed: parsed, is_range: false })
+            }
+        }
+
+        let first = try self.parse_class_character()
+        if self.peek() == 45 && self.peek_next() != 45 {
+            self.advance(1)
+            if self.at_end() || self.peek() == 93 {
+                return Err(self.fail(ParseErrorKind.InvalidRange))
+            }
+            let last = try self.parse_class_character()
+            if first > last {
+                return Err(self.fail(ParseErrorKind.InvalidRange))
+            }
+            return Ok(UnionTerm {
+                parsed: ParsedSet {
+                    set: folded_range(first, last, self.ignore_case),
+                    may_strings: false,
+                },
+                is_range: true,
+            })
+        }
+        return Ok(UnionTerm {
+            parsed: ParsedSet {
+                set: folded_single(first, self.ignore_case),
+                may_strings: false,
+            },
+            is_range: false,
+        })
+    }
+
+    fn parse_intersection(mut self, first: ParsedSet) -> Result[ParsedSet, ParseError] {
+        let mut accumulated = first.set
+        let mut may_strings = first.may_strings
+        errdefer accumulated.destroy()
+        while self.starts_with_pair(38, 38) {
+            self.advance(2)
+            if self.peek() == 38 {
+                return Err(self.fail(ParseErrorKind.UnescapedDoublePunctuator))
+            }
+            let operand = try self.parse_operand()
+            may_strings = may_strings && operand.may_strings
+            accumulated = accumulated.intersection(operand.set)
+        }
+        if self.at_end() {
+            return Err(self.fail(ParseErrorKind.UnclosedClass))
+        }
+        if self.peek() != 93 {
+            return Err(self.fail(ParseErrorKind.MixedSetOperators))
+        }
+        return Ok(ParsedSet { set: accumulated, may_strings: may_strings })
+    }
+
+    fn parse_subtraction(mut self, first: ParsedSet) -> Result[ParsedSet, ParseError] {
+        let mut accumulated = first.set
+        let may_strings = first.may_strings
+        errdefer accumulated.destroy()
+        while self.starts_with_pair(45, 45) {
+            self.advance(2)
+            let operand = try self.parse_operand()
+            accumulated = accumulated.subtraction(operand.set)
+        }
+        if self.at_end() {
+            return Err(self.fail(ParseErrorKind.UnclosedClass))
+        }
+        if self.peek() != 93 {
+            return Err(self.fail(ParseErrorKind.MixedSetOperators))
+        }
+        return Ok(ParsedSet { set: accumulated, may_strings: may_strings })
+    }
+
+    fn parse_union(mut self, first: UnionTerm) -> Result[ParsedSet, ParseError] {
+        let mut accumulated = first.parsed.set
+        let mut may_strings = first.parsed.may_strings
+        errdefer accumulated.destroy()
+        while !self.at_end() && self.peek() != 93 {
+            if self.starts_with_pair(38, 38) || self.starts_with_pair(45, 45) {
+                return Err(self.fail(ParseErrorKind.MixedSetOperators))
+            }
+            let term = try self.parse_union_term()
+            may_strings = may_strings || term.parsed.may_strings
+            accumulated = accumulated.union(term.parsed.set)
+        }
+        if self.at_end() {
+            return Err(self.fail(ParseErrorKind.UnclosedClass))
+        }
+        return Ok(ParsedSet { set: accumulated, may_strings: may_strings })
+    }
+
+    fn parse_contents(mut self) -> Result[ParsedSet, ParseError] {
+        if self.at_end() {
+            return Err(self.fail(ParseErrorKind.UnclosedClass))
+        }
+        if self.peek() == 93 {
+            return Ok(ParsedSet {
+                set: from_parts(Vec[SetRange].new(), Vec[String].new()),
+                may_strings: false,
+            })
+        }
+        let first = try self.parse_union_term()
+        if self.starts_with_pair(38, 38) {
+            if first.is_range {
+                first.parsed.set.destroy()
+                return Err(self.fail(ParseErrorKind.InvalidSetOperand))
+            }
+            return self.parse_intersection(first.parsed)
+        }
+        if self.starts_with_pair(45, 45) {
+            if first.is_range {
+                first.parsed.set.destroy()
+                return Err(self.fail(ParseErrorKind.InvalidSetOperand))
+            }
+            return self.parse_subtraction(first.parsed)
+        }
+        return self.parse_union(first)
+    }
+}
+
+pub fn parse_class_set(source: String, flags: String) -> Result[ClassSet, ParseError] {
+    let ignore_case = try parse_flags(flags)
+    let mut parser = ClassParser {
+        source: source,
+        length: byte_len(source),
+        pos: 0,
+        ignore_case: ignore_case,
+    }
+    if parser.peek() != 91 {
+        return Err(parser.fail(ParseErrorKind.MissingClass))
+    }
+    parser.advance(1)
+    let negated = parser.peek() == 94
+    if negated {
+        parser.advance(1)
+    }
+    let parsed = try parser.parse_contents()
+    if parser.peek() != 93 {
+        parsed.set.destroy()
+        return Err(parser.fail(ParseErrorKind.UnclosedClass))
+    }
+    parser.advance(1)
+    if !parser.at_end() {
+        parsed.set.destroy()
+        return Err(parser.fail(ParseErrorKind.TrailingData))
+    }
+    if negated {
+        if parsed.may_strings {
+            parsed.set.destroy()
+            return Err(ParseError {
+                kind: ParseErrorKind.NegatedStringClass,
+                offset: 1,
+            })
+        }
+        return match parsed.set.complement_with_mode(parser.ignore_case) {
+            Ok(set) => Ok(set),
+            Err(_) => Err(ParseError {
+                kind: ParseErrorKind.NegatedStringClass,
+                offset: 1,
+            }),
+        }
+    }
+    return Ok(parsed.set)
+}
+
+pub fn validate_class_set(source: String, flags: String) -> Result[void, ParseError] {
+    let parsed = try parse_class_set(source, flags)
+    parsed.destroy()
+    return Ok(void)
+}

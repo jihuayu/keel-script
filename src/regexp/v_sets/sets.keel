@@ -1,0 +1,576 @@
+//! Canonical character-set algebra for ECMAScript RegExp `/v` classes.
+//!
+//! A set is represented by sorted, disjoint inclusive code-point ranges and
+//! sorted, deduplicated strings. The empty string is retained as a string
+//! element because `\q{}` is a valid class-set element. One-code-point strings
+//! are canonicalized into ranges.
+
+package regexp.v_sets
+
+import std.collections.{Vec}
+
+import casefold.{FOLD_RUN_COUNT, fold_run_at, simple_fold, simple_fold_string}
+import codepoints.{compare_text, count, scalar_at, text_less}
+
+pub const CODE_POINT_MAX: i64 = 0x10ffff
+
+pub struct SetRange {
+    pub first: i64,
+    pub last: i64,
+}
+
+pub struct ClassSet {
+    pub ranges: Vec[SetRange],
+    pub strings: Vec[String],
+}
+
+pub enum SetError {
+    NonEmptyStrings,
+}
+
+fn range_less(left: SetRange, right: SetRange) -> bool {
+    if left.first != right.first {
+        return left.first < right.first
+    }
+    return left.last < right.last
+}
+
+fn normalize_ranges(input: Vec[SetRange]) -> Vec[SetRange] {
+    input.sort_by(range_less)
+    let output = Vec[SetRange].with_capacity(input.len())
+    defer input.destroy()
+    let mut index = 0
+    while index < input.len() {
+        let candidate = input.iter_get(index)
+        if candidate.first >= 0 && candidate.first <= candidate.last &&
+        candidate.last <= CODE_POINT_MAX {
+            if output.is_empty() {
+                output.push(candidate)
+            } else {
+                let last_index = output.len() - 1
+                let current = output.iter_get(last_index)
+                if candidate.first <= current.last + 1 {
+                    let end = if candidate.last > current.last { candidate.last } else { current.last }
+                    let _ = output.set(last_index, SetRange {
+                        first: current.first,
+                        last: end,
+                    },
+                    )
+                } else {
+                    output.push(candidate)
+                }
+            }
+        }
+        index += 1
+    }
+    return output
+}
+
+fn normalize_strings(input: Vec[String]) -> Vec[String] {
+    input.sort_by(text_less)
+    let output = Vec[String].with_capacity(input.len())
+    defer input.destroy()
+    let mut index = 0
+    while index < input.len() {
+        let candidate = input.iter_get(index)
+        if output.is_empty() || output.iter_get(output.len() - 1) != candidate {
+            output.push("" ++ candidate)
+        }
+        index += 1
+    }
+    return output
+}
+
+pub fn from_parts(
+    range_values: Vec[SetRange],
+    string_values: Vec[String],
+) -> ClassSet {
+    let ranges = Vec[SetRange].with_capacity(range_values.len() + string_values.len())
+    defer range_values.destroy()
+    let mut range_index = 0
+    while range_index < range_values.len() {
+        ranges.push(range_values.iter_get(range_index))
+        range_index += 1
+    }
+
+    let strings = Vec[String].with_capacity(string_values.len())
+    defer string_values.destroy()
+    let mut string_index = 0
+    while string_index < string_values.len() {
+        let candidate = string_values.iter_get(string_index)
+        let length = count(candidate)
+        if length == 0 {
+            strings.push("" ++ candidate)
+        } else if length == 1 {
+            let scalar = scalar_at(candidate, 0)
+            ranges.push(SetRange { first: scalar.code, last: scalar.code })
+        } else {
+            strings.push("" ++ candidate)
+        }
+        string_index += 1
+    }
+
+    return ClassSet {
+        ranges: normalize_ranges(ranges),
+        strings: normalize_strings(strings),
+    }
+}
+
+pub fn empty() -> ClassSet {
+    return from_parts(Vec[SetRange].new(), Vec[String].new())
+}
+
+pub fn from_range(first: i64, last: i64) -> ClassSet {
+    let values = Vec[SetRange].with_capacity(1)
+    if first >= 0 && first <= last && last <= CODE_POINT_MAX {
+        values.push(SetRange { first: first, last: last })
+    }
+    return from_parts(values, Vec[String].new())
+}
+
+pub fn from_code_point(code: i64) -> ClassSet {
+    return from_range(code, code)
+}
+
+pub fn from_strings(values: Vec[String]) -> ClassSet {
+    return from_parts(Vec[SetRange].new(), values)
+}
+
+pub fn all_code_points() -> ClassSet {
+    return from_range(0, CODE_POINT_MAX)
+}
+
+impl ClassSet {
+    pub fn clone(self) -> ClassSet {
+        let ranges = Vec[SetRange].with_capacity(self.ranges.len())
+        let mut range_index = 0
+        while range_index < self.ranges.len() {
+            ranges.push(self.ranges.iter_get(range_index))
+            range_index += 1
+        }
+        let strings = Vec[String].with_capacity(self.strings.len())
+        let mut string_index = 0
+        while string_index < self.strings.len() {
+            strings.push("" ++ self.strings.iter_get(string_index))
+            string_index += 1
+        }
+        return from_parts(ranges, strings)
+    }
+
+    pub fn destroy(self) -> void {
+        let ranges = self.ranges
+        let strings = self.strings
+        ranges.destroy()
+        strings.destroy()
+    }
+
+    pub fn range_len(self) -> i64 {
+        return self.ranges.len()
+    }
+
+    pub fn string_len(self) -> i64 {
+        return self.strings.len()
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.ranges.is_empty() && self.strings.is_empty()
+    }
+
+    pub fn contains_code_point(self, code: i64) -> bool {
+        let mut low = 0
+        let mut high = self.ranges.len()
+        while low < high {
+            let middle = low + (high - low) / 2
+            let range = self.ranges.iter_get(middle)
+            if code < range.first {
+                high = middle
+            } else if code > range.last {
+                low = middle + 1
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn contains_string_exact(self, text: String) -> bool {
+        let mut low = 0
+        let mut high = self.strings.len()
+        while low < high {
+            let middle = low + (high - low) / 2
+            let order = compare_text(self.strings.iter_get(middle), text)
+            if order < 0 {
+                low = middle + 1
+            } else if order > 0 {
+                high = middle
+            } else {
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn contains_string(self, text: String) -> bool {
+        let length = count(text)
+        if length == 1 {
+            return self.contains_code_point(scalar_at(text, 0).code)
+        }
+        return self.contains_string_exact(text)
+    }
+
+    pub fn contains_code_point_caseless(self, code: i64) -> bool {
+        return self.contains_code_point(simple_fold(code))
+    }
+
+    pub fn contains_string_caseless(self, text: String) -> bool {
+        return self.contains_string(simple_fold_string(text))
+    }
+
+    pub fn matches_code_point(self, code: i64, ignore_case: bool) -> bool {
+        if ignore_case {
+            return self.contains_code_point_caseless(code)
+        }
+        return self.contains_code_point(code)
+    }
+
+    pub fn matches_string(self, text: String, ignore_case: bool) -> bool {
+        if ignore_case {
+            return self.contains_string_caseless(text)
+        }
+        return self.contains_string(text)
+    }
+
+    pub fn union(self, other: ClassSet) -> ClassSet {
+        let ranges = Vec[SetRange].with_capacity(
+            self.ranges.len() + other.ranges.len(),
+        )
+        let mut self_index = 0
+        while self_index < self.ranges.len() {
+            ranges.push(self.ranges.iter_get(self_index))
+            self_index += 1
+        }
+        let mut other_index = 0
+        while other_index < other.ranges.len() {
+            ranges.push(other.ranges.iter_get(other_index))
+            other_index += 1
+        }
+
+        let strings = Vec[String].with_capacity(self.strings.len() + other.strings.len())
+        self_index = 0
+        while self_index < self.strings.len() {
+            strings.push("" ++ self.strings.iter_get(self_index))
+            self_index += 1
+        }
+        other_index = 0
+        while other_index < other.strings.len() {
+            strings.push("" ++ other.strings.iter_get(other_index))
+            other_index += 1
+        }
+        self.destroy()
+        other.destroy()
+        return from_parts(ranges, strings)
+    }
+
+    pub fn intersection(self, other: ClassSet) -> ClassSet {
+        let ranges = Vec[SetRange].with_capacity(
+            if self.ranges.len() < other.ranges.len() { self.ranges.len() } else { other.ranges.len() },
+        )
+        let mut left = 0
+        let mut right = 0
+        while left < self.ranges.len() && right < other.ranges.len() {
+            let a = self.ranges.iter_get(left)
+            let b = other.ranges.iter_get(right)
+            let first = if a.first > b.first { a.first } else { b.first }
+            let last = if a.last < b.last { a.last } else { b.last }
+            if first <= last {
+                ranges.push(SetRange { first: first, last: last })
+            }
+            if a.last < b.last {
+                left += 1
+            } else {
+                right += 1
+            }
+        }
+
+        let strings = Vec[String].with_capacity(
+            if self.strings.len() < other.strings.len() {
+                self.strings.len()
+            } else {
+                other.strings.len()
+            },
+        )
+        left = 0
+        right = 0
+        while left < self.strings.len() && right < other.strings.len() {
+            let a = self.strings.iter_get(left)
+            let b = other.strings.iter_get(right)
+            let order = compare_text(a, b)
+            if order < 0 {
+                left += 1
+            } else if order > 0 {
+                right += 1
+            } else {
+                strings.push("" ++ a)
+                left += 1
+                right += 1
+            }
+        }
+        self.destroy()
+        other.destroy()
+        return ClassSet { ranges: ranges, strings: strings }
+    }
+
+    pub fn subtraction(self, other: ClassSet) -> ClassSet {
+        let ranges = Vec[SetRange].with_capacity(self.ranges.len())
+        let mut left = 0
+        let mut right = 0
+        while left < self.ranges.len() {
+            let source = self.ranges.iter_get(left)
+            let mut first = source.first
+            while right < other.ranges.len() &&
+            other.ranges.iter_get(right).last < first {
+                right += 1
+            }
+            if right >= other.ranges.len() || other.ranges.iter_get(right).first > source.last {
+                ranges.push(SetRange { first: first, last: source.last })
+                left += 1
+                continue
+            }
+            let mut cursor = right
+            while cursor < other.ranges.len() {
+                let cut = other.ranges.iter_get(cursor)
+                if cut.first > source.last {
+                    break
+                }
+                if cut.first > first {
+                    let end = if cut.first - 1 < source.last { cut.first - 1 } else { source.last }
+                    ranges.push(SetRange { first: first, last: end })
+                }
+                if cut.last >= source.last {
+                    first = source.last + 1
+                    break
+                }
+                if cut.last + 1 > first {
+                    first = cut.last + 1
+                }
+                cursor += 1
+            }
+            if first <= source.last {
+                ranges.push(SetRange { first: first, last: source.last })
+            }
+            left += 1
+        }
+
+        let strings = Vec[String].with_capacity(self.strings.len())
+        left = 0
+        right = 0
+        while left < self.strings.len() {
+            let candidate = self.strings.iter_get(left)
+            while right < other.strings.len() &&
+            compare_text(other.strings.iter_get(right), candidate) < 0 {
+                right += 1
+            }
+            if right >= other.strings.len() ||
+            compare_text(other.strings.iter_get(right), candidate) != 0 {
+                strings.push("" ++ candidate)
+            }
+            left += 1
+        }
+        self.destroy()
+        other.destroy()
+        return ClassSet { ranges: ranges, strings: strings }
+    }
+
+    pub fn difference(self, other: ClassSet) -> ClassSet {
+        return self.subtraction(other)
+    }
+
+    fn complement_fixed(self) -> ClassSet {
+        let ranges = Vec[SetRange].with_capacity(self.ranges.len() + 1)
+        let mut cursor = 0
+        let mut index = 0
+        while index < self.ranges.len() {
+            let current = self.ranges.iter_get(index)
+            if current.first > cursor {
+                ranges.push(SetRange { first: cursor, last: current.first - 1 })
+            }
+            if current.last + 1 > cursor {
+                cursor = current.last + 1
+            }
+            index += 1
+        }
+        if cursor <= CODE_POINT_MAX {
+            ranges.push(SetRange { first: cursor, last: CODE_POINT_MAX })
+        }
+        self.destroy()
+        return ClassSet { ranges: ranges, strings: Vec[String].new() }
+    }
+
+    fn stable_code_points() -> ClassSet {
+        let ranges = Vec[SetRange].with_capacity(FOLD_RUN_COUNT + 1)
+        let mut cursor = 0
+        let mut index = 0
+        while index < FOLD_RUN_COUNT {
+            let run = fold_run_at(index)
+            if run.first > cursor {
+                ranges.push(SetRange { first: cursor, last: run.first - 1 })
+            }
+            if run.last + 1 > cursor {
+                cursor = run.last + 1
+            }
+            index += 1
+        }
+        if cursor <= CODE_POINT_MAX {
+            ranges.push(SetRange { first: cursor, last: CODE_POINT_MAX })
+        }
+        return ClassSet { ranges: ranges, strings: Vec[String].new() }
+    }
+
+    pub fn complement(self) -> Result[ClassSet, SetError] {
+        if !self.strings.is_empty() {
+            self.destroy()
+            return Err(SetError.NonEmptyStrings)
+        }
+        return Ok(self.complement_fixed())
+    }
+
+    pub fn complement_caseless(self) -> Result[ClassSet, SetError] {
+        if !self.strings.is_empty() {
+            self.destroy()
+            return Err(SetError.NonEmptyStrings)
+        }
+        return Ok(ClassSet.stable_code_points().subtraction(self))
+    }
+
+    pub fn complement_with_mode(self, ignore_case: bool) -> Result[ClassSet, SetError] {
+        if ignore_case {
+            return self.complement_caseless()
+        }
+        return self.complement()
+    }
+
+    fn append_folded_range(
+        output: Vec[SetRange],
+        first: i64,
+        last: i64,
+    ) -> void {
+        if first > last {
+            return
+        }
+        let mut cursor = first
+        let mut index = 0
+        while index < FOLD_RUN_COUNT {
+            let run = fold_run_at(index)
+            if run.last < cursor {
+                index += 1
+                continue
+            }
+            if run.first > last {
+                break
+            }
+            if run.first > cursor {
+                let end = if run.first - 1 < last { run.first - 1 } else { last }
+                output.push(SetRange { first: cursor, last: end })
+            }
+            let overlap_first = if cursor > run.first { cursor } else { run.first }
+            let overlap_last = if last < run.last { last } else { run.last }
+            if overlap_first <= overlap_last {
+                output.push(SetRange {
+                    first: overlap_first + run.delta,
+                    last: overlap_last + run.delta,
+                })
+                cursor = overlap_last + 1
+            }
+            index += 1
+        }
+        if cursor <= last {
+            output.push(SetRange { first: cursor, last: last })
+        }
+    }
+
+    pub fn case_fold(self) -> ClassSet {
+        let ranges = Vec[SetRange].with_capacity(self.ranges.len() + FOLD_RUN_COUNT)
+        let strings = Vec[String].with_capacity(self.strings.len())
+        let mut range_index = 0
+        while range_index < self.ranges.len() {
+            let current = self.ranges.iter_get(range_index)
+            ClassSet.append_folded_range(ranges, current.first, current.last)
+            range_index += 1
+        }
+        let mut string_index = 0
+        while string_index < self.strings.len() {
+            strings.push(simple_fold_string(self.strings.iter_get(string_index)))
+            string_index += 1
+        }
+        self.destroy()
+        return from_parts(ranges, strings)
+    }
+
+    pub fn case_fold_canonicalize(self) -> ClassSet {
+        return self.case_fold()
+    }
+
+    fn append_preimages(
+        output: Vec[SetRange],
+        canonical: ClassSet,
+        target_first: i64,
+        target_last: i64,
+        delta: i64,
+    ) -> void {
+        if target_first > target_last {
+            return
+        }
+        let mut index = 0
+        while index < canonical.ranges.len() {
+            let current = canonical.ranges.iter_get(index)
+            if current.last < target_first {
+                index += 1
+                continue
+            }
+            if current.first > target_last {
+                return
+            }
+            let first = if current.first > target_first { current.first } else { target_first }
+            let last = if current.last < target_last { current.last } else { target_last }
+            if first <= last {
+                output.push(SetRange {
+                    first: first - delta,
+                    last: last - delta,
+                })
+            }
+            index += 1
+        }
+    }
+
+    pub fn case_fold_closure(self) -> ClassSet {
+        let canonical = self.case_fold()
+        let ranges = Vec[SetRange].with_capacity(
+            canonical.ranges.len() + FOLD_RUN_COUNT * 2,
+        )
+        let mut index = 0
+        while index < canonical.ranges.len() {
+            ranges.push(canonical.ranges.iter_get(index))
+            index += 1
+        }
+        index = 0
+        while index < FOLD_RUN_COUNT {
+            let run = fold_run_at(index)
+            ClassSet.append_preimages(
+                ranges,
+                canonical,
+                run.first + run.delta,
+                run.last + run.delta,
+                run.delta,
+            )
+            index += 1
+        }
+        let strings = Vec[String].with_capacity(canonical.strings.len())
+        index = 0
+        while index < canonical.strings.len() {
+            strings.push("" ++ canonical.strings.iter_get(index))
+            index += 1
+        }
+        canonical.destroy()
+        return from_parts(ranges, strings)
+    }
+}
