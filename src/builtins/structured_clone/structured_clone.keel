@@ -1,0 +1,1353 @@
+//! HTML structured clone serialization/deserialization with transfer lists.
+//!
+//! Values are represented as a graph so aliases and cycles are explicit. The
+//! public clone entry point performs two phases:
+//!
+//! 1. `structured_serialize` validates the transfer list, copies every
+//!    reachable value into a serialized graph, and only then detaches the
+//!    source buffers listed for transfer.
+//! 2. `structured_deserialize` reconstructs an independent graph while
+//!    memoizing serialized node IDs, preserving shared buffers and views.
+
+package builtins.structured_clone
+
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+
+pub const DEFAULT_MAX_DEPTH: i64 = 128
+pub const DEFAULT_MAX_NODES: i64 = 65536
+pub const DEFAULT_MAX_BYTES: i64 = 64 * 1024 * 1024
+pub const MAX_ALLOWED_DEPTH: i64 = 512
+
+const NODE_OVERHEAD_BYTES: i64 = 64
+const REFERENCE_OVERHEAD_BYTES: i64 = 16
+
+const SERIALIZE_COUNTER_NODES: i64 = 0
+const SERIALIZE_COUNTER_BYTES: i64 = 1
+
+pub enum CloneErrorKind {
+    UnsupportedType,
+    InvalidTransfer,
+    DuplicateTransfer,
+    DetachedBuffer,
+    InvalidTypedArray,
+    DepthLimit,
+    AllocationLimit,
+    InvalidGraph,
+    InvalidLimits,
+}
+
+pub struct CloneError {
+    pub kind: CloneErrorKind,
+    pub message: String,
+}
+
+impl CloneError {
+    pub fn name(self) -> String {
+        return match self.kind {
+            CloneErrorKind.DepthLimit => "RangeError",
+            CloneErrorKind.AllocationLimit => "RangeError",
+            CloneErrorKind.InvalidLimits => "TypeError",
+            _ => "DataCloneError",
+        }
+    }
+
+    pub fn code(self) -> String {
+        return match self.kind {
+            CloneErrorKind.UnsupportedType => "unsupported_type",
+            CloneErrorKind.InvalidTransfer => "invalid_transfer",
+            CloneErrorKind.DuplicateTransfer => "duplicate_transfer",
+            CloneErrorKind.DetachedBuffer => "detached_buffer",
+            CloneErrorKind.InvalidTypedArray => "invalid_typed_array",
+            CloneErrorKind.DepthLimit => "depth_limit",
+            CloneErrorKind.AllocationLimit => "allocation_limit",
+            CloneErrorKind.InvalidGraph => "invalid_graph",
+            CloneErrorKind.InvalidLimits => "invalid_limits",
+        }
+    }
+
+    pub fn format(self) -> String {
+        return self.name() ++ ": " ++ self.message ++ " [" ++ self.code() ++ "]"
+    }
+}
+
+fn clone_error(kind: CloneErrorKind, message: String) -> CloneError {
+    return CloneError { kind: kind, message: message }
+}
+
+pub struct CloneLimits {
+    pub max_depth: i64,
+    pub max_nodes: i64,
+    pub max_bytes: i64,
+}
+
+impl CloneLimits {
+    pub fn standard() -> CloneLimits {
+        return CloneLimits {
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: DEFAULT_MAX_NODES,
+            max_bytes: DEFAULT_MAX_BYTES,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, CloneError] {
+        if self.max_depth < 0 {
+            return Err(clone_error(CloneErrorKind.InvalidLimits, "max_depth must be non-negative"))
+        }
+        if self.max_depth > MAX_ALLOWED_DEPTH {
+            return Err(clone_error(CloneErrorKind.InvalidLimits,
+                "max_depth exceeds the safe recursion ceiling",
+            ))
+        }
+        if self.max_nodes <= 0 {
+            return Err(clone_error(CloneErrorKind.InvalidLimits, "max_nodes must be positive"))
+        }
+        if self.max_bytes <= 0 {
+            return Err(clone_error(CloneErrorKind.InvalidLimits, "max_bytes must be positive"))
+        }
+        return Ok(void)
+    }
+}
+
+pub struct CloneOptions {
+    pub transfer: Vec[i64],
+    pub limits: CloneLimits,
+}
+
+impl CloneOptions {
+    pub fn standard() -> CloneOptions {
+        return CloneOptions {
+            transfer: Vec[i64].new(),
+            limits: CloneLimits.standard(),
+        }
+    }
+
+    pub fn with_transfer(transfer: Vec[i64], limits: CloneLimits) -> CloneOptions {
+        return CloneOptions { transfer: transfer, limits: limits }
+    }
+
+    pub fn destroy(self) -> void {
+        self.transfer.destroy()
+    }
+}
+
+pub enum CloneNodeKind {
+    Undefined,
+    Null,
+    Bool,
+    Number,
+    BigInt,
+    String,
+    Symbol,
+    Function,
+    HostHandle,
+    Array,
+    Object,
+    Map,
+    Set,
+    ArrayBuffer,
+    TypedArray,
+    Date,
+    RegExp,
+    Error,
+}
+
+impl CloneNodeKind {
+    pub fn name(self) -> String {
+        return match self {
+            CloneNodeKind.Undefined => "undefined",
+            CloneNodeKind.Null => "null",
+            CloneNodeKind.Bool => "boolean",
+            CloneNodeKind.Number => "number",
+            CloneNodeKind.BigInt => "bigint",
+            CloneNodeKind.String => "string",
+            CloneNodeKind.Symbol => "symbol",
+            CloneNodeKind.Function => "function",
+            CloneNodeKind.HostHandle => "host handle",
+            CloneNodeKind.Array => "array",
+            CloneNodeKind.Object => "object",
+            CloneNodeKind.Map => "Map",
+            CloneNodeKind.Set => "Set",
+            CloneNodeKind.ArrayBuffer => "ArrayBuffer",
+            CloneNodeKind.TypedArray => "typed array",
+            CloneNodeKind.Date => "Date",
+            CloneNodeKind.RegExp => "RegExp",
+            CloneNodeKind.Error => "Error",
+        }
+    }
+}
+
+pub enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float16,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+}
+
+impl TypedArrayKind {
+    pub fn name(self) -> String {
+        return match self {
+            TypedArrayKind.Int8 => "Int8Array",
+            TypedArrayKind.Uint8 => "Uint8Array",
+            TypedArrayKind.Uint8Clamped => "Uint8ClampedArray",
+            TypedArrayKind.Int16 => "Int16Array",
+            TypedArrayKind.Uint16 => "Uint16Array",
+            TypedArrayKind.Int32 => "Int32Array",
+            TypedArrayKind.Uint32 => "Uint32Array",
+            TypedArrayKind.Float16 => "Float16Array",
+            TypedArrayKind.Float32 => "Float32Array",
+            TypedArrayKind.Float64 => "Float64Array",
+            TypedArrayKind.BigInt64 => "BigInt64Array",
+            TypedArrayKind.BigUint64 => "BigUint64Array",
+        }
+    }
+
+    pub fn element_size(self) -> i64 {
+        return match self {
+            TypedArrayKind.Int8 => 1,
+            TypedArrayKind.Uint8 => 1,
+            TypedArrayKind.Uint8Clamped => 1,
+            TypedArrayKind.Int16 => 2,
+            TypedArrayKind.Uint16 => 2,
+            TypedArrayKind.Int32 => 4,
+            TypedArrayKind.Uint32 => 4,
+            TypedArrayKind.Float16 => 2,
+            TypedArrayKind.Float32 => 4,
+            TypedArrayKind.Float64 => 8,
+            TypedArrayKind.BigInt64 => 8,
+            TypedArrayKind.BigUint64 => 8,
+        }
+    }
+}
+
+pub struct CloneProperty {
+    pub key: String,
+    pub value: i64,
+}
+
+pub struct CloneNode {
+    pub kind: CloneNodeKind,
+    pub bool_value: bool,
+    pub number_value: f64,
+    pub int_value: i64,
+    pub aux_value: i64,
+    pub flags: i64,
+    pub text_value: String,
+    pub text_value2: String,
+    pub children: Vec[i64],
+    pub properties: Vec[CloneProperty],
+    pub bytes: Vec[u8],
+}
+
+impl CloneNode {
+    pub fn destroy(self) -> void {
+        let children = self.children
+        let properties = self.properties
+        let bytes = self.bytes
+        children.destroy()
+        properties.destroy()
+        bytes.destroy()
+    }
+}
+
+fn empty_node(kind: CloneNodeKind) -> CloneNode {
+    return CloneNode {
+        kind: kind,
+        bool_value: false,
+        number_value: 0.0,
+        int_value: 0,
+        aux_value: 0,
+        flags: 0,
+        text_value: "",
+        text_value2: "",
+        children: Vec[i64].new(),
+        properties: Vec[CloneProperty].new(),
+        bytes: Vec[u8].new(),
+    }
+}
+
+pub struct CloneGraph {
+    pub root: i64,
+    pub nodes: Vec[CloneNode],
+}
+
+impl CloneGraph {
+    pub fn new() -> CloneGraph {
+        return CloneGraph { root: -1, nodes: Vec[CloneNode].new() }
+    }
+
+    pub fn with_root(root: i64) -> CloneGraph {
+        return CloneGraph { root: root, nodes: Vec[CloneNode].new() }
+    }
+
+    pub fn set_root(mut self, root: i64) -> void {
+        self.root = root
+    }
+
+    pub fn node_count(self) -> i64 {
+        return self.nodes.len()
+    }
+
+    fn add_node(self, node: CloneNode) -> i64 {
+        let id = self.nodes.len()
+        self.nodes.push(node)
+        return id
+    }
+
+    pub fn add_undefined(self) -> i64 {
+        return self.add_node(empty_node(CloneNodeKind.Undefined))
+    }
+
+    pub fn add_null(self) -> i64 {
+        return self.add_node(empty_node(CloneNodeKind.Null))
+    }
+
+    pub fn add_bool(self, value: bool) -> i64 {
+        let mut node = empty_node(CloneNodeKind.Bool)
+        node.bool_value = value
+        return self.add_node(node)
+    }
+
+    pub fn add_number(self, value: f64) -> i64 {
+        let mut node = empty_node(CloneNodeKind.Number)
+        node.number_value = value
+        return self.add_node(node)
+    }
+
+    pub fn add_bigint(self, value: i64) -> i64 {
+        let mut node = empty_node(CloneNodeKind.BigInt)
+        node.int_value = value
+        return self.add_node(node)
+    }
+
+    pub fn add_string(self, value: String) -> i64 {
+        let mut node = empty_node(CloneNodeKind.String)
+        node.text_value = value
+        return self.add_node(node)
+    }
+
+    pub fn add_symbol(self, description: String) -> i64 {
+        let mut node = empty_node(CloneNodeKind.Symbol)
+        node.text_value = description
+        return self.add_node(node)
+    }
+
+    pub fn add_function(self, name: String) -> i64 {
+        let mut node = empty_node(CloneNodeKind.Function)
+        node.text_value = name
+        return self.add_node(node)
+    }
+
+    pub fn add_host_handle(self, description: String) -> i64 {
+        let mut node = empty_node(CloneNodeKind.HostHandle)
+        node.text_value = description
+        return self.add_node(node)
+    }
+
+    pub fn add_array(self, length: i64) -> i64 {
+        let mut node = empty_node(CloneNodeKind.Array)
+        node.flags = if length < 0 { 0 } else { length }
+        return self.add_node(node)
+    }
+
+    pub fn add_object(self) -> i64 {
+        return self.add_node(empty_node(CloneNodeKind.Object))
+    }
+
+    pub fn add_map(self) -> i64 {
+        return self.add_node(empty_node(CloneNodeKind.Map))
+    }
+
+    pub fn add_set(self) -> i64 {
+        return self.add_node(empty_node(CloneNodeKind.Set))
+    }
+
+    pub fn add_array_buffer(self, byte_len: i64, resizable: bool, max_byte_len: i64) -> i64 {
+        let len = if byte_len < 0 { 0 } else { byte_len }
+        let mut node = empty_node(CloneNodeKind.ArrayBuffer)
+        node.int_value = if resizable { max_byte_len } else { len }
+        node.flags = if resizable { 1 } else { 0 }
+        let bytes = node.bytes
+        let mut i = 0
+        while i < len {
+            bytes.push(0)
+            i += 1
+        }
+        return self.add_node(node)
+    }
+
+    pub fn add_detached_array_buffer(self) -> i64 {
+        let id = self.add_array_buffer(0, false, 0)
+        let mut node = self.nodes.iter_get(id)
+        node.bool_value = true
+        let _ = self.nodes.set(id, node)
+        return id
+    }
+
+    pub fn add_typed_array(self, kind: TypedArrayKind, buffer: i64, byte_offset: i64,
+        elem_len: i64,
+    ) -> i64 {
+        let mut node = empty_node(CloneNodeKind.TypedArray)
+        node.aux_value = typed_array_kind_code(kind)
+        node.int_value = byte_offset
+        node.flags = elem_len
+        node.children.push(buffer)
+        return self.add_node(node)
+    }
+
+    pub fn add_date(self, milliseconds: f64) -> i64 {
+        let mut node = empty_node(CloneNodeKind.Date)
+        node.number_value = milliseconds
+        return self.add_node(node)
+    }
+
+    pub fn add_regexp(self, pattern: String, flags: String) -> i64 {
+        let mut node = empty_node(CloneNodeKind.RegExp)
+        node.text_value = pattern
+        node.text_value2 = flags
+        return self.add_node(node)
+    }
+
+    pub fn add_error(self, name: String, message: String, cause: i64) -> i64 {
+        let mut node = empty_node(CloneNodeKind.Error)
+        node.text_value = name
+        node.text_value2 = message
+        node.children.push(cause)
+        return self.add_node(node)
+    }
+
+    pub fn object_set(self, object: i64, key: String, value: i64) -> void {
+        if object < 0 || object >= self.nodes.len() {
+            return
+        }
+        let node = self.nodes.iter_get(object)
+        if node.kind != CloneNodeKind.Object && node.kind != CloneNodeKind.Array &&
+        node.kind != CloneNodeKind.Error {
+            return
+        }
+        let mut i = 0
+        while i < node.properties.len() {
+            let property = node.properties.iter_get(i)
+            if property.key == key {
+                let _ = node.properties.set(i, CloneProperty { key: key, value: value })
+                return
+            }
+            i += 1
+        }
+        node.properties.push(CloneProperty { key: key, value: value })
+    }
+
+    pub fn array_set(self, array: i64, index: i64, value: i64) -> void {
+        if array < 0 || array >= self.nodes.len() || index < 0 {
+            return
+        }
+        let mut node = self.nodes.iter_get(array)
+        if node.kind != CloneNodeKind.Array {
+            return
+        }
+        while node.children.len() <= index {
+            node.children.push(-1)
+        }
+        let _ = node.children.set(index, value)
+        if node.flags <= index {
+            node.flags = index + 1
+        }
+        let _ = self.nodes.set(array, node)
+    }
+
+    pub fn array_set_hole(self, array: i64, index: i64) -> void {
+        self.array_set(array, index, -1)
+    }
+
+    pub fn map_set(self, map: i64, key: i64, value: i64) -> void {
+        if map < 0 || map >= self.nodes.len() {
+            return
+        }
+        let node = self.nodes.iter_get(map)
+        if node.kind != CloneNodeKind.Map {
+            return
+        }
+        node.children.push(key)
+        node.children.push(value)
+    }
+
+    pub fn set_add(self, set: i64, value: i64) -> void {
+        if set < 0 || set >= self.nodes.len() {
+            return
+        }
+        let node = self.nodes.iter_get(set)
+        if node.kind != CloneNodeKind.Set {
+            return
+        }
+        node.children.push(value)
+    }
+
+    pub fn buffer_set(self, buffer: i64, index: i64, byte: u8) -> void {
+        if buffer < 0 || buffer >= self.nodes.len() || index < 0 {
+            return
+        }
+        let node = self.nodes.iter_get(buffer)
+        if node.kind != CloneNodeKind.ArrayBuffer || index >= node.bytes.len() {
+            return
+        }
+        let _ = node.bytes.set(index, byte)
+    }
+
+    pub fn error_set_cause(self, error: i64, cause: i64) -> void {
+        if error < 0 || error >= self.nodes.len() {
+            return
+        }
+        let mut node = self.nodes.iter_get(error)
+        if node.kind != CloneNodeKind.Error {
+            return
+        }
+        if node.children.len() == 0 {
+            node.children.push(cause)
+        } else {
+            let _ = node.children.set(0, cause)
+        }
+        let _ = self.nodes.set(error, node)
+    }
+
+    pub fn regexp_set_last_index(self, regexp: i64, last_index: i64) -> void {
+        if regexp < 0 || regexp >= self.nodes.len() {
+            return
+        }
+        let mut node = self.nodes.iter_get(regexp)
+        if node.kind != CloneNodeKind.RegExp {
+            return
+        }
+        node.int_value = last_index
+        let _ = self.nodes.set(regexp, node)
+    }
+
+    pub fn destroy(self) -> void {
+        let mut i = 0
+        while i < self.nodes.len() {
+            self.nodes.iter_get(i).destroy()
+            i += 1
+        }
+        self.nodes.destroy()
+    }
+}
+
+fn typed_array_kind_code(kind: TypedArrayKind) -> i64 {
+    return match kind {
+        TypedArrayKind.Int8 => 0,
+        TypedArrayKind.Uint8 => 1,
+        TypedArrayKind.Uint8Clamped => 2,
+        TypedArrayKind.Int16 => 3,
+        TypedArrayKind.Uint16 => 4,
+        TypedArrayKind.Int32 => 5,
+        TypedArrayKind.Uint32 => 6,
+        TypedArrayKind.Float16 => 7,
+        TypedArrayKind.Float32 => 8,
+        TypedArrayKind.Float64 => 9,
+        TypedArrayKind.BigInt64 => 10,
+        TypedArrayKind.BigUint64 => 11,
+    }
+}
+
+fn typed_array_kind_from_code(code: i64) -> Option[TypedArrayKind] {
+    return match code {
+        0 => Some(TypedArrayKind.Int8),
+        1 => Some(TypedArrayKind.Uint8),
+        2 => Some(TypedArrayKind.Uint8Clamped),
+        3 => Some(TypedArrayKind.Int16),
+        4 => Some(TypedArrayKind.Uint16),
+        5 => Some(TypedArrayKind.Int32),
+        6 => Some(TypedArrayKind.Uint32),
+        7 => Some(TypedArrayKind.Float16),
+        8 => Some(TypedArrayKind.Float32),
+        9 => Some(TypedArrayKind.Float64),
+        10 => Some(TypedArrayKind.BigInt64),
+        11 => Some(TypedArrayKind.BigUint64),
+        _ => None,
+    }
+}
+
+fn validate_typed_array_layout(code: i64, byte_offset: i64, elem_len: i64,
+    buffer_len: i64,
+) -> Result[TypedArrayKind, CloneError] {
+    let kind = typed_array_kind_from_code(code) orelse {
+        return Err(clone_error(CloneErrorKind.InvalidTypedArray,
+            "typed array has an unknown element kind",
+        ))
+    }
+    let elem_size = kind.element_size()
+    if byte_offset < 0 || elem_len < 0 || byte_offset % elem_size != 0 {
+        return Err(clone_error(CloneErrorKind.InvalidTypedArray,
+            "typed array has an invalid byteOffset or element length",
+        ))
+    }
+    let byte_len = elem_len.checked_mul(elem_size) orelse {
+        return Err(clone_error(CloneErrorKind.InvalidTypedArray,
+            "typed array byte length overflows",
+        ))
+    }
+    if byte_offset > buffer_len || byte_len > buffer_len - byte_offset {
+        return Err(clone_error(CloneErrorKind.InvalidTypedArray,
+            "typed array view exceeds its ArrayBuffer",
+        ))
+    }
+    return Ok(kind)
+}
+
+pub struct SerializedNode {
+    pub value: CloneNode,
+    pub transferred: bool,
+}
+
+impl SerializedNode {
+    pub fn destroy(self) -> void {
+        self.value.destroy()
+    }
+}
+
+pub struct SerializedGraph {
+    pub root: i64,
+    pub limits: CloneLimits,
+    pub nodes: Vec[SerializedNode],
+}
+
+impl SerializedGraph {
+    pub fn new(limits: CloneLimits) -> SerializedGraph {
+        return SerializedGraph {
+            root: -1,
+            limits: limits,
+            nodes: Vec[SerializedNode].new(),
+        }
+    }
+
+    pub fn node_count(self) -> i64 {
+        return self.nodes.len()
+    }
+
+    pub fn destroy(self) -> void {
+        let mut i = 0
+        while i < self.nodes.len() {
+            self.nodes.iter_get(i).destroy()
+            i += 1
+        }
+        self.nodes.destroy()
+    }
+}
+
+struct SerializeState {
+    memo: HashMap[i64, i64],
+    transfer: HashMap[i64, u8],
+    counters: Vec[i64],
+    limits: CloneLimits,
+}
+
+impl SerializeState {
+    fn create(limits: CloneLimits) -> SerializeState {
+        let counters = Vec[i64].with_capacity(2)
+        counters.push(0)
+        counters.push(0)
+        return SerializeState {
+            memo: HashMap[i64, i64].new(),
+            transfer: HashMap[i64, u8].new(),
+            counters: counters,
+            limits: limits,
+        }
+    }
+
+    fn destroy(self) -> void {
+        let memo = self.memo
+        let transfer = self.transfer
+        let counters = self.counters
+        memo.destroy()
+        transfer.destroy()
+        counters.destroy()
+    }
+
+    fn account_bytes(self, amount: i64) -> Result[void, CloneError] {
+        if amount < 0 {
+            return Err(clone_error(CloneErrorKind.AllocationLimit, "invalid clone allocation size"))
+        }
+        let used = self.counters.iter_get(SERIALIZE_COUNTER_BYTES)
+        if amount > self.limits.max_bytes - used {
+            return Err(clone_error(CloneErrorKind.AllocationLimit,
+                "structured clone byte budget exceeded",
+            ))
+        }
+        let _ = self.counters.set(SERIALIZE_COUNTER_BYTES, used + amount)
+        return Ok(void)
+    }
+
+    fn account_node(self, extra_bytes: i64) -> Result[void, CloneError] {
+        let used = self.counters.iter_get(SERIALIZE_COUNTER_NODES)
+        if used >= self.limits.max_nodes {
+            return Err(clone_error(CloneErrorKind.AllocationLimit,
+                "structured clone node budget exceeded",
+            ))
+        }
+        let _ = self.counters.set(SERIALIZE_COUNTER_NODES, used + 1)
+        return self.account_bytes(NODE_OVERHEAD_BYTES + extra_bytes)
+    }
+}
+
+fn validate_transfer_list(source: CloneGraph, transfer: Vec[i64],
+    state: SerializeState,
+) -> Result[void, CloneError] {
+    let mut i = 0
+    while i < transfer.len() {
+        let id = transfer.iter_get(i)
+        if id < 0 || id >= source.nodes.len() {
+            return Err(clone_error(CloneErrorKind.InvalidTransfer,
+                "transfer list item " ++ fmt_i64(i) ++ " is not a graph node",
+            ))
+        }
+        if state.transfer.contains(id) {
+            return Err(clone_error(CloneErrorKind.DuplicateTransfer,
+                "transfer list contains the same ArrayBuffer more than once",
+            ))
+        }
+        let node = source.nodes.iter_get(id)
+        if node.kind != CloneNodeKind.ArrayBuffer {
+            return Err(clone_error(CloneErrorKind.InvalidTransfer,
+                "transfer list item is a " ++ node.kind.name() ++ ", not an ArrayBuffer",
+            ))
+        }
+        if node.bool_value {
+            return Err(clone_error(CloneErrorKind.DetachedBuffer,
+                "transfer list contains an already-detached ArrayBuffer",
+            ))
+        }
+        let _ = state.transfer.insert(id, 1)
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn source_node(source: CloneGraph, id: i64) -> Result[CloneNode, CloneError] {
+    if id < 0 || id >= source.nodes.len() {
+        return Err(clone_error(CloneErrorKind.InvalidGraph,
+            "graph references missing node " ++ fmt_i64(id),
+        ))
+    }
+    return Ok(source.nodes.iter_get(id))
+}
+
+fn serialize_value(source: CloneGraph, source_id: i64, depth: i64,
+    state: SerializeState, out: SerializedGraph,
+) -> Result[i64, CloneError] {
+    if let Some(existing) = state.memo.get(source_id) {
+        return Ok(existing)
+    }
+    let node = try source_node(source, source_id)
+    if depth > state.limits.max_depth {
+        return Err(clone_error(CloneErrorKind.DepthLimit,
+            "structured clone exceeded max_depth " ++ fmt_i64(state.limits.max_depth),
+        ))
+    }
+
+    match node.kind {
+        CloneNodeKind.Symbol => {
+            return Err(clone_error(CloneErrorKind.UnsupportedType,
+                "symbol " ++ node.text_value ++ " could not be cloned",
+            ))
+        },
+        CloneNodeKind.Function => {
+            return Err(clone_error(CloneErrorKind.UnsupportedType,
+                "function " ++ node.text_value ++ " could not be cloned",
+            ))
+        },
+        CloneNodeKind.HostHandle => {
+            return Err(clone_error(CloneErrorKind.UnsupportedType,
+                "host object " ++ node.text_value ++ " could not be cloned",
+            ))
+        },
+        _ => {},
+    }
+
+    let mut serialized = empty_node(node.kind)
+    serialized.bool_value = node.bool_value
+    serialized.number_value = node.number_value
+    serialized.int_value = node.int_value
+    serialized.aux_value = node.aux_value
+    serialized.flags = node.flags
+    serialized.text_value = node.text_value
+    serialized.text_value2 = node.text_value2
+
+    let mut transferred = false
+    match node.kind {
+        CloneNodeKind.ArrayBuffer => {
+            if node.bool_value {
+                return Err(clone_error(CloneErrorKind.DetachedBuffer,
+                    "an ArrayBuffer is already detached",
+                ))
+            }
+            let max_len = if (node.flags & 1) != 0 { node.int_value } else { node.bytes.len() }
+            if max_len < node.bytes.len() {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "ArrayBuffer maxByteLength is smaller than its byteLength",
+                ))
+            }
+            try state.account_node(node.bytes.len())
+            let mut copy = Vec[u8].with_capacity(node.bytes.len())
+            let mut i = 0
+            while i < node.bytes.len() {
+                copy.push(node.bytes.iter_get(i))
+                i += 1
+            }
+            serialized.bytes = copy
+            serialized.bool_value = false
+            transferred = state.transfer.contains(source_id)
+        },
+        CloneNodeKind.TypedArray => {
+            if node.children.len() != 1 {
+                return Err(clone_error(CloneErrorKind.InvalidTypedArray,
+                    "typed array must reference exactly one ArrayBuffer",
+                ))
+            }
+            let buffer_id = node.children.iter_get(0)
+            let buffer = try source_node(source, buffer_id)
+            if buffer.kind != CloneNodeKind.ArrayBuffer {
+                return Err(clone_error(CloneErrorKind.InvalidTypedArray,
+                    "typed array backing value is not an ArrayBuffer",
+                ))
+            }
+            if buffer.bool_value {
+                return Err(clone_error(CloneErrorKind.DetachedBuffer,
+                    "typed array references a detached ArrayBuffer",
+                ))
+            }
+            let _ = try validate_typed_array_layout(
+                node.aux_value,
+                node.int_value,
+                node.flags,
+                buffer.bytes.len(),
+            )
+            try state.account_node(node.text_value.len + node.text_value2.len)
+        },
+        CloneNodeKind.Array => {
+            if node.flags < 0 || node.children.len() > node.flags {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "array length is smaller than its element storage",
+                ))
+            }
+            try state.account_node(0)
+        },
+        CloneNodeKind.Object => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Map => {
+            if node.children.len() % 2 != 0 {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "Map entry storage is not key/value pairs",
+                ))
+            }
+            try state.account_node(0)
+        },
+        CloneNodeKind.Set => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Error => {
+            if node.children.len() != 1 {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "Error must reference exactly one cause slot",
+                ))
+            }
+            try state.account_node(node.text_value.len + node.text_value2.len)
+        },
+        CloneNodeKind.String => {
+            try state.account_node(node.text_value.len)
+        },
+        CloneNodeKind.RegExp => {
+            try state.account_node(node.text_value.len + node.text_value2.len)
+        },
+        CloneNodeKind.Date => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Undefined => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Null => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Bool => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Number => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.BigInt => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Symbol => {},
+        CloneNodeKind.Function => {},
+        CloneNodeKind.HostHandle => {},
+    }
+
+    let out_id = out.nodes.len()
+    out.nodes.push(SerializedNode { value: serialized, transferred: transferred })
+    let _ = state.memo.insert(source_id, out_id)
+
+    match node.kind {
+        CloneNodeKind.Array => {
+            let mut i = 0
+            while i < node.children.len() {
+                let child = node.children.iter_get(i)
+                try state.account_bytes(REFERENCE_OVERHEAD_BYTES)
+                let mapped = if child == -1 {
+                    -1
+                } else {
+                    try serialize_value(source, child, depth + 1, state, out)
+                }
+                out.nodes.iter_get(out_id).value.children.push(mapped)
+                i += 1
+            }
+            try serialize_properties(source, node, depth, state, out, out_id)
+        },
+        CloneNodeKind.Object => {
+            try serialize_properties(source, node, depth, state, out, out_id)
+        },
+        CloneNodeKind.Map => {
+            let mut i = 0
+            while i < node.children.len() {
+                let key = node.children.iter_get(i)
+                let value = node.children.iter_get(i + 1)
+                try state.account_bytes(REFERENCE_OVERHEAD_BYTES * 2)
+                let mapped_key = try serialize_value(source, key, depth + 1, state, out)
+                let mapped_value = try serialize_value(source, value, depth + 1, state, out)
+                let target = out.nodes.iter_get(out_id).value
+                target.children.push(mapped_key)
+                target.children.push(mapped_value)
+                i += 2
+            }
+        },
+        CloneNodeKind.Set => {
+            let mut i = 0
+            while i < node.children.len() {
+                let value = node.children.iter_get(i)
+                try state.account_bytes(REFERENCE_OVERHEAD_BYTES)
+                let mapped = try serialize_value(source, value, depth + 1, state, out)
+                out.nodes.iter_get(out_id).value.children.push(mapped)
+                i += 1
+            }
+        },
+        CloneNodeKind.TypedArray => {
+            let buffer_id = node.children.iter_get(0)
+            try state.account_bytes(REFERENCE_OVERHEAD_BYTES)
+            let mapped = try serialize_value(source, buffer_id, depth + 1, state, out)
+            out.nodes.iter_get(out_id).value.children.push(mapped)
+        },
+        CloneNodeKind.Error => {
+            let cause = node.children.iter_get(0)
+            let mapped = if cause == -1 {
+                -1
+            } else {
+                try state.account_bytes(REFERENCE_OVERHEAD_BYTES)
+                try serialize_value(source, cause, depth + 1, state, out)
+            }
+            out.nodes.iter_get(out_id).value.children.push(mapped)
+            try serialize_properties(source, node, depth, state, out, out_id)
+        },
+        _ => {},
+    }
+
+    return Ok(out_id)
+}
+
+fn serialize_properties(source: CloneGraph, node: CloneNode, depth: i64,
+    state: SerializeState, out: SerializedGraph, out_id: i64,
+) -> Result[void, CloneError] {
+    let mut i = 0
+    while i < node.properties.len() {
+        let property = node.properties.iter_get(i)
+        try state.account_bytes(REFERENCE_OVERHEAD_BYTES + property.key.len)
+        let mapped = try serialize_value(source, property.value, depth + 1, state, out)
+        out.nodes.iter_get(out_id).value.properties.push(CloneProperty {
+            key: property.key,
+            value: mapped,
+        })
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn detach_transfer(source: CloneGraph, id: i64) -> void {
+    let mut node = source.nodes.iter_get(id)
+    node.bool_value = true
+    node.bytes.clear()
+    let _ = source.nodes.set(id, node)
+}
+
+pub fn structured_serialize(
+    source: CloneGraph,
+    options: CloneOptions,
+) -> Result[SerializedGraph, CloneError] {
+    try options.limits.validate()
+    if source.root < 0 || source.root >= source.nodes.len() {
+        return Err(clone_error(CloneErrorKind.InvalidGraph, "clone graph has no valid root"))
+    }
+
+    let state = SerializeState.create(options.limits)
+    errdefer state.destroy()
+    try validate_transfer_list(source, options.transfer, state)
+
+    let out = SerializedGraph.new(options.limits)
+    errdefer out.destroy()
+
+    let root = try serialize_value(source, source.root, 0, state, out)
+    let mut i = 0
+    while i < options.transfer.len() {
+        let _ = try serialize_value(source, options.transfer.iter_get(i), 0, state, out)
+        i += 1
+    }
+
+    // Sync-point: every value and every transferable has been copied and all
+    // limits have passed. Only now is it safe to detach the source buffers.
+    i = 0
+    while i < options.transfer.len() {
+        detach_transfer(source, options.transfer.iter_get(i))
+        i += 1
+    }
+
+    let mut result = out
+    result.root = root
+    return Ok(result)
+}
+
+struct DeserializeState {
+    memo: HashMap[i64, i64],
+    counters: Vec[i64],
+    limits: CloneLimits,
+}
+
+impl DeserializeState {
+    fn create(limits: CloneLimits) -> DeserializeState {
+        let counters = Vec[i64].with_capacity(2)
+        counters.push(0)
+        counters.push(0)
+        return DeserializeState {
+            memo: HashMap[i64, i64].new(),
+            counters: counters,
+            limits: limits,
+        }
+    }
+
+    fn destroy(self) -> void {
+        let memo = self.memo
+        let counters = self.counters
+        memo.destroy()
+        counters.destroy()
+    }
+
+    fn account_bytes(self, amount: i64) -> Result[void, CloneError] {
+        if amount < 0 {
+            return Err(clone_error(CloneErrorKind.AllocationLimit, "invalid clone allocation size"))
+        }
+        let used = self.counters.iter_get(SERIALIZE_COUNTER_BYTES)
+        if amount > self.limits.max_bytes - used {
+            return Err(clone_error(CloneErrorKind.AllocationLimit,
+                "structured clone byte budget exceeded while deserializing",
+            ))
+        }
+        let _ = self.counters.set(SERIALIZE_COUNTER_BYTES, used + amount)
+        return Ok(void)
+    }
+
+    fn account_node(self, extra_bytes: i64) -> Result[void, CloneError] {
+        let used = self.counters.iter_get(SERIALIZE_COUNTER_NODES)
+        if used >= self.limits.max_nodes {
+            return Err(clone_error(CloneErrorKind.AllocationLimit,
+                "structured clone node budget exceeded while deserializing",
+            ))
+        }
+        let _ = self.counters.set(SERIALIZE_COUNTER_NODES, used + 1)
+        return self.account_bytes(NODE_OVERHEAD_BYTES + extra_bytes)
+    }
+}
+
+fn serialized_node(graph: SerializedGraph, id: i64) -> Result[CloneNode, CloneError] {
+    if id < 0 || id >= graph.nodes.len() {
+        return Err(clone_error(CloneErrorKind.InvalidGraph,
+            "serialized graph references missing node " ++ fmt_i64(id),
+        ))
+    }
+    return Ok(graph.nodes.iter_get(id).value)
+}
+
+fn deserialize_value(serialized: SerializedGraph, serialized_id: i64, depth: i64,
+    state: DeserializeState, out: CloneGraph,
+) -> Result[i64, CloneError] {
+    if let Some(existing) = state.memo.get(serialized_id) {
+        return Ok(existing)
+    }
+    let node = try serialized_node(serialized, serialized_id)
+    if depth > state.limits.max_depth {
+        return Err(clone_error(CloneErrorKind.DepthLimit,
+            "structured clone exceeded max_depth " ++ fmt_i64(state.limits.max_depth),
+        ))
+    }
+
+    match node.kind {
+        CloneNodeKind.Symbol => {
+            return Err(clone_error(CloneErrorKind.InvalidGraph,
+                "serialized graph contains a symbol",
+            ))
+        },
+        CloneNodeKind.Function => {
+            return Err(clone_error(CloneErrorKind.InvalidGraph,
+                "serialized graph contains a function",
+            ))
+        },
+        CloneNodeKind.HostHandle => {
+            return Err(clone_error(CloneErrorKind.InvalidGraph,
+                "serialized graph contains a host handle",
+            ))
+        },
+        _ => {},
+    }
+
+    let mut restored = empty_node(node.kind)
+    restored.bool_value = node.bool_value
+    restored.number_value = node.number_value
+    restored.int_value = node.int_value
+    restored.aux_value = node.aux_value
+    restored.flags = node.flags
+    restored.text_value = node.text_value
+    restored.text_value2 = node.text_value2
+
+    match node.kind {
+        CloneNodeKind.ArrayBuffer => {
+            if node.bool_value {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "serialized ArrayBuffer is detached",
+                ))
+            }
+            let max_len = if (node.flags & 1) != 0 { node.int_value } else { node.bytes.len() }
+            if max_len < node.bytes.len() {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "serialized ArrayBuffer maxByteLength is smaller than its byteLength",
+                ))
+            }
+            try state.account_node(node.bytes.len())
+            let mut copy = Vec[u8].with_capacity(node.bytes.len())
+            let mut i = 0
+            while i < node.bytes.len() {
+                copy.push(node.bytes.iter_get(i))
+                i += 1
+            }
+            restored.bytes = copy
+            restored.bool_value = false
+        },
+        CloneNodeKind.TypedArray => {
+            if node.children.len() != 1 {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "serialized typed array must reference one ArrayBuffer",
+                ))
+            }
+            if typed_array_kind_from_code(node.aux_value) == None {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "serialized typed array has an unknown element kind",
+                ))
+            }
+            try state.account_node(node.text_value.len + node.text_value2.len)
+        },
+        CloneNodeKind.Array => {
+            if node.flags < 0 || node.children.len() > node.flags {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "serialized array length is smaller than its element storage",
+                ))
+            }
+            try state.account_node(0)
+        },
+        CloneNodeKind.Object => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Map => {
+            if node.children.len() % 2 != 0 {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "serialized Map entry storage is not key/value pairs",
+                ))
+            }
+            try state.account_node(0)
+        },
+        CloneNodeKind.Set => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Error => {
+            if node.children.len() != 1 {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "serialized Error must reference exactly one cause slot",
+                ))
+            }
+            try state.account_node(node.text_value.len + node.text_value2.len)
+        },
+        CloneNodeKind.String => {
+            try state.account_node(node.text_value.len)
+        },
+        CloneNodeKind.RegExp => {
+            try state.account_node(node.text_value.len + node.text_value2.len)
+        },
+        CloneNodeKind.Date => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Undefined => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Null => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Bool => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Number => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.BigInt => {
+            try state.account_node(0)
+        },
+        CloneNodeKind.Symbol => {},
+        CloneNodeKind.Function => {},
+        CloneNodeKind.HostHandle => {},
+    }
+
+    let out_id = out.nodes.len()
+    out.nodes.push(restored)
+    let _ = state.memo.insert(serialized_id, out_id)
+
+    match node.kind {
+        CloneNodeKind.Array => {
+            let mut i = 0
+            while i < node.children.len() {
+                let child = node.children.iter_get(i)
+                try state.account_bytes(REFERENCE_OVERHEAD_BYTES)
+                let mapped = if child == -1 {
+                    -1
+                } else {
+                    try deserialize_value(serialized, child, depth + 1, state, out)
+                }
+                out.nodes.iter_get(out_id).children.push(mapped)
+                i += 1
+            }
+            try deserialize_properties(serialized, node, depth, state, out, out_id)
+        },
+        CloneNodeKind.Object => {
+            try deserialize_properties(serialized, node, depth, state, out, out_id)
+        },
+        CloneNodeKind.Map => {
+            let mut i = 0
+            while i < node.children.len() {
+                let key = node.children.iter_get(i)
+                let value = node.children.iter_get(i + 1)
+                try state.account_bytes(REFERENCE_OVERHEAD_BYTES * 2)
+                let mapped_key = try deserialize_value(serialized, key, depth + 1, state, out)
+                let mapped_value = try deserialize_value(
+                    serialized,
+                    value,
+                    depth + 1,
+                    state,
+                    out,
+                )
+                let target = out.nodes.iter_get(out_id)
+                target.children.push(mapped_key)
+                target.children.push(mapped_value)
+                i += 2
+            }
+        },
+        CloneNodeKind.Set => {
+            let mut i = 0
+            while i < node.children.len() {
+                let value = node.children.iter_get(i)
+                try state.account_bytes(REFERENCE_OVERHEAD_BYTES)
+                let mapped = try deserialize_value(serialized, value, depth + 1, state, out)
+                out.nodes.iter_get(out_id).children.push(mapped)
+                i += 1
+            }
+        },
+        CloneNodeKind.TypedArray => {
+            let buffer_id = node.children.iter_get(0)
+            try state.account_bytes(REFERENCE_OVERHEAD_BYTES)
+            let mapped = try deserialize_value(serialized, buffer_id, depth + 1, state, out)
+            let buffer = try source_node(out, mapped)
+            if buffer.kind != CloneNodeKind.ArrayBuffer {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "serialized typed array does not reference an ArrayBuffer",
+                ))
+            }
+            let _ = try validate_typed_array_layout(
+                node.aux_value,
+                node.int_value,
+                node.flags,
+                buffer.bytes.len(),
+            )
+            out.nodes.iter_get(out_id).children.push(mapped)
+        },
+        CloneNodeKind.Error => {
+            let cause = node.children.iter_get(0)
+            let mapped = if cause == -1 {
+                -1
+            } else {
+                try state.account_bytes(REFERENCE_OVERHEAD_BYTES)
+                try deserialize_value(serialized, cause, depth + 1, state, out)
+            }
+            out.nodes.iter_get(out_id).children.push(mapped)
+            try deserialize_properties(serialized, node, depth, state, out, out_id)
+        },
+        _ => {},
+    }
+
+    return Ok(out_id)
+}
+
+fn deserialize_properties(serialized: SerializedGraph, node: CloneNode, depth: i64,
+    state: DeserializeState, out: CloneGraph, out_id: i64,
+) -> Result[void, CloneError] {
+    let mut i = 0
+    while i < node.properties.len() {
+        let property = node.properties.iter_get(i)
+        try state.account_bytes(REFERENCE_OVERHEAD_BYTES + property.key.len)
+        let mapped = try deserialize_value(serialized, property.value, depth + 1, state, out)
+        out.nodes.iter_get(out_id).properties.push(CloneProperty {
+            key: property.key,
+            value: mapped,
+        })
+        i += 1
+    }
+    return Ok(void)
+}
+
+pub fn structured_deserialize(serialized: SerializedGraph) -> Result[CloneGraph, CloneError] {
+    try serialized.limits.validate()
+    if serialized.root < 0 || serialized.root >= serialized.nodes.len() {
+        return Err(clone_error(CloneErrorKind.InvalidGraph, "serialized graph has no valid root"))
+    }
+
+    let out = CloneGraph.new()
+    errdefer out.destroy()
+    let state = DeserializeState.create(serialized.limits)
+    errdefer state.destroy()
+
+    let root = try deserialize_value(serialized, serialized.root, 0, state, out)
+    let mut result = out
+    result.root = root
+    return Ok(result)
+}
+
+pub fn structured_clone(
+    source: CloneGraph,
+    options: CloneOptions,
+) -> Result[CloneGraph, CloneError] {
+    let serialized = try structured_serialize(source, options)
+    defer serialized.destroy()
+    return structured_deserialize(serialized)
+}
+
+pub fn structured_clone_default(source: CloneGraph) -> Result[CloneGraph, CloneError] {
+    let options = CloneOptions.standard()
+    defer options.destroy()
+    return structured_clone(source, options)
+}
