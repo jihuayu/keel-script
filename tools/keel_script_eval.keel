@@ -51,6 +51,7 @@ struct Options {
     max_call_depth: i64,
     is_module: bool,
     strict_mode: bool,
+    print_composed: bool,
     check_leaks: bool,
     require_done: bool,
 }
@@ -149,7 +150,8 @@ fn precheck_source(file: String, source: String) -> i64 {
 
 fn usage() -> void {
     println("usage: keel-script-eval [--file] <path> [--harness <path>]... [--fuel <n>]")
-    println("       [--max-objects <n>] [--max-call-depth <n>] [--module] [--strict] [--check-leaks] [--async]")
+    println("       [--max-objects <n>] [--max-call-depth <n>] [--module] [--strict] [--print-composed]")
+    println("       [--check-leaks] [--async]")
 }
 
 fn parse_args(argv: Vec[String]) -> Result[Options, String] {
@@ -161,6 +163,7 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
     let mut max_call_depth = DEFAULT_MAX_CALL_DEPTH
     let mut is_module = false
     let mut strict_mode = false
+    let mut print_composed = false
     let mut check_leaks = false
     let mut require_done = false
     let mut index = 1
@@ -211,6 +214,9 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
         } else if arg == "--strict" {
             strict_mode = true
             index += 1
+        } else if arg == "--print-composed" {
+            print_composed = true
+            index += 1
         } else if arg == "--check-leaks" {
             check_leaks = true
             index += 1
@@ -240,6 +246,7 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
         max_call_depth: max_call_depth,
         is_module: is_module,
         strict_mode: strict_mode,
+        print_composed: print_composed,
         check_leaks: check_leaks,
         require_done: require_done,
     })
@@ -509,6 +516,10 @@ fn main() -> i64 {
             print_error("IOError", "HostError", message)
             return 4
         },
+    }
+    if options.print_composed {
+        println(program)
+        return 0
     }
     let parse_status = precheck_source(options.file, program)
     if parse_status != 0 {

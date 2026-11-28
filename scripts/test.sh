@@ -20,5 +20,18 @@ echo "==> Running x.script & x.script.ts acceptance suite (--sanitize=mem)"
 echo "==> Running Test262 runner unit tests"
 node --test scripts/test262_runner.test.mjs
 
+echo "==> Verifying onlyStrict prelude ordering"
+strict_first_line="$(
+  "$KEELC" run tools/keel_script_eval.keel -- --print-composed --strict \
+    --harness tests/test262/harness/assert.js \
+    --harness tests/test262/harness/sta.js \
+    tests/test262/cases/core-ts7/flags/only-strict-harness-body-directive.js |
+    sed -n '1p'
+)"
+if [[ "$strict_first_line" != '"use strict";' ]]; then
+  echo "error: onlyStrict composed source must start with a strict directive" >&2
+  exit 1
+fi
+
 echo "==> Running focused conformance and runtime leak checks (--sanitize=mem)"
 "$KEELC" run --sanitize=mem tests/fixtures/x_script_conformance_test.keel
