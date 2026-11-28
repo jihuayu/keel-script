@@ -3,6 +3,7 @@
 package x.script.ts
 
 import builtins_collections
+import regexp_case
 import x.script.{RegisterVm, ScriptErrKind, ScriptError, utf8_next}
 import std.collections.{Vec}
 import std.internal.rt.{keel_str_byte_at, keel_str_byte_len}
@@ -427,6 +428,7 @@ struct TaggedRegex {
     ignore_case: bool,
     multiline: bool,
     dot_all: bool,
+    unicode: bool,
 }
 
 enum PreparedRegex {
@@ -456,6 +458,7 @@ fn compile_tagged(pattern: String, flags: String) -> Result[TaggedRegex, RegexEr
     return Ok(TaggedRegex {
         code: code, entry: parsed.entry, groups: compiler.group_count(),
         ignore_case: contains(flags, "i"), multiline: contains(flags, "m"), dot_all: contains(flags, "s"),
+        unicode: contains(flags, "u") || contains(flags, "v"),
     })
 }
 
@@ -498,35 +501,33 @@ fn regex_space(code: i64) -> bool {
         code == 0x202f || code == 0x205f || code == 0x3000 || code == 0xfeff
 }
 
-fn in_regex_range(code: i64, low: i64, high: i64, fold: bool) -> bool {
+fn in_regex_range(code: i64, low: i64, high: i64, cases: RegexCase) -> bool {
     if low == RX_SYM_DIGIT { return regex_digit(code) }
     if low == RX_SYM_NOT_DIGIT { return !regex_digit(code) }
-    if low == RX_SYM_WORD { return regex_word(code) }
-    if low == RX_SYM_NOT_WORD { return !regex_word(code) }
+    if low == RX_SYM_WORD || low == RX_SYM_NOT_WORD {
+        let word = regex_word(code) || regex_word(cases.first) || regex_word(cases.second) || regex_word(cases.third)
+        return word == (low == RX_SYM_WORD)
+    }
     if low == RX_SYM_SPACE { return regex_space(code) }
     if low == RX_SYM_NOT_SPACE { return !regex_space(code) }
-    if code >= low && code <= high { return true }
-    if fold {
-        let other = if code >= 65 && code <= 90 { code + 32 }
-            else if code >= 97 && code <= 122 { code - 32 }
-            else { code }
-        return other >= low && other <= high
-    }
-    return false
+    return (code >= low && code <= high) ||
+        (cases.first >= low && cases.first <= high) ||
+        (cases.second >= low && cases.second <= high) ||
+        (cases.third >= low && cases.third <= high)
 }
 
 impl TaggedRegex {
-    fn accepts(self, state: i64, scalar: i64) -> bool {
+    fn accepts(self, state: i64, scalar: i64, cases: RegexCase) -> bool {
         let op = self.code.iter_get(state * 3)
         let operand = self.code.iter_get(state * 3 + 1)
-        if op == RX_OP_LITERAL { return in_regex_range(scalar, operand, operand, self.ignore_case) }
+        if op == RX_OP_LITERAL { return in_regex_range(scalar, operand, operand, cases) }
         if op == RX_OP_ANY { return self.dot_all || !line_terminator(scalar) }
         if op != RX_OP_CLASS && op != RX_OP_NOT_CLASS { return false }
         let mut index = operand
         while index < state {
             let low = self.code.iter_get(index * 3 + 1)
             let high = self.code.iter_get(index * 3 + 2)
-            if in_regex_range(scalar, low, high, self.ignore_case) {
+            if in_regex_range(scalar, low, high, cases) {
                 return op == RX_OP_CLASS
             }
             index += 1
@@ -666,6 +667,8 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
         try vm.realm.consume_fuel(1 + current.active.len())
         let scalar = if pos.byte < length { utf8_next(text, pos.byte, length).code } else { -1 }
         let step = if scalar < 0 { 0 } else { utf8_next(text, pos.byte, length).width }
+        let cases = if regex.ignore_case && scalar >= 0 { regex_case_equivalents(scalar, regex.unicode) }
+            else { RegexCase { first: scalar, second: scalar, third: scalar } }
         let advance = position_at(text, pos.byte + step, length, regex.multiline)
         next.active.clear()
         next.origins.clear()
@@ -688,7 +691,7 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
                 // Subsequent threads have lower source priority.
                 break
             }
-            if scalar >= 0 && regex.accepts(state, scalar) {
+            if scalar >= 0 && regex.accepts(state, scalar, cases) {
                 let target = regex.code.iter_get(state * 3 + 2)
                 next.add(regex.code, target, origin, advance, current.tags, state)
             }

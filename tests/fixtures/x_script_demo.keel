@@ -679,6 +679,8 @@ fn numeric_json_regexp() -> Result[void, ScriptError] {
         "check(!/Z.X/i.test('Z\\rX') && /Z.X/is.test('Z\\rX') && /^[a-z]+$/i.test('XYZ') &&\n" ++
         "      !/^[^a-z]+$/i.test('XYZ') && !/^(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!'),\n" ++
         "      'RegExp test applies flag-aware character classes and handles nested quantifiers');\n" ++
+        "check(/^(é)$/i.exec('É')[1] === 'É' && /^[α-ω]+$/i.test('ΩΣ'), 'ignoreCase applies non-ASCII equivalence to literals and ranges');\n" ++
+        "check(/^[a-z]$/iu.test('K') && !/^[a-z]$/i.test('K') && /\\w/iu.test('ſ'), 'Unicode ignoreCase uses simple folding distinct from legacy uppercase');\n" ++
         "const lastCapture = /(a|(b))+/i.exec('Ba');\n" ++
         "check(lastCapture[0] === 'Ba' && lastCapture[1] === 'a' && lastCapture[2] === undefined, 'repetition resets captures not reached in the final iteration');\n" ++
         "check('aA'.match(/(a)/ig).join(',') === 'a,A', 'global String.match returns full matches');\n"
