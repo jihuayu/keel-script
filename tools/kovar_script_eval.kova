@@ -3,7 +3,7 @@
 import std.collections.{Vec}
 import std.fmt.{StringWriter, fmt_i64}
 import std.fs.{FsErr, OsFs, path_basename, path_dirname, path_join}
-import std.internal.rt.{keel_path_realpath, keel_str_byte_at, keel_str_byte_len}
+import std.internal.rt.{kovar_path_realpath, kovar_str_byte_at, kovar_str_byte_len}
 import std.os.{args}
 import std.text.{byte_slice, ends_with, parse_i64, replace_all, split_vec, starts_with}
 import x.script.{
@@ -11,8 +11,8 @@ import x.script.{
 }
 import x.script.ts.{TsRuntime, compile_frozen_ts}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
 
 const DEFAULT_FUEL: i64 = 2000000
 const DEFAULT_MAX_OBJECTS: i64 = 65536
@@ -27,8 +27,8 @@ struct Audit {
 impl Audit {
     fn read() -> Audit {
         return Audit {
-            bytes: unsafe { keel_rt_audit_live_bytes() },
-            handles: unsafe { keel_rt_audit_live_handles() },
+            bytes: unsafe { kovar_rt_audit_live_bytes() },
+            handles: unsafe { kovar_rt_audit_live_handles() },
         }
     }
 
@@ -72,7 +72,7 @@ fn fs_error_name(error: FsErr) -> String {
 }
 
 fn read_file(path: String) -> Result[String, String] {
-    let canonical = unsafe { keel_path_realpath(path) }
+    let canonical = unsafe { kovar_path_realpath(path) }
     if canonical == "" {
         return Err("cannot resolve '" ++ path ++ "'")
     }
@@ -149,7 +149,7 @@ fn precheck_source(file: String, source: String) -> i64 {
 }
 
 fn usage() -> void {
-    println("usage: keel-script-eval [--file] <path> [--harness <path>]... [--fuel <n>]")
+    println("usage: kovar-script-eval [--file] <path> [--harness <path>]... [--fuel <n>]")
     println("       [--max-objects <n>] [--max-call-depth <n>] [--module] [--strict] [--print-composed]")
     println("       [--check-leaks] [--async]")
 }
@@ -253,11 +253,11 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
 }
 
 fn host_done(ctx: HostCallCtx, callback_args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
-    ctx.realm.set_global("__keelDoneCalled", ScriptValue.from_bool(true), false)
+    ctx.realm.set_global("__kovarDoneCalled", ScriptValue.from_bool(true), false)
     if callback_args.len() > 0 {
         let reason = callback_args.iter_get(0)
         if !reason.is_undefined() {
-            ctx.realm.set_global("__keelAsyncError", reason, false)
+            ctx.realm.set_global("__kovarAsyncError", reason, false)
         }
     }
     return Ok(ScriptValue.undefined())
@@ -319,24 +319,24 @@ fn normalize_path(path: String) -> String {
 
 fn relative_import_specifiers(source: String) -> Vec[String] {
     let result = Vec[String].new()
-    let size = unsafe { keel_str_byte_len(source) }
+    let size = unsafe { kovar_str_byte_len(source) }
     let mut index = 0
     while index < size {
-        let byte = unsafe { keel_str_byte_at(source, index) }
+        let byte = unsafe { kovar_str_byte_at(source, index) }
         if byte == 47 && index + 1 < size &&
-           unsafe { keel_str_byte_at(source, index + 1) } == 47 {
+           unsafe { kovar_str_byte_at(source, index + 1) } == 47 {
             index += 2
-            while index < size && unsafe { keel_str_byte_at(source, index) } != 10 {
+            while index < size && unsafe { kovar_str_byte_at(source, index) } != 10 {
                 index += 1
             }
             continue
         }
         if byte == 47 && index + 1 < size &&
-           unsafe { keel_str_byte_at(source, index + 1) } == 42 {
+           unsafe { kovar_str_byte_at(source, index + 1) } == 42 {
             index += 2
             while index + 1 < size {
-                if unsafe { keel_str_byte_at(source, index) } == 42 &&
-                   unsafe { keel_str_byte_at(source, index + 1) } == 47 {
+                if unsafe { kovar_str_byte_at(source, index) } == 42 &&
+                   unsafe { kovar_str_byte_at(source, index + 1) } == 47 {
                     index += 2
                     break
                 }
@@ -351,7 +351,7 @@ fn relative_import_specifiers(source: String) -> Vec[String] {
         let start = index + 1
         let mut end = start
         while end < size {
-            let current = unsafe { keel_str_byte_at(source, end) }
+            let current = unsafe { kovar_str_byte_at(source, end) }
             if current == 92 {
                 end += 2
             } else if current == byte {
@@ -444,8 +444,8 @@ fn run_eval(options: Options, source: String) -> i64 {
         rt.destroy()
         return 4
     }
-    rt.realm.set_global("__keelDoneCalled", ScriptValue.from_bool(false), false)
-    rt.realm.set_global("__keelAsyncError", ScriptValue.null(), false)
+    rt.realm.set_global("__kovarDoneCalled", ScriptValue.from_bool(false), false)
+    rt.realm.set_global("__kovarAsyncError", ScriptValue.null(), false)
     let module_name = normalize_path(options.file)
     if options.is_module {
         let loaded = Vec[String].new()
@@ -455,7 +455,7 @@ fn run_eval(options: Options, source: String) -> i64 {
     let evaluation = rt.eval_named(module_name, source)
     match evaluation {
         Ok(_) => {
-            let done_error = rt.realm.get_global_by_name("__keelAsyncError")
+            let done_error = rt.realm.get_global_by_name("__kovarAsyncError")
             if !done_error.is_null() && !done_error.is_undefined() {
                 let error = rt.vm.error_from_js_val(done_error)
                 print_script_error(error)
@@ -463,7 +463,7 @@ fn run_eval(options: Options, source: String) -> i64 {
                 return 1
             }
             if options.require_done {
-                let done = rt.realm.get_global_by_name("__keelDoneCalled")
+                let done = rt.realm.get_global_by_name("__kovarDoneCalled")
                 if !done.is_bool() || done.payload == 0 {
                     print_error("AsyncTestIncomplete", "HostError", "$DONE was not called")
                     rt.destroy()

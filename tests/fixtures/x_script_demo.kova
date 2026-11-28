@@ -13,11 +13,11 @@ import x.script.{
 }
 import x.script.ts.{TsRuntime, compile_frozen_ts, compile_ts_module, eval_ts_sandboxed}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
-extern "c" fn keel_island_get_root(handle: *mut void) -> *mut void
-extern "c" fn keel_island_retain_frozen(handle: *mut void) -> *mut void
-extern "c" fn keel_island_release_frozen(handle: *mut void) -> void
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+extern "c" fn kovar_island_get_root(handle: *mut void) -> *mut void
+extern "c" fn kovar_island_retain_frozen(handle: *mut void) -> *mut void
+extern "c" fn kovar_island_release_frozen(handle: *mut void) -> void
 
 struct Audit {
     bytes: i64,
@@ -27,8 +27,8 @@ struct Audit {
 impl Audit {
     fn read() -> Audit {
         return Audit {
-            bytes: unsafe { keel_rt_audit_live_bytes() },
-            handles: unsafe { keel_rt_audit_live_handles() },
+            bytes: unsafe { kovar_rt_audit_live_bytes() },
+            handles: unsafe { kovar_rt_audit_live_handles() },
         }
     }
 
@@ -250,9 +250,9 @@ fn frozen_compilation() -> Result[void, ScriptError] {
 }
 
 fn frozen_worker(handle: *mut void) -> Result[i64, ScriptError] {
-    let share = unsafe { keel_island_retain_frozen(handle) }
-    defer { unsafe { keel_island_release_frozen(share) } }
-    let module = unsafe { *(keel_island_get_root(share) as *mut ScriptModule) }
+    let share = unsafe { kovar_island_retain_frozen(handle) }
+    defer { unsafe { kovar_island_release_frozen(share) } }
+    let module = unsafe { *(kovar_island_get_root(share) as *mut ScriptModule) }
     let rt = try TsRuntime.create()
     defer rt.destroy()
     let answer = with (mem: rt.string_arena) {
@@ -269,7 +269,7 @@ fn concurrent_frozen() -> Result[void, ScriptError] {
     // Task admission forbids capturing a unique value. Keep one reference
     // through the join and let each admitted worker retain its own share.
     let FrozenIsland { handle: handle } = move frozen
-    defer { unsafe { keel_island_release_frozen(handle) } }
+    defer { unsafe { kovar_island_release_frozen(handle) } }
     let manager = TaskMgr.isolated(2, 8)
     defer manager.destroy()
     let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)

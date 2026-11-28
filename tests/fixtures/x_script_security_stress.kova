@@ -7,8 +7,8 @@ import x.script.{
 }
 import x.script.ts.{TsRuntime, eval_ts_sandboxed}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
 
 struct Audit {
     bytes: i64,
@@ -18,8 +18,8 @@ struct Audit {
 impl Audit {
     fn read() -> Audit {
         return Audit {
-            bytes: unsafe { keel_rt_audit_live_bytes() },
-            handles: unsafe { keel_rt_audit_live_handles() },
+            bytes: unsafe { kovar_rt_audit_live_bytes() },
+            handles: unsafe { kovar_rt_audit_live_handles() },
         }
     }
 
