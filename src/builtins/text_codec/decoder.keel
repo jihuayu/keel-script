@@ -44,6 +44,7 @@ pub struct TextDecoder {
     pub fatal: bool,
     pub ignore_bom: bool,
     bom_seen: bool,
+    session_active: bool,
     utf8_needed: i64,
     utf8_seen: i64,
     utf8_code: i64,
@@ -60,6 +61,7 @@ impl TextDecoder {
             fatal: false,
             ignore_bom: false,
             bom_seen: false,
+            session_active: false,
             utf8_needed: 0,
             utf8_seen: 0,
             utf8_code: 0,
@@ -99,6 +101,7 @@ impl TextDecoder {
             fatal: options.fatal,
             ignore_bom: options.ignore_bom,
             bom_seen: false,
+            session_active: false,
             utf8_needed: 0,
             utf8_seen: 0,
             utf8_code: 0,
@@ -114,8 +117,20 @@ impl TextDecoder {
     }
 
     pub fn reset(mut self) -> void {
+        self.end_session()
+    }
+
+    fn begin_session(mut self) -> void {
+        if !self.session_active {
+            self.end_session()
+        }
+    }
+
+    fn end_session(mut self) -> void {
         self.clear_utf8()
         self.clear_utf16()
+        self.bom_seen = false
+        self.session_active = false
     }
 
     pub fn destroy(self) -> void {
@@ -369,10 +384,21 @@ impl TextDecoder {
     ) -> Result[String, TextCodecError] {
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
+        self.begin_session()
+        self.session_active = options.stream
         let result = self.decode_to_buffer(input, options.stream, buffer)
         return match result {
-            Ok(_) => Ok(buffer_string(buffer)),
-            Err(error) => Err(error),
+            Ok(_) => {
+                let text = buffer_string(buffer)
+                if !options.stream {
+                    self.end_session()
+                }
+                Ok(text)
+            },
+            Err(error) => {
+                self.end_session()
+                Err(error)
+            },
         }
     }
 

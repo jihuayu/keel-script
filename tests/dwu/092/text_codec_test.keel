@@ -677,7 +677,7 @@ test "UTF-16 streams split every byte boundary" {
     }
 }
 
-test "BOM stripping respects ignoreBOM and decoder lifetime" {
+test "BOM stripping respects ignoreBOM and decoder sessions" {
     let utf8_bom_a: []u8 = [0xef, 0xbb, 0xbf, 0x41]
     expect_text(
         decode_ok(UTF_8_ENCODING, utf8_bom_a, false, false),
@@ -699,22 +699,141 @@ test "BOM stripping respects ignoreBOM and decoder lifetime" {
     let first_bytes = byte_vec(utf8_bom_a)
     let first = decoder.decode_all(first_bytes) catch |_| {
         first_bytes.destroy()
-        assert_msg(false, "lifetime first decode")
+        assert_msg(false, "reuse first decode")
         return
     }
     first_bytes.destroy()
     if first != "A" {
-        assert_msg(false, "lifetime BOM was not stripped once")
+        assert_msg(false, "reuse first BOM was not stripped")
     }
     let second_bytes = byte_vec([0xef, 0xbb, 0xbf, 0x42])
     let second = decoder.decode_all(second_bytes) catch |_| {
         second_bytes.destroy()
-        assert_msg(false, "lifetime second decode")
+        assert_msg(false, "reuse second decode")
         return
     }
     second_bytes.destroy()
-    if second != raw_string([0xef, 0xbb, 0xbf, 0x42]) {
-        assert_msg(false, "BOM seen state must persist for decoder reuse")
+    if second != "B" {
+        assert_msg(false, "BOM state must reset for an independent decode")
+    }
+
+    let mut streamed = TextDecoder.new()
+    let streamed_bytes = byte_vec([0x41])
+    let streamed_first = streamed.decode(
+        streamed_bytes,
+        TextDecodeOptions.streaming(),
+    ) catch |_| {
+        streamed_bytes.destroy()
+        assert_msg(false, "streamed session first decode")
+        return
+    }
+    streamed_bytes.destroy()
+    let streamed_tail_bytes = Vec[u8].with_capacity(0)
+    let streamed_tail = streamed.decode(
+        streamed_tail_bytes,
+        TextDecodeOptions.finish(),
+    ) catch |_| {
+        streamed_tail_bytes.destroy()
+        assert_msg(false, "streamed session finish")
+        return
+    }
+    streamed_tail_bytes.destroy()
+    if streamed_first ++ streamed_tail != "A" {
+        assert_msg(false, "streamed session output")
+    }
+    let streamed_reuse_bytes = byte_vec([0xef, 0xbb, 0xbf, 0x42])
+    let streamed_reuse = streamed.decode_all(streamed_reuse_bytes) catch |_| {
+        streamed_reuse_bytes.destroy()
+        assert_msg(false, "streamed session reuse")
+        return
+    }
+    streamed_reuse_bytes.destroy()
+    if streamed_reuse != "B" {
+        assert_msg(false, "finished stream session must reset BOM state")
+    }
+
+    let mut mid_stream = TextDecoder.new()
+    let mid_stream_bytes = byte_vec([0x41])
+    let mid_stream_first = mid_stream.decode(
+        mid_stream_bytes,
+        TextDecodeOptions.streaming(),
+    ) catch |_| {
+        mid_stream_bytes.destroy()
+        assert_msg(false, "mid-stream BOM first decode")
+        return
+    }
+    mid_stream_bytes.destroy()
+    let mid_stream_bom_bytes = byte_vec([0xef, 0xbb, 0xbf, 0x42])
+    let mid_stream_second = mid_stream.decode(
+        mid_stream_bom_bytes,
+        TextDecodeOptions.streaming(),
+    ) catch |_| {
+        mid_stream_bom_bytes.destroy()
+        assert_msg(false, "mid-stream BOM second decode")
+        return
+    }
+    mid_stream_bom_bytes.destroy()
+    let mid_stream_tail_bytes = Vec[u8].with_capacity(0)
+    let mid_stream_tail = mid_stream.decode(
+        mid_stream_tail_bytes,
+        TextDecodeOptions.finish(),
+    ) catch |_| {
+        mid_stream_tail_bytes.destroy()
+        assert_msg(false, "mid-stream BOM finish")
+        return
+    }
+    mid_stream_tail_bytes.destroy()
+    if mid_stream_first ++ mid_stream_second ++ mid_stream_tail !=
+    "A" ++ raw_string([0xef, 0xbb, 0xbf, 0x42]) {
+        assert_msg(false, "BOM inside a stream session must not be stripped")
+    }
+
+    let mut fatal = decoder_with(UTF_8_ENCODING, true, false)
+    let fatal_bytes = byte_vec([0x41, 0xff])
+    match fatal.decode_all(fatal_bytes) {
+        Ok(_) => {
+            fatal_bytes.destroy()
+            assert_msg(false, "fatal session accepted invalid input")
+        },
+        Err(error) => {
+            fatal_bytes.destroy()
+            if error.kind != TextCodecErrorKind.EncodingError {
+                assert_msg(false, "fatal session error kind")
+            }
+        },
+    }
+    let fatal_reuse_bytes = byte_vec([0xef, 0xbb, 0xbf, 0x42])
+    let fatal_reuse = fatal.decode_all(fatal_reuse_bytes) catch |_| {
+        fatal_reuse_bytes.destroy()
+        assert_msg(false, "fatal session reuse")
+        return
+    }
+    fatal_reuse_bytes.destroy()
+    if fatal_reuse != "B" {
+        assert_msg(false, "fatal error must end the decoder session")
+    }
+
+    let mut resettable = TextDecoder.new()
+    let reset_bytes = byte_vec(utf8_bom_a)
+    let reset_first = resettable.decode_all(reset_bytes) catch |_| {
+        reset_bytes.destroy()
+        assert_msg(false, "reset first decode")
+        return
+    }
+    reset_bytes.destroy()
+    if reset_first != "A" {
+        assert_msg(false, "reset first output")
+    }
+    resettable.reset()
+    let reset_reuse_bytes = byte_vec([0xef, 0xbb, 0xbf, 0x42])
+    let reset_reuse = resettable.decode_all(reset_reuse_bytes) catch |_| {
+        reset_reuse_bytes.destroy()
+        assert_msg(false, "reset reuse decode")
+        return
+    }
+    reset_reuse_bytes.destroy()
+    if reset_reuse != "B" {
+        assert_msg(false, "reset must clear BOM state")
     }
 
     let mut empty_first = TextDecoder.new()

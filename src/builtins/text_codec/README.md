@@ -58,7 +58,9 @@ produce an `EncodingError` codec error with the WHATWG-compatible `TypeError`
 name. Non-fatal UTF-8 failures use U+FFFD for each maximal invalid subpart; a
 truncated sequence at final flush produces one replacement character.
 
-With `ignore_bom` false, the first matching UTF-8 or UTF-16 BOM is stripped.
-The decoder records that the BOM opportunity was consumed, so a reused decoder
-preserves a BOM in later independent decode calls. With `ignore_bom` true, BOMs
+With `ignore_bom` false, a BOM at the start of a decoding session is stripped.
+A `{ stream: true }` call starts or continues a session, so the BOM decision is
+made once and preserved across its chunks. A non-streaming call finishes the
+session, and a fatal decoding error also ends it; the next independent decode
+starts a fresh session and can strip a BOM again. With `ignore_bom` true, BOMs
 are always returned in the output. windows-1252 never performs BOM stripping.
