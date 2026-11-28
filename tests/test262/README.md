@@ -48,5 +48,6 @@ The runner loads `harness/assert.js`, `harness/sta.js`, and every `includes`
 entry from each case's YAML frontmatter, except for `raw` tests, which run
 without harness files or preambles. `onlyStrict` tests receive a `"use strict";`
 directive when needed, while `noStrict` tests run without one. Negative tests
-are validated by phase and error type; parse failures must exit `2`, while
-runtime failures must exit `1` and report the expected error name.
+are validated by exact error phase and type; parse failures must exit `2`, while
+resolution and runtime failures must exit `1` and report the expected phase and
+error name.

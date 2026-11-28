@@ -7,7 +7,7 @@ import std.internal.rt.{keel_path_realpath, keel_str_byte_at, keel_str_byte_len}
 import std.os.{args}
 import std.text.{byte_slice, ends_with, parse_i64, replace_all, split_vec, starts_with}
 import x.script.{
-    HostCallCtx, SandboxLimits, ScriptErrKind, ScriptError, ScriptValue,
+    HostCallCtx, SandboxLimits, ScriptErrKind, ScriptErrPhase, ScriptError, ScriptValue,
 }
 import x.script.ts.{TsRuntime, compile_frozen_ts}
 
@@ -107,7 +107,16 @@ fn print_error(name: String, kind: String, message: String) -> void {
     eprintln("ERR:" ++ one_line(name) ++ ":" ++ kind ++ ":" ++ one_line(message))
 }
 
+fn phase_name(phase: ScriptErrPhase) -> String {
+    return match phase {
+        ScriptErrPhase.Parse => "parse",
+        ScriptErrPhase.Resolution => "resolution",
+        ScriptErrPhase.Runtime => "runtime",
+    }
+}
+
 fn print_script_error(error: ScriptError) -> void {
+    eprintln("PHASE:" ++ phase_name(error.phase))
     print_error(error.name, error_kind_name(error.kind), error.message)
 }
 

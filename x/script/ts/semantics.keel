@@ -815,7 +815,7 @@ impl LangSemantics for TsSemantics {
             return Ok(existing as u32)
         }
         let src = vm.realm.module_sources.get(resolved) orelse {
-            return Err(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot resolve module '" ++ specifier ++ "'"))
+            return Err(ScriptError.resolution(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot resolve module '" ++ specifier ++ "'"))
         }
         if is_json || ends_with(resolved, ".json") {
             let parsed_json = try exec_json_parse(vm, src, ScriptValue.undefined())

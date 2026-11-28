@@ -18,6 +18,12 @@ pub enum ScriptErrKind {
     HostError,
 }
 
+pub enum ScriptErrPhase {
+    Parse,
+    Resolution,
+    Runtime,
+}
+
 pub struct SourceLoc {
     pub line: i64,
     pub col: i64,
@@ -77,6 +83,7 @@ impl LineMap {
 
 pub struct ScriptError {
     pub kind: ScriptErrKind,
+    pub phase: ScriptErrPhase,
     pub name: String,
     pub message: String,
     pub file: String,
@@ -90,6 +97,7 @@ impl ScriptError {
     pub fn syntax(file: String, line: i64, col: i64, message: String) -> ScriptError {
         return ScriptError {
             kind: ScriptErrKind.SyntaxError,
+            phase: ScriptErrPhase.Parse,
             name: "SyntaxError",
             message: message,
             file: file,
@@ -103,6 +111,21 @@ impl ScriptError {
     pub fn runtime(kind: ScriptErrKind, name: String, message: String) -> ScriptError {
         return ScriptError {
             kind: kind,
+            phase: ScriptErrPhase.Runtime,
+            name: name,
+            message: message,
+            file: "",
+            line: 0,
+            col: 0,
+            stack: "",
+            thrown: ScriptValue.undefined(),
+        }
+    }
+
+    pub fn resolution(kind: ScriptErrKind, name: String, message: String) -> ScriptError {
+        return ScriptError {
+            kind: kind,
+            phase: ScriptErrPhase.Resolution,
             name: name,
             message: message,
             file: "",
@@ -116,6 +139,7 @@ impl ScriptError {
     pub fn from_thrown(val: ScriptValue, summary: String) -> ScriptError {
         return ScriptError {
             kind: ScriptErrKind.ThrownValue,
+            phase: ScriptErrPhase.Runtime,
             name: "Error",
             message: summary,
             file: "",

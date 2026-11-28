@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  classifyExecution,
   executionPlan,
   isFixtureEntry,
   parseFrontmatter,
@@ -55,4 +56,32 @@ test("raw, onlyStrict, and noStrict produce distinct execution plans", () => {
   assert.deepEqual(executionPlan({ flags: ["raw", "onlyStrict"] }), { raw: true, strict: false });
   assert.deepEqual(executionPlan({ flags: ["onlyStrict"] }), { raw: false, strict: true });
   assert.deepEqual(executionPlan({ flags: ["noStrict"] }), { raw: false, strict: false });
+});
+
+test("resolution negatives require a resolution-phase diagnostic", () => {
+  const testCase = {
+    negative: { phase: "resolution", type: "SyntaxError" },
+    expectedGap: false,
+  };
+  const execution = {
+    code: 1,
+    stdout: "",
+    stderr: "",
+    timedOut: false,
+    spawnError: null,
+    timeoutMs: 1000,
+  };
+
+  const runtimeFailure = classifyExecution(testCase, {
+    ...execution,
+    stderr: "PHASE:runtime\nERR:SyntaxError:SyntaxError:thrown while evaluating\n",
+  });
+  assert.equal(runtimeFailure.outcome, "fail");
+  assert.match(runtimeFailure.reason, /expected resolution phase, observed runtime/);
+
+  const resolutionFailure = classifyExecution(testCase, {
+    ...execution,
+    stderr: "PHASE:resolution\nERR:SyntaxError:SyntaxError:missing export\n",
+  });
+  assert.equal(resolutionFailure.outcome, "pass");
 });

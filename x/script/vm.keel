@@ -185,7 +185,7 @@ impl RegisterVm {
 
     fn import_error(self, source: ModuleBinding) -> ScriptError {
         let lm = self.realm.modules.iter_get(source.mod_idx as i64)
-        return ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError",
+        return ScriptError.resolution(ScriptErrKind.SyntaxError, "SyntaxError",
             "Module '" ++ lm.module.name ++ "' has no unambiguous export '" ++ self.realm.atoms.resolve(source.atom) ++ "'")
     }
 
@@ -993,6 +993,7 @@ impl RegisterVm {
                     let ec = self.realm.errors.iter_get(obj.exotic_idx as i64)
                     return ScriptError {
                         kind: ScriptErrKind.ThrownValue,
+                        phase: ScriptErrPhase.Runtime,
                         name: ec.error_name,
                         message: ec.message,
                         file: "",

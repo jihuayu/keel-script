@@ -354,7 +354,9 @@ function runProcess(command, args, timeoutMs) {
 function diagnosticFor(stderr) {
   const match = stderr.match(/^ERR:([^:\r\n]+):([^:\r\n]+):(.*)$/m);
   if (!match) return null;
+  const phaseMatch = stderr.match(/^PHASE:([A-Za-z]+)\s*$/m);
   return {
+    phase: phaseMatch ? phaseMatch[1].toLowerCase() : null,
     name: match[1],
     kind: match[2],
     message: match[3],
@@ -365,7 +367,8 @@ function expectedPhase(testCase) {
   if (!testCase.negative) return null;
   const phase = testCase.negative.phase || "";
   if (phase === "parse" || phase === "early") return "parse";
-  if (phase === "runtime" || phase === "resolution") return "runtime";
+  if (phase === "resolution") return "resolution";
+  if (phase === "runtime") return "runtime";
   return phase;
 }
 
@@ -399,6 +402,9 @@ function classifyExecution(testCase, execution) {
     } else if (!diagnostic) {
       outcome = "fail";
       reason = `expected ${expectedType || "an error"} diagnostic on stderr`;
+    } else if (diagnostic.phase !== phase) {
+      outcome = "fail";
+      reason = `expected ${phase} phase, observed ${diagnostic.phase || "unphased error"}`;
     } else if (expectedType && diagnostic.name !== expectedType) {
       outcome = "fail";
       reason = `expected ${expectedType}, observed ${diagnostic.name}`;
@@ -907,6 +913,7 @@ if (IS_MAIN) {
 }
 
 export {
+  classifyExecution,
   executionPlan,
   isFixtureEntry,
   parseFrontmatter,
