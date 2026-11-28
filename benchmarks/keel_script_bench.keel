@@ -1,0 +1,255 @@
+//! Native x.script benchmark runner. Emits machine-readable JSON on stdout.
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.mem.{FrozenIsland}
+import std.task.{monotonic_now_ns}
+import x.script.{SandboxLimits, ScriptError, ScriptModule, ScriptValue}
+import x.script.ts.{TsRuntime, compile_frozen_ts}
+
+struct BenchStat {
+    samples: i64,
+    median_us: i64,
+    p95_us: i64,
+}
+
+fn benchmark_limits() -> SandboxLimits {
+    return SandboxLimits {
+        fuel: 200000000,
+        max_call_depth: 64,
+        max_objects: 2000000,
+    }
+}
+
+fn sample_us(elapsed_ns: i64) -> i64 {
+    if elapsed_ns <= 0 { return 0 }
+    return (elapsed_ns + 500) / 1000
+}
+
+fn sort_samples(samples: Vec[i64]) -> void {
+    let mut i = 1
+    while i < samples.len() {
+        let value = samples.iter_get(i)
+        let mut j = i - 1
+        while j >= 0 && samples.iter_get(j) > value {
+            let _ = samples.set(j + 1, samples.iter_get(j))
+            j -= 1
+        }
+        let _ = samples.set(j + 1, value)
+        i += 1
+    }
+}
+
+fn summarize(samples: Vec[i64]) -> BenchStat {
+    sort_samples(samples)
+    let count = samples.len()
+    let median = if count == 0 {
+        0
+    } else if count % 2 == 1 {
+        samples.iter_get(count / 2)
+    } else {
+        (samples.iter_get(count / 2 - 1) + samples.iter_get(count / 2)) / 2
+    }
+    let p95_index = if count == 0 { 0 } else { ((count * 95 + 99) / 100) - 1 }
+    return BenchStat {
+        samples: count,
+        median_us: median,
+        p95_us: if count == 0 { 0 } else { samples.iter_get(p95_index) },
+    }
+}
+
+fn measure_frozen(rt: TsRuntime, move frozen: FrozenIsland[ScriptModule], warmup: i64,
+    iterations: i64, label: String) -> Result[BenchStat, ScriptError] {
+    defer frozen.destroy()
+    let samples = Vec[i64].with_capacity(iterations)
+    defer samples.destroy()
+    let mut i = 0
+    while i < warmup {
+        rt.realm.set_fuel(200000000)
+        let warmed = try rt.eval_frozen_module(frozen.retain())
+        assert_msg(warmed.is_int(), label)
+        i += 1
+    }
+    i = 0
+    while i < iterations {
+        rt.realm.set_fuel(200000000)
+        let started = monotonic_now_ns()
+        let value = try rt.eval_frozen_module(frozen.retain())
+        let elapsed = monotonic_now_ns() - started
+        assert_msg(value.is_int(), label)
+        samples.push(sample_us(elapsed))
+        i += 1
+    }
+    return Ok(summarize(samples))
+}
+
+fn measure_compile_eval(rt: TsRuntime, source: String, warmup: i64, iterations: i64,
+    label: String) -> Result[BenchStat, ScriptError] {
+    let samples = Vec[i64].with_capacity(iterations)
+    defer samples.destroy()
+    let mut i = 0
+    while i < warmup {
+        rt.realm.set_fuel(200000000)
+        let warmed = try rt.eval_named("<benchmark:type-strip>", source)
+        assert_msg(warmed.is_number(), label)
+        i += 1
+    }
+    i = 0
+    while i < iterations {
+        rt.realm.set_fuel(200000000)
+        let started = monotonic_now_ns()
+        let value = try rt.eval_named("<benchmark:type-strip>", source)
+        let elapsed = monotonic_now_ns() - started
+        assert_msg(value.is_number(), label)
+        samples.push(sample_us(elapsed))
+        i += 1
+    }
+    return Ok(summarize(samples))
+}
+
+fn measure_cold_eval(iterations: i64) -> Result[BenchStat, ScriptError] {
+    let samples = Vec[i64].with_capacity(iterations)
+    defer samples.destroy()
+    let mut i = 0
+    while i < 3 {
+        let rt = try TsRuntime.create()
+        let value = try rt.eval("1 + 2;")
+        rt.destroy()
+        assert_msg(value.is_int() && value.payload == 3, "cold eval warmup")
+        i += 1
+    }
+    i = 0
+    while i < iterations {
+        let started = monotonic_now_ns()
+        let rt = try TsRuntime.create()
+        let value = try rt.eval("1 + 2;")
+        rt.destroy()
+        let elapsed = monotonic_now_ns() - started
+        assert_msg(value.is_int() && value.payload == 3, "cold eval result")
+        samples.push(sample_us(elapsed))
+        i += 1
+    }
+    return Ok(summarize(samples))
+}
+
+fn stat_json(name: String, stat: BenchStat) -> String {
+    return "{\"name\":\"" ++ name ++
+        "\",\"unit\":\"us\",\"iterations\":" ++ fmt_i64(stat.samples) ++
+        ",\"median_us\":" ++ fmt_i64(stat.median_us) ++
+        ",\"p95_us\":" ++ fmt_i64(stat.p95_us) ++ "}"
+}
+
+fn main() -> i64 {
+    let arith_source =
+        "let total = 0;\n" ++
+        "for (let round = 0; round < 2; round++) {\n" ++
+        "  let sum = 0;\n" ++
+        "  for (let i = 1; i <= 10000; i++) sum += i;\n" ++
+        "  total = sum;\n" ++
+        "}\n" ++
+        "total;"
+    let shape_source =
+        "const record = { x: 1, y: 2, z: 4 };\n" ++
+        "let total = 0;\n" ++
+        "for (let i = 0; i < 10000; i++) {\n" ++
+        "  total += record.x + record.y + record.z;\n" ++
+        "}\n" ++
+        "total;"
+    let json_source =
+        "const input = JSON.stringify(Array.from({ length: 128 }, (_, i) => ({\n" ++
+        "  id: i, active: i % 3 !== 0, score: (i * 17) % 100\n" ++
+        "})));\n" ++
+        "let size = 0;\n" ++
+        "for (let round = 0; round < 5; round++) {\n" ++
+        "  const parsed = JSON.parse(input);\n" ++
+        "  const result = parsed\n" ++
+        "    .filter((item) => item.active)\n" ++
+        "    .map((item) => ({ id: item.id, score: item.score * 2 }));\n" ++
+        "  size = JSON.stringify(result).length;\n" ++
+        "}\n" ++
+        "size;"
+    let regexp_source =
+        "(() => {\n" ++
+        "  const text = 'a'.repeat(28) + '!';\n" ++
+        "  return /^(a+)+$/.test(text) ? 1 : 0;\n" ++
+        "})();"
+    let type_strip_source =
+        "(() => {\n" ++
+        "  interface Policy { tenant: string; score: number; tags?: string[] }\n" ++
+        "  type Scored<T> = T & { finalScore: number };\n" ++
+        "  function score<T extends Policy>(policy: T): Scored<T> {\n" ++
+        "    const bonus = policy.tags?.length ?? 0;\n" ++
+        "    return { ...policy, finalScore: policy.score * 2 + bonus } as Scored<T>;\n" ++
+        "  }\n" ++
+        "  const evaluated = score({ tenant: 'acme', score: 7, tags: ['edge'] } satisfies Policy);\n" ++
+        "  return evaluated.finalScore;\n" ++
+        "})();"
+
+    let cold = measure_cold_eval(50) catch |error| {
+        println(error.format())
+        return 1
+    }
+
+    let rt = TsRuntime.with_limits(benchmark_limits(), 256 * 1024 * 1024) catch |error| {
+        println(error.format())
+        return 2
+    }
+    defer rt.destroy()
+
+    let arith_frozen = compile_frozen_ts("<benchmark:arith>", arith_source, 8 * 1024 * 1024) catch |error| {
+        println(error.format())
+        return 3
+    }
+    let arith = measure_frozen(rt, move arith_frozen, 2, 20, "arith_loop result") catch |error| {
+        println(error.format())
+        return 4
+    }
+
+    let shape_frozen = compile_frozen_ts("<benchmark:shape>", shape_source, 8 * 1024 * 1024) catch |error| {
+        println(error.format())
+        return 5
+    }
+    let shape = measure_frozen(rt, move shape_frozen, 2, 20, "shape_ic_props result") catch |error| {
+        println(error.format())
+        return 6
+    }
+
+    let json_frozen = compile_frozen_ts("<benchmark:json>", json_source, 8 * 1024 * 1024) catch |error| {
+        println(error.format())
+        return 7
+    }
+    let json = measure_frozen(rt, move json_frozen, 1, 10, "json_transform result") catch |error| {
+        println(error.format())
+        return 8
+    }
+
+    let regexp_frozen = compile_frozen_ts("<benchmark:regexp>", regexp_source, 8 * 1024 * 1024) catch |error| {
+        println(error.format())
+        return 9
+    }
+    let regexp = measure_frozen(rt, move regexp_frozen, 0, 3, "redos_linear result") catch |error| {
+        println(error.format())
+        return 10
+    }
+
+    let type_strip = measure_compile_eval(rt, type_strip_source, 1, 10, "ts_type_strip_eval result") catch |error| {
+        println(error.format())
+        return 11
+    }
+
+    let json_text = "{\n" ++
+        "  \"schema_version\": 1,\n" ++
+        "  \"engine\": \"keel-script\",\n" ++
+        "  \"mode\": \"native\",\n" ++
+        "  \"benchmarks\": [\n" ++
+        "    " ++ stat_json("sandbox_cold_eval", cold) ++ ",\n" ++
+        "    " ++ stat_json("arith_loop", arith) ++ ",\n" ++
+        "    " ++ stat_json("shape_ic_props", shape) ++ ",\n" ++
+        "    " ++ stat_json("json_transform", json) ++ ",\n" ++
+        "    " ++ stat_json("redos_linear", regexp) ++ ",\n" ++
+        "    " ++ stat_json("ts_type_strip_eval", type_strip) ++ "\n" ++
+        "  ]\n" ++
+        "}"
+    println(json_text)
+    return 0
+}
