@@ -197,19 +197,19 @@ impl TsParser {
         if self.cur.eat_ident("default") {
             if self.cur.at_ident("function") || (self.cur.at_ident("async") && self.cur.peek_at(1).text == "function" && !self.cur.peek_at(1).newline_before) {
                 let expr_id = try self.parse_func_expr_or_decl(false)
-                let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_EXPORT_DEFAULT, off))
+                let mut st = StmtNode.create(ST_EXPORT_DEFAULT, off)
                 st.a = expr_id
                 return Ok(Some(self.ast.add_stmt(st)))
             }
             if self.cur.at_ident("class") {
                 let expr_id = try self.parse_class_expr_or_decl(false)
-                let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_EXPORT_DEFAULT, off))
+                let mut st = StmtNode.create(ST_EXPORT_DEFAULT, off)
                 st.a = expr_id
                 return Ok(Some(self.ast.add_stmt(st)))
             }
             let expr_id = try self.parse_assign_expr(true)
             try self.cur.expect_semi()
-            let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_EXPORT_DEFAULT, off))
+            let mut st = StmtNode.create(ST_EXPORT_DEFAULT, off)
             st.a = expr_id
             return Ok(Some(self.ast.add_stmt(st)))
         }
@@ -254,13 +254,13 @@ impl TsParser {
                     si += 1
                 }
             }
-            let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_EXPORT_NAMED, off))
+            let mut st = StmtNode.create(ST_EXPORT_NAMED, off)
             st.exports = specs
             return Ok(Some(self.ast.add_stmt(st)))
         }
 
         if let Some(decl_id) = try self.parse_stmt() {
-            let mut st = self.ast.stmts.iter_get(decl_id)
+            let mut st = self.ast.stmts.iter_get(decl_id as i64)
             st.is_exported = true
             let _ = self.ast.stmts.set(decl_id as i64, st)
             return Ok(Some(decl_id))
@@ -368,7 +368,7 @@ impl TsParser {
                     lbl = self.cur.advance().text
                 }
                 try self.cur.expect_semi()
-                let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(if is_brk { ST_BREAK } else { ST_CONTINUE }, t.offset))
+                let mut st = StmtNode.create(if is_brk { ST_BREAK } else { ST_CONTINUE }, t.offset)
                 st.label = lbl
                 return Ok(Some(self.ast.add_stmt(st)))
             }
@@ -381,7 +381,7 @@ impl TsParser {
                 let lbl = self.cur.advance().text
                 let _ = self.cur.advance()
                 if let Some(inner_id) = try self.parse_stmt() {
-                    let mut inner = self.ast.stmts.iter_get(inner_id)
+                    let mut inner = self.ast.stmts.iter_get(inner_id as i64)
                     inner.label = lbl
                     let _ = self.ast.stmts.set(inner_id as i64, inner)
                     return Ok(Some(inner_id))
@@ -392,7 +392,7 @@ impl TsParser {
 
         let expr_id = try self.parse_expr(true)
         try self.cur.expect_semi()
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_EXPR, t.offset))
+        let mut st = StmtNode.create(ST_EXPR, t.offset)
         st.a = expr_id
         return Ok(Some(self.ast.add_stmt(st)))
     }
@@ -406,7 +406,7 @@ impl TsParser {
             }
         }
         let _ = try self.cur.expect_kind(TK_RBRACE, "'}'")
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_BLOCK, open.offset))
+        let mut st = StmtNode.create(ST_BLOCK, open.offset)
         st.stmts = list
         return Ok(self.ast.add_stmt(st))
     }
@@ -435,7 +435,7 @@ impl TsParser {
         if consume_semi {
             try self.cur.expect_semi()
         }
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_VAR, kw.offset))
+        let mut st = StmtNode.create(ST_VAR, kw.offset)
         st.var_kind = vkind
         st.decls = decls
         return Ok(self.ast.add_stmt(st))
@@ -465,7 +465,7 @@ impl TsParser {
             name: name, is_arrow: false, is_async: is_async, is_generator: is_gen,
             is_expr_body: false, params: params, body_stmt: body, body_expr: -1, offset: off,
         })
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_FUNC_DECL, off))
+        let mut st = StmtNode.create(ST_FUNC_DECL, off)
         st.a = fid
         st.label = name
         return Ok(Some(self.ast.add_stmt(st)))
@@ -494,7 +494,7 @@ impl TsParser {
             name: name, is_arrow: false, is_async: is_async, is_generator: is_gen,
             is_expr_body: false, params: params, body_stmt: body, body_expr: -1, offset: off,
         })
-        let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_FUNC, off))
+        let mut ex = ExprNode.create(EX_FUNC, off)
         ex.a = fid
         return Ok(self.ast.add_expr(ex))
     }
@@ -551,7 +551,7 @@ impl TsParser {
         let off = self.cur.peek().offset
         let cid = try self.parse_class_common(true)
         let cname = self.ast.classes.iter_get(cid as i64).name
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_CLASS_DECL, off))
+        let mut st = StmtNode.create(ST_CLASS_DECL, off)
         st.a = cid
         st.label = cname
         return Ok(Some(self.ast.add_stmt(st)))
@@ -560,7 +560,7 @@ impl TsParser {
     fn parse_class_expr_or_decl(self, require_name: bool) -> Result[i32, ScriptError] {
         let off = self.cur.peek().offset
         let cid = try self.parse_class_common(require_name)
-        let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_CLASS, off))
+        let mut ex = ExprNode.create(EX_CLASS, off)
         ex.a = cid
         return Ok(self.ast.add_expr(ex))
     }
@@ -738,7 +738,7 @@ impl TsParser {
         if self.cur.eat_ident("else") {
             else_s = (try self.parse_stmt()) orelse self.ast.simple_stmt(ST_EMPTY, kw.offset)
         }
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_IF, kw.offset))
+        let mut st = StmtNode.create(ST_IF, kw.offset)
         st.a = cond
         st.b = then_s
         st.c = else_s
@@ -751,7 +751,7 @@ impl TsParser {
         let cond = try self.parse_expr(true)
         let _ = try self.cur.expect_kind(TK_RPAREN, "')' after while condition")
         let body = (try self.parse_stmt()) orelse self.ast.simple_stmt(ST_EMPTY, kw.offset)
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_WHILE, kw.offset))
+        let mut st = StmtNode.create(ST_WHILE, kw.offset)
         st.a = cond
         st.b = body
         return Ok(self.ast.add_stmt(st))
@@ -765,7 +765,7 @@ impl TsParser {
         let cond = try self.parse_expr(true)
         let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
         let _ = self.cur.eat_kind(TK_SEMI)
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_DO_WHILE, kw.offset))
+        let mut st = StmtNode.create(ST_DO_WHILE, kw.offset)
         st.a = body
         st.b = cond
         return Ok(self.ast.add_stmt(st))
@@ -780,12 +780,12 @@ impl TsParser {
         let _ = try self.cur.expect_kind(TK_LPAREN, "'(' after for")
 
         if self.cur.eat_kind(TK_SEMI) {
-            let cond = if self.cur.at_kind(TK_SEMI) { -1 } else { try self.parse_expr(true) }
+            let cond = if self.cur.at_kind(TK_SEMI) { -1 as i32 } else { try self.parse_expr(true) }
             let _ = try self.cur.expect_kind(TK_SEMI, "';' in for")
-            let step = if self.cur.at_kind(TK_RPAREN) { -1 } else { try self.parse_expr(true) }
+            let step = if self.cur.at_kind(TK_RPAREN) { -1 as i32 } else { try self.parse_expr(true) }
             let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
             let body = (try self.parse_stmt()) orelse self.ast.simple_stmt(ST_EMPTY, kw.offset)
-            let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_FOR, kw.offset))
+            let mut st = StmtNode.create(ST_FOR, kw.offset)
             st.a = -1
             st.b = cond
             st.c = step
@@ -821,7 +821,7 @@ impl TsParser {
                 let rhs = if is_of { try self.parse_assign_expr(true) } else { try self.parse_expr(true) }
                 let _ = try self.cur.expect_kind(TK_RPAREN, "')' after for-of/in")
                 let body = (try self.parse_stmt()) orelse self.ast.simple_stmt(ST_EMPTY, kw.offset)
-                let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(if is_of { ST_FOR_OF } else { ST_FOR_IN }, kw.offset))
+                let mut st = StmtNode.create(if is_of { ST_FOR_OF } else { ST_FOR_IN }, kw.offset)
                 st.var_kind = vkind
                 st.is_for_await = is_await
                 st.a = pat
@@ -833,12 +833,12 @@ impl TsParser {
             self.cur.restore(cp)
             let init_stmt = try self.parse_var_stmt(vkind, false)
             let _ = try self.cur.expect_kind(TK_SEMI, "';' after for initializer")
-            let cond = if self.cur.at_kind(TK_SEMI) { -1 } else { try self.parse_expr(true) }
+            let cond = if self.cur.at_kind(TK_SEMI) { -1 as i32 } else { try self.parse_expr(true) }
             let _ = try self.cur.expect_kind(TK_SEMI, "';' after for condition")
-            let step = if self.cur.at_kind(TK_RPAREN) { -1 } else { try self.parse_expr(true) }
+            let step = if self.cur.at_kind(TK_RPAREN) { -1 as i32 } else { try self.parse_expr(true) }
             let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
             let body = (try self.parse_stmt()) orelse self.ast.simple_stmt(ST_EMPTY, kw.offset)
-            let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_FOR, kw.offset))
+            let mut st = StmtNode.create(ST_FOR, kw.offset)
             st.a = init_stmt
             st.b = cond
             st.c = step
@@ -853,7 +853,7 @@ impl TsParser {
             let rhs = if is_of { try self.parse_assign_expr(true) } else { try self.parse_expr(true) }
             let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
             let body = (try self.parse_stmt()) orelse self.ast.simple_stmt(ST_EMPTY, kw.offset)
-            let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(if is_of { ST_FOR_OF } else { ST_FOR_IN }, kw.offset))
+            let mut st = StmtNode.create(if is_of { ST_FOR_OF } else { ST_FOR_IN }, kw.offset)
             st.is_for_await = is_await
             st.a = pat
             st.b = rhs
@@ -863,15 +863,15 @@ impl TsParser {
         }
 
         let _ = try self.cur.expect_kind(TK_SEMI, "';' after for init expression")
-        let mut init_st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_EXPR, kw.offset))
+        let mut init_st = StmtNode.create(ST_EXPR, kw.offset)
         init_st.a = init_expr
         let init_sid = self.ast.add_stmt(init_st)
-        let cond = if self.cur.at_kind(TK_SEMI) { -1 } else { try self.parse_expr(true) }
+        let cond = if self.cur.at_kind(TK_SEMI) { -1 as i32 } else { try self.parse_expr(true) }
         let _ = try self.cur.expect_kind(TK_SEMI, "';' after for condition")
-        let step = if self.cur.at_kind(TK_RPAREN) { -1 } else { try self.parse_expr(true) }
+        let step = if self.cur.at_kind(TK_RPAREN) { -1 as i32 } else { try self.parse_expr(true) }
         let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
         let body = (try self.parse_stmt()) orelse self.ast.simple_stmt(ST_EMPTY, kw.offset)
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_FOR, kw.offset))
+        let mut st = StmtNode.create(ST_FOR, kw.offset)
         st.a = init_sid
         st.b = cond
         st.c = step
@@ -905,7 +905,7 @@ impl TsParser {
             cases.push(SwitchCase { test_expr: test_ex, stmts: cstmts })
         }
         let _ = try self.cur.expect_kind(TK_RBRACE, "'}' closing switch")
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_SWITCH, kw.offset))
+        let mut st = StmtNode.create(ST_SWITCH, kw.offset)
         st.a = disc
         st.cases = cases
         return Ok(self.ast.add_stmt(st))
@@ -918,7 +918,7 @@ impl TsParser {
             arg = try self.parse_expr(true)
             try self.cur.expect_semi()
         }
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_RETURN, kw.offset))
+        let mut st = StmtNode.create(ST_RETURN, kw.offset)
         st.a = arg
         return Ok(self.ast.add_stmt(st))
     }
@@ -930,7 +930,7 @@ impl TsParser {
         }
         let arg = try self.parse_expr(true)
         try self.cur.expect_semi()
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_THROW, kw.offset))
+        let mut st = StmtNode.create(ST_THROW, kw.offset)
         st.a = arg
         return Ok(self.ast.add_stmt(st))
     }
@@ -955,7 +955,7 @@ impl TsParser {
         if self.cur.eat_ident("finally") {
             finally_blk = try self.parse_block_stmt()
         }
-        let mut st = self.ast.stmts.iter_get(self.ast.simple_stmt(ST_TRY, kw.offset))
+        let mut st = StmtNode.create(ST_TRY, kw.offset)
         st.a = try_blk
         st.b = catch_pat
         st.c = catch_blk
@@ -1138,7 +1138,7 @@ impl TsParser {
         while self.cur.eat_kind(TK_COMMA) {
             let off = self.cur.peek().offset
             let right = try self.parse_assign_expr(allow_in)
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_SEQ, off))
+            let mut ex = ExprNode.create(EX_SEQ, off)
             ex.a = left
             ex.b = right
             left = self.ast.add_expr(ex)
@@ -1159,7 +1159,7 @@ impl TsParser {
                     arg = try self.parse_assign_expr(allow_in)
                 }
             }
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_YIELD, kw.offset))
+            let mut ex = ExprNode.create(EX_YIELD, kw.offset)
             ex.a = arg
             ex.flags = if is_del { 2 } else { 0 }
             return Ok(self.ast.add_expr(ex))
@@ -1191,12 +1191,12 @@ impl TsParser {
             let lex = self.ast.exprs.iter_get(left as i64)
             if op_tok.kind == TK_ASSIGN && (lex.kind == EX_ARRAY || lex.kind == EX_OBJECT) {
                 let pat = try self.expr_to_assign_pattern(left)
-                let mut pex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_PAT_ASSIGN, op_tok.offset))
+                let mut pex = ExprNode.create(EX_PAT_ASSIGN, op_tok.offset)
                 pex.a = pat
                 pex.b = rhs
                 return Ok(self.ast.add_expr(pex))
             }
-            let mut aex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_ASSIGN, op_tok.offset))
+            let mut aex = ExprNode.create(EX_ASSIGN, op_tok.offset)
             aex.op = op_tok.kind
             aex.a = left
             aex.b = rhs
@@ -1268,7 +1268,7 @@ impl TsParser {
             name: "", is_arrow: true, is_async: is_async, is_generator: false,
             is_expr_body: is_expr, params: params, body_stmt: body_stmt, body_expr: body_expr, offset: off,
         })
-        let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_FUNC, off))
+        let mut ex = ExprNode.create(EX_FUNC, off)
         ex.a = fid
         return Ok(self.ast.add_expr(ex))
     }
@@ -1280,7 +1280,7 @@ impl TsParser {
             let then_e = try self.parse_assign_expr(true)
             let _ = try self.cur.expect_kind(TK_COLON, "':' in conditional expression")
             let else_e = try self.parse_assign_expr(allow_in)
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_COND, off))
+            let mut ex = ExprNode.create(EX_COND, off)
             ex.a = cond
             ex.b = then_e
             ex.c = else_e
@@ -1294,7 +1294,7 @@ impl TsParser {
         while self.cur.at_kind(TK_NULLISH) {
             let tok = self.cur.advance()
             let right = try self.parse_logical_or(allow_in)
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_LOGICAL, tok.offset))
+            let mut ex = ExprNode.create(EX_LOGICAL, tok.offset)
             ex.op = TK_NULLISH
             ex.a = left
             ex.b = right
@@ -1308,7 +1308,7 @@ impl TsParser {
         while self.cur.at_kind(TK_OR_OR) {
             let tok = self.cur.advance()
             let right = try self.parse_logical_and(allow_in)
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_LOGICAL, tok.offset))
+            let mut ex = ExprNode.create(EX_LOGICAL, tok.offset)
             ex.op = TK_OR_OR
             ex.a = left
             ex.b = right
@@ -1322,7 +1322,7 @@ impl TsParser {
         while self.cur.at_kind(TK_AND_AND) {
             let tok = self.cur.advance()
             let right = try self.parse_bit_or(allow_in)
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_LOGICAL, tok.offset))
+            let mut ex = ExprNode.create(EX_LOGICAL, tok.offset)
             ex.op = TK_AND_AND
             ex.a = left
             ex.b = right
@@ -1386,7 +1386,7 @@ impl TsParser {
             let ptok = self.cur.advance()
             let _ = self.cur.advance() // `in`
             let rhs = try self.parse_shift()
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_PRIVATE_IN, ptok.offset))
+            let mut ex = ExprNode.create(EX_PRIVATE_IN, ptok.offset)
             ex.text = ptok.text
             ex.a = rhs
             return Ok(self.ast.add_expr(ex))
@@ -1476,7 +1476,7 @@ impl TsParser {
     }
 
     fn make_bin(self, bop: u16, left: i32, right: i32, off: i32) -> i32 {
-        let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_BINARY, off))
+        let mut ex = ExprNode.create(EX_BINARY, off)
         ex.op = bop
         ex.a = left
         ex.b = right
@@ -1488,7 +1488,7 @@ impl TsParser {
         if t.kind == TK_INC || t.kind == TK_DEC {
             let _ = self.cur.advance()
             let arg = try self.parse_unary()
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_UPDATE, t.offset))
+            let mut ex = ExprNode.create(EX_UPDATE, t.offset)
             ex.op = t.kind
             ex.flags = 2 // prefix
             ex.a = arg
@@ -1501,7 +1501,7 @@ impl TsParser {
                       else if t.kind == TK_PLUS { UN_POS }
                       else if t.kind == TK_BANG { UN_NOT }
                       else { UN_BIT_NOT }
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_UNARY, t.offset))
+            let mut ex = ExprNode.create(EX_UNARY, t.offset)
             ex.op = uop
             ex.a = arg
             return Ok(self.ast.add_expr(ex))
@@ -1510,8 +1510,8 @@ impl TsParser {
             if t.text == "typeof" || t.text == "void" || t.text == "delete" {
                 let _ = self.cur.advance()
                 let arg = try self.parse_unary()
-                let uop = if t.text == "typeof" { UN_TYPEOF } else if t.text == "void" { UN_VOID } else { 99 }
-                let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_UNARY, t.offset))
+                let uop = if t.text == "typeof" { UN_TYPEOF } else if t.text == "void" { UN_VOID } else { 99 as u16 }
+                let mut ex = ExprNode.create(EX_UNARY, t.offset)
                 ex.op = uop
                 ex.a = arg
                 return Ok(self.ast.add_expr(ex))
@@ -1522,7 +1522,7 @@ impl TsParser {
                     let _ = self.ast.has_top_level_await.set(0, 1)
                 }
                 let arg = try self.parse_unary()
-                let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_AWAIT, t.offset))
+                let mut ex = ExprNode.create(EX_AWAIT, t.offset)
                 ex.a = arg
                 return Ok(self.ast.add_expr(ex))
             }
@@ -1530,7 +1530,7 @@ impl TsParser {
         let expr = try self.parse_lhs_expr()
         if !self.cur.peek().newline_before && (self.cur.at_kind(TK_INC) || self.cur.at_kind(TK_DEC)) {
             let up = self.cur.advance()
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_UPDATE, up.offset))
+            let mut ex = ExprNode.create(EX_UPDATE, up.offset)
             ex.op = up.kind
             ex.flags = 0 // postfix
             ex.a = expr
@@ -1551,7 +1551,7 @@ impl TsParser {
                 let callee = try self.parse_member_base()
                 let _ = self.cur.try_skip_call_type_args()
                 let args = if self.cur.at_kind(TK_LPAREN) { try self.parse_arg_list() } else { Vec[i32].new() }
-                let mut nex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_NEW, off))
+                let mut nex = ExprNode.create(EX_NEW, off)
                 nex.a = callee
                 nex.list = args
                 expr = self.ast.add_expr(nex)
@@ -1570,7 +1570,7 @@ impl TsParser {
         while true {
             if self.cur.eat_kind(TK_DOT) {
                 let ptok = self.cur.advance()
-                let mut mex = self.ast.exprs.iter_get(self.ast.simple_expr(if ptok.kind == TK_PRIVATE_IDENT { EX_PRIVATE_MEMBER } else { EX_MEMBER }, ptok.offset))
+                let mut mex = ExprNode.create(if ptok.kind == TK_PRIVATE_IDENT { EX_PRIVATE_MEMBER } else { EX_MEMBER }, ptok.offset)
                 mex.a = expr
                 mex.text = ptok.text
                 expr = self.ast.add_expr(mex)
@@ -1578,7 +1578,7 @@ impl TsParser {
                 let off = self.cur.peek().offset
                 let idx = try self.parse_expr(true)
                 let _ = try self.cur.expect_kind(TK_RBRACKET, "']'")
-                let mut iex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_INDEX, off))
+                let mut iex = ExprNode.create(EX_INDEX, off)
                 iex.a = expr
                 iex.b = idx
                 expr = self.ast.add_expr(iex)
@@ -1611,7 +1611,7 @@ impl TsParser {
                 if self.cur.at_kind(TK_LPAREN) {
                     let off = self.cur.peek().offset
                     let args = try self.parse_arg_list()
-                    let mut cex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_CALL, off))
+                    let mut cex = ExprNode.create(EX_CALL, off)
                     cex.a = expr
                     cex.flags = 1
                     cex.list = args
@@ -1622,7 +1622,7 @@ impl TsParser {
                     let off = self.cur.peek().offset
                     let idx = try self.parse_expr(true)
                     let _ = try self.cur.expect_kind(TK_RBRACKET, "']'")
-                    let mut iex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_INDEX, off))
+                    let mut iex = ExprNode.create(EX_INDEX, off)
                     iex.a = expr
                     iex.b = idx
                     iex.flags = 1
@@ -1630,7 +1630,7 @@ impl TsParser {
                     continue
                 }
                 let ptok = self.cur.advance()
-                let mut mex = self.ast.exprs.iter_get(self.ast.simple_expr(if ptok.kind == TK_PRIVATE_IDENT { EX_PRIVATE_MEMBER } else { EX_MEMBER }, ptok.offset))
+                let mut mex = ExprNode.create(if ptok.kind == TK_PRIVATE_IDENT { EX_PRIVATE_MEMBER } else { EX_MEMBER }, ptok.offset)
                 mex.a = expr
                 mex.text = ptok.text
                 mex.flags = 1
@@ -1640,7 +1640,7 @@ impl TsParser {
 
             if self.cur.eat_kind(TK_DOT) {
                 let ptok = self.cur.advance()
-                let mut mex = self.ast.exprs.iter_get(self.ast.simple_expr(if ptok.kind == TK_PRIVATE_IDENT { EX_PRIVATE_MEMBER } else { EX_MEMBER }, ptok.offset))
+                let mut mex = ExprNode.create(if ptok.kind == TK_PRIVATE_IDENT { EX_PRIVATE_MEMBER } else { EX_MEMBER }, ptok.offset)
                 mex.a = expr
                 mex.text = ptok.text
                 expr = self.ast.add_expr(mex)
@@ -1650,7 +1650,7 @@ impl TsParser {
                 let off = self.cur.peek().offset
                 let idx = try self.parse_expr(true)
                 let _ = try self.cur.expect_kind(TK_RBRACKET, "']'")
-                let mut iex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_INDEX, off))
+                let mut iex = ExprNode.create(EX_INDEX, off)
                 iex.a = expr
                 iex.b = idx
                 expr = self.ast.add_expr(iex)
@@ -1659,7 +1659,7 @@ impl TsParser {
             if self.cur.at_kind(TK_LPAREN) {
                 let off = self.cur.peek().offset
                 let args = try self.parse_arg_list()
-                let mut cex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_CALL, off))
+                let mut cex = ExprNode.create(EX_CALL, off)
                 cex.a = expr
                 cex.list = args
                 expr = self.ast.add_expr(cex)
@@ -1668,7 +1668,7 @@ impl TsParser {
             if self.cur.at_kind(TK_TMPL_NOSUB) || self.cur.at_kind(TK_TMPL_HEAD) {
                 let off = self.cur.peek().offset
                 let tmpl_id = try self.parse_template_literal()
-                let mut tex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_TAGGED_TEMPLATE, off))
+                let mut tex = ExprNode.create(EX_TAGGED_TEMPLATE, off)
                 tex.a = expr
                 tex.b = tmpl_id
                 expr = self.ast.add_expr(tex)
@@ -1686,7 +1686,7 @@ impl TsParser {
             if self.cur.eat_kind(TK_ELLIPSIS) {
                 let off = self.cur.peek().offset
                 let inner = try self.parse_assign_expr(true)
-                let mut sp = self.ast.exprs.iter_get(self.ast.simple_expr(EX_SPREAD, off))
+                let mut sp = ExprNode.create(EX_SPREAD, off)
                 sp.a = inner
                 args.push(self.ast.add_expr(sp))
             } else {
@@ -1703,29 +1703,29 @@ impl TsParser {
         if t.kind == TK_NUMBER {
             let _ = self.cur.advance()
             if t.is_int_lit {
-                let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_INT, t.offset))
+                let mut ex = ExprNode.create(EX_INT, t.offset)
                 ex.int_val = t.int_val
                 return Ok(self.ast.add_expr(ex))
             }
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_FLOAT, t.offset))
+            let mut ex = ExprNode.create(EX_FLOAT, t.offset)
             ex.num_val = t.num_val
             return Ok(self.ast.add_expr(ex))
         }
         if t.kind == TK_BIGINT {
             let _ = self.cur.advance()
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_BIGINT, t.offset))
+            let mut ex = ExprNode.create(EX_BIGINT, t.offset)
             ex.int_val = t.int_val
             return Ok(self.ast.add_expr(ex))
         }
         if t.kind == TK_STRING {
             let _ = self.cur.advance()
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_STRING, t.offset))
+            let mut ex = ExprNode.create(EX_STRING, t.offset)
             ex.text = t.text
             return Ok(self.ast.add_expr(ex))
         }
         if t.kind == TK_REGEXP {
             let _ = self.cur.advance()
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_REGEXP, t.offset))
+            let mut ex = ExprNode.create(EX_REGEXP, t.offset)
             ex.text = t.text
             ex.aux_text = t.aux_text
             return Ok(self.ast.add_expr(ex))
@@ -1748,7 +1748,7 @@ impl TsParser {
         if t.kind == TK_IDENT {
             if t.text == "true" || t.text == "false" {
                 let _ = self.cur.advance()
-                let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_BOOL, t.offset))
+                let mut ex = ExprNode.create(EX_BOOL, t.offset)
                 ex.int_val = if t.text == "true" { 1 } else { 0 }
                 return Ok(self.ast.add_expr(ex))
             }
@@ -1768,13 +1768,13 @@ impl TsParser {
                 let _ = self.cur.advance()
                 if self.cur.at_kind(TK_LPAREN) {
                     let args = try self.parse_arg_list()
-                    let mut sex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_SUPER_CALL, t.offset))
+                    let mut sex = ExprNode.create(EX_SUPER_CALL, t.offset)
                     sex.list = args
                     return Ok(self.ast.add_expr(sex))
                 }
                 let _ = try self.cur.expect_kind(TK_DOT, "'.' or '(' after super")
                 let prop = self.cur.advance().text
-                let mut pex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_SUPER_PROP, t.offset))
+                let mut pex = ExprNode.create(EX_SUPER_PROP, t.offset)
                 pex.text = prop
                 return Ok(self.ast.add_expr(pex))
             }
@@ -1789,7 +1789,7 @@ impl TsParser {
                 return self.parse_class_expr_or_decl(false)
             }
             let _ = self.cur.advance()
-            let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_IDENT, t.offset))
+            let mut ex = ExprNode.create(EX_IDENT, t.offset)
             ex.text = t.text
             return Ok(self.ast.add_expr(ex))
         }
@@ -1817,7 +1817,7 @@ impl TsParser {
                 }
             }
         }
-        let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_TEMPLATE, first.offset))
+        let mut ex = ExprNode.create(EX_TEMPLATE, first.offset)
         ex.list = exprs
         ex.cooked_parts = cooked
         ex.raw_parts = raw
@@ -1835,7 +1835,7 @@ impl TsParser {
             if self.cur.eat_kind(TK_ELLIPSIS) {
                 let off = self.cur.peek().offset
                 let inner = try self.parse_assign_expr(true)
-                let mut sp = self.ast.exprs.iter_get(self.ast.simple_expr(EX_SPREAD, off))
+                let mut sp = ExprNode.create(EX_SPREAD, off)
                 sp.a = inner
                 elems.push(self.ast.add_expr(sp))
             } else {
@@ -1844,7 +1844,7 @@ impl TsParser {
             if !self.cur.eat_kind(TK_COMMA) { break }
         }
         let _ = try self.cur.expect_kind(TK_RBRACKET, "']'")
-        let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_ARRAY, open.offset))
+        let mut ex = ExprNode.create(EX_ARRAY, open.offset)
         ex.list = elems
         return Ok(self.ast.add_expr(ex))
     }
@@ -1902,7 +1902,7 @@ impl TsParser {
                     name: key_name, is_arrow: false, is_async: is_async, is_generator: is_gen,
                     is_expr_body: false, params: params, body_stmt: body, body_expr: -1, offset: p_off,
                 })
-                let mut fex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_FUNC, p_off))
+                let mut fex = ExprNode.create(EX_FUNC, p_off)
                 fex.a = fid
                 let fn_expr_id = self.ast.add_expr(fex)
                 let final_kind = if pkind == PROP_INIT { PROP_METHOD } else { pkind }
@@ -1912,12 +1912,12 @@ impl TsParser {
                 props.push(ObjLitProp { kind: PROP_INIT, key_name: key_name, key_expr: key_expr, val_expr: val_e })
             } else {
                 // Shorthand `{ x }` or `{ x = 1 }` (for destructuring pattern conversion)
-                let mut id_ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_IDENT, p_off))
+                let mut id_ex = ExprNode.create(EX_IDENT, p_off)
                 id_ex.text = key_name
                 let mut val_e = self.ast.add_expr(id_ex)
                 if self.cur.eat_kind(TK_ASSIGN) {
                     let def_rhs = try self.parse_assign_expr(true)
-                    let mut aex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_ASSIGN, p_off))
+                    let mut aex = ExprNode.create(EX_ASSIGN, p_off)
                     aex.op = TK_ASSIGN
                     aex.a = val_e
                     aex.b = def_rhs
@@ -1928,7 +1928,7 @@ impl TsParser {
             if !self.cur.eat_kind(TK_COMMA) { break }
         }
         let _ = try self.cur.expect_kind(TK_RBRACE, "'}'")
-        let mut ex = self.ast.exprs.iter_get(self.ast.simple_expr(EX_OBJECT, open.offset))
+        let mut ex = ExprNode.create(EX_OBJECT, open.offset)
         ex.obj_props = props
         return Ok(self.ast.add_expr(ex))
     }

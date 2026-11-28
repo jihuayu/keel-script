@@ -2556,7 +2556,7 @@ impl ModuleCompiler {
         return Err(ScriptError.syntax(self.file, 1, 1, "Invalid increment/decrement target"))
     }
 
-    fn assign_op_to_bin(op: u16) -> u16 {
+    fn assign_op_to_bin(self, op: u16) -> u16 {
         if op == TK_PLUS_EQ { return BIN_ADD }
         if op == TK_MINUS_EQ { return BIN_SUB }
         if op == TK_STAR_EQ { return BIN_MUL }
@@ -2628,7 +2628,7 @@ impl ModuleCompiler {
         }
 
         // Compound arithmetic/bitwise assignment (`+=`, `-=`, etc.)
-        let bop = assign_op_to_bin(ex.op)
+        let bop = self.assign_op_to_bin(ex.op)
         if lhs.kind == EX_IDENT {
             let old_r = self.alloc_reg()
             try self.emit_load_named_var(lhs.text, old_r, off)

@@ -267,20 +267,32 @@ impl AstArena {
     }
 
     pub fn simple_expr(self, kind: u8, offset: i32) -> i32 {
-        return self.add_expr(ExprNode {
+        return self.add_expr(ExprNode.create(kind, offset))
+    }
+
+    pub fn simple_stmt(self, kind: u8, offset: i32) -> i32 {
+        return self.add_stmt(StmtNode.create(kind, offset))
+    }
+}
+
+impl ExprNode {
+    pub fn create(kind: u8, offset: i32) -> ExprNode {
+        return ExprNode {
             kind: kind, op: 0, flags: 0, offset: offset, int_val: 0, num_val: 0.0,
             text: "", aux_text: "", a: -1, b: -1, c: -1,
             list: Vec[i32].new(), obj_props: Vec[ObjLitProp].new(),
             cooked_parts: Vec[String].new(), raw_parts: Vec[String].new(),
-        })
+        }
     }
+}
 
-    pub fn simple_stmt(self, kind: u8, offset: i32) -> i32 {
-        return self.add_stmt(StmtNode {
+impl StmtNode {
+    pub fn create(kind: u8, offset: i32) -> StmtNode {
+        return StmtNode {
             kind: kind, var_kind: 0, is_exported: false, is_for_await: false,
             offset: offset, label: "", a: -1, b: -1, c: -1, d: -1,
             stmts: Vec[i32].new(), decls: Vec[VarDeclarator].new(),
             cases: Vec[SwitchCase].new(), exports: Vec[ExportSpec].new(),
-        })
+        }
     }
 }
