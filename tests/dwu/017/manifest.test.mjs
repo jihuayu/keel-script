@@ -25,7 +25,11 @@ const TOOLS_ROOT = path.join(ROOT, "tools", "test262_corpus");
 const FIXTURE_ROOT = path.join(HERE, "fixtures", "corpus");
 const CLI = path.join(TOOLS_ROOT, "cli.mjs");
 const FIXTURE_CORPUS_DIGEST =
-  "sha256:cb4a89653d05713f547821422df51f359d813b3f8636c9ebff545a2e537f189a";
+  "sha256:46ba02498767ee369de9305a3f5fd9ee08dc3c9e196409268c8f48e37b589ca4";
+const JSON_FIXTURE = {
+  path: "module/data.json",
+  sha256: "7df4c3a5d2d577e3d08a941a2c77ba83defcee03618320b2e3643854336df3e4",
+};
 
 function errorCode(expectedCode) {
   return (error) => {
@@ -70,9 +74,13 @@ test("the pinned manifest validates provenance, harness, corpus, and shard diges
 
   const report = loadCorpus();
   assert.equal(report.cases.length, 102);
+  assert.deepEqual(report.fixtures, [{
+    path: "es2025/modules/_fixtures/import-attributes.json",
+    sha256: "d5aef823130da7e816ca1323e7e9f74c2892a1aff158f5a070d663fc869293f3",
+  }]);
   assert.equal(
     report.digest,
-    "sha256:cbf283ba1dbe6d2127d544a4ea1176c6bdcf45dded54eae65c49c5c365e3af8a",
+    "sha256:0bd2a39d470b80f0bb7acc50014417c0b701a55af0669adacf94940ff9e8317c",
   );
   assert.equal(report.shards.length, 8);
   assert.equal(
@@ -223,6 +231,8 @@ test("malformed and corrupted manifests are rejected before corpus loading", (t)
 test("the golden fixture corpus loads with exclusions and deterministic shards", () => {
   const manifest = structuredClone(loadManifest());
   manifest.corpus.expectedDigest = FIXTURE_CORPUS_DIGEST;
+  manifest.corpus.fixtures = [JSON_FIXTURE];
+  manifest.corpus.includeExtensions.push(".json");
 
   const report = loadCorpus({
     manifest,
@@ -231,6 +241,7 @@ test("the golden fixture corpus loads with exclusions and deterministic shards",
   });
   assert.equal(report.corpusRoot, FIXTURE_ROOT);
   assert.equal(report.cases.length, 6);
+  assert.deepEqual(report.fixtures, [JSON_FIXTURE]);
   assert.equal(report.digest, FIXTURE_CORPUS_DIGEST);
   assert.equal(report.cases.some((testCase) => testCase.path.includes("_fixtures")), false);
   assert.deepEqual(report.cases.map((testCase) => testCase.path), [
@@ -254,6 +265,41 @@ test("the golden fixture corpus loads with exclusions and deterministic shards",
   ]);
 });
 
+test("missing, modified, or unpinned runtime fixture files invalidate the corpus", (t) => {
+  const corpusDir = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-test262-fixtures-"));
+  t.after(() => fs.rmSync(corpusDir, { recursive: true, force: true }));
+  fs.cpSync(FIXTURE_ROOT, corpusDir, { recursive: true });
+
+  const manifest = structuredClone(loadManifest());
+  manifest.corpus.expectedDigest = FIXTURE_CORPUS_DIGEST;
+  manifest.corpus.fixtures = [JSON_FIXTURE];
+  const options = { manifest, corpusDir };
+  const fixturePath = path.join(corpusDir, JSON_FIXTURE.path);
+
+  fs.appendFileSync(fixturePath, "\n");
+  assert.throws(() => loadCorpus(options), errorCode("ERR_TEST262_CORPUS_FIXTURE_DIGEST"));
+  manifest.corpus.fixtures = [{
+    path: JSON_FIXTURE.path,
+    sha256: sha256(fs.readFileSync(fixturePath)),
+  }];
+  assert.throws(() => loadCorpus(options), errorCode("ERR_TEST262_CORPUS_DIGEST"));
+
+  manifest.corpus.fixtures = [];
+  assert.throws(() => loadCorpus(options), errorCode("ERR_TEST262_CORPUS_DIGEST"));
+
+  manifest.corpus.fixtures = [JSON_FIXTURE];
+  fs.unlinkSync(fixturePath);
+  assert.throws(() => loadCorpus(options), errorCode("ERR_TEST262_CORPUS_FIXTURE_FILE"));
+
+  const alias = "_fixtures/linked-module";
+  fs.symlinkSync(path.join(FIXTURE_ROOT, "module"), path.join(corpusDir, alias), "dir");
+  manifest.corpus.fixtures = [{ ...JSON_FIXTURE, path: `${alias}/data.json` }];
+  assert.throws(() => loadCorpus(options), {
+    code: "ERR_TEST262_CORPUS_FIXTURE_FILE",
+    message: /symbolic links are not allowed/,
+  });
+});
+
 test("the CLI validates and filters the pinned corpus", () => {
   const validation = spawnSync(process.execPath, [CLI, "validate", "--json"], {
     cwd: ROOT,
@@ -266,6 +312,7 @@ test("the CLI validates and filters the pinned corpus", () => {
   assert.equal(report.ok, true);
   assert.equal(report.upstream.commit, "4e4505c343d64b3c25da2338f2594504b0728594");
   assert.equal(report.corpus.cases, 102);
+  assert.equal(report.corpus.fixtures.length, 1);
   assert.equal(report.harness.files.length, 3);
   assert.equal(report.harness.files[0].upstreamPath, "harness/assert.js");
 
@@ -294,6 +341,7 @@ test("the corpus loader enforces manifest flag groups", (t) => {
   t.after(() => fs.rmSync(corpusDir, { recursive: true, force: true }));
 
   const manifest = structuredClone(loadManifest());
+  manifest.corpus.fixtures = [];
   manifest.flags.mutuallyExclusive.push(["async", "generated", "module"]);
   const casePath = path.join(corpusDir, "case.js");
   fs.writeFileSync(casePath, "/*---\nflags: [module]\n---*/\n");
@@ -310,18 +358,20 @@ test("case hashes cover original bytes and malformed UTF-8 fails before parsing"
   const corpusDir = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-test262-encoding-"));
   t.after(() => fs.rmSync(corpusDir, { recursive: true, force: true }));
 
+  const manifest = structuredClone(loadManifest());
+  manifest.corpus.fixtures = [];
   const casePath = path.join(corpusDir, "case.js");
   const header = "\uFEFF/*---\r\n---*/\r\n// ";
   const valid = Buffer.from(`${header}\uFFFD\r\n`);
   fs.writeFileSync(casePath, valid);
-  const report = buildCorpus({ corpusDir });
+  const report = buildCorpus({ manifest, corpusDir });
   assert.equal(report.cases[0].sourceSha256, sha256(valid));
   assert.equal(report.cases[0].source, valid.toString("utf8"));
 
   const invalid = Buffer.concat([Buffer.from(header), Buffer.from([0xff]), Buffer.from("\r\n")]);
   assert.equal(invalid.toString("utf8"), valid.toString("utf8"));
   fs.writeFileSync(casePath, invalid);
-  assert.throws(() => buildCorpus({ corpusDir }), errorCode("ERR_TEST262_CASE_ENCODING"));
+  assert.throws(() => buildCorpus({ manifest, corpusDir }), errorCode("ERR_TEST262_CASE_ENCODING"));
 });
 
 test("pinned paths reject symlink components even when target bytes match", (t) => {

@@ -67,14 +67,20 @@ function loadFixtureCases() {
 
 test("the golden corpus digest is stable across discovery and metadata ordering", () => {
   const cases = loadFixtureCases();
+  const jsonPath = "module/data.json";
+  const fixtures = [{
+    path: jsonPath,
+    sha256: sha256(fs.readFileSync(path.join(FIXTURE_ROOT, jsonPath))),
+  }];
   assert.equal(cases.length, 6);
+  const digest = computeCorpusDigest(cases, fixtures);
   assert.equal(
-    computeCorpusDigest(cases),
-    "sha256:cb4a89653d05713f547821422df51f359d813b3f8636c9ebff545a2e537f189a",
+    digest,
+    "sha256:46ba02498767ee369de9305a3f5fd9ee08dc3c9e196409268c8f48e37b589ca4",
   );
 
   const reversed = [...cases].reverse();
-  assert.equal(computeCorpusDigest(reversed), computeCorpusDigest(cases));
+  assert.equal(computeCorpusDigest(reversed, fixtures), digest);
 
   const reorderedMetadata = cases.map((testCase) => ({
     ...testCase,
@@ -82,7 +88,7 @@ test("the golden corpus digest is stable across discovery and metadata ordering"
     flags: [...testCase.flags].reverse(),
     locale: [...testCase.locale].reverse(),
   }));
-  assert.equal(computeCorpusDigest(reorderedMetadata), computeCorpusDigest(cases));
+  assert.equal(computeCorpusDigest(reorderedMetadata, fixtures), digest);
   assert.deepEqual(sortedCasePaths(reversed).map((testCase) => testCase.path),
     cases.map((testCase) => testCase.path));
 });

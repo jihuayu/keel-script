@@ -80,6 +80,12 @@ test("golden fixtures cover positive, negative, async, module, and feature-gated
   assert.deepEqual(gated.features, ["Set.prototype.union", "set-methods"]);
 });
 
+test("the golden module resolves its JSON import", async () => {
+  const moduleUrl = new URL("./fixtures/corpus/module/import-attributes.js", import.meta.url);
+  const { answer } = await import(moduleUrl);
+  assert.equal(answer, 42);
+});
+
 test("leading comments, a BOM, block scalars, quoting, and inline collections parse deterministically", () => {
   const source = `\uFEFF// SPDX-FileCopyrightText: Example
 /* SPDX-License-Identifier: BSD-3-Clause */

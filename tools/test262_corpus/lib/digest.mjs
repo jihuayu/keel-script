@@ -134,12 +134,19 @@ export function sortedCasePaths(cases) {
   });
 }
 
-export function computeCorpusDigest(cases) {
+export function computeCorpusDigest(cases, fixtures = []) {
   const descriptors = sortedCasePaths(cases).map(createCaseDescriptor);
-  return taggedSha256(canonicalJson({
-    schema: "kovar.test262.corpus.v1",
+  const input = {
+    schema: fixtures.length === 0 ? "kovar.test262.corpus.v1" : "kovar.test262.corpus.v2",
     cases: descriptors,
-  }));
+  };
+  if (fixtures.length !== 0) {
+    input.fixtures = sortedCasePaths(fixtures).map((file) => ({
+      path: normalizeCorpusPath(file.path),
+      sha256: file.sha256,
+    }));
+  }
+  return taggedSha256(canonicalJson(input));
 }
 
 export function computeHarnessDigest(files, { repository, commit }) {

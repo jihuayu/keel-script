@@ -187,6 +187,7 @@
         "includeExtensions",
         "excludeNamePrefixes",
         "excludeNameSuffixes",
+        "fixtures",
         "shards",
         "expectedDigest"
       ],
@@ -202,6 +203,23 @@
         },
         "excludeNameSuffixes": {
           "$ref": "#/$defs/sortedUniqueStrings"
+        },
+        "fixtures": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "sha256"],
+            "properties": {
+              "path": {
+                "$ref": "#/$defs/relativePath"
+              },
+              "sha256": {
+                "$ref": "#/$defs/sha256Hex"
+              }
+            }
+          }
         },
         "shards": {
           "type": "integer",

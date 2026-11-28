@@ -7,8 +7,9 @@ access and executes no corpus code.
 ## Pinned Inputs
 
 - `corpus_manifest.json` records the upstream `tc39/test262` commit, license,
-  feature-tag catalog, standard harness files, discovery rules, shard count,
-  and the expected digest of the curated corpus in `tests/test262/cases`.
+  feature-tag catalog, standard harness files, runtime fixtures, discovery
+  rules, shard count, and the expected digest of the curated corpus in
+  `tests/test262/cases`.
 - `harness/assert.js`, `harness/sta.js`, and `harness/doneprintHandle.js` are
   the unmodified upstream harness files at that commit.
 - `features.txt` and `LICENSE.test262` are byte-identical copies of the
@@ -21,8 +22,11 @@ local and upstream paths and byte digests to the upstream repository and
 commit. The license and feature catalog URLs must point to their respective
 files at that commit. The corpus digest covers sorted case descriptors containing
 the POSIX relative path, source digest, normalized frontmatter, and negative
-expectation. Feature, flag, and locale ordering do not affect the digest;
-`includes` order is preserved because it is execution-significant.
+expectation. It also covers the sorted paths and byte digests of runtime
+dependencies declared in `corpus.fixtures`. Fixture files are verified
+separately and omitted from case lists and shard assignment. Feature, flag,
+and locale ordering are normalized for the digest. The loader preserves
+`includes` order because it is execution-significant.
 
 Shard assignment is stable for a fixed shard count. Each case is assigned by
 the first 48 bits of `SHA-256(relativePath)` modulo the shard count, then each

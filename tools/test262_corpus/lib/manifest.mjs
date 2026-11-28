@@ -194,21 +194,15 @@ function resolveContainedPath(baseDirectory, relativePath, field, options) {
   return realPath;
 }
 
-function readPinnedFile(filePath, field, manifestPath, code) {
+function readPinnedFile(filePath, field, options) {
   let stats;
   try {
     stats = fs.lstatSync(filePath);
   } catch {
-    manifestFail(`cannot read ${field} at ${filePath}`, {
-      manifestPath,
-      code,
-    });
+    manifestFail(`cannot read ${field} at ${filePath}`, options);
   }
   if (!stats.isFile() || stats.isSymbolicLink()) {
-    manifestFail(`${field} must be a regular file: ${filePath}`, {
-      manifestPath,
-      code,
-    });
+    manifestFail(`${field} must be a regular file: ${filePath}`, options);
   }
   return fs.readFileSync(filePath);
 }
@@ -429,6 +423,7 @@ export function validateManifest(manifest, {
       "includeExtensions",
       "excludeNamePrefixes",
       "excludeNameSuffixes",
+      "fixtures",
       "shards",
       "expectedDigest",
     ],
@@ -462,6 +457,21 @@ export function validateManifest(manifest, {
     manifestPath,
     { sorted: true },
   );
+  if (!Array.isArray(manifest.corpus.fixtures)) {
+    manifestFail("'corpus.fixtures' must be an array", { manifestPath });
+  }
+  manifest.corpus.fixtures.forEach((file, index) => {
+    const field = `corpus.fixtures[${index}]`;
+    requireObject(file, field, manifestPath);
+    checkKeys(file, ["path", "sha256"], [], field, manifestPath);
+    requireRelativePath(file.path, `${field}.path`, manifestPath);
+    requireString(file.sha256, `${field}.sha256`, manifestPath, { pattern: SHA256_HEX });
+    if (index > 0 && compareText(manifest.corpus.fixtures[index - 1].path, file.path) >= 0) {
+      manifestFail("'corpus.fixtures' must have unique paths sorted lexicographically", {
+        manifestPath,
+      });
+    }
+  });
   if (!Number.isInteger(manifest.corpus.shards) ||
       manifest.corpus.shards < 1 ||
       manifest.corpus.shards > 1024) {
@@ -503,25 +513,22 @@ export function verifyProvenance(manifest, {
 } = {}) {
   verifyUpstreamUrls(manifest, manifestPath);
   const baseDirectory = fs.realpathSync(path.dirname(path.resolve(manifestPath)));
+  const licenseOptions = { manifestPath, code: "ERR_TEST262_LICENSE_FILE" };
+  const catalogOptions = { manifestPath, code: "ERR_TEST262_FEATURE_CATALOG_FILE" };
   const licensePath = resolveContainedPath(
     baseDirectory,
     manifest.license.path,
     "license.path",
-    { manifestPath, code: "ERR_TEST262_LICENSE_FILE" },
+    licenseOptions,
   );
   const catalogPath = resolveContainedPath(
     baseDirectory,
     manifest.featureCatalog.path,
     "featureCatalog.path",
-    { manifestPath, code: "ERR_TEST262_FEATURE_CATALOG_FILE" },
+    catalogOptions,
   );
 
-  const licenseBytes = readPinnedFile(
-    licensePath,
-    "license",
-    manifestPath,
-    "ERR_TEST262_LICENSE_FILE",
-  );
+  const licenseBytes = readPinnedFile(licensePath, "license", licenseOptions);
   const licenseSha256 = sha256(licenseBytes);
   if (licenseSha256 !== manifest.license.sha256) {
     throw new Test262CorpusError(
@@ -533,12 +540,7 @@ export function verifyProvenance(manifest, {
     );
   }
 
-  const catalogBytes = readPinnedFile(
-    catalogPath,
-    "feature catalog",
-    manifestPath,
-    "ERR_TEST262_FEATURE_CATALOG_FILE",
-  );
+  const catalogBytes = readPinnedFile(catalogPath, "feature catalog", catalogOptions);
   const catalogSha256 = sha256(catalogBytes);
   if (catalogSha256 !== manifest.featureCatalog.sourceSha256) {
     throw new Test262CorpusError(
@@ -595,12 +597,7 @@ export function verifyHarness(manifest, {
       `harness.files.${file.path}`,
       options,
     );
-    const bytes = readPinnedFile(
-      filePath,
-      `harness file '${file.path}'`,
-      manifestPath,
-      "ERR_TEST262_HARNESS_FILE",
-    );
+    const bytes = readPinnedFile(filePath, `harness file '${file.path}'`, options);
     const actualSha256 = sha256(bytes);
     if (actualSha256 !== file.sha256) {
       throw new Test262CorpusError(
@@ -661,26 +658,27 @@ export function discoverTest262Files(corpusRoot, manifest) {
   }
 
   const files = [];
+  const fixturePaths = new Set(manifest.corpus.fixtures.map((file) => file.path));
   function walk(directory) {
     const entries = fs.readdirSync(directory, { withFileTypes: true })
       .sort((left, right) => compareText(left.name, right.name));
     for (const entry of entries) {
+      const entryPath = path.join(directory, entry.name);
       if (entry.isSymbolicLink()) {
-        throw new Test262CorpusError(`symbolic links are not allowed in a corpus: ${
-          path.join(directory, entry.name)
-        }`, {
+        throw new Test262CorpusError(`symbolic links are not allowed in a corpus: ${entryPath}`, {
           code: "ERR_TEST262_CORPUS_SYMLINK",
-          source: path.join(directory, entry.name),
+          source: entryPath,
         });
       }
       if (entry.isDirectory()) {
         if (!isExcludedName(entry.name, manifest)) {
-          walk(path.join(directory, entry.name));
+          walk(entryPath);
         }
       } else if (entry.isFile() &&
           !isExcludedName(entry.name, manifest) &&
-          manifest.corpus.includeExtensions.some((extension) => entry.name.endsWith(extension))) {
-        files.push(path.join(directory, entry.name));
+          manifest.corpus.includeExtensions.some((extension) => entry.name.endsWith(extension)) &&
+          !fixturePaths.has(path.relative(corpusRoot, entryPath).split(path.sep).join("/"))) {
+        files.push(entryPath);
       }
     }
   }
@@ -689,6 +687,23 @@ export function discoverTest262Files(corpusRoot, manifest) {
     path.relative(corpusRoot, left).split(path.sep).join("/"),
     path.relative(corpusRoot, right).split(path.sep).join("/"),
   ));
+}
+
+function verifyCorpusFixtures(fixtures, corpusRoot, manifestPath) {
+  const baseDirectory = fs.realpathSync(corpusRoot);
+  const options = { manifestPath, code: "ERR_TEST262_CORPUS_FIXTURE_FILE" };
+  return fixtures.map((file) => {
+    const field = `corpus fixture '${file.path}'`;
+    const filePath = resolveContainedPath(baseDirectory, file.path, field, options);
+    const actualSha256 = sha256(readPinnedFile(filePath, field, options));
+    if (actualSha256 !== file.sha256) {
+      throw new Test262CorpusError(
+        `fixture digest mismatch for ${file.path}: expected ${file.sha256}, got ${actualSha256}`,
+        { code: "ERR_TEST262_CORPUS_FIXTURE_DIGEST", source: filePath },
+      );
+    }
+    return { path: file.path, sha256: actualSha256 };
+  });
 }
 
 export function buildCorpus({
@@ -711,6 +726,7 @@ export function buildCorpus({
   ];
   const knownHarness = manifest.harness.files.map((file) => file.path);
   const files = discoverTest262Files(corpusRoot, manifest);
+  const fixtures = verifyCorpusFixtures(manifest.corpus.fixtures, corpusRoot, absoluteManifestPath);
   const cases = sortedCasePaths(files.map((filePath) => {
     const relativePath = path.relative(corpusRoot, filePath).split(path.sep).join("/");
     let bytes;
@@ -750,7 +766,8 @@ export function buildCorpus({
     corpusRoot,
     files,
     cases,
-    digest: computeCorpusDigest(cases),
+    fixtures,
+    digest: computeCorpusDigest(cases, fixtures),
     shards: computeShardDigests(cases, manifest.corpus.shards),
   };
 }

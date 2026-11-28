@@ -123,6 +123,7 @@ function printValidation(report) {
   console.log(`feature catalog: ${report.provenance.featureCatalog.sha256}`);
   console.log(`harness: ${report.harness.files.length} files ${report.harness.digest}`);
   console.log(`corpus: ${report.cases.length} cases ${report.digest}`);
+  console.log(`corpus fixtures: ${report.fixtures.length} files verified`);
   for (const shard of report.shards) {
     console.log(`shard ${shard.index}: ${shard.count} cases ${shard.digest}`);
   }
@@ -167,6 +168,7 @@ function main(argv) {
         corpus: {
           root: report.corpusRoot,
           cases: report.cases.length,
+          fixtures: report.fixtures,
           digest: report.digest,
           shards: report.shards,
         },
