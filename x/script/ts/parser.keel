@@ -1196,6 +1196,9 @@ impl TsParser {
                 } else {
                     let ie = self.ast.exprs.iter_get(item as i64)
                     if ie.kind == EX_SPREAD {
+                        if i + 1 < ex.list.len() {
+                            return Err(self.cur.err_here("Rest element must be last in array pattern"))
+                        }
                         let inner = try self.expr_to_assign_pattern(ie.a)
                         elems.push(self.ast.add_pat(PatternNode {
                             kind: PAT_REST, name: "", default_expr: -1, expr_target: inner,
@@ -1218,6 +1221,9 @@ impl TsParser {
             while i < ex.obj_props.len() {
                 let op = ex.obj_props.iter_get(i)
                 if op.kind == PROP_SPREAD {
+                    if i + 1 < ex.obj_props.len() {
+                        return Err(self.cur.err_here("Rest property must be last in object pattern"))
+                    }
                     let inner = try self.expr_to_assign_pattern(op.val_expr)
                     props.push(ObjPatProp {
                         key_name: "", key_expr: -1, target_pat: inner, default_expr: -1, is_rest: true,
