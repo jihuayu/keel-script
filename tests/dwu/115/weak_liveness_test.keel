@@ -307,6 +307,32 @@ test "unregister suppresses pending and queued cleanup cells" {
     return
 }
 
+test "reclaimed tokens cannot cancel queued cleanup" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let registry = heap.new_finalization_registry(
+        |_heap: WeakLiveness, _record: CleanupRecord| -> void {},
+    )
+    assert_msg(heap.pin_root(registry), "pin registry")
+
+    let target = heap.new_object()
+    let token = heap.new_object()
+    assert_msg(heap.register(registry, target, 1, Some(token)), "register target")
+    assert_eq(heap.collect_garbage().cleanup_cells_queued, 1)
+    assert_msg(!heap.is_alive(token), "token was reclaimed")
+    assert_eq(heap.unregister(token), 0)
+
+    let replacement = heap.new_object()
+    assert_eq(replacement.index, token.index)
+    assert_msg(heap.is_alive(replacement), "token slot was reused")
+    assert_eq(heap.unregister_in(registry, token), 0)
+    assert_eq(heap.total_unregistered(), 0)
+    assert_eq(heap.canceled_cleanup_count(), 0)
+    assert_eq(heap.queued_cleanup_count(), 1)
+    assert_eq(heap.cleanup_some(registry, -1), 1)
+    assert_eq(heap.total_cleanup_cells_delivered(), 1)
+}
+
 test "delivered cleanup cells are reclaimed under churn" {
     let heap = WeakLiveness.new()
     defer heap.destroy()

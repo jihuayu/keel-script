@@ -733,8 +733,11 @@ impl WeakLiveness {
         )
     }
 
-    /// Cancel every pending or queued cell carrying `token`.
+    /// Cancel every pending or queued cell carrying a live `token`.
     pub fn unregister(self, token: ObjectId) -> i64 {
+        if !self.is_alive(token) {
+            return 0
+        }
         let mut canceled = 0
         let mut index = 0
         while index < self.cleanup_cells.len() {
@@ -763,6 +766,9 @@ impl WeakLiveness {
 
     /// Registry-scoped variant of `unregister`.
     pub fn unregister_in(self, registry: ObjectId, token: ObjectId) -> i64 {
+        if !self.is_alive(token) {
+            return 0
+        }
         let mut canceled = 0
         let mut index = 0
         while index < self.cleanup_cells.len() {
