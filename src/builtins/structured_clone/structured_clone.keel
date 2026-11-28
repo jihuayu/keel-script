@@ -13,8 +13,12 @@ package builtins.structured_clone
 
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
-import std.math.{is_nan, total_cmp_f64}
+import std.math.{is_inf, is_nan, total_cmp_f64}
 import std.text.{byte_at}
+
+extern "c" fn ilogb(value: f64) -> i32
+extern "c" fn scalbn(value: f64, exponent: i32) -> f64
+extern "c" fn keel_collection_hash_string(text: String) -> i64
 
 pub const DEFAULT_MAX_DEPTH: i64 = 128
 pub const DEFAULT_MAX_NODES: i64 = 65536
@@ -637,6 +641,31 @@ impl CloneGraph {
         }
         self.nodes.destroy()
     }
+}
+
+fn hash_collection_key(node: CloneNode, id: i64) -> i64 {
+    return match node.kind {
+        CloneNodeKind.Undefined => 0,
+        CloneNodeKind.Null => 1,
+        CloneNodeKind.Bool => if node.bool_value { 1 } else { 0 },
+        CloneNodeKind.Number => hash_number_key(node.number_value),
+        CloneNodeKind.BigInt => node.int_value,
+        CloneNodeKind.String => unsafe { keel_collection_hash_string(node.text_value) },
+        _ => id,
+    }
+}
+
+fn hash_number_key(value: f64) -> i64 {
+    if value == 0.0 {
+        return 0
+    }
+    if is_nan(value) || is_inf(value) {
+        return 1
+    }
+    // Use both the exact signed significand and the exponent, including for subnormals.
+    let exponent = unsafe { ilogb(value) }
+    let significand = unsafe { scalbn(value, 52 - exponent) } as i64
+    return significand ^ ((exponent as i64) << 53)
 }
 
 fn typed_array_kind_code(kind: TypedArrayKind) -> i64 {
@@ -1372,34 +1401,10 @@ fn deserialize_node(serialized: SerializedGraph, serialized_id: i64, depth: i64,
             try deserialize_properties(serialized, node, depth, state, out, out_id)
         },
         CloneNodeKind.Map => {
-            let mut i = 0
-            while i < node.children.len() {
-                let key = node.children.iter_get(i)
-                let value = node.children.iter_get(i + 1)
-                try state.account_bytes(REFERENCE_OVERHEAD_BYTES * 2)
-                let mapped_key = try deserialize_node(serialized, key, depth + 1, state, out, true)
-                let mapped_value = try deserialize_value(
-                    serialized,
-                    value,
-                    depth + 1,
-                    state,
-                    out,
-                )
-                let target = out.nodes.iter_get(out_id)
-                target.children.push(mapped_key)
-                target.children.push(mapped_value)
-                i += 2
-            }
+            try deserialize_collection(serialized, node, depth, state, out, restored.children)
         },
         CloneNodeKind.Set => {
-            let mut i = 0
-            while i < node.children.len() {
-                let value = node.children.iter_get(i)
-                try state.account_bytes(REFERENCE_OVERHEAD_BYTES)
-                let mapped = try deserialize_node(serialized, value, depth + 1, state, out, true)
-                out.nodes.iter_get(out_id).children.push(mapped)
-                i += 1
-            }
+            try deserialize_collection(serialized, node, depth, state, out, restored.children)
         },
         CloneNodeKind.TypedArray => {
             let buffer_id = node.children.iter_get(0)
@@ -1434,6 +1439,46 @@ fn deserialize_node(serialized: SerializedGraph, serialized_id: i64, depth: i64,
     }
 
     return Ok(out_id)
+}
+
+fn deserialize_collection(serialized: SerializedGraph, node: CloneNode, depth: i64,
+    state: DeserializeState, out: CloneGraph, entries: Vec[i64],
+) -> Result[void, CloneError] {
+    if node.children.len() == 0 {
+        return Ok(void)
+    }
+    let stride = if node.kind == CloneNodeKind.Map { 2 } else { 1 }
+    // Each hash points to the most recent entry, with links for collisions.
+    let seen = HashMap[i64, i64].new()
+    defer seen.destroy()
+    let previous_entries = Vec[i64].new()
+    defer previous_entries.destroy()
+    let mut i = 0
+    while i < node.children.len() {
+        try state.account_bytes(REFERENCE_OVERHEAD_BYTES * stride)
+        let key = node.children.iter_get(i)
+        let mapped_key = try deserialize_node(serialized, key, depth + 1, state, out, true)
+        let hash = hash_collection_key(out.nodes.iter_get(mapped_key), mapped_key)
+        let previous = seen.insert(hash, previous_entries.len()) orelse - 1
+        let mut candidate = previous
+        while candidate >= 0 {
+            if out.keys_same_value_zero(entries.iter_get(candidate * stride), mapped_key) {
+                return Err(clone_error(CloneErrorKind.InvalidGraph,
+                    "serialized " ++ node.kind.name() ++ " contains duplicate entries",
+                ))
+            }
+            candidate = previous_entries.iter_get(candidate)
+        }
+        previous_entries.push(previous)
+        entries.push(mapped_key)
+        if stride == 2 {
+            let value = node.children.iter_get(i + 1)
+            let mapped_value = try deserialize_value(serialized, value, depth + 1, state, out)
+            entries.push(mapped_value)
+        }
+        i += stride
+    }
+    return Ok(void)
 }
 
 fn deserialize_properties(serialized: SerializedGraph, node: CloneNode, depth: i64,

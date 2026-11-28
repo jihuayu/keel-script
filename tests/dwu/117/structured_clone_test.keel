@@ -82,6 +82,18 @@ fn serialized_property_value(graph: SerializedGraph, object: i64, key: String) -
     return -1
 }
 
+fn expect_invalid_serialized_graph(serialized: SerializedGraph, label: String) -> void {
+    match structured_deserialize(serialized) {
+        Ok(clone) => {
+            clone.destroy()
+            assert_msg(false, label ++ ": expected InvalidGraph")
+        },
+        Err(err) => {
+            assert_msg(err.kind == CloneErrorKind.InvalidGraph, label ++ ": " ++ err.format())
+        },
+    }
+}
+
 test "self and mutual cycles preserve identity" {
     let mut source = CloneGraph.new()
     defer source.destroy()
@@ -813,6 +825,74 @@ test "unsafe depth configuration is rejected" {
     options.destroy()
 }
 
+test "deserializer rejects SameValueZero Map keys with distinct node IDs" {
+    let mut source = CloneGraph.new()
+    defer source.destroy()
+    let root = source.add_map()
+    source.set_root(root)
+    source.map_set(root, source.add_number(0.0), source.add_number(-0.0))
+    source.map_set(root, source.add_undefined(), source.add_undefined())
+    source.map_set(root, source.add_number(0.0 / 0.0), source.add_number(0.0 / 0.0))
+    source.map_set(root, source.add_string("key"), source.add_string("key"))
+
+    let options = CloneOptions.standard()
+    defer options.destroy()
+    let serialized = structured_serialize(source, options) catch |err| {
+        assert_msg(false, "Map duplicate fixture: " ++ err.format())
+        return
+    }
+    defer serialized.destroy()
+    let clone = structured_deserialize(serialized) catch |err| {
+        assert_msg(false, "unique Map fixture: " ++ err.format())
+        return
+    }
+    defer clone.destroy()
+    assert_eq(clone.nodes.iter_get(clone.root).children.len(), 8)
+
+    let entries = serialized.nodes.iter_get(serialized.root).value.children
+    let valid_length = entries.len()
+    let mut i = 1
+    while i < valid_length {
+        let duplicate = entries.iter_get(i)
+        assert_msg(duplicate != entries.iter_get(i - 1), "fixture uses distinct node IDs")
+        entries.push(duplicate)
+        entries.push(duplicate)
+        expect_invalid_serialized_graph(serialized, "duplicate Map key")
+        let _ = entries.pop()
+        let _ = entries.pop()
+        i += 2
+    }
+}
+
+test "deserializer rejects repeated Set member IDs" {
+    let mut source = CloneGraph.new()
+    defer source.destroy()
+    let root = source.add_set()
+    source.set_root(root)
+    source.set_add(root, source.add_object())
+    source.set_add(root, source.add_object())
+
+    let options = CloneOptions.standard()
+    defer options.destroy()
+    let serialized = structured_serialize(source, options) catch |err| {
+        assert_msg(false, "Set duplicate fixture: " ++ err.format())
+        return
+    }
+    defer serialized.destroy()
+    let clone = structured_deserialize(serialized) catch |err| {
+        assert_msg(false, "unique Set fixture: " ++ err.format())
+        return
+    }
+    defer clone.destroy()
+    let members = clone.nodes.iter_get(clone.root).children
+    assert_eq(members.len(), 2)
+    assert_msg(members.iter_get(0) != members.iter_get(1), "distinct objects remain distinct")
+
+    let serialized_members = serialized.nodes.iter_get(serialized.root).value.children
+    serialized_members.push(serialized_members.iter_get(0))
+    expect_invalid_serialized_graph(serialized, "duplicate Set member")
+}
+
 test "malformed serialized graphs fail cleanly" {
     let mut source = CloneGraph.new()
     defer source.destroy()
@@ -826,15 +906,5 @@ test "malformed serialized graphs fail cleanly" {
     }
     defer serialized.destroy()
     serialized.nodes.iter_get(serialized.root).value.children.clear()
-    match structured_deserialize(serialized) {
-        Ok(clone) => {
-            clone.destroy()
-            assert_msg(false, "malformed serialized Error was accepted")
-        },
-        Err(err) => {
-            assert_msg(err.kind == CloneErrorKind.InvalidGraph,
-                "malformed serialized Error: " ++ err.format(),
-            )
-        },
-    }
+    expect_invalid_serialized_graph(serialized, "malformed serialized Error")
 }
