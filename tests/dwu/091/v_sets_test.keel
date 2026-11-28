@@ -273,6 +273,24 @@ test "class string disjunctions" {
     expect_error("[\\q{\\q{}}]", "v", ParseErrorKind.InvalidEscape, "q nested disjunction")
 }
 
+test "class strings preserve NUL through parsing and case folding" {
+    let exact = must_parse("[\\q{A\\u{0}B|\\u{0}X|\\u{0}}]", "v")
+    defer exact.destroy()
+    assert_eq(exact.string_len(), 2)
+    require_code(exact, 0, true, "single NUL normalizes to a code point")
+    require_string(exact, "A\0B", true, "q preserves embedded NUL")
+    require_string(exact, "\0X", true, "q preserves leading NUL")
+    require_string(exact, "A", false, "q does not match a truncated string")
+    require_string(exact, "", false, "q does not turn leading NUL into an empty string")
+
+    let folded = must_parse("[\\q{Ab\\u{0}ẞ}]", "iv")
+    defer folded.destroy()
+    require_string(folded, "ab\0ß", true, "iv folds on both sides of NUL")
+    assert(folded.contains_string_caseless("aB\0ẞ"))
+    assert(!folded.contains_string_caseless("aB\0X"))
+    assert(!folded.contains_string_caseless("aB"))
+}
+
 test "negated classes reject static string content" {
     expect_error("[^\\q{ab}]", "v", ParseErrorKind.NegatedStringClass, "top negated string")
     expect_error("[^\\q{}]", "v", ParseErrorKind.NegatedStringClass, "top negated empty string")

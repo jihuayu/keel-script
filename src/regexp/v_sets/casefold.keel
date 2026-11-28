@@ -7,9 +7,9 @@
 
 package regexp.v_sets
 
-import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new}
+import std.internal.rt.{keel_buf_free, keel_buf_new}
 
-import codepoints.{byte_len, push_code_point, scalar_at}
+import codepoints.{byte_len, push_code_point, scalar_at, take_buffer_string}
 
 pub const FOLD_RUN_COUNT: i64 = 697
 
@@ -758,5 +758,5 @@ pub fn simple_fold_string(text: String) -> String {
         push_code_point(buffer, simple_fold(scalar.code))
         position += scalar.width
     }
-    return unsafe { keel_buf_as_str(buffer) } ++ ""
+    return take_buffer_string(buffer)
 }

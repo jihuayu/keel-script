@@ -4,9 +4,11 @@ package regexp.v_sets
 
 import std.collections.{Vec}
 import std.internal.rt.{
-    byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte,
-    keel_str_byte_at, keel_str_byte_len,
+    byte_slice_raw, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_str_byte_at,
+    keel_str_byte_len,
 }
+
+extern "c" fn keel_buf_take_text_value(buffer: i64) -> i64
 
 pub struct Utf8Scalar {
     pub code: i64,
@@ -107,6 +109,12 @@ pub fn push_code_point(buffer: i64, code: i64) -> void {
     }
 }
 
+// Copy the buffer by byte length and reset it. Load the String value before
+// the caller frees the buffer that holds its descriptor.
+pub fn take_buffer_string(buffer: i64) -> String {
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+}
+
 pub fn from_code_points(values: Vec[i64]) -> String {
     defer values.destroy()
     let buffer = unsafe { keel_buf_new() }
@@ -116,7 +124,7 @@ pub fn from_code_points(values: Vec[i64]) -> String {
         push_code_point(buffer, values.iter_get(index))
         index += 1
     }
-    return unsafe { keel_buf_as_str(buffer) } ++ ""
+    return take_buffer_string(buffer)
 }
 
 pub fn count(text: String) -> i64 {
