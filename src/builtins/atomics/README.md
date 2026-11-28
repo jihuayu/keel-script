@@ -1,0 +1,61 @@
+# Atomics builtins
+
+`builtins.atomics` models the ECMA-262 `Atomics` namespace on top of
+`vm.shared_memory`. The model keeps JavaScript argument conversion, receiver
+validation, waiter queues, and observable waitAsync settlement separate from
+the host VM binding.
+
+## Receivers
+
+`TypedArrayView` wraps `SharedArrayBuffer`-style storage or a non-shared
+ArrayBuffer model. `TypedArrayView.shared` creates a fixed integer view over a
+`SharedBuffer`; `TypedArrayView.exclusive` creates a mutex-protected,
+non-shared backing store. `detached` and `out_of_bounds` construct the
+corresponding invalid receiver states for conformance tests.
+
+`validate_integer(false)` applies `ValidateIntegerTypedArray` for numeric
+Atomics: detached and out-of-bounds views throw `TypeError`, and only
+unclamped integer views are accepted. `validate_integer(true)` additionally
+requires `Int32Array` or `BigInt64Array` backed by shared memory.
+
+## Operations
+
+`Atomics.is_lock_free`, `load`, `store`, `compare_exchange`, `exchange`, `add`,
+`sub`, `and`, `or`, `xor`, and `pause` mirror the namespace methods using Keel
+snake_case names. `AtomicsValue` provides the JavaScript primitive cases used
+by argument coercion:
+
+- index conversion is `ToIndex` and happens before operand or timeout
+  conversion;
+- BigInt views require BigInt operands, while Number-indexed views reject
+  BigInt operands;
+- `store` returns the coerced value before element-width narrowing, matching
+  the JavaScript result;
+- loads and fetch operations return the value exposed by the typed-array
+  element type.
+
+Object and symbol coercion is represented as an immediate `TypeError` because
+this builtin layer does not execute host JavaScript user code. `BigUint64`
+results use the same 64-bit pattern in an `i64`.
+
+## Waiting
+
+`Atomics.wait` returns `WaitResult.Ok`, `NotEqual`, or `TimedOut`.
+`Atomics.notify` converts an omitted count to `+Infinity`, clamps negative
+counts to zero, and delegates to the shared-memory FIFO queue. Both operations
+require a waitable shared view and validate the index before coercing values.
+
+`Atomics.wait_async` returns `WaitAsyncResult.Synchronous` for the zero-timeout
+and expected-value-mismatch paths, or `WaitAsyncResult.Asynchronous` with a
+`WaitAsyncPromise`. The promise starts pending and is settled by `poll()` or
+`await_result()`:
+
+- notify produces a fulfilled `Ok` value;
+- an elapsed deadline produces a fulfilled `TimedOut` value;
+- host cancellation or `abandon()` leaves an explicitly `Abandoned` promise
+  rather than fabricating a JavaScript rejection.
+
+Each fulfilled promise schedules exactly one `WaitAsyncCompletion` on the
+caller-provided `WaitAsyncMicrotaskQueue`. Settlement and microtask scheduling
+are serialized by the promise gate, so concurrent notify and timeout observers
+cannot settle or enqueue twice.
