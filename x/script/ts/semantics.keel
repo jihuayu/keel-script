@@ -2821,16 +2821,19 @@ fn dispatch_map_set_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
         let out_map = try alloc_map_like(vm, false, false, ScriptValue.undefined())
         let moid = out_map.obj_id()
         let cb = arg_at(args, 1)
+        if !is_callable_obj(vm.realm, cb) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Map.groupBy requires a callback function"))
+        }
         let iter_v = try sem.get_iterator(vm, arg_at(args, 0), false)
         let mut idx: i64 = 0
         while true {
             let step = try sem.iter_next(vm, iter_v)
             if step.done { break }
             let cargs = Vec[ScriptValue].with_capacity(2)
+            defer cargs.destroy()
             cargs.push(step.value)
             cargs.push(ScriptValue.from_i64(idx))
             let k = try vm.call_value(cb, ScriptValue.undefined(), cargs)
-            cargs.destroy()
             let mut bucket = (try map_cell_get(vm, moid, k)) orelse ScriptValue.undefined()
             if bucket.is_undefined() {
                 bucket = ScriptValue.from_object(try vm.realm.alloc_array(2))
@@ -2844,15 +2847,39 @@ fn dispatch_map_set_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
         return Ok(out_map)
     }
 
-    if bid >= BI_SET_UNION && bid <= BI_SET_IS_DISJOINT_FROM {
-        return exec_set_algebra(vm, bid, this_val, arg_at(args, 0))
-    }
-
     if !this_val.is_object() {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Map/Set method called on non-object"))
     }
     let oid = this_val.obj_id()
     let a0 = arg_at(args, 0)
+    let obj = vm.realm.objects.iter_get(oid as i64)
+    if obj.exotic_kind != EXOTIC_MAP {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
+    }
+    let cell = vm.realm.maps.iter_get(obj.exotic_idx as i64)
+    if bid >= BI_SET_UNION && bid <= BI_SET_IS_DISJOINT_FROM {
+        if !cell.is_set || cell.is_weak || !a0.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Set algebra requires a Set receiver and a set-like object"))
+        }
+        let size_value = try vm.get_prop_fast_or_slow(a0, vm.realm.atoms.intern("size"), -1)
+        let size = try js_to_number(vm, size_value)
+        if is_nan(size) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid set-like size"))
+        }
+        let size = if is_inf(size) { size } else if size < 0.0 { unsafe { ceil(size) } } else { unsafe { floor(size) } }
+        if size < 0.0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Negative set-like size"))
+        }
+        let has = try vm.get_prop_fast_or_slow(a0, vm.realm.atoms.intern("has"), -1)
+        if !is_callable_obj(vm.realm, has) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Set-like has must be callable"))
+        }
+        let keys = try vm.get_prop_fast_or_slow(a0, vm.realm.atoms.intern("keys"), -1)
+        if !is_callable_obj(vm.realm, keys) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Set-like keys must be callable"))
+        }
+        return exec_set_algebra(vm, bid, cell, SetLike { object: a0, size: size, has: has, keys: keys })
+    }
     if bid == BI_MAP_GET {
         return Ok((try map_cell_get(vm, oid, a0)) orelse ScriptValue.undefined())
     }
@@ -2878,29 +2905,29 @@ fn dispatch_map_set_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
         let _ = vm.realm.maps.set(obj.exotic_idx as i64, mc)
         return Ok(ScriptValue.undefined())
     }
-    // ES2026 `Map.prototype.getOrInsert` & `getOrInsertComputed` (also shared with WeakMap!)
-    if bid == BI_MAP_GET_OR_INSERT {
-        if let Some(existing) = try map_cell_get(vm, oid, a0) {
+    if bid == BI_MAP_GET_OR_INSERT || bid == BI_MAP_GET_OR_INSERT_COMPUTED {
+        if cell.is_set {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Upsert requires a Map or WeakMap receiver"))
+        }
+        if cell.is_weak { try check_weak_key(vm, a0) }
+        let arg = arg_at(args, 1)
+        if bid == BI_MAP_GET_OR_INSERT_COMPUTED && !is_callable_obj(vm.realm, arg) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "getOrInsertComputed requires a callback function"))
+        }
+        let key = if a0.is_number() && a0.as_f64() == 0.0 { ScriptValue.from_i64(0) } else { a0 }
+        if let Some(existing) = try map_cell_get(vm, oid, key) {
             return Ok(existing)
         }
-        let def_v = arg_at(args, 1)
-        try map_cell_put(vm, oid, a0, def_v)
-        return Ok(def_v)
-    }
-    if bid == BI_MAP_GET_OR_INSERT_COMPUTED {
-        if let Some(existing) = try map_cell_get(vm, oid, a0) {
-            return Ok(existing)
+        let value = if bid == BI_MAP_GET_OR_INSERT {
+            arg
+        } else {
+            let cargs = Vec[ScriptValue].with_capacity(1)
+            defer cargs.destroy()
+            cargs.push(key)
+            try vm.call_value(arg, ScriptValue.undefined(), cargs)
         }
-        let cb = arg_at(args, 1)
-        if !is_callable_obj(vm.realm, cb) {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Map.prototype.getOrInsertComputed requires a callback function"))
-        }
-        let cargs = Vec[ScriptValue].with_capacity(1)
-        cargs.push(a0)
-        let computed = try vm.call_value(cb, ScriptValue.undefined(), cargs)
-        cargs.destroy()
-        try map_cell_put(vm, oid, a0, computed)
-        return Ok(computed)
+        try map_cell_put(vm, oid, key, value)
+        return Ok(value)
     }
     if bid == BI_MAP_KEYS || bid == BI_MAP_VALUES || bid == BI_MAP_ENTRIES || bid == BI_SET_VALUES || bid == BI_SET_ENTRIES {
         let ikind = if bid == BI_MAP_KEYS { ITER_MAP_KEYS }
@@ -2921,11 +2948,11 @@ fn dispatch_map_set_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
             let p = vm.realm.maps.iter_get(obj.exotic_idx as i64).entries.iter_get(i)
             if p.alive {
                 let cargs = Vec[ScriptValue].with_capacity(3)
+                defer cargs.destroy()
                 cargs.push(if bid == BI_SET_FOR_EACH { p.key } else { p.val })
                 cargs.push(p.key)
                 cargs.push(this_val)
                 let _ = try vm.call_value(cb, this_arg, cargs)
-                cargs.destroy()
             }
             i += 1
         }

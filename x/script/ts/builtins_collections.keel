@@ -33,18 +33,18 @@ extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
 
 pub fn alloc_map_like(vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: ScriptValue) -> Result[ScriptValue, ScriptError] {
     let midx = vm.realm.maps.len() as u32
-    vm.realm.maps.push(OrderedMapCell {
-        is_set: is_set,
-        is_weak: is_weak,
-        entries: Vec[MapPair].new(),
-        live_len: 0,
-    })
     let proto_slot = if is_set {
         if is_weak { CNT_PROTO_WEAKSET } else { CNT_PROTO_SET }
     } else {
         if is_weak { CNT_PROTO_WEAKMAP } else { CNT_PROTO_MAP }
     }
     let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(proto_slot), EXOTIC_MAP, midx)
+    vm.realm.maps.push(OrderedMapCell {
+        is_set: is_set,
+        is_weak: is_weak,
+        entries: Vec[MapPair].new(),
+        live_len: 0,
+    })
     let map_val = ScriptValue.from_object(oid)
     if !init_arg.is_nullish() {
         let iter_v = try vm.lang.get_iterator(vm, init_arg, false)
@@ -63,9 +63,10 @@ pub fn alloc_map_like(vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: Scr
     return Ok(map_val)
 }
 
-fn check_weak_key(key: ScriptValue) -> Result[void, ScriptError] {
-    if key.is_object() || key.is_symbol() {
-        return Ok(void)
+pub fn check_weak_key(vm: RegisterVm, key: ScriptValue) -> Result[void, ScriptError] {
+    if key.is_object() { return Ok(void) }
+    if key.is_symbol() {
+        if let None = vm.realm.atoms.symbol_key_for(key.aux) { return Ok(void) }
     }
     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid value used as weak collection key"))
 }
@@ -89,7 +90,7 @@ pub fn map_cell_put(vm: RegisterVm, obj_id: u32, mut key: ScriptValue, val: Scri
     }
     let mut mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
     if mc.is_weak {
-        try check_weak_key(key)
+        try check_weak_key(vm, key)
     }
     // Canonicalize -0.0 to +0.0 per Map/Set specification.
     if key.is_number() && key.as_f64() == 0.0 {
@@ -132,128 +133,90 @@ pub fn map_cell_delete(vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[
     return Ok(true)
 }
 
-fn collect_set_like_elements(vm: RegisterVm, arg: ScriptValue) -> Result[Vec[ScriptValue], ScriptError] {
-    if !arg.is_object() {
-        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Set operation argument must be an object"))
-    }
-    let obj = vm.realm.objects.iter_get(arg.obj_id() as i64)
-    let out = Vec[ScriptValue].new()
-    if obj.exotic_kind == EXOTIC_MAP {
-        let mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
-        let mut i = 0
-        while i < mc.entries.len() {
-            let p = mc.entries.iter_get(i)
-            if p.alive {
-                out.push(p.key)
-            }
-            i += 1
-        }
-        return Ok(out)
-    }
-    let iter_v = try vm.lang.get_iterator(vm, arg, false)
-    while true {
-        let step = try vm.lang.iter_next(vm, iter_v)
-        if step.done { break }
-        out.push(step.value)
-    }
-    return Ok(out)
+// The argument's size and methods are looked up once, before iterating.
+pub struct SetLike {
+    pub object: ScriptValue,
+    pub size: f64,
+    pub has: ScriptValue,
+    pub keys: ScriptValue,
 }
 
-fn vec_contains_svz(list: Vec[ScriptValue], needle: ScriptValue) -> bool {
-    let mut i = 0
-    while i < list.len() {
-        if list.iter_get(i).same_value_zero(needle) {
-            return true
-        }
-        i += 1
-    }
-    return false
+fn set_like_has(vm: RegisterVm, other: SetLike, value: ScriptValue) -> Result[bool, ScriptError] {
+    let args = Vec[ScriptValue].with_capacity(1)
+    defer args.destroy()
+    args.push(value)
+    let result = try vm.call_value(other.has, other.object, args)
+    return Ok(vm.lang.is_truthy(vm.realm, result))
 }
 
-pub fn exec_set_algebra(vm: RegisterVm, builtin_id: i64, this_val: ScriptValue, other_val: ScriptValue) -> Result[ScriptValue, ScriptError] {
-    if !this_val.is_object() {
-        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Set method called on non-Set"))
+fn set_like_keys(vm: RegisterVm, other: SetLike) -> Result[ScriptValue, ScriptError] {
+    let empty = Vec[ScriptValue].new()
+    defer empty.destroy()
+    let iter = try vm.call_value(other.keys, other.object, empty)
+    if !iter.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Set-like keys() must return an iterator"))
     }
-    let a = try collect_set_like_elements(vm, this_val)
-    defer a.destroy()
-    let b = try collect_set_like_elements(vm, other_val)
-    defer b.destroy()
+    return Ok(iter)
+}
 
-    if builtin_id == BI_SET_IS_SUBSET_OF {
-        let mut i = 0
-        while i < a.len() {
-            if !vec_contains_svz(b, a.iter_get(i)) {
-                return Ok(ScriptValue.from_bool(false))
-            }
-            i += 1
-        }
-        return Ok(ScriptValue.from_bool(true))
-    }
-    if builtin_id == BI_SET_IS_SUPERSET_OF {
-        let mut i = 0
-        while i < b.len() {
-            if !vec_contains_svz(a, b.iter_get(i)) {
-                return Ok(ScriptValue.from_bool(false))
-            }
-            i += 1
-        }
-        return Ok(ScriptValue.from_bool(true))
-    }
-    if builtin_id == BI_SET_IS_DISJOINT_FROM {
-        let mut i = 0
-        while i < a.len() {
-            if vec_contains_svz(b, a.iter_get(i)) {
-                return Ok(ScriptValue.from_bool(false))
-            }
-            i += 1
-        }
-        return Ok(ScriptValue.from_bool(true))
+pub fn exec_set_algebra(vm: RegisterVm, bid: i64, set: OrderedMapCell, other: SetLike) -> Result[ScriptValue, ScriptError] {
+    let smaller = (set.live_len as f64) <= other.size
+    if (bid == BI_SET_IS_SUBSET_OF && !smaller) ||
+        (bid == BI_SET_IS_SUPERSET_OF && (set.live_len as f64) < other.size) {
+        return Ok(ScriptValue.from_bool(false))
     }
 
-    let out_set = try alloc_map_like(vm, true, false, ScriptValue.undefined())
-    let out_oid = out_set.obj_id()
-    if builtin_id == BI_SET_UNION {
+    let predicate = bid >= BI_SET_IS_SUBSET_OF
+    let output = if predicate { ScriptValue.undefined() } else { try alloc_map_like(vm, true, false, ScriptValue.undefined()) }
+    let scan_receiver = bid == BI_SET_IS_SUBSET_OF || (smaller && (bid == BI_SET_INTERSECTION ||
+        bid == BI_SET_DIFFERENCE || bid == BI_SET_IS_DISJOINT_FROM))
+
+    if scan_receiver {
         let mut i = 0
-        while i < a.len() { try map_cell_put(vm, out_oid, a.iter_get(i), a.iter_get(i)); i += 1 }
-        i = 0
-        while i < b.len() { try map_cell_put(vm, out_oid, b.iter_get(i), b.iter_get(i)); i += 1 }
-    } else if builtin_id == BI_SET_INTERSECTION {
-        let mut i = 0
-        while i < a.len() {
-            let v = a.iter_get(i)
-            if vec_contains_svz(b, v) {
-                try map_cell_put(vm, out_oid, v, v)
-            }
+        while i < set.entries.len() {
+            try vm.realm.consume_fuel(1)
+            let entry = set.entries.iter_get(i)
             i += 1
+            if !entry.alive { continue }
+            let present = try set_like_has(vm, other, entry.key)
+            if (bid == BI_SET_IS_SUBSET_OF && !present) || (bid == BI_SET_IS_DISJOINT_FROM && present) {
+                return Ok(ScriptValue.from_bool(false))
+            }
+            if (bid == BI_SET_INTERSECTION && present) || (bid == BI_SET_DIFFERENCE && !present) {
+                try map_cell_put(vm, output.obj_id(), entry.key, entry.key)
+            }
         }
-    } else if builtin_id == BI_SET_DIFFERENCE {
-        let mut i = 0
-        while i < a.len() {
-            let v = a.iter_get(i)
-            if !vec_contains_svz(b, v) {
-                try map_cell_put(vm, out_oid, v, v)
+    } else {
+        if bid == BI_SET_UNION || bid == BI_SET_DIFFERENCE || bid == BI_SET_SYM_DIFFERENCE {
+            let mut i = 0
+            while i < set.entries.len() {
+                try vm.realm.consume_fuel(1)
+                let entry = set.entries.iter_get(i)
+                if entry.alive { try map_cell_put(vm, output.obj_id(), entry.key, entry.key) }
+                i += 1
             }
-            i += 1
         }
-    } else if builtin_id == BI_SET_SYM_DIFFERENCE {
-        let mut i = 0
-        while i < a.len() {
-            let v = a.iter_get(i)
-            if !vec_contains_svz(b, v) {
-                try map_cell_put(vm, out_oid, v, v)
+        let iter = try set_like_keys(vm, other)
+        let next = try vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)
+        while true {
+            try vm.realm.consume_fuel(1)
+            let step = try step_script_iterator(vm, iter, next)
+            if step.done { break }
+            let key = step.value
+            let present = map_find_index(set, key) >= 0
+            if (bid == BI_SET_IS_SUPERSET_OF && !present) || (bid == BI_SET_IS_DISJOINT_FROM && present) {
+                try close_iterator(vm, iter)
+                return Ok(ScriptValue.from_bool(false))
             }
-            i += 1
-        }
-        i = 0
-        while i < b.len() {
-            let v = b.iter_get(i)
-            if !vec_contains_svz(a, v) {
-                try map_cell_put(vm, out_oid, v, v)
+            if bid == BI_SET_UNION || (bid == BI_SET_INTERSECTION && present) ||
+                (bid == BI_SET_SYM_DIFFERENCE && !present) {
+                try map_cell_put(vm, output.obj_id(), key, key)
+            } else if bid == BI_SET_DIFFERENCE || bid == BI_SET_SYM_DIFFERENCE {
+                let _ = try map_cell_delete(vm, output.obj_id(), key)
             }
-            i += 1
         }
     }
-    return Ok(out_set)
+    return Ok(if predicate { ScriptValue.from_bool(true) } else { output })
 }
 
 // ============================================================================
