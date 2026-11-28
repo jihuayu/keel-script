@@ -1,0 +1,93 @@
+{
+  "description": "CRLF interface and annotation erasure preserves blank generated lines",
+  "originalText": "interface User {\r\n  name: string;\r\n}\r\nconst user: User = { name: \"Ada\" };\r\nconsole.log(user.name);\r\n",
+  "generatedText": "\r\n\r\n\r\nconst user = { name: \"Ada\" };\r\nconsole.log(user.name);\r\n",
+  "erasures": [
+    { "start": 0, "end": 16 },
+    { "start": 18, "end": 33 },
+    { "start": 35, "end": 36 },
+    { "start": 48, "end": 54 }
+  ],
+  "sourceMap": {
+    "version": 3,
+    "file": "output.js",
+    "sources": ["fixture.ts"],
+    "sourcesContent": ["interface User {\r\n  name: string;\r\n}\r\nconst user: User = { name: \"Ada\" };\r\nconsole.log(user.name);\r\n"],
+    "names": [],
+    "mappings": ";;;AAGA,WAAiB;AACjB"
+  },
+  "queries": [
+    {
+      "name": "const after erased interface",
+      "generatedOffset": 6,
+      "span": { "line": 3, "column": 0, "offset": 38 },
+      "sourceMap": { "line": 3, "column": 0, "offset": 38 },
+      "unified": { "via": "span-table", "line": 3, "column": 0, "offset": 38 }
+    },
+    {
+      "name": "equals after erased annotation",
+      "generatedOffset": 17,
+      "span": { "line": 3, "column": 17, "offset": 55 },
+      "sourceMap": { "line": 3, "column": 17, "offset": 55 },
+      "unified": { "via": "span-table", "line": 3, "column": 17, "offset": 55 }
+    },
+    {
+      "name": "space after equals uses span delta",
+      "generatedOffset": 18,
+      "span": { "line": 3, "column": 18, "offset": 56 },
+      "sourceMap": { "line": 3, "column": 17, "offset": 55 },
+      "unified": { "via": "span-table", "line": 3, "column": 18, "offset": 56 }
+    },
+    {
+      "name": "console line",
+      "generatedOffset": 37,
+      "span": { "line": 4, "column": 0, "offset": 75 },
+      "sourceMap": { "line": 4, "column": 0, "offset": 75 },
+      "unified": { "via": "span-table", "line": 4, "column": 0, "offset": 75 }
+    },
+    {
+      "name": "blank first line defaults to copied CRLF",
+      "generatedOffset": 0,
+      "span": { "line": 0, "column": 16, "offset": 16 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 0, "column": 16, "offset": 16 }
+    },
+    {
+      "name": "blank first line can select erased anchor",
+      "generatedOffset": 0,
+      "bias": "first",
+      "span": { "line": 0, "column": 0, "offset": 0 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 0, "column": 0, "offset": 0 }
+    },
+    {
+      "name": "blank second line defaults to copied CRLF",
+      "generated": { "line": 1, "column": 0 },
+      "span": { "line": 1, "column": 15, "offset": 33 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 1, "column": 15, "offset": 33 }
+    },
+    {
+      "name": "blank second line can select erased anchor",
+      "generated": { "line": 1, "column": 0 },
+      "bias": "first",
+      "span": { "line": 1, "column": 0, "offset": 18 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 1, "column": 0, "offset": 18 }
+    },
+    {
+      "name": "CRLF trailing EOF",
+      "generatedOffset": 62,
+      "span": { "line": 5, "column": 0, "offset": 100 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 5, "column": 0, "offset": 100 }
+    }
+  ],
+  "outOfRange": [
+    { "name": "negative offset", "generatedOffset": -1 },
+    { "name": "offset beyond text", "generatedOffset": 63 },
+    { "name": "column beyond empty line", "generated": { "line": 0, "column": 1 } },
+    { "name": "line beyond text", "generated": { "line": 6, "column": 0 } },
+    { "name": "column beyond last content line", "generated": { "line": 3, "column": 99 } }
+  ]
+}

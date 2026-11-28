@@ -1,0 +1,88 @@
+{
+  "description": "Astral characters keep UTF-16 columns while UTF-8 offsets grow by four-byte encoding",
+  "originalText": "const smile: string = \"😀\";\nconst count: number = 2;\n",
+  "generatedText": "const smile = \"😀\";\nconst count = 2;\n",
+  "erasures": [
+    { "start": 11, "end": 19 },
+    { "start": 39, "end": 47 }
+  ],
+  "sourceMap": {
+    "version": 3,
+    "file": "output.js",
+    "sources": ["fixture.ts"],
+    "sourcesContent": ["const smile: string = \"😀\";\nconst count: number = 2;\n"],
+    "names": [],
+    "mappings": "AAAA,YAAoB,MAAM;AAC1B"
+  },
+  "queries": [
+    {
+      "name": "equals after annotation",
+      "generatedOffset": 12,
+      "span": { "line": 0, "column": 20, "offset": 20 },
+      "sourceMap": { "line": 0, "column": 20, "offset": 20 },
+      "unified": { "via": "span-table", "line": 0, "column": 20, "offset": 20 }
+    },
+    {
+      "name": "space after equals uses span delta",
+      "generatedOffset": 13,
+      "span": { "line": 0, "column": 21, "offset": 21 },
+      "sourceMap": { "line": 0, "column": 20, "offset": 20 },
+      "unified": { "via": "span-table", "line": 0, "column": 21, "offset": 21 }
+    },
+    {
+      "name": "closing quote after emoji",
+      "generatedOffset": 17,
+      "span": { "line": 0, "column": 25, "offset": 25 },
+      "sourceMap": { "line": 0, "column": 20, "offset": 20 },
+      "unified": { "via": "span-table", "line": 0, "column": 25, "offset": 25 }
+    },
+    {
+      "name": "semicolon after emoji",
+      "generatedOffset": 18,
+      "span": { "line": 0, "column": 26, "offset": 26 },
+      "sourceMap": { "line": 0, "column": 26, "offset": 26 },
+      "unified": { "via": "span-table", "line": 0, "column": 26, "offset": 26 }
+    },
+    {
+      "name": "second line start",
+      "generated": { "line": 1, "column": 0 },
+      "span": { "line": 1, "column": 0, "offset": 28 },
+      "sourceMap": { "line": 1, "column": 0, "offset": 28 },
+      "unified": { "via": "span-table", "line": 1, "column": 0, "offset": 28 }
+    },
+    {
+      "name": "second equals retains exact span offset",
+      "generatedOffset": 32,
+      "span": { "line": 1, "column": 20, "offset": 48 },
+      "sourceMap": { "line": 1, "column": 0, "offset": 28 },
+      "unified": { "via": "span-table", "line": 1, "column": 20, "offset": 48 }
+    },
+    {
+      "name": "trailing EOF",
+      "generatedOffset": 37,
+      "span": { "line": 2, "column": 0, "offset": 53 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 2, "column": 0, "offset": 53 }
+    }
+  ],
+  "utf8Checks": [
+    {
+      "name": "generated semicolon",
+      "text": "generated",
+      "utf16Offset": 18,
+      "utf8ByteOffset": 20
+    },
+    {
+      "name": "original semicolon",
+      "text": "original",
+      "utf16Offset": 26,
+      "utf8ByteOffset": 28
+    }
+  ],
+  "outOfRange": [
+    { "name": "negative offset", "generatedOffset": -1 },
+    { "name": "offset beyond text", "generatedOffset": 38 },
+    { "name": "line beyond text", "generated": { "line": 3, "column": 0 } },
+    { "name": "column beyond first line", "generated": { "line": 0, "column": 20 } }
+  ]
+}

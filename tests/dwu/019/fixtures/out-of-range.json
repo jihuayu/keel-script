@@ -1,0 +1,40 @@
+{
+  "description": "Out-of-range generated coordinates return null from every mapper",
+  "originalText": "const x: number = 1;\n",
+  "generatedText": "const x = 1;\n",
+  "erasures": [
+    { "start": 7, "end": 15 }
+  ],
+  "sourceMap": {
+    "version": 3,
+    "file": "output.js",
+    "sources": ["fixture.ts"],
+    "sourcesContent": ["const x: number = 1;\n"],
+    "names": [],
+    "mappings": "AAAA"
+  },
+  "queries": [
+    {
+      "name": "valid equals baseline",
+      "generatedOffset": 8,
+      "span": { "line": 0, "column": 16, "offset": 16 },
+      "sourceMap": { "line": 0, "column": 0, "offset": 0 },
+      "unified": { "via": "span-table", "line": 0, "column": 16, "offset": 16 }
+    },
+    {
+      "name": "valid EOF baseline",
+      "generatedOffset": 13,
+      "span": { "line": 1, "column": 0, "offset": 21 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 1, "column": 0, "offset": 21 }
+    }
+  ],
+  "outOfRange": [
+    { "name": "negative offset", "generatedOffset": -1 },
+    { "name": "offset beyond text", "generatedOffset": 14 },
+    { "name": "negative line", "generated": { "line": -1, "column": 0 } },
+    { "name": "negative column", "generated": { "line": 0, "column": -1 } },
+    { "name": "line beyond text", "generated": { "line": 2, "column": 0 } },
+    { "name": "column beyond line", "generated": { "line": 0, "column": 99 } }
+  ]
+}

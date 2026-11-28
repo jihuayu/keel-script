@@ -1,0 +1,54 @@
+{
+  "description": "Empty Source Map mappings fall back cleanly to the span table",
+  "originalText": "const value: number = 1;\ninterface Gone {}\n",
+  "generatedText": "const value = 1;\n\n",
+  "erasures": [
+    { "start": 11, "end": 19 },
+    { "start": 25, "end": 42 }
+  ],
+  "sourceMap": {
+    "version": 3,
+    "file": "output.js",
+    "sources": ["fixture.ts"],
+    "sourcesContent": ["const value: number = 1;\ninterface Gone {}\n"],
+    "names": [],
+    "mappings": ""
+  },
+  "queries": [
+    {
+      "name": "equals uses span table",
+      "generatedOffset": 12,
+      "span": { "line": 0, "column": 20, "offset": 20 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 0, "column": 20, "offset": 20 }
+    },
+    {
+      "name": "interface blank line defaults to copied newline",
+      "generated": { "line": 1, "column": 0 },
+      "span": { "line": 1, "column": 17, "offset": 42 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 1, "column": 17, "offset": 42 }
+    },
+    {
+      "name": "interface blank line bias first selects erased anchor",
+      "generated": { "line": 1, "column": 0 },
+      "bias": "first",
+      "span": { "line": 1, "column": 0, "offset": 25 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 1, "column": 0, "offset": 25 }
+    },
+    {
+      "name": "EOF",
+      "generatedOffset": 18,
+      "span": { "line": 2, "column": 0, "offset": 43 },
+      "sourceMap": null,
+      "unified": { "via": "span-table", "line": 2, "column": 0, "offset": 43 }
+    }
+  ],
+  "outOfRange": [
+    { "name": "negative offset", "generatedOffset": -1 },
+    { "name": "offset beyond text", "generatedOffset": 19 },
+    { "name": "line beyond text", "generated": { "line": 3, "column": 0 } },
+    { "name": "column beyond line", "generated": { "line": 0, "column": 99 } }
+  ]
+}
