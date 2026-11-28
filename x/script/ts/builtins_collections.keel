@@ -16,7 +16,7 @@ import x.script.{
     TYPED_FLOAT16, TYPED_UINT8,
     ArrayBufferCell, IterStepResult, IteratorCell, MapPair, OrderedMapCell, RegExpCell,
     RegisterVm, ScriptErrKind, ScriptError, ScriptValue, TypedViewCell,
-    f16_bits_to_f64, f64_to_bits, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
+    bits_to_f64, f16_bits_to_f64, f64_to_bits, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
     utf8_next,
 }
 import std.collections.{HashMap, Vec}
@@ -520,8 +520,42 @@ pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepRes
 // 3. ES2026 Math.sumPrecise (Exact Shewchuk Floating-Point Expansion Summation)
 // ============================================================================
 
+// Round a non-overlapping expansion once from its largest component down.
+fn round_sum_partials(partials: Vec[f64], carry: i128, unit: f64) -> f64 {
+    if carry >= 5 { return 1.0 / 0.0 }
+    if carry <= -5 { return -1.0 / 0.0 }
+    // When a carry is present, collapse at half scale to keep even a sum
+    // near the overflow threshold finite until the final multiplication.
+    let scale = if carry == 0 { 1.0 } else { 0.5 }
+    let mut total = (carry as i64 as f64) * (unit * scale)
+    let mut lost = 0.0
+    let mut i = partials.len() - 1
+    while i >= 0 {
+        let part = partials.iter_get(i) * scale
+        let sum = total + part
+        lost = if abs_f64(total) >= abs_f64(part) {
+            part - (sum - total)
+        } else {
+            total - (sum - part)
+        }
+        total = sum
+        i -= 1
+        if lost != 0.0 { break }
+    }
+    // A lower nonzero component with the same sign breaks a halfway tie.
+    if i >= 0 {
+        let next = partials.iter_get(i)
+        if (lost < 0.0 && next < 0.0) || (lost > 0.0 && next > 0.0) {
+            let correction = lost * 2.0
+            let rounded = total + correction
+            if rounded - total == correction { total = rounded }
+        }
+    }
+    return total / scale
+}
+
 pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[ScriptValue, ScriptError] {
-    let iter_v = try vm.lang.get_iterator(vm, iterable, false)
+    let iter = try vm.lang.get_iterator(vm, iterable, false)
     let partials = Vec[f64].with_capacity(16)
     defer partials.destroy()
 
@@ -529,16 +563,19 @@ pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[Sc
     let mut saw_pos_inf = false
     let mut saw_neg_inf = false
     let mut all_neg_zero = true
-    let mut count = 0
-
+    // Separately count exact multiples of 2^1022 so adding finite components
+    // never overflows before a later value can cancel them.
+    let unit = bits_to_f64(0x7fd0000000000000)
+    let mut carry: i128 = 0
     while true {
-        let step = try vm.lang.iter_next(vm, iter_v)
+        try vm.realm.consume_fuel(1)
+        let step = try vm.lang.iter_next(vm, iter)
         if step.done { break }
         if !step.value.is_number() {
+            try close_iterator(vm, iter)
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Math.sumPrecise requires an iterable of numbers"))
         }
         let mut x = step.value.as_f64()
-        count += 1
         if is_nan(x) {
             saw_nan = true
             continue
@@ -550,12 +587,15 @@ pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[Sc
         if !(x == 0.0 && (unsafe { copysign(1.0, x) } < 0.0)) {
             all_neg_zero = false
         }
-        if x == 0.0 {
-            continue
-        }
-        // Shewchuk `grow-expansion`: accumulate exact 2-sum error terms in non-overlapping partials!
+        if x == 0.0 { continue }
+
+        while x >= unit { x -= unit; carry += 1 }
+        while x <= -unit { x += unit; carry -= 1 }
+
+        // Shewchuk expansion summation retains the exact rounding error of
+        // every ordered two-sum as another non-overlapping component.
         let mut i = 0
-        let mut write_idx = 0
+        let mut write = 0
         while i < partials.len() {
             let mut y = partials.iter_get(i)
             if abs_f64(x) < abs_f64(y) {
@@ -564,43 +604,25 @@ pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[Sc
                 y = tmp
             }
             let hi = x + y
-            let yr = hi - x
-            let lo = y - yr
+            let lo = y - (hi - x)
             if lo != 0.0 {
-                let _ = partials.set(write_idx, lo)
-                write_idx += 1
+                let _ = partials.set(write, lo)
+                write += 1
             }
             x = hi
             i += 1
         }
-        while partials.len() > write_idx {
-            let _ = partials.pop()
-        }
-        partials.push(x)
+        while partials.len() > write { let _ = partials.pop() }
+        while x >= unit { x -= unit; carry += 1 }
+        while x <= -unit { x += unit; carry -= 1 }
+        if x != 0.0 { partials.push(x) }
     }
 
-    if saw_nan || (saw_pos_inf && saw_neg_inf) {
-        return Ok(ScriptValue.from_f64_raw(0.0 / 0.0))
-    }
-    if saw_pos_inf {
-        return Ok(ScriptValue.from_f64_raw(1.0 / 0.0))
-    }
-    if saw_neg_inf {
-        return Ok(ScriptValue.from_f64_raw(-1.0 / 0.0))
-    }
-    if count == 0 || all_neg_zero {
-        return Ok(ScriptValue.from_f64_raw(-0.0))
-    }
-    if partials.len() == 0 {
-        return Ok(ScriptValue.from_i64(0))
-    }
-    let mut total = 0.0
-    let mut pi = 0
-    while pi < partials.len() {
-        total += partials.iter_get(pi)
-        pi += 1
-    }
-    return Ok(ScriptValue.from_f64(total))
+    if saw_nan || (saw_pos_inf && saw_neg_inf) { return Ok(ScriptValue.from_f64_raw(0.0 / 0.0)) }
+    if saw_pos_inf { return Ok(ScriptValue.from_f64_raw(1.0 / 0.0)) }
+    if saw_neg_inf { return Ok(ScriptValue.from_f64_raw(-1.0 / 0.0)) }
+    if all_neg_zero { return Ok(ScriptValue.from_f64_raw(-0.0)) }
+    return Ok(ScriptValue.from_f64(round_sum_partials(partials, carry, unit)))
 }
 
 // ============================================================================
