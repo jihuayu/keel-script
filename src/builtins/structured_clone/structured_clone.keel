@@ -13,7 +13,7 @@ package builtins.structured_clone
 
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
-import std.math.{is_nan}
+import std.math.{is_nan, total_cmp_f64}
 import std.text.{byte_at}
 
 pub const DEFAULT_MAX_DEPTH: i64 = 128
@@ -314,6 +314,11 @@ fn empty_node(kind: CloneNodeKind) -> CloneNode {
     }
 }
 
+fn is_negative_zero(node: CloneNode) -> bool {
+    return node.kind == CloneNodeKind.Number && node.number_value == 0.0 &&
+    total_cmp_f64(node.number_value, 0.0) < 0
+}
+
 pub struct CloneGraph {
     pub root: i64,
     pub nodes: Vec[CloneNode],
@@ -527,7 +532,7 @@ impl CloneGraph {
             }
             i += 2
         }
-        node.children.push(key)
+        node.children.push(self.canonicalize_collection_key(key))
         node.children.push(value)
     }
 
@@ -546,7 +551,14 @@ impl CloneGraph {
             }
             i += 1
         }
-        node.children.push(value)
+        node.children.push(self.canonicalize_collection_key(value))
+    }
+
+    fn canonicalize_collection_key(self, id: i64) -> i64 {
+        if id >= 0 && id < self.nodes.len() && is_negative_zero(self.nodes.iter_get(id)) {
+            return self.add_number(0.0)
+        }
+        return id
     }
 
     fn keys_same_value_zero(self, left: i64, right: i64) -> bool {
@@ -1183,10 +1195,22 @@ fn serialized_node(graph: SerializedGraph, id: i64) -> Result[CloneNode, CloneEr
 fn deserialize_value(serialized: SerializedGraph, serialized_id: i64, depth: i64,
     state: DeserializeState, out: CloneGraph,
 ) -> Result[i64, CloneError] {
-    if let Some(existing) = state.memo.get(serialized_id) {
+    return deserialize_node(serialized, serialized_id, depth, state, out, false)
+}
+
+fn deserialize_node(serialized: SerializedGraph, serialized_id: i64, depth: i64,
+    state: DeserializeState, out: CloneGraph, collection_key: bool,
+) -> Result[i64, CloneError] {
+    let mut node = try serialized_node(serialized, serialized_id)
+    let mut memo_id = serialized_id
+    if collection_key && is_negative_zero(node) {
+        // Use a separate memo entry for the positive zero seen by collections.
+        memo_id = -serialized_id - 1
+        node.number_value = 0.0
+    }
+    if let Some(existing) = state.memo.get(memo_id) {
         return Ok(existing)
     }
-    let node = try serialized_node(serialized, serialized_id)
     if depth > state.limits.max_depth {
         return Err(clone_error(CloneErrorKind.DepthLimit,
             "structured clone exceeded max_depth " ++ fmt_i64(state.limits.max_depth),
@@ -1326,7 +1350,7 @@ fn deserialize_value(serialized: SerializedGraph, serialized_id: i64, depth: i64
 
     let out_id = out.nodes.len()
     out.nodes.push(restored)
-    let _ = state.memo.insert(serialized_id, out_id)
+    let _ = state.memo.insert(memo_id, out_id)
 
     match node.kind {
         CloneNodeKind.Array => {
@@ -1353,7 +1377,7 @@ fn deserialize_value(serialized: SerializedGraph, serialized_id: i64, depth: i64
                 let key = node.children.iter_get(i)
                 let value = node.children.iter_get(i + 1)
                 try state.account_bytes(REFERENCE_OVERHEAD_BYTES * 2)
-                let mapped_key = try deserialize_value(serialized, key, depth + 1, state, out)
+                let mapped_key = try deserialize_node(serialized, key, depth + 1, state, out, true)
                 let mapped_value = try deserialize_value(
                     serialized,
                     value,
@@ -1372,7 +1396,7 @@ fn deserialize_value(serialized: SerializedGraph, serialized_id: i64, depth: i64
             while i < node.children.len() {
                 let value = node.children.iter_get(i)
                 try state.account_bytes(REFERENCE_OVERHEAD_BYTES)
-                let mapped = try deserialize_value(serialized, value, depth + 1, state, out)
+                let mapped = try deserialize_node(serialized, value, depth + 1, state, out, true)
                 out.nodes.iter_get(out_id).children.push(mapped)
                 i += 1
             }

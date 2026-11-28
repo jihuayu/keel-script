@@ -3,6 +3,7 @@
 package dwu.structured_clone_test
 
 import std.collections.{Vec}
+import std.math.{total_cmp_f64}
 
 import builtins.structured_clone.{
     CloneErrorKind,
@@ -248,7 +249,8 @@ test "Map replacement and Set deduplication use SameValueZero" {
     source.map_set(zero_map, positive_zero, zero_replacement)
     let zero_map_node = source.nodes.iter_get(zero_map)
     assert_eq(zero_map_node.children.len(), 2)
-    assert_eq(zero_map_node.children.iter_get(0), negative_zero)
+    let stored_key = source.nodes.iter_get(zero_map_node.children.iter_get(0))
+    assert_eq(total_cmp_f64(stored_key.number_value, 0.0), 0)
     assert_eq(zero_map_node.children.iter_get(1), zero_replacement)
 
     let nan_map = source.add_map()
@@ -273,13 +275,16 @@ test "Map replacement and Set deduplication use SameValueZero" {
     let set_node = source.nodes.iter_get(set)
     assert_eq(set_node.children.len(), 3)
     assert_eq(set_node.children.iter_get(0), shared)
-    assert_eq(set_node.children.iter_get(1), negative_zero)
+    let stored_member = source.nodes.iter_get(set_node.children.iter_get(1))
+    assert_eq(total_cmp_f64(stored_member.number_value, 0.0), 0)
     assert_eq(set_node.children.iter_get(2), nan_a)
+    assert_eq(total_cmp_f64(source.nodes.iter_get(negative_zero).number_value, -0.0), 0)
 
     source.object_set(root, "map", map)
     source.object_set(root, "zeroMap", zero_map)
     source.object_set(root, "nanMap", nan_map)
     source.object_set(root, "set", set)
+    source.object_set(root, "negativeZero", negative_zero)
     let options = CloneOptions.standard()
     defer options.destroy()
     let clone = must_clone(source, options, "Map replacement and Set dedup")
@@ -289,9 +294,46 @@ test "Map replacement and Set deduplication use SameValueZero" {
     let out_nan_map = property_value(clone, clone.root, "nanMap")
     let out_set = property_value(clone, clone.root, "set")
     assert_eq(clone.nodes.iter_get(out_map).children.len(), 2)
-    assert_eq(clone.nodes.iter_get(out_zero_map).children.len(), 2)
+    let out_zero_map_entries = clone.nodes.iter_get(out_zero_map).children
+    assert_eq(out_zero_map_entries.len(), 2)
+    let out_key = clone.nodes.iter_get(out_zero_map_entries.iter_get(0))
+    assert_eq(total_cmp_f64(out_key.number_value, 0.0), 0)
     assert_eq(clone.nodes.iter_get(out_nan_map).children.len(), 2)
-    assert_eq(clone.nodes.iter_get(out_set).children.len(), 3)
+    let out_set_entries = clone.nodes.iter_get(out_set).children
+    assert_eq(out_set_entries.len(), 3)
+    let out_member = clone.nodes.iter_get(out_set_entries.iter_get(1))
+    assert_eq(total_cmp_f64(out_member.number_value, 0.0), 0)
+    let out_negative_zero = property_value(clone, clone.root, "negativeZero")
+    assert_eq(total_cmp_f64(clone.nodes.iter_get(out_negative_zero).number_value, -0.0), 0)
+}
+
+test "deserializing a negative zero Map key preserves a negative zero value" {
+    let mut source = CloneGraph.new()
+    defer source.destroy()
+    let root = source.add_map()
+    source.set_root(root)
+    source.map_set(root, source.add_number(0.0), source.add_number(-0.0))
+
+    let options = CloneOptions.standard()
+    defer options.destroy()
+    let serialized = structured_serialize(source, options) catch |err| {
+        assert_msg(false, "signed zero serialize: " ++ err.format())
+        return
+    }
+    defer serialized.destroy()
+    let entries = serialized.nodes.iter_get(serialized.root).value.children
+    let _ = entries.set(0, entries.iter_get(1))
+    let clone = structured_deserialize(serialized) catch |err| {
+        assert_msg(false, "signed zero deserialize: " ++ err.format())
+        return
+    }
+    defer clone.destroy()
+    let out_entries = clone.nodes.iter_get(clone.root).children
+    assert_eq(out_entries.len(), 2)
+    let key = clone.nodes.iter_get(out_entries.iter_get(0))
+    let value = clone.nodes.iter_get(out_entries.iter_get(1))
+    assert_eq(total_cmp_f64(key.number_value, 0.0), 0)
+    assert_eq(total_cmp_f64(value.number_value, -0.0), 0)
 }
 
 test "transferred buffer is shared by Map Set and multiple views" {
