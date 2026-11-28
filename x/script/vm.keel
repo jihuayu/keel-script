@@ -22,6 +22,11 @@ enum StepSignal {
     Suspended(ScriptValue),
 }
 
+struct DisposeProgress {
+    error: Option[ScriptError],
+    awaited: Option[ScriptValue],
+}
+
 struct ExecFrame {
     mod_idx: u32,
     func_idx: u32,
@@ -577,6 +582,7 @@ impl RegisterVm {
             upvals: upvals,
             try_stack: Vec[TryEntry].new(),
             dispose_stack: Vec[DisposeEntry].new(),
+            dispose_work: None,
             async_promise_obj: if is_async { -2 } else { -1 },
         })
         let susp_obj = try self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx)
@@ -629,6 +635,7 @@ impl RegisterVm {
             upvals: upvals,
             try_stack: Vec[TryEntry].new(),
             dispose_stack: Vec[DisposeEntry].new(),
+            dispose_work: None,
             async_promise_obj: promise_id as i64,
         })
         let susp_obj = try self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx)
@@ -717,8 +724,9 @@ impl RegisterVm {
             i += 1
         }
 
-        let mut start_pc = sp.pc
-        if was_suspended && mode == 0 {
+        let start_pc = sp.pc
+        let resuming_disposal = match sp.dispose_work { Some(_) => true, None => false }
+        if was_suspended && mode == 0 && !resuming_disposal {
             let lm = self.realm.modules.iter_get(sp.mod_idx as i64)
             let func = lm.module.funcs.iter_get(sp.func_idx as i64)
             let prev_ins = func.code.iter_get(start_pc - 1)
@@ -737,13 +745,14 @@ impl RegisterVm {
             dispose_stack: sp.dispose_stack.clone(),
             susp_obj: susp_obj_id as i64,
         }
-        let res = self.exec_loop(frame, mode, sent)
+        let res = self.exec_loop(frame, mode, sent, sp.dispose_work)
         match res {
             Ok(sig) => {
                 match sig {
                     StepSignal.ReturnVal(_) => {
                         let mut finished = self.realm.suspended.iter_get(obj.exotic_idx as i64)
                         finished.status = SUSP_DONE
+                        finished.dispose_work = None
                         let _ = self.realm.suspended.set(obj.exotic_idx as i64, finished)
                     },
                     StepSignal.Suspended(_) => {},
@@ -752,6 +761,7 @@ impl RegisterVm {
             Err(_) => {
                 let mut finished = self.realm.suspended.iter_get(obj.exotic_idx as i64)
                 finished.status = SUSP_DONE
+                finished.dispose_work = None
                 let _ = self.realm.suspended.set(obj.exotic_idx as i64, finished)
             },
         }
@@ -791,7 +801,7 @@ impl RegisterVm {
             dispose_stack: Vec[DisposeEntry].new(),
             susp_obj: -1,
         }
-        let sig = try self.exec_loop(frame, 0, ScriptValue.undefined())
+        let sig = try self.exec_loop(frame, 0, ScriptValue.undefined(), None)
         return match sig {
             StepSignal.ReturnVal(v) => Ok(v),
             StepSignal.Suspended(v) => Ok(v),
@@ -875,34 +885,63 @@ impl RegisterVm {
         }
     }
 
-    fn run_dispose_to(self, dispose_stack: Vec[DisposeEntry], target_len: i64, active_err: Option[ScriptError]) -> Result[Option[ScriptError], ScriptError] {
-        let mut cur_err = active_err
-        while dispose_stack.len() > target_len {
-            let entry = dispose_stack.pop() orelse { break }
+    fn combine_disposal_error(self, err: ScriptError, previous: Option[ScriptError]) -> Result[ScriptError, ScriptError] {
+        if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+            return Err(err)
+        }
+        let new_js = try self.error_to_js_val(err)
+        if let Some(prev) = previous {
+            let prev_js = try self.error_to_js_val(prev)
+            let oid = try self.realm.alloc_suppressed_error(new_js, prev_js, "An error was suppressed during disposal")
+            return Ok(self.error_from_js_val(ScriptValue.from_object(oid)))
+        }
+        return Ok(self.error_from_js_val(new_js))
+    }
+
+    fn dispose_to(self, stack: Vec[DisposeEntry], work: DisposeWork) -> Result[DisposeProgress, ScriptError] {
+        let mut error = work.error
+        while stack.len() > work.target {
+            let entry = stack.pop() orelse { break }
             if entry.resource.is_nullish() {
+                if entry.is_async { return Ok(DisposeProgress { error: error, awaited: Some(ScriptValue.undefined()) }) }
                 continue
             }
             let empty = Vec[ScriptValue].new()
-            let call_res = self.call_value(entry.method, entry.resource, empty)
-            empty.destroy()
-            match call_res {
-                Ok(_) => {},
-                Err(disp_err) => {
-                    if disp_err.kind == ScriptErrKind.FuelExhausted || disp_err.kind == ScriptErrKind.MemoryQuotaExceeded {
-                        return Err(disp_err)
-                    }
-                    let new_js = try self.error_to_js_val(disp_err)
-                    if let Some(prev) = cur_err {
-                        let prev_js = try self.error_to_js_val(prev)
-                        let sup_id = try self.realm.alloc_suppressed_error(new_js, prev_js, "An error was suppressed during disposal")
-                        cur_err = Some(self.error_from_js_val(ScriptValue.from_object(sup_id)))
-                    } else {
-                        cur_err = Some(self.error_from_js_val(new_js))
+            defer empty.destroy()
+            match self.call_value(entry.method, entry.resource, empty) {
+                Ok(value) => {
+                    if entry.is_async {
+                        let awaited = if entry.await_result { value } else { ScriptValue.undefined() }
+                        return Ok(DisposeProgress { error: error, awaited: Some(awaited) })
                     }
                 },
+                Err(err) => { error = Some(try self.combine_disposal_error(err, error)) },
             }
         }
-        return Ok(cur_err)
+        return Ok(DisposeProgress { error: error, awaited: None })
+    }
+
+    fn suspend_frame(self, frame: ExecFrame, depth: i64, status: u8, value: ScriptValue, disposal: Option[DisposeWork]) -> StepSignal {
+        let sobj = self.realm.objects.iter_get(frame.susp_obj)
+        let mut sp = self.realm.suspended.iter_get(sobj.exotic_idx as i64)
+        sp.status = status
+        sp.pc = frame.pc
+        sp.this_val = frame.this_val
+        sp.regs.clear()
+        let mut ri = 0
+        while ri < frame.reg_count {
+            sp.regs.push(self.reg_stack.iter_get(frame.base_reg + ri))
+            ri += 1
+        }
+        sp.try_stack.clear()
+        sp.try_stack.extend(frame.try_stack)
+        sp.dispose_stack.clear()
+        sp.dispose_stack.extend(frame.dispose_stack)
+        sp.dispose_work = disposal
+        let _ = self.realm.suspended.set(sobj.exotic_idx as i64, sp)
+        self.set_depth(depth)
+        self.cleanup_frame_stack(frame.base_reg, frame)
+        return StepSignal.Suspended(value)
     }
 
     pub fn get_prop_fast_or_slow(self, recv: ScriptValue, key: u32, ic_slot: i64) -> Result[ScriptValue, ScriptError] {
@@ -984,7 +1023,7 @@ impl RegisterVm {
         return self.realm.globals.get(atom as i64)
     }
 
-    fn exec_loop(self, mut frame: ExecFrame, resume_mode: u8, resume_val: ScriptValue) -> Result[StepSignal, ScriptError] {
+    fn exec_loop(self, mut frame: ExecFrame, resume_mode: u8, resume_val: ScriptValue, resumed_disposal: Option[DisposeWork]) -> Result[StepSignal, ScriptError] {
         let cur_depth = self.depth()
         if cur_depth >= self.realm.counter(CNT_MAX_DEPTH) {
             self.cleanup_frame_stack(frame.base_reg, frame)
@@ -1003,27 +1042,95 @@ impl RegisterVm {
         let ic_base = lm.ic_base
 
         let mut pending_err: Option[ScriptError] = None
-        if resume_mode == 2 {
+        let mut disposal = resumed_disposal
+        if let Some(work) = resumed_disposal {
+            if resume_mode == 2 {
+                let mut updated = work
+                match self.combine_disposal_error(self.error_from_js_val(resume_val), work.error) {
+                    Ok(err) => { updated.error = Some(err); disposal = Some(updated) },
+                    Err(fatal) => { pending_err = Some(fatal); disposal = None },
+                }
+            }
+        } else if resume_mode == 2 {
             pending_err = Some(self.error_from_js_val(resume_val))
         } else if resume_mode == 1 {
-            // Generator `.return(val)`: run all active disposers before returning `resume_val`.
-            let disp_res = self.run_dispose_to(frame.dispose_stack, 0, None)
-            match disp_res {
-                Ok(Some(e)) => { pending_err = Some(e) },
-                Ok(None) => {
-                    self.set_depth(cur_depth)
-                    self.cleanup_frame_stack(base, frame)
-                    return Ok(StepSignal.ReturnVal(resume_val))
-                },
-                Err(fatal) => {
-                    self.set_depth(cur_depth)
-                    self.cleanup_frame_stack(base, frame)
-                    return Err(fatal)
-                },
-            }
+            disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(resume_val), error: None })
         }
 
         while true {
+            if let Some(saved_work) = disposal {
+                let mut work = saved_work
+                disposal = None
+                match self.dispose_to(frame.dispose_stack, work) {
+                    Ok(progress) => {
+                        work.error = progress.error
+                        if let Some(awaited) = progress.awaited {
+                            return Ok(self.suspend_frame(frame, cur_depth, SUSP_AWAIT, awaited, Some(work)))
+                        }
+                    },
+                    Err(fatal) => {
+                        self.set_depth(cur_depth)
+                        self.cleanup_frame_stack(base, frame)
+                        return Err(fatal)
+                    },
+                }
+                match work.after {
+                    DisposeAfter.Continue => { pending_err = work.error },
+                    DisposeAfter.Return(value) => {
+                        if let Some(err) = work.error {
+                            pending_err = Some(err)
+                        } else {
+                            self.set_depth(cur_depth)
+                            self.cleanup_frame_stack(base, frame)
+                            return Ok(StepSignal.ReturnVal(value))
+                        }
+                    },
+                    DisposeAfter.Handle(handler) => {
+                        if let Some(err) = work.error {
+                            if handler.catch_pc >= 0 {
+                                let js_val = match self.error_to_js_val(err) {
+                                    Ok(value) => value,
+                                    Err(fatal) => {
+                                        self.set_depth(cur_depth)
+                                        self.cleanup_frame_stack(base, frame)
+                                        return Err(fatal)
+                                    },
+                                }
+                                if handler.finally_pc >= 0 {
+                                    frame.try_stack.push(TryEntry {
+                                        catch_pc: -1,
+                                        finally_pc: handler.finally_pc,
+                                        catch_reg: 0,
+                                        dispose_base: handler.dispose_base,
+                                    })
+                                }
+                                let _ = self.reg_stack.set(base + (handler.catch_reg as i64), js_val)
+                                frame.pc = handler.catch_pc
+                            } else if handler.finally_pc >= 0 {
+                                frame.pc = handler.finally_pc
+                            } else {
+                                pending_err = Some(err)
+                            }
+                        }
+                    },
+                    DisposeAfter.Propagate => {
+                        let mut final_err = work.error orelse {
+                            return Err(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing exception during disposal"))
+                        }
+                        if final_err.line == 0 && frame.pc > 0 && frame.pc <= code.len() {
+                            let ins = code.iter_get(frame.pc - 1)
+                            let loc = lm.module.line_map.locate(ins.span_offset as i64)
+                            final_err.file = lm.module.name
+                            final_err.line = loc.line
+                            final_err.col = loc.col
+                        }
+                        self.set_depth(cur_depth)
+                        self.cleanup_frame_stack(base, frame)
+                        return Err(final_err)
+                    },
+                }
+            }
+
             if let Some(err) = pending_err {
                 pending_err = None
                 if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
@@ -1032,74 +1139,18 @@ impl RegisterVm {
                     return Err(err)
                 }
                 if let Some(handler) = frame.try_stack.pop() {
-                    let disp_res = self.run_dispose_to(frame.dispose_stack, handler.dispose_base, Some(err))
-                    let unwrapped = match disp_res {
-                        Ok(Some(chained)) => chained,
-                        Ok(None) => err,
-                        Err(fatal) => {
-                            self.set_depth(cur_depth)
-                            self.cleanup_frame_stack(base, frame)
-                            return Err(fatal)
-                        },
-                    }
-                    if handler.catch_pc >= 0 {
-                        let js_val = match self.error_to_js_val(unwrapped) {
-                            Ok(v) => v,
-                            Err(fatal) => {
-                                self.set_depth(cur_depth)
-                                self.cleanup_frame_stack(base, frame)
-                                return Err(fatal)
-                            },
-                        }
-                        if handler.finally_pc >= 0 {
-                            frame.try_stack.push(TryEntry {
-                                catch_pc: -1,
-                                finally_pc: handler.finally_pc,
-                                catch_reg: 0,
-                                dispose_base: handler.dispose_base,
-                            })
-                        }
-                        let _ = self.reg_stack.set(base + (handler.catch_reg as i64), js_val)
-                        frame.pc = handler.catch_pc
-                        continue
-                    }
-                    if handler.finally_pc >= 0 {
-                        frame.pc = handler.finally_pc
-                        continue
-                    }
+                    disposal = Some(DisposeWork {
+                        target: handler.dispose_base, after: DisposeAfter.Handle(handler), error: Some(err),
+                    })
+                } else {
+                    disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Propagate, error: Some(err) })
                 }
-                let disp_res = self.run_dispose_to(frame.dispose_stack, 0, Some(err))
-                let mut final_err = match disp_res {
-                    Ok(Some(chained)) => chained,
-                    Ok(None) => err,
-                    Err(fatal) => fatal,
-                }
-                if final_err.line == 0 && frame.pc > 0 && frame.pc <= code.len() {
-                    let ins = code.iter_get(frame.pc - 1)
-                    let loc = lm.module.line_map.locate(ins.span_offset as i64)
-                    final_err.file = lm.module.name
-                    final_err.line = loc.line
-                    final_err.col = loc.col
-                }
-                self.set_depth(cur_depth)
-                self.cleanup_frame_stack(base, frame)
-                return Err(final_err)
+                continue
             }
 
             if frame.pc >= code.len() {
-                let disp_res = self.run_dispose_to(frame.dispose_stack, 0, None)
-                match disp_res {
-                    Ok(Some(e)) => { pending_err = Some(e); continue },
-                    Ok(None) => {},
-                    Err(fatal) => {
-                        self.set_depth(cur_depth)
-                        self.cleanup_frame_stack(base, frame)
-                        return Err(fatal)
-                    },
-                }
-                self.set_depth(cur_depth)
-                self.cleanup_frame_stack(base, frame)
-                return Ok(StepSignal.ReturnVal(ScriptValue.undefined()))
+                disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(ScriptValue.undefined()), error: None })
+                continue
             }
 
             let ins = code.iter_get(frame.pc)
@@ -1685,33 +1736,12 @@ impl RegisterVm {
             } else if op == OP_PUSH_DISPOSE {
                 let res_val = self.reg_stack.iter_get(ra)
                 let is_async = ins.b != 0
-                if !res_val.is_nullish() {
-                    if !res_val.is_object() {
-                        pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "using declaration value must be an object, null, or undefined"))
-                    } else {
-                        match self.lookup_dispose_method(res_val, is_async) {
-                            Ok(m) => {
-                                frame.dispose_stack.push(DisposeEntry {
-                                    resource: res_val,
-                                    method: m,
-                                    is_async: is_async,
-                                })
-                            },
-                            Err(e) => { pending_err = Some(e) },
-                        }
-                    }
+                match self.make_dispose_entry(res_val, is_async) {
+                    Ok(entry) => frame.dispose_stack.push(entry),
+                    Err(e) => { pending_err = Some(e) },
                 }
             } else if op == OP_RUN_DISPOSE {
-                let target = ins.imm
-                match self.run_dispose_to(frame.dispose_stack, target, None) {
-                    Ok(Some(e)) => { pending_err = Some(e) },
-                    Ok(None) => {},
-                    Err(fatal) => {
-                        self.set_depth(cur_depth)
-                        self.cleanup_frame_stack(base, frame)
-                        return Err(fatal)
-                    },
-                }
+                disposal = Some(DisposeWork { target: ins.imm, after: DisposeAfter.Continue, error: None })
             } else if op == OP_GET_ITER {
                 let iterable = self.reg_stack.iter_get(rb)
                 match self.lang.get_iterator(self, iterable, ins.c != 0) {
@@ -1742,25 +1772,8 @@ impl RegisterVm {
             } else if op == OP_YIELD || op == OP_AWAIT {
                 let yielded = self.reg_stack.iter_get(rb)
                 if frame.susp_obj >= 0 {
-                    let sobj = self.realm.objects.iter_get(frame.susp_obj)
-                    let mut sp = self.realm.suspended.iter_get(sobj.exotic_idx as i64)
-                    sp.status = if op == OP_YIELD { SUSP_YIELD } else { SUSP_AWAIT }
-                    sp.pc = frame.pc
-                    sp.this_val = frame.this_val
-                    sp.regs.clear()
-                    let mut ri = 0
-                    while ri < frame.reg_count {
-                        sp.regs.push(self.reg_stack.iter_get(base + ri))
-                        ri += 1
-                    }
-                    sp.try_stack.clear()
-                    sp.try_stack.extend(frame.try_stack)
-                    sp.dispose_stack.clear()
-                    sp.dispose_stack.extend(frame.dispose_stack)
-                    let _ = self.realm.suspended.set(sobj.exotic_idx as i64, sp)
-                    self.set_depth(cur_depth)
-                    self.cleanup_frame_stack(base, frame)
-                    return Ok(StepSignal.Suspended(yielded))
+                    let status = if op == OP_YIELD { SUSP_YIELD } else { SUSP_AWAIT }
+                    return Ok(self.suspend_frame(frame, cur_depth, status, yielded, None))
                 }
             } else if op == OP_NEW_REGEXP {
                 let pat_atom = self.realm.remap_atom(frame.mod_idx, ins.b as u32)
@@ -1781,39 +1794,36 @@ impl RegisterVm {
                 let thrown_val = self.reg_stack.iter_get(ra)
                 pending_err = Some(self.error_from_js_val(thrown_val))
             } else if op == OP_RETURN {
-                let ret_val = self.reg_stack.iter_get(ra)
-                let disp_res = self.run_dispose_to(frame.dispose_stack, 0, None)
-                match disp_res {
-                    Ok(Some(e)) => { pending_err = Some(e); continue },
-                    Ok(None) => {},
-                    Err(fatal) => {
-                        self.set_depth(cur_depth)
-                        self.cleanup_frame_stack(base, frame)
-                        return Err(fatal)
-                    },
-                }
-                self.set_depth(cur_depth)
-                self.cleanup_frame_stack(base, frame)
-                return Ok(StepSignal.ReturnVal(ret_val))
+                disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(self.reg_stack.iter_get(ra)), error: None })
             }
         }
         return Ok(StepSignal.ReturnVal(ScriptValue.undefined()))
     }
 
-    fn lookup_dispose_method(self, res_val: ScriptValue, is_async: bool) -> Result[ScriptValue, ScriptError] {
+    fn make_dispose_entry(self, resource: ScriptValue, is_async: bool) -> Result[DisposeEntry, ScriptError] {
+        let mut entry = DisposeEntry {
+            resource: resource, method: ScriptValue.undefined(), is_async: is_async, await_result: false,
+        }
+        // Keep an entry for each declaration so bytecode depths match runtime depths.
+        if resource.is_nullish() { return Ok(entry) }
+        if !resource.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "using declaration value must be an object, null, or undefined"))
+        }
         if is_async {
-            let async_key = symbol_to_prop_key(SYM_ASYNC_DISPOSE)
-            let m = try self.get_prop_fast_or_slow(res_val, async_key, -1)
-            if !m.is_nullish() {
-                return Ok(m)
-            }
+            entry.method = try self.get_prop_fast_or_slow(resource, symbol_to_prop_key(SYM_ASYNC_DISPOSE), -1)
+            entry.await_result = !entry.method.is_nullish()
         }
-        let sync_key = symbol_to_prop_key(SYM_DISPOSE)
-        let m = try self.get_prop_fast_or_slow(res_val, sync_key, -1)
-        if m.is_nullish() {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Object does not implement [Symbol.dispose]"))
+        if entry.method.is_nullish() {
+            entry.method = try self.get_prop_fast_or_slow(resource, symbol_to_prop_key(SYM_DISPOSE), -1)
         }
-        return Ok(m)
+        let mut method = entry.method
+        while method.is_object() {
+            let obj = self.realm.objects.iter_get(method.obj_id() as i64)
+            if obj.exotic_kind == EXOTIC_CLOSURE || obj.exotic_kind == EXOTIC_NATIVE_FN { return Ok(entry) }
+            if obj.exotic_kind != EXOTIC_PROXY { break }
+            method = self.realm.proxies.iter_get(obj.exotic_idx as i64).target
+        }
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Resource disposal method must be callable"))
     }
 
     fn spread_into_array(self, arr_id: u32, iterable: ScriptValue) -> Result[void, ScriptError] {

@@ -159,6 +159,20 @@ pub struct DisposeEntry {
     pub resource: ScriptValue,
     pub method: ScriptValue,
     pub is_async: bool,
+    pub await_result: bool,
+}
+
+pub enum DisposeAfter {
+    Continue,
+    Return(ScriptValue),
+    Handle(TryEntry),
+    Propagate,
+}
+
+pub struct DisposeWork {
+    pub target: i64,
+    pub after: DisposeAfter,
+    pub error: Option[ScriptError],
 }
 
 pub struct SuspendedCell {
@@ -171,6 +185,7 @@ pub struct SuspendedCell {
     pub upvals: Vec[u32],
     pub try_stack: Vec[TryEntry],
     pub dispose_stack: Vec[DisposeEntry],
+    pub dispose_work: Option[DisposeWork],
     pub async_promise_obj: i64,
 }
 
@@ -904,6 +919,10 @@ impl Realm {
                 let uv = self.upvalues.iter_get(sp.upvals.iter_get(ri) as i64)
                 if !uv.is_open { self.push_mark_val(work, uv.closed) }
                 ri += 1
+            }
+            if let Some(disposal) = sp.dispose_work {
+                if let Some(err) = disposal.error { self.push_mark_val(work, err.thrown) }
+                if let DisposeAfter.Return(value) = disposal.after { self.push_mark_val(work, value) }
             }
             ri = 0
             while ri < sp.dispose_stack.len() {
