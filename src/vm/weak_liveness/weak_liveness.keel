@@ -1,0 +1,695 @@
+//! Deterministic weak-reachability and job-boundary support for the VM.
+//!
+//! The driver in this module owns an explicit object table. Collection is run
+//! only through `collect_garbage()`; there are no background timers, sleeps,
+//! or allocator-triggered collections. `deref()` implements the ECMAScript
+//! KeepDuringJob rule by inserting its result into a keep set which remains a
+//! GC root until `end_job()` clears it.
+
+package vm.weak_liveness
+
+import std.collections.{Vec}
+
+const INVALID_INDEX: i64 = -1
+
+const C_JOB_EPOCH: i64 = 0
+const C_GC_RUNS: i64 = 1
+const C_RECLAIMED_TOTAL: i64 = 2
+const C_WEAK_REFS_CLEARED_TOTAL: i64 = 3
+const C_WEAK_ENTRIES_PRUNED_TOTAL: i64 = 4
+const C_COUNT: i64 = 5
+
+pub enum ObjectKind {
+    Ordinary,
+    WeakRef,
+    WeakMap,
+    WeakSet,
+}
+
+/// A generational object handle. A handle never resolves to a new object that
+/// later reuses the same slot.
+pub struct ObjectId {
+    pub index: i64,
+    pub generation: u32,
+}
+
+impl ObjectId {
+    pub fn invalid() -> ObjectId {
+        return ObjectId { index: INVALID_INDEX, generation: 0 }
+    }
+
+    pub fn is_valid(self) -> bool {
+        return self.index >= 0 && self.generation != 0
+    }
+}
+
+pub fn same_object(left: ObjectId, right: ObjectId) -> bool {
+    return left.index == right.index && left.generation == right.generation
+}
+
+struct ObjectSlot {
+    pub alive: bool,
+    pub marked: bool,
+    pub generation: u32,
+    pub kind: ObjectKind,
+    pub weak_target: Option[ObjectId],
+}
+
+struct StrongEdge {
+    pub from: ObjectId,
+    pub to: ObjectId,
+    pub alive: bool,
+}
+
+struct WeakEntry {
+    pub owner: ObjectId,
+    pub key: ObjectId,
+    pub value: Option[ObjectId],
+    pub alive: bool,
+}
+
+/// Per-collection results. Counts describe only the most recent collection.
+pub struct GcReport {
+    pub reclaimed: i64,
+    pub weak_refs_cleared: i64,
+    pub weak_entries_pruned: i64,
+}
+
+pub struct WeakLiveness {
+    objects: Vec[ObjectSlot],
+    free_objects: Vec[i64],
+    roots: Vec[ObjectId],
+    kept_objects: Vec[ObjectId],
+    strong_edges: Vec[StrongEdge],
+    weak_entries: Vec[WeakEntry],
+    counters: Vec[i64],
+}
+
+impl WeakLiveness {
+    pub fn new() -> WeakLiveness {
+        let counters = Vec[i64].with_capacity(C_COUNT)
+        let mut index = 0
+        while index < C_COUNT {
+            counters.push(0)
+            index += 1
+        }
+        return WeakLiveness {
+            objects: Vec[ObjectSlot].with_capacity(32),
+            free_objects: Vec[i64].with_capacity(8),
+            roots: Vec[ObjectId].with_capacity(8),
+            kept_objects: Vec[ObjectId].with_capacity(8),
+            strong_edges: Vec[StrongEdge].with_capacity(16),
+            weak_entries: Vec[WeakEntry].with_capacity(16),
+            counters: counters,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let objects = self.objects
+        let free_objects = self.free_objects
+        let roots = self.roots
+        let kept_objects = self.kept_objects
+        let strong_edges = self.strong_edges
+        let weak_entries = self.weak_entries
+        let counters = self.counters
+        objects.destroy()
+        free_objects.destroy()
+        roots.destroy()
+        kept_objects.destroy()
+        strong_edges.destroy()
+        weak_entries.destroy()
+        counters.destroy()
+    }
+
+    pub fn job_epoch(self) -> i64 {
+        return self.counters.iter_get(C_JOB_EPOCH)
+    }
+
+    pub fn gc_runs(self) -> i64 {
+        return self.counters.iter_get(C_GC_RUNS)
+    }
+
+    pub fn total_reclaimed(self) -> i64 {
+        return self.counters.iter_get(C_RECLAIMED_TOTAL)
+    }
+
+    pub fn total_weak_refs_cleared(self) -> i64 {
+        return self.counters.iter_get(C_WEAK_REFS_CLEARED_TOTAL)
+    }
+
+    pub fn total_weak_entries_pruned(self) -> i64 {
+        return self.counters.iter_get(C_WEAK_ENTRIES_PRUNED_TOTAL)
+    }
+
+    pub fn object_slot_count(self) -> i64 {
+        return self.objects.len()
+    }
+
+    pub fn live_object_count(self) -> i64 {
+        let mut count = 0
+        let mut index = 0
+        while index < self.objects.len() {
+            if self.objects.iter_get(index).alive {
+                count += 1
+            }
+            index += 1
+        }
+        return count
+    }
+
+    pub fn rooted_object_count(self) -> i64 {
+        return self.roots.len()
+    }
+
+    pub fn kept_object_count(self) -> i64 {
+        return self.kept_objects.len()
+    }
+
+    pub fn strong_edge_count(self) -> i64 {
+        let mut count = 0
+        let mut index = 0
+        while index < self.strong_edges.len() {
+            if self.strong_edges.iter_get(index).alive {
+                count += 1
+            }
+            index += 1
+        }
+        return count
+    }
+
+    pub fn weak_entry_count(self) -> i64 {
+        let mut count = 0
+        let mut index = 0
+        while index < self.weak_entries.len() {
+            if self.weak_entries.iter_get(index).alive {
+                count += 1
+            }
+            index += 1
+        }
+        return count
+    }
+
+    pub fn is_valid_handle(self, object: ObjectId) -> bool {
+        return self.is_alive(object)
+    }
+
+    pub fn is_alive(self, object: ObjectId) -> bool {
+        if object.index < 0 || object.index >= self.objects.len() {
+            return false
+        }
+        let slot = self.objects.iter_get(object.index)
+        return slot.alive && slot.generation == object.generation
+    }
+
+    pub fn kind_of(self, object: ObjectId) -> Option[ObjectKind] {
+        if !self.is_alive(object) {
+            return None
+        }
+        return Some(self.objects.iter_get(object.index).kind)
+    }
+
+    pub fn new_object(self) -> ObjectId {
+        if self.free_objects.len() > 0 {
+            let index = self.free_objects.pop() orelse INVALID_INDEX
+            let mut slot = self.objects.iter_get(index)
+            let mut next_generation = slot.generation + 1
+            if next_generation == 0 {
+                next_generation = 1
+            }
+            slot.alive = true
+            slot.marked = false
+            slot.generation = next_generation
+            slot.kind = ObjectKind.Ordinary
+            slot.weak_target = None
+            let _ = self.objects.set(index, slot)
+            return ObjectId { index: index, generation: next_generation }
+        }
+        let index = self.objects.len()
+        self.objects.push(ObjectSlot {
+            alive: true,
+            marked: false,
+            generation: 1,
+            kind: ObjectKind.Ordinary,
+            weak_target: None,
+        })
+        return ObjectId { index: index, generation: 1 }
+    }
+
+    pub fn new_weak_ref(self, target: ObjectId) -> ObjectId {
+        if !self.is_alive(target) {
+            return ObjectId.invalid()
+        }
+        let weak_ref = self.new_object()
+        let mut slot = self.objects.iter_get(weak_ref.index)
+        slot.kind = ObjectKind.WeakRef
+        slot.weak_target = Some(target)
+        let _ = self.objects.set(weak_ref.index, slot)
+        return weak_ref
+    }
+
+    pub fn new_weak_map(self) -> ObjectId {
+        let map = self.new_object()
+        let mut slot = self.objects.iter_get(map.index)
+        slot.kind = ObjectKind.WeakMap
+        let _ = self.objects.set(map.index, slot)
+        return map
+    }
+
+    pub fn new_weak_set(self) -> ObjectId {
+        let set = self.new_object()
+        let mut slot = self.objects.iter_get(set.index)
+        slot.kind = ObjectKind.WeakSet
+        let _ = self.objects.set(set.index, slot)
+        return set
+    }
+
+    pub fn pin_root(self, object: ObjectId) -> bool {
+        if !self.is_alive(object) || self.is_rooted(object) {
+            return false
+        }
+        self.roots.push(object)
+        return true
+    }
+
+    pub fn unpin_root(self, object: ObjectId) -> bool {
+        let mut index = 0
+        while index < self.roots.len() {
+            if same_object(self.roots.iter_get(index), object) {
+                let _ = self.roots.remove(index)
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn is_rooted(self, object: ObjectId) -> bool {
+        let mut index = 0
+        while index < self.roots.len() {
+            if same_object(self.roots.iter_get(index), object) {
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn root_count(self) -> i64 {
+        return self.roots.len()
+    }
+
+    fn keep_during_job(self, object: ObjectId) -> void {
+        if !self.is_alive(object) || self.is_kept(object) {
+            return
+        }
+        self.kept_objects.push(object)
+    }
+
+    pub fn is_kept(self, object: ObjectId) -> bool {
+        let mut index = 0
+        while index < self.kept_objects.len() {
+            if same_object(self.kept_objects.iter_get(index), object) {
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn clear_kept_objects(self) -> i64 {
+        let cleared = self.kept_objects.len()
+        self.kept_objects.clear()
+        return cleared
+    }
+
+    /// Explicit job-boundary hook. The caller must not keep a value obtained
+    /// from `deref()` alive across this call without an independent root.
+    pub fn end_job(self) -> i64 {
+        let _ = self.counters.set(C_JOB_EPOCH, self.job_epoch() + 1)
+        return self.clear_kept_objects()
+    }
+
+    pub fn deref(self, weak_ref: ObjectId) -> Option[ObjectId] {
+        if !self.is_alive(weak_ref) {
+            return None
+        }
+        let slot = self.objects.iter_get(weak_ref.index)
+        if slot.kind != ObjectKind.WeakRef {
+            return None
+        }
+        let target = slot.weak_target orelse {
+            return None
+        }
+        if !self.is_alive(target) {
+            self.clear_weak_ref(weak_ref, target)
+            return None
+        }
+        self.keep_during_job(target)
+        return Some(target)
+    }
+
+    fn clear_weak_ref(self, weak_ref: ObjectId, expected_target: ObjectId) -> void {
+        if !self.is_alive(weak_ref) {
+            return
+        }
+        let mut slot = self.objects.iter_get(weak_ref.index)
+        if slot.kind != ObjectKind.WeakRef {
+            return
+        }
+        if let Some(target) = slot.weak_target {
+            if same_object(target, expected_target) {
+                slot.weak_target = None
+                let _ = self.objects.set(weak_ref.index, slot)
+            }
+        }
+    }
+
+    pub fn add_strong_edge(self, from: ObjectId, to: ObjectId) -> bool {
+        if !self.is_alive(from) || !self.is_alive(to) {
+            return false
+        }
+        let mut index = 0
+        while index < self.strong_edges.len() {
+            let edge = self.strong_edges.iter_get(index)
+            if edge.alive && same_object(edge.from, from) && same_object(edge.to, to) {
+                return true
+            }
+            index += 1
+        }
+        self.strong_edges.push(StrongEdge {
+            from: from,
+            to: to,
+            alive: true,
+        })
+        return true
+    }
+
+    pub fn remove_strong_edge(self, from: ObjectId, to: ObjectId) -> bool {
+        let mut index = 0
+        while index < self.strong_edges.len() {
+            let mut edge = self.strong_edges.iter_get(index)
+            if edge.alive && same_object(edge.from, from) && same_object(edge.to, to) {
+                edge.alive = false
+                let _ = self.strong_edges.set(index, edge)
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn weak_map_set(
+        self,
+        map: ObjectId,
+        key: ObjectId,
+        value: ObjectId,
+    ) -> bool {
+        if !self.is_alive(map) || !self.is_alive(key) || !self.is_alive(value) {
+            return false
+        }
+        if self.objects.iter_get(map.index).kind != ObjectKind.WeakMap {
+            return false
+        }
+        let mut index = 0
+        while index < self.weak_entries.len() {
+            let mut entry = self.weak_entries.iter_get(index)
+            if entry.alive && same_object(entry.owner, map) && same_object(entry.key, key) {
+                entry.value = Some(value)
+                let _ = self.weak_entries.set(index, entry)
+                return true
+            }
+            index += 1
+        }
+        self.weak_entries.push(WeakEntry {
+            owner: map,
+            key: key,
+            value: Some(value),
+            alive: true,
+        })
+        return true
+    }
+
+    pub fn weak_map_get(self, map: ObjectId, key: ObjectId) -> Option[ObjectId] {
+        if !self.is_alive(map) || !self.is_alive(key) {
+            return None
+        }
+        if self.objects.iter_get(map.index).kind != ObjectKind.WeakMap {
+            return None
+        }
+        let mut index = 0
+        while index < self.weak_entries.len() {
+            let entry = self.weak_entries.iter_get(index)
+            if entry.alive && same_object(entry.owner, map) && same_object(entry.key, key) {
+                let value = entry.value orelse {
+                    return None
+                }
+                if self.is_alive(value) {
+                    return Some(value)
+                }
+                return None
+            }
+            index += 1
+        }
+        return None
+    }
+
+    pub fn weak_map_delete(self, map: ObjectId, key: ObjectId) -> bool {
+        if !self.is_alive(map) {
+            return false
+        }
+        let mut index = 0
+        while index < self.weak_entries.len() {
+            let mut entry = self.weak_entries.iter_get(index)
+            if entry.alive && same_object(entry.owner, map) && same_object(entry.key, key) {
+                entry.alive = false
+                let _ = self.weak_entries.set(index, entry)
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn weak_set_add(self, set: ObjectId, key: ObjectId) -> bool {
+        if !self.is_alive(set) || !self.is_alive(key) {
+            return false
+        }
+        if self.objects.iter_get(set.index).kind != ObjectKind.WeakSet {
+            return false
+        }
+        let mut index = 0
+        while index < self.weak_entries.len() {
+            let entry = self.weak_entries.iter_get(index)
+            if entry.alive && same_object(entry.owner, set) && same_object(entry.key, key) {
+                return true
+            }
+            index += 1
+        }
+        self.weak_entries.push(WeakEntry {
+            owner: set,
+            key: key,
+            value: None,
+            alive: true,
+        })
+        return true
+    }
+
+    pub fn weak_set_has(self, set: ObjectId, key: ObjectId) -> bool {
+        if !self.is_alive(set) || !self.is_alive(key) {
+            return false
+        }
+        if self.objects.iter_get(set.index).kind != ObjectKind.WeakSet {
+            return false
+        }
+        let mut index = 0
+        while index < self.weak_entries.len() {
+            let entry = self.weak_entries.iter_get(index)
+            if entry.alive && same_object(entry.owner, set) && same_object(entry.key, key) {
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    pub fn weak_set_delete(self, set: ObjectId, key: ObjectId) -> bool {
+        if !self.is_alive(set) {
+            return false
+        }
+        let mut index = 0
+        while index < self.weak_entries.len() {
+            let mut entry = self.weak_entries.iter_get(index)
+            if entry.alive && same_object(entry.owner, set) && same_object(entry.key, key) {
+                entry.alive = false
+                let _ = self.weak_entries.set(index, entry)
+                return true
+            }
+            index += 1
+        }
+        return false
+    }
+
+    fn is_marked(self, object: ObjectId) -> bool {
+        if !self.is_alive(object) {
+            return false
+        }
+        return self.objects.iter_get(object.index).marked
+    }
+
+    fn mark(self, work: Vec[ObjectId], object: ObjectId) -> bool {
+        if !self.is_alive(object) {
+            return false
+        }
+        let mut slot = self.objects.iter_get(object.index)
+        if slot.marked {
+            return false
+        }
+        slot.marked = true
+        let _ = self.objects.set(object.index, slot)
+        work.push(object)
+        return true
+    }
+
+    fn trace_strong_edges(self, work: Vec[ObjectId], from: ObjectId) -> void {
+        let mut index = 0
+        while index < self.strong_edges.len() {
+            let edge = self.strong_edges.iter_get(index)
+            if edge.alive && same_object(edge.from, from) {
+                let _ = self.mark(work, edge.to)
+            }
+            index += 1
+        }
+    }
+
+    fn seed_root(self, work: Vec[ObjectId], object: ObjectId) -> void {
+        let _ = self.mark(work, object)
+    }
+
+    fn trace_ephemerons(self, work: Vec[ObjectId]) -> bool {
+        let mut changed = false
+        let mut index = 0
+        while index < self.weak_entries.len() {
+            let entry = self.weak_entries.iter_get(index)
+            if entry.alive && self.is_marked(entry.owner) && self.is_marked(entry.key) {
+                if let Some(value) = entry.value {
+                    if self.mark(work, value) {
+                        changed = true
+                    }
+                }
+            }
+            index += 1
+        }
+        return changed
+    }
+
+    fn clear_dead_weak_refs(self) -> i64 {
+        let mut cleared = 0
+        let mut index = 0
+        while index < self.objects.len() {
+            let mut slot = self.objects.iter_get(index)
+            if slot.alive && slot.kind == ObjectKind.WeakRef {
+                if let Some(target) = slot.weak_target {
+                    if !self.is_marked(target) {
+                        slot.weak_target = None
+                        let _ = self.objects.set(index, slot)
+                        cleared += 1
+                    }
+                }
+            }
+            index += 1
+        }
+        return cleared
+    }
+
+    fn prune_weak_entries(self) -> i64 {
+        let mut pruned = 0
+        let mut index = 0
+        while index < self.weak_entries.len() {
+            let mut entry = self.weak_entries.iter_get(index)
+            if entry.alive &&
+            (!self.is_marked(entry.owner) || !self.is_marked(entry.key)) {
+                entry.alive = false
+                let _ = self.weak_entries.set(index, entry)
+                pruned += 1
+            }
+            index += 1
+        }
+        return pruned
+    }
+
+    fn sweep(self) -> i64 {
+        let mut reclaimed = 0
+        let mut index = 0
+        while index < self.objects.len() {
+            let mut slot = self.objects.iter_get(index)
+            if slot.alive {
+                if slot.marked {
+                    slot.marked = false
+                    let _ = self.objects.set(index, slot)
+                } else {
+                    slot.alive = false
+                    slot.marked = false
+                    slot.kind = ObjectKind.Ordinary
+                    slot.weak_target = None
+                    let _ = self.objects.set(index, slot)
+                    self.free_objects.push(index)
+                    reclaimed += 1
+                }
+            }
+            index += 1
+        }
+        return reclaimed
+    }
+
+    /// Run one deterministic mark-sweep collection. Keep-during-job roots are
+    /// intentionally retained here; only `end_job()` clears them.
+    pub fn collect_garbage(self) -> GcReport {
+        let work = Vec[ObjectId].with_capacity(32)
+        defer work.destroy()
+
+        let mut index = 0
+        while index < self.roots.len() {
+            self.seed_root(work, self.roots.iter_get(index))
+            index += 1
+        }
+        index = 0
+        while index < self.kept_objects.len() {
+            self.seed_root(work, self.kept_objects.iter_get(index))
+            index += 1
+        }
+
+        let mut changed = true
+        while changed {
+            while let Some(object) = work.pop() {
+                self.trace_strong_edges(work, object)
+            }
+            changed = self.trace_ephemerons(work)
+            if work.len() > 0 {
+                changed = true
+            }
+        }
+
+        let weak_refs_cleared = self.clear_dead_weak_refs()
+        let weak_entries_pruned = self.prune_weak_entries()
+        let reclaimed = self.sweep()
+
+        let _ = self.counters.set(C_GC_RUNS, self.gc_runs() + 1)
+        let _ = self.counters.set(
+            C_RECLAIMED_TOTAL,
+            self.total_reclaimed() + reclaimed,
+        )
+        let _ = self.counters.set(
+            C_WEAK_REFS_CLEARED_TOTAL,
+            self.total_weak_refs_cleared() + weak_refs_cleared,
+        )
+        let _ = self.counters.set(
+            C_WEAK_ENTRIES_PRUNED_TOTAL,
+            self.total_weak_entries_pruned() + weak_entries_pruned,
+        )
+        return GcReport {
+            reclaimed: reclaimed,
+            weak_refs_cleared: weak_refs_cleared,
+            weak_entries_pruned: weak_entries_pruned,
+        }
+    }
+}

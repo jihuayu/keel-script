@@ -1,0 +1,137 @@
+//! Deterministic weak-liveness tests. No wall-clock sleeps are used.
+
+package dwu.weak_liveness_test
+
+import vm.weak_liveness.{ObjectId, WeakLiveness, same_object}
+
+fn valid(value: Option[ObjectId]) -> bool {
+    return match value {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn unwrap_id(value: Option[ObjectId]) -> ObjectId {
+    return value orelse {
+        assert_msg(false, "expected a live object handle")
+        return ObjectId.invalid()
+    }
+}
+
+test "deref keeps a target alive until the explicit job boundary" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+
+    let target = heap.new_object()
+    let weak_ref = heap.new_weak_ref(target)
+    assert_msg(weak_ref.is_valid(), "weak ref allocation")
+    assert_msg(heap.pin_root(weak_ref), "pin weak ref")
+
+    assert_msg(same_object(unwrap_id(heap.deref(weak_ref)), target), "deref target")
+    assert_eq(heap.kept_object_count(), 1)
+
+    let first = heap.collect_garbage()
+    assert_eq(first.reclaimed, 0)
+    assert_msg(heap.is_alive(target), "same-job target survives explicit GC")
+    assert_msg(same_object(unwrap_id(heap.deref(weak_ref)), target), "deref remains live")
+
+    let second = heap.collect_garbage()
+    assert_eq(second.reclaimed, 0)
+    assert_msg(heap.is_alive(target), "keep set is not tied to one GC cycle")
+
+    assert_eq(heap.end_job(), 1)
+    assert_eq(heap.job_epoch(), 1)
+    assert_eq(heap.kept_object_count(), 0)
+
+    let after_job = heap.collect_garbage()
+    assert_eq(after_job.reclaimed, 1)
+    assert_msg(!heap.is_alive(target), "target reclaimed after end_job + GC")
+    assert_msg(!valid(heap.deref(weak_ref)), "dead weak ref dereferences to None")
+    assert_eq(after_job.weak_refs_cleared, 1)
+
+    assert_msg(heap.unpin_root(weak_ref), "unpin weak ref")
+    let teardown = heap.collect_garbage()
+    assert_eq(teardown.reclaimed, 1)
+    assert_eq(heap.live_object_count(), 0)
+}
+
+test "root pinning and strong graph cycles are reclaimed precisely" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+
+    let a = heap.new_object()
+    let b = heap.new_object()
+    assert_msg(heap.pin_root(a), "pin a")
+    assert_msg(heap.add_strong_edge(a, b), "a to b")
+    assert_msg(heap.add_strong_edge(b, a), "b to a")
+    assert_eq(heap.collect_garbage().reclaimed, 0)
+    assert_msg(heap.is_alive(a) && heap.is_alive(b), "rooted cycle survives")
+
+    assert_msg(heap.unpin_root(a), "unpin a")
+    let report = heap.collect_garbage()
+    assert_eq(report.reclaimed, 2)
+    assert_msg(!heap.is_alive(a) && !heap.is_alive(b), "unrooted cycle reclaimed")
+}
+
+test "ephemeron chains converge and cycles do not loop" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+
+    let key = heap.new_object()
+    let left_value = heap.new_object()
+    let right_value = heap.new_object()
+    let left = heap.new_weak_map()
+    let right = heap.new_weak_map()
+    assert_msg(heap.pin_root(key), "pin ephemeron key")
+    assert_msg(heap.pin_root(left), "pin left map")
+    assert_msg(heap.pin_root(right), "pin right map")
+    assert_msg(heap.weak_map_set(left, key, left_value), "left entry")
+    assert_msg(
+        heap.weak_map_set(right, left_value, right_value),
+        "right entry",
+    )
+
+    assert_eq(heap.collect_garbage().reclaimed, 0)
+    assert_msg(heap.is_alive(left_value), "first ephemeron hop is live")
+    assert_msg(heap.is_alive(right_value), "second ephemeron hop is live")
+    assert_msg(
+        same_object(unwrap_id(heap.weak_map_get(left, key)), left_value),
+        "weak map lookup",
+    )
+
+    let cyclic = heap.new_object()
+    let cycle_map = heap.new_weak_map()
+    assert_msg(heap.pin_root(cycle_map), "pin cycle map")
+    assert_msg(heap.weak_map_set(cycle_map, cyclic, cyclic), "self cycle entry")
+    assert_eq(heap.collect_garbage().reclaimed, 1)
+    assert_msg(!heap.is_alive(cyclic), "unrooted ephemeron self-cycle dies")
+    assert_eq(heap.weak_entry_count(), 2)
+}
+
+test "weak sets do not retain keys" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+
+    let set = heap.new_weak_set()
+    let key = heap.new_object()
+    assert_msg(heap.pin_root(set), "pin set")
+    assert_msg(heap.weak_set_add(set, key), "add key")
+    assert_msg(heap.weak_set_has(set, key), "key present before GC")
+
+    assert_eq(heap.collect_garbage().reclaimed, 1)
+    assert_msg(!heap.is_alive(key), "WeakSet key is not retained")
+    assert_msg(!heap.weak_set_has(set, key), "stale membership is removed")
+}
+
+test "generational slots reject stale handles" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+
+    let stale = heap.new_object()
+    assert_eq(heap.collect_garbage().reclaimed, 1)
+    let replacement = heap.new_object()
+    assert_eq(stale.index, replacement.index)
+    assert_msg(!same_object(stale, replacement), "new generation")
+    assert_msg(!heap.is_alive(stale), "stale handle stays dead")
+    assert_msg(heap.is_alive(replacement), "replacement handle is live")
+}
