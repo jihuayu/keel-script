@@ -459,7 +459,9 @@ impl TsParser {
             }
             let mut init: i32 = -1
             if self.cur.eat_kind(TK_ASSIGN) {
-                init = try self.parse_assign_expr(true)
+                init = try self.parse_assign_expr(consume_semi)
+            } else if vkind == VAR_USING || vkind == VAR_AWAIT_USING {
+                return Err(self.cur.err_here("using declaration requires an initializer"))
             }
             decls.push(VarDeclarator { pat: pat, init_expr: init })
             if !self.cur.eat_kind(TK_COMMA) {
@@ -816,6 +818,7 @@ impl TsParser {
         let _ = try self.cur.expect_kind(TK_LPAREN, "'(' after for")
 
         if self.cur.eat_kind(TK_SEMI) {
+            if is_await { return Err(self.cur.err_here("for await requires an of clause")) }
             let cond = if self.cur.at_kind(TK_SEMI) { -1 as i32 } else { try self.parse_expr(true) }
             let _ = try self.cur.expect_kind(TK_SEMI, "';' in for")
             let step = if self.cur.at_kind(TK_RPAREN) { -1 as i32 } else { try self.parse_expr(true) }
@@ -839,8 +842,12 @@ impl TsParser {
         } else if self.cur.at_ident("using") && self.cur.peek_at(1).kind == TK_IDENT {
             has_var_kw = true
             vkind = VAR_USING
-        } else if self.cur.at_ident("await") && self.cur.peek_at(1).text == "using" {
+        } else if self.cur.at_ident("await") && self.cur.peek_at(1).text == "using" &&
+                  self.cur.peek_at(2).kind == TK_IDENT && !self.cur.peek_at(1).newline_before {
             let _ = self.cur.advance()
+            if self.in_top_level() {
+                let _ = self.ast.has_top_level_await.set(0, 1)
+            }
             has_var_kw = true
             vkind = VAR_AWAIT_USING
         }
@@ -854,6 +861,9 @@ impl TsParser {
             }
             if self.cur.eat_ident("of") || self.cur.eat_ident("in") {
                 let is_of = self.cur.peek_at(-1).text == "of"
+                if !is_of && (is_await || vkind == VAR_USING || vkind == VAR_AWAIT_USING) {
+                    return Err(self.cur.err_here("for await and using bindings require an of clause"))
+                }
                 let rhs = if is_of { try self.parse_assign_expr(true) } else { try self.parse_expr(true) }
                 let _ = try self.cur.expect_kind(TK_RPAREN, "')' after for-of/in")
                 let body = (try self.parse_stmt()) orelse self.ast.simple_stmt(ST_EMPTY, kw.offset)
@@ -866,6 +876,7 @@ impl TsParser {
                 st.d = 1 // 1 = declaration binding
                 return Ok(self.ast.add_stmt(st))
             }
+            if is_await { return Err(self.cur.err_here("for await requires an of clause")) }
             self.cur.restore(cp)
             let init_stmt = try self.parse_var_stmt(vkind, false)
             let _ = try self.cur.expect_kind(TK_SEMI, "';' after for initializer")
@@ -885,6 +896,7 @@ impl TsParser {
         let init_expr = try self.parse_expr(false)
         if self.cur.eat_ident("of") || self.cur.eat_ident("in") {
             let is_of = self.cur.peek_at(-1).text == "of"
+            if is_await && !is_of { return Err(self.cur.err_here("for await requires an of clause")) }
             let pat = try self.expr_to_assign_pattern(init_expr)
             let rhs = if is_of { try self.parse_assign_expr(true) } else { try self.parse_expr(true) }
             let _ = try self.cur.expect_kind(TK_RPAREN, "')'")
@@ -898,6 +910,7 @@ impl TsParser {
             return Ok(self.ast.add_stmt(st))
         }
 
+        if is_await { return Err(self.cur.err_here("for await requires an of clause")) }
         let _ = try self.cur.expect_kind(TK_SEMI, "';' after for init expression")
         let mut init_st = StmtNode.create(ST_EXPR, kw.offset)
         init_st.a = init_expr

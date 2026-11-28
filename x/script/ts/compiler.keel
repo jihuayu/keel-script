@@ -45,6 +45,7 @@ struct LoopCtx {
     label: String,
     scope_depth: i64,
     dispose_depth: i64,
+    is_switch: bool,
     iter_reg: i32,
     break_jumps: Vec[i64],
     continue_jumps: Vec[i64],
@@ -294,41 +295,53 @@ impl ModuleCompiler {
         return VarLoc.Global(self.atoms.intern(name))
     }
 
-    // Hoist `var` and `function` declarations within a function/script body.
     fn hoist_stmts(self, stmt_ids: Vec[i32], is_script_top: bool) -> Result[void, ScriptError] {
         let mut i = 0
         while i < stmt_ids.len() {
-            try self.hoist_single_stmt(stmt_ids.iter_get(i), is_script_top)
+            self.hoist_vars(stmt_ids.iter_get(i), is_script_top)
+            i += 1
+        }
+        self.predeclare_block_lexicals(stmt_ids, is_script_top)
+        return self.hoist_functions(stmt_ids, is_script_top)
+    }
+
+    fn hoist_functions(self, stmt_ids: Vec[i32], is_script_top: bool) -> Result[void, ScriptError] {
+        if !is_script_top {
+            let mut i = 0
+            while i < stmt_ids.len() {
+                let st = self.ast.stmts.iter_get(stmt_ids.iter_get(i) as i64)
+                if st.kind == ST_FUNC_DECL && st.label != "" {
+                    let _ = self.declare_local(st.label, false, true)
+                }
+                i += 1
+            }
+        }
+        let mut i = 0
+        while i < stmt_ids.len() {
+            let st = self.ast.stmts.iter_get(stmt_ids.iter_get(i) as i64)
+            if st.kind == ST_FUNC_DECL && st.label != "" {
+                let fdecl = self.ast.funcs.iter_get(st.a as i64)
+                let fn_idx = try self.compile_ast_func(fdecl, false, false, -1)
+                let tmp = self.alloc_reg()
+                let _ = self.emit(OP_CLOSURE, tmp, 0, 0, fn_idx as i64, st.offset)
+                try self.initialize_declared_name(fdecl.name, tmp, false, is_script_top, st.offset)
+                if is_script_top && st.is_exported {
+                    let gatom = self.atoms.intern(fdecl.name)
+                    self.exports.push(gatom)
+                    let _ = self.emit(OP_EXPORT_SET, tmp, 0, 0, gatom as i64, st.offset)
+                }
+            }
             i += 1
         }
         return Ok(void)
     }
 
-    fn hoist_single_stmt(self, stmt_id: i32, is_script_top: bool) -> Result[void, ScriptError] {
-        if stmt_id < 0 { return Ok(void) }
+    fn hoist_vars(self, stmt_id: i32, is_script_top: bool) -> void {
+        if stmt_id < 0 { return }
         let st = self.ast.stmts.iter_get(stmt_id as i64)
-        if st.kind == ST_FUNC_DECL {
-            let fdecl = self.ast.funcs.iter_get(st.a as i64)
-            if fdecl.name != "" {
-                let fn_idx = try self.compile_ast_func(fdecl, false, false, -1)
-                let tmp = self.alloc_reg()
-                let _ = self.emit(OP_CLOSURE, tmp, 0, 0, fn_idx as i64, st.offset)
-                if is_script_top {
-                    let gatom = self.atoms.intern(fdecl.name)
-                    let _ = self.emit(OP_DEF_GLOBAL, tmp, 0, 0, gatom as i64, st.offset)
-                    if st.is_exported {
-                        self.exports.push(gatom)
-                        let _ = self.emit(OP_EXPORT_SET, tmp, 0, 0, gatom as i64, st.offset)
-                    }
-                } else {
-                    let r = self.declare_local(fdecl.name, false, true)
-                    let _ = self.emit(OP_MOVE, r, tmp, 0, 0, st.offset)
-                }
-            }
-            return Ok(void)
-        }
         if st.kind == ST_VAR && st.var_kind == VAR_VAR {
             let names = Vec[String].new()
+            defer names.destroy()
             let mut di = 0
             while di < st.decls.len() {
                 self.collect_pattern_names(st.decls.iter_get(di).pat, names)
@@ -350,29 +363,28 @@ impl ModuleCompiler {
                 }
                 ni += 1
             }
-            return Ok(void)
+            return
         }
         if st.kind == ST_BLOCK {
             let mut bi = 0
             while bi < st.stmts.len() {
-                let child = self.ast.stmts.iter_get(st.stmts.iter_get(bi) as i64)
-                if child.kind != ST_FUNC_DECL {
-                    try self.hoist_single_stmt(st.stmts.iter_get(bi), is_script_top)
-                }
+                self.hoist_vars(st.stmts.iter_get(bi), is_script_top)
                 bi += 1
             }
         } else if st.kind == ST_IF {
-            try self.hoist_single_stmt(st.b, is_script_top)
-            try self.hoist_single_stmt(st.c, is_script_top)
-        } else if st.kind == ST_WHILE || st.kind == ST_DO_WHILE {
-            try self.hoist_single_stmt(st.a, is_script_top)
-            try self.hoist_single_stmt(st.b, is_script_top)
+            self.hoist_vars(st.b, is_script_top)
+            self.hoist_vars(st.c, is_script_top)
+        } else if st.kind == ST_WHILE {
+            self.hoist_vars(st.b, is_script_top)
+        } else if st.kind == ST_DO_WHILE {
+            self.hoist_vars(st.a, is_script_top)
         } else if st.kind == ST_FOR {
-            try self.hoist_single_stmt(st.a, is_script_top)
-            try self.hoist_single_stmt(st.d, is_script_top)
+            self.hoist_vars(st.a, is_script_top)
+            self.hoist_vars(st.d, is_script_top)
         } else if st.kind == ST_FOR_OF || st.kind == ST_FOR_IN {
             if st.d == 1 && st.var_kind == VAR_VAR {
                 let names = Vec[String].new()
+                defer names.destroy()
                 self.collect_pattern_names(st.a, names)
                 let mut ni = 0
                 while ni < names.len() {
@@ -389,13 +401,23 @@ impl ModuleCompiler {
                     ni += 1
                 }
             }
-            try self.hoist_single_stmt(st.c, is_script_top)
+            self.hoist_vars(st.c, is_script_top)
+        } else if st.kind == ST_SWITCH {
+            let mut ci = 0
+            while ci < st.cases.len() {
+                let stmts = st.cases.iter_get(ci).stmts
+                let mut si = 0
+                while si < stmts.len() {
+                    self.hoist_vars(stmts.iter_get(si), is_script_top)
+                    si += 1
+                }
+                ci += 1
+            }
         } else if st.kind == ST_TRY {
-            try self.hoist_single_stmt(st.a, is_script_top)
-            try self.hoist_single_stmt(st.c, is_script_top)
-            try self.hoist_single_stmt(st.d, is_script_top)
+            self.hoist_vars(st.a, is_script_top)
+            self.hoist_vars(st.c, is_script_top)
+            self.hoist_vars(st.d, is_script_top)
         }
-        return Ok(void)
     }
 
     fn has_local_in_current_fn(self, name: String) -> bool {
@@ -438,6 +460,7 @@ impl ModuleCompiler {
             if st.kind == ST_VAR && st.var_kind != VAR_VAR {
                 let is_const = st.var_kind != VAR_LET
                 let names = Vec[String].new()
+                defer names.destroy()
                 let mut di = 0
                 while di < st.decls.len() {
                     self.collect_pattern_names(st.decls.iter_get(di).pat, names)
@@ -516,7 +539,6 @@ impl ModuleCompiler {
         let _ = self.emit(OP_LOAD_UNDEF, comp_reg, 0, 0, 0, 0)
 
         try self.hoist_stmts(self.ast.root_stmts, true)
-        self.predeclare_block_lexicals(self.ast.root_stmts, true)
 
         let mut i = 0
         while i < self.ast.root_stmts.len() {
@@ -596,6 +618,7 @@ impl ModuleCompiler {
 
         // 1. Reserve parameter registers `0 .. formal_arity - 1` first so VM argument passing aligns directly.
         let param_regs = Vec[u16].with_capacity(fdecl.params.len())
+        defer param_regs.destroy()
         pi = 0
         while pi < fdecl.params.len() {
             let pm = fdecl.params.iter_get(pi)
@@ -649,7 +672,6 @@ impl ModuleCompiler {
         } else {
             let blk = self.ast.stmts.iter_get(fdecl.body_stmt as i64)
             try self.hoist_stmts(blk.stmts, false)
-            self.predeclare_block_lexicals(blk.stmts, false)
             let mut si = 0
             while si < blk.stmts.len() {
                 try self.compile_stmt(blk.stmts.iter_get(si), false)
@@ -696,28 +718,14 @@ impl ModuleCompiler {
         if st.kind == ST_BLOCK {
             let prev_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
             self.enter_block_scope()
-            let mut i = 0
-            while i < st.stmts.len() {
-                let child = self.ast.stmts.iter_get(st.stmts.iter_get(i) as i64)
-                if child.kind == ST_FUNC_DECL {
-                    try self.hoist_single_stmt(st.stmts.iter_get(i), false)
-                }
-                i += 1
-            }
             self.predeclare_block_lexicals(st.stmts, false)
-            i = 0
+            try self.hoist_functions(st.stmts, false)
+            let mut i = 0
             while i < st.stmts.len() {
                 try self.compile_stmt(st.stmts.iter_get(i), false)
                 i += 1
             }
-            let after_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
-            if after_disp > prev_disp {
-                let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, prev_disp, st.offset)
-                let idx = self.top_idx()
-                let mut f = self.active_frames.iter_get(idx)
-                f.dispose_depth = prev_disp
-                let _ = self.active_frames.set(idx, f)
-            }
+            self.dispose_to_depth(prev_disp, st.offset)
             self.leave_block_scope(st.offset)
             return Ok(void)
         }
@@ -729,6 +737,10 @@ impl ModuleCompiler {
             let mut di = 0
             while di < st.decls.len() {
                 let decl = st.decls.iter_get(di)
+                if st.var_kind == VAR_VAR && decl.init_expr < 0 && !st.is_exported {
+                    di += 1
+                    continue
+                }
                 let val_reg = if decl.init_expr >= 0 {
                     try self.compile_expr(decl.init_expr)
                 } else {
@@ -747,6 +759,7 @@ impl ModuleCompiler {
                 }
                 if st.is_exported {
                     let exp_names = Vec[String].new()
+                    defer exp_names.destroy()
                     self.collect_pattern_names(decl.pat, exp_names)
                     let mut ei = 0
                     while ei < exp_names.len() {
@@ -809,7 +822,7 @@ impl ModuleCompiler {
             return Ok(void)
         }
         if st.kind == ST_WHILE {
-            self.push_loop(st.label, -1)
+            self.push_loop(st.label, -1, false)
             let head_pc = self.cur_pc()
             let cond_r = try self.compile_expr(st.a)
             let jexit = self.emit(OP_JUMP_IF_FALSE, cond_r, 0, 0, 0, st.offset)
@@ -822,7 +835,7 @@ impl ModuleCompiler {
             return Ok(void)
         }
         if st.kind == ST_DO_WHILE {
-            self.push_loop(st.label, -1)
+            self.push_loop(st.label, -1, false)
             let head_pc = self.cur_pc()
             try self.compile_stmt(st.a, false)
             let cont_pc = self.cur_pc()
@@ -837,28 +850,26 @@ impl ModuleCompiler {
         }
         if st.kind == ST_FOR {
             self.enter_block_scope()
-            let mut per_iter_regs = Vec[u16].new()
+            let prev_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
+            let mut first_loop_reg: i32 = -1
             if st.a >= 0 {
                 let init_st = self.ast.stmts.iter_get(st.a as i64)
                 if init_st.kind == ST_VAR && init_st.var_kind != VAR_VAR {
                     let init_list = Vec[i32].with_capacity(1)
+                    defer init_list.destroy()
                     init_list.push(st.a)
+                    let first = self.active_frames.iter_get(self.top_idx()).next_reg
                     self.predeclare_block_lexicals(init_list, false)
-                    try self.compile_stmt(st.a, false)
-                    let f = self.active_frames.iter_get(self.top_idx())
-                    let mut li = 0
-                    while li < f.locals.len() {
-                        let lv = f.locals.iter_get(li)
-                        if lv.depth == f.scope_depth {
-                            per_iter_regs.push(lv.reg)
-                        }
-                        li += 1
+                    if init_st.var_kind == VAR_LET && first < self.active_frames.iter_get(self.top_idx()).next_reg {
+                        first_loop_reg = first as i32
                     }
-                } else {
-                    try self.compile_stmt(st.a, false)
+                }
+                try self.compile_stmt(st.a, false)
+                if first_loop_reg >= 0 {
+                    let _ = self.emit(OP_CLOSE_UPVALS, first_loop_reg as u16, 0, 0, 0, st.offset)
                 }
             }
-            self.push_loop(st.label, -1)
+            self.push_loop(st.label, -1, false)
             let head_pc = self.cur_pc()
             let mut jexit: i64 = -1
             if st.b >= 0 {
@@ -869,22 +880,9 @@ impl ModuleCompiler {
             let cont_pc = self.cur_pc()
             self.patch_loop_continues(cont_pc)
 
-            // Refresh per-iteration lexical closures (`for (let i = 0; ...)` ES6 semantics!)
-            if per_iter_regs.len() > 0 {
-                let saved = Vec[u16].with_capacity(per_iter_regs.len())
-                let mut ri = 0
-                while ri < per_iter_regs.len() {
-                    let tmp = self.alloc_reg()
-                    let _ = self.emit(OP_MOVE, tmp, per_iter_regs.iter_get(ri), 0, 0, st.offset)
-                    saved.push(tmp)
-                    ri += 1
-                }
-                let _ = self.emit(OP_CLOSE_UPVALS, per_iter_regs.iter_get(0), 0, 0, 0, st.offset)
-                ri = 0
-                while ri < per_iter_regs.len() {
-                    let _ = self.emit(OP_MOVE, per_iter_regs.iter_get(ri), saved.iter_get(ri), 0, 0, st.offset)
-                    ri += 1
-                }
+            // Close captured bindings before the update mutates the registers.
+            if first_loop_reg >= 0 {
+                let _ = self.emit(OP_CLOSE_UPVALS, first_loop_reg as u16, 0, 0, 0, st.offset)
             }
 
             if st.c >= 0 {
@@ -896,11 +894,23 @@ impl ModuleCompiler {
                 self.patch_jump(jexit, exit_pc)
             }
             self.pop_and_patch_breaks(exit_pc)
+            self.dispose_to_depth(prev_disp, st.offset)
             self.leave_block_scope(st.offset)
             return Ok(void)
         }
         if st.kind == ST_FOR_OF || st.kind == ST_FOR_IN {
+            let has_lexical_binding = st.d == 1 && st.var_kind != VAR_VAR
+            let names = Vec[String].new()
+            defer names.destroy()
+            if has_lexical_binding {
+                self.collect_pattern_names(st.a, names)
+                self.enter_block_scope()
+                self.declare_loop_bindings(names, st.var_kind, st.offset)
+            }
             let rhs_reg = try self.compile_expr(st.b)
+            if has_lexical_binding {
+                self.leave_block_scope(st.offset)
+            }
             let iter_reg = self.alloc_reg()
             if st.kind == ST_FOR_IN {
                 // `Object.keys(rhs)` iterator
@@ -919,28 +929,21 @@ impl ModuleCompiler {
 
             let val_reg = self.alloc_reg()
             let done_reg = self.alloc_reg()
-            self.push_loop(st.label, iter_reg as i32)
+            self.push_loop(st.label, iter_reg as i32, false)
             let head_pc = self.cur_pc()
             let _ = self.emit(OP_ITER_NEXT, val_reg, done_reg, iter_reg, 0, st.offset)
+            let jexit = self.emit(OP_JUMP_IF_TRUE, done_reg, 0, 0, 0, st.offset)
             if st.is_for_await {
                 let awaited = self.alloc_reg()
                 let _ = self.emit(OP_AWAIT, awaited, val_reg, 0, 0, st.offset)
                 let _ = self.emit(OP_MOVE, val_reg, awaited, 0, 0, st.offset)
             }
-            let jexit = self.emit(OP_JUMP_IF_TRUE, done_reg, 0, 0, 0, st.offset)
 
             let prev_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
             self.enter_block_scope()
             if st.d == 1 {
-                if st.var_kind != VAR_VAR {
-                    let names = Vec[String].new()
-                    self.collect_pattern_names(st.a, names)
-                    let mut ni = 0
-                    while ni < names.len() {
-                        let r = self.declare_local(names.iter_get(ni), st.var_kind != VAR_LET, false)
-                        let _ = self.emit(OP_LOAD_UNINIT, r, 0, 0, 0, st.offset)
-                        ni += 1
-                    }
+                if has_lexical_binding {
+                    self.declare_loop_bindings(names, st.var_kind, st.offset)
                 }
                 try self.bind_pattern(st.a, val_reg, st.var_kind, false, st.offset)
                 if st.var_kind == VAR_USING || st.var_kind == VAR_AWAIT_USING {
@@ -958,14 +961,7 @@ impl ModuleCompiler {
             let cont_pc = self.cur_pc()
             self.patch_loop_continues(cont_pc)
 
-            let after_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
-            if after_disp > prev_disp {
-                let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, prev_disp, st.offset)
-                let idx = self.top_idx()
-                let mut f = self.active_frames.iter_get(idx)
-                f.dispose_depth = prev_disp
-                let _ = self.active_frames.set(idx, f)
-            }
+            self.dispose_to_depth(prev_disp, st.offset)
             self.leave_block_scope(st.offset)
             let _ = self.emit(OP_LOOP_BACKEDGE, 0, 0, 0, head_pc, st.offset)
             let exit_pc = self.cur_pc()
@@ -975,9 +971,25 @@ impl ModuleCompiler {
         }
         if st.kind == ST_SWITCH {
             let disc_r = try self.compile_expr(st.a)
-            self.push_loop(st.label, -1)
+            let prev_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
+            self.push_loop(st.label, -1, true)
             self.enter_block_scope()
+            let switch_stmts = Vec[i32].new()
+            defer switch_stmts.destroy()
+            let mut case_idx = 0
+            while case_idx < st.cases.len() {
+                let stmts = st.cases.iter_get(case_idx).stmts
+                let mut si = 0
+                while si < stmts.len() {
+                    switch_stmts.push(stmts.iter_get(si))
+                    si += 1
+                }
+                case_idx += 1
+            }
+            self.predeclare_block_lexicals(switch_stmts, false)
+            try self.hoist_functions(switch_stmts, false)
             let case_jumps = Vec[i64].with_capacity(st.cases.len())
+            defer case_jumps.destroy()
             let mut default_idx: i64 = -1
             let mut ci = 0
             while ci < st.cases.len() {
@@ -1015,21 +1027,21 @@ impl ModuleCompiler {
             if default_idx < 0 {
                 self.patch_jump(default_or_end, exit_pc)
             }
+            self.dispose_to_depth(prev_disp, st.offset)
             self.leave_block_scope(st.offset)
-            self.pop_and_patch_breaks(exit_pc)
+            self.pop_and_patch_breaks(self.cur_pc())
             return Ok(void)
         }
         if st.kind == ST_BREAK || st.kind == ST_CONTINUE {
             let is_brk = st.kind == ST_BREAK
             let f = self.active_frames.iter_get(self.top_idx())
             let mut target_idx = f.loops.len() - 1
-            if st.label != "" {
-                while target_idx >= 0 {
-                    if f.loops.iter_get(target_idx).label == st.label {
-                        break
-                    }
-                    target_idx -= 1
+            while target_idx >= 0 {
+                let target = f.loops.iter_get(target_idx)
+                if (st.label == "" || target.label == st.label) && (is_brk || !target.is_switch) {
+                    break
                 }
+                target_idx -= 1
             }
             if target_idx < 0 {
                 return Err(ScriptError.syntax(self.file, 1, 1, "Invalid break/continue target"))
@@ -1038,9 +1050,23 @@ impl ModuleCompiler {
             if f.dispose_depth > lctx.dispose_depth {
                 let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, lctx.dispose_depth, st.offset)
             }
-            // Close active `for..of` iterator on early `break`!
-            if is_brk && lctx.iter_reg >= 0 {
-                let _ = self.emit(OP_ITER_CLOSE, lctx.iter_reg as u16, 0, 0, 0, st.offset)
+            let mut li = 0
+            while li < f.locals.len() {
+                let local = f.locals.iter_get(li)
+                if local.depth > lctx.scope_depth {
+                    let _ = self.emit(OP_CLOSE_UPVALS, local.reg, 0, 0, 0, st.offset)
+                    break
+                }
+                li += 1
+            }
+            let mut exiting = f.loops.len() - 1
+            let last_exit = if is_brk { target_idx } else { target_idx + 1 }
+            while exiting >= last_exit {
+                let iter_reg = f.loops.iter_get(exiting).iter_reg
+                if iter_reg >= 0 {
+                    let _ = self.emit(OP_ITER_CLOSE, iter_reg as u16, 0, 0, 0, st.offset)
+                }
+                exiting -= 1
             }
             let jpc = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
             if is_brk {
@@ -1088,6 +1114,7 @@ impl ModuleCompiler {
                 self.enter_block_scope()
                 if st.b >= 0 {
                     let names = Vec[String].new()
+                    defer names.destroy()
                     self.collect_pattern_names(st.b, names)
                     let mut ni = 0
                     while ni < names.len() {
@@ -1130,6 +1157,25 @@ impl ModuleCompiler {
         return Ok(void)
     }
 
+    fn declare_loop_bindings(self, names: Vec[String], vkind: u8, off: i32) -> void {
+        let mut i = 0
+        while i < names.len() {
+            let reg = self.declare_local(names.iter_get(i), vkind != VAR_LET, false)
+            let _ = self.emit(OP_LOAD_UNINIT, reg, 0, 0, 0, off)
+            i += 1
+        }
+    }
+
+    fn dispose_to_depth(self, target: i64, off: i32) -> void {
+        let idx = self.top_idx()
+        let mut f = self.active_frames.iter_get(idx)
+        if f.dispose_depth > target {
+            let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, target, off)
+            f.dispose_depth = target
+            let _ = self.active_frames.set(idx, f)
+        }
+    }
+
     fn patch_try_targets(self, pc: i64, catch_reg: u16, catch_pc: u16, finally_pc: u16) -> void {
         let f = self.active_frames.iter_get(self.top_idx())
         let mut ins = f.code.iter_get(pc)
@@ -1139,12 +1185,13 @@ impl ModuleCompiler {
         let _ = f.code.set(pc, ins)
     }
 
-    fn push_loop(self, label: String, iter_reg: i32) -> void {
+    fn push_loop(self, label: String, iter_reg: i32, is_switch: bool) -> void {
         let f = self.active_frames.iter_get(self.top_idx())
         f.loops.push(LoopCtx {
             label: label,
             scope_depth: f.scope_depth,
             dispose_depth: f.dispose_depth,
+            is_switch: is_switch,
             iter_reg: iter_reg,
             break_jumps: Vec[i64].new(),
             continue_jumps: Vec[i64].new(),
@@ -1165,6 +1212,10 @@ impl ModuleCompiler {
     fn pop_and_patch_breaks(self, target_pc: i64) -> void {
         let f = self.active_frames.iter_get(self.top_idx())
         if let Some(lctx) = f.loops.pop() {
+            let breaks = lctx.break_jumps
+            let continues = lctx.continue_jumps
+            defer breaks.destroy()
+            defer continues.destroy()
             let mut i = 0
             while i < lctx.break_jumps.len() {
                 self.patch_jump(lctx.break_jumps.iter_get(i), target_pc)
@@ -1188,7 +1239,9 @@ impl ModuleCompiler {
         }
 
         if pat.kind == PAT_IDENT {
-            return self.initialize_declared_name(pat.name, cur_val, vkind != VAR_LET && vkind != VAR_VAR, is_script_top, off)
+            let module_var = vkind == VAR_VAR && self.active_frames.iter_get(self.top_idx()).is_top_level
+            return self.initialize_declared_name(pat.name, cur_val, vkind != VAR_LET && vkind != VAR_VAR,
+                is_script_top || module_var, off)
         }
         if pat.kind == PAT_ARRAY {
             let iter_r = self.alloc_reg()
@@ -1405,6 +1458,8 @@ impl ModuleCompiler {
                 }
             },
             VarLoc.Upval(uv_idx, is_const) => {
+                let probe = self.alloc_reg()
+                let _ = self.emit(OP_GET_UPVAL, probe, uv_idx, 0, 0, off)
                 if is_const {
                     let msg_c = self.add_str_const("Assignment to constant variable")
                     let err_r = self.alloc_reg()
@@ -1420,6 +1475,8 @@ impl ModuleCompiler {
                 }
             },
             VarLoc.Global(gatom) => {
+                let probe = self.alloc_reg()
+                let _ = self.emit(OP_GET_GLOBAL, probe, 0, 0, gatom as i64, off)
                 let _ = self.emit(OP_SET_GLOBAL, src, 0, 0, gatom as i64, off)
             },
         }
@@ -1698,6 +1755,7 @@ impl ModuleCompiler {
             loops: Vec[LoopCtx].new(),
         })
         let param_regs = Vec[u16].with_capacity(fdecl.params.len())
+        defer param_regs.destroy()
         pi = 0
         while pi < fdecl.params.len() {
             let pm = fdecl.params.iter_get(pi)
@@ -1742,7 +1800,6 @@ impl ModuleCompiler {
         }
         let blk = self.ast.stmts.iter_get(fdecl.body_stmt as i64)
         try self.hoist_stmts(blk.stmts, false)
-        self.predeclare_block_lexicals(blk.stmts, false)
         let mut si = 0
         while si < blk.stmts.len() {
             try self.compile_stmt(blk.stmts.iter_get(si), false)
@@ -1832,6 +1889,7 @@ impl ModuleCompiler {
             loops: Vec[LoopCtx].new(),
         })
         let param_regs = Vec[u16].with_capacity(mdecl.params.len())
+        defer param_regs.destroy()
         pi = 0
         while pi < mdecl.params.len() {
             let pm = mdecl.params.iter_get(pi)
@@ -1873,7 +1931,6 @@ impl ModuleCompiler {
         }
         let blk = self.ast.stmts.iter_get(mdecl.body_stmt as i64)
         try self.hoist_stmts(blk.stmts, false)
-        self.predeclare_block_lexicals(blk.stmts, false)
         let mut si = 0
         while si < blk.stmts.len() {
             try self.compile_stmt(blk.stmts.iter_get(si), false)
