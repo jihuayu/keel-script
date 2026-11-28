@@ -388,6 +388,47 @@ test "duplicate and invalid transfer entries are atomic" {
     assert_eq(source.nodes.iter_get(buffer).bytes.iter_get(2), 0x33)
 }
 
+test "transfer list node budget is checked before traversal" {
+    let mut source = CloneGraph.new()
+    defer source.destroy()
+    let first = source.add_array_buffer(1, false, 1)
+    let second = source.add_array_buffer(1, false, 1)
+    source.set_root(first)
+    source.buffer_set(first, 0, 7)
+    source.buffer_set(second, 0, 8)
+
+    let transfer = Vec[i64].with_capacity(2)
+    transfer.push(first)
+    transfer.push(second)
+    let limits = CloneLimits { max_depth: 0, max_nodes: 1, max_bytes: 1024 }
+    let mut options = CloneOptions.with_transfer(transfer, limits)
+    defer options.destroy()
+    match structured_serialize(source, options) {
+        Ok(serialized) => {
+            serialized.destroy()
+            assert_msg(false, "over-budget transfer list was accepted")
+        },
+        Err(err) => {
+            assert_eq(err.kind, CloneErrorKind.AllocationLimit)
+            assert_eq(err.message, "structured clone transfer list exceeds max_nodes")
+        },
+    }
+    assert_msg(!source.nodes.iter_get(first).bool_value, "first buffer stayed attached")
+    assert_msg(!source.nodes.iter_get(second).bool_value, "second buffer stayed attached")
+    assert_eq(source.nodes.iter_get(first).bytes.iter_get(0), 7)
+    assert_eq(source.nodes.iter_get(second).bytes.iter_get(0), 8)
+
+    options.limits.max_nodes = 2
+    let serialized = structured_serialize(source, options) catch |err| {
+        assert_msg(false, "transfer list at node budget: " ++ err.format())
+        return
+    }
+    defer serialized.destroy()
+    assert_eq(serialized.node_count(), 2)
+    assert_msg(source.nodes.iter_get(first).bool_value, "first buffer was transferred")
+    assert_msg(source.nodes.iter_get(second).bool_value, "second buffer was transferred")
+}
+
 test "already-detached buffers fail without side effects" {
     let mut source = CloneGraph.new()
     defer source.destroy()

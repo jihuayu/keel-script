@@ -787,6 +787,11 @@ impl SerializeState {
 fn validate_transfer_list(source: CloneGraph, transfer: Vec[i64],
     state: SerializeState,
 ) -> Result[void, CloneError] {
+    if transfer.len() > state.limits.max_nodes {
+        return Err(clone_error(CloneErrorKind.AllocationLimit,
+            "structured clone transfer list exceeds max_nodes",
+        ))
+    }
     let mut i = 0
     while i < transfer.len() {
         let id = transfer.iter_get(i)
