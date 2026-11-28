@@ -38,10 +38,12 @@ module directly.
 ## Ranges
 
 `resolve` and `resolve_text` return sorted, disjoint, maximal ranges over
-`U+0000..U+10FFFF`. `\P{...}` applies the exact domain complement first;
-ignore-case matching then applies a closure over Unicode simple-case-fold
-equivalence classes. This ordering matches ECMAScript's observable Unicode
-mode behavior for negated property escapes.
+`U+0000..U+10FFFF`. In `u` mode, `\P{...}` applies the exact domain complement
+first and ignore-case matching then applies a closure over Unicode
+simple-case-fold equivalence classes. In `v` mode, an ignore-case negated
+property first forms the fold closure of the positive set and then complements
+that closure, so the entire fold-equivalence group is excluded. Use
+`resolve_with_mode` when the `v` flag is active.
 
 The module also exposes the primitives needed by `v`-mode class algebra:
 `complement`, `union`, `intersection`, `subtract`, and `case_fold`.

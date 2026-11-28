@@ -785,7 +785,24 @@ pub fn resolve(
     escape: PropertyEscape,
     ignore_case: bool,
 ) -> Result[Vec[PropertyRange], PropertyEscapeError] {
+    return resolve_with_mode(escape, false, ignore_case)
+}
+
+pub fn resolve_with_mode(
+    escape: PropertyEscape,
+    v_mode: bool,
+    ignore_case: bool,
+) -> Result[Vec[PropertyRange], PropertyEscapeError] {
     let mut result = try code_point_ranges(escape)
+    if v_mode && escape.negated && ignore_case {
+        let folded = case_fold(result)
+        result.destroy()
+        result = folded
+        let inverted = complement(result)
+        result.destroy()
+        result = inverted
+        return Ok(result)
+    }
     if escape.negated {
         let inverted = complement(result)
         result.destroy()
@@ -805,7 +822,7 @@ pub fn resolve_text(
     ignore_case: bool,
 ) -> Result[Vec[PropertyRange], PropertyEscapeError] {
     let escape = try parse_with_mode(text, v_mode)
-    return resolve(escape, ignore_case)
+    return resolve_with_mode(escape, v_mode, ignore_case)
 }
 
 pub fn string_property_matches(text: String, escape: PropertyEscape) -> bool {

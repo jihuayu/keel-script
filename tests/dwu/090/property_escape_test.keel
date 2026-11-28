@@ -15,6 +15,7 @@ import regexp.property_escape.{
     canonical_property_value,
     case_fold,
     code_point_ranges,
+    complement,
     contains_code_point,
     intersection,
     is_canonical,
@@ -79,6 +80,19 @@ fn resolved(text: String, label: String) -> Vec[PropertyRange] {
 
 fn resolved_folded(text: String, label: String) -> Vec[PropertyRange] {
     match resolve_text(text, false, true) {
+        Ok(found) => {
+            return found
+        },
+        Err(err) => {
+            println(label ++ ": " ++ err.format())
+            assert_msg(false, label ++ ": property escape did not resolve")
+            return Vec[PropertyRange].new()
+        },
+    }
+}
+
+fn resolved_vi_folded(text: String, label: String) -> Vec[PropertyRange] {
+    match resolve_text(text, true, true) {
         Ok(found) => {
             return found
         },
@@ -660,10 +674,45 @@ fn test_case_folding() -> void {
     assert_contains(folded_ascii, 0x017F, "ASCII with i includes long s")
     assert_not_contains(folded_ascii, 0xE9, "ASCII with i still excludes e acute")
 
+    let ui_ascii = resolved_folded("\\P{ASCII}", "case negated ASCII ui")
+    defer ui_ascii.destroy()
+    assert_not_contains(ui_ascii, 0x41, "\\P{ASCII} ui excludes A")
+    assert_contains(ui_ascii, 0x4B, "\\P{ASCII} ui complement-then-fold restores K")
+    assert_contains(ui_ascii, 0x212A, "\\P{ASCII} ui complement-then-fold restores Kelvin")
+    assert_contains(ui_ascii, 0x017F, "\\P{ASCII} ui keeps long s")
+
+    let ascii_folded = case_fold(ascii)
+    defer ascii_folded.destroy()
+    let vi_ascii_expected = complement(ascii_folded)
+    defer vi_ascii_expected.destroy()
+    let vi_ascii = resolved_vi_folded("\\P{ASCII}", "case negated ASCII vi")
+    defer vi_ascii.destroy()
+    assert_msg(is_canonical(vi_ascii), "\\P{ASCII} vi ranges are canonical")
+    assert_msg(
+        ranges_equal(vi_ascii, vi_ascii_expected),
+        "\\P{ASCII} vi complements the positive fold closure",
+    )
+    assert_not_contains(vi_ascii, 0x41, "\\P{ASCII} vi excludes A")
+    assert_not_contains(vi_ascii, 0x4B, "\\P{ASCII} vi excludes K")
+    assert_not_contains(vi_ascii, 0x6B, "\\P{ASCII} vi excludes k")
+    assert_not_contains(vi_ascii, 0x53, "\\P{ASCII} vi excludes S")
+    assert_not_contains(vi_ascii, 0x73, "\\P{ASCII} vi excludes s")
+    assert_not_contains(vi_ascii, 0x017F, "\\P{ASCII} vi excludes long s")
+    assert_not_contains(vi_ascii, 0x212A, "\\P{ASCII} vi excludes Kelvin sign")
+    assert_contains(vi_ascii, 0x80, "\\P{ASCII} vi includes U+0080")
+    assert_contains(vi_ascii, 0xE9, "\\P{ASCII} vi includes e acute")
+
     let negated_upper = resolved_folded("\\P{Lu}", "case negated Lu folded")
     defer negated_upper.destroy()
     assert_contains(negated_upper, 0x61, "\\P{Lu} with i follows complement-then-fold")
     assert_contains(negated_upper, 0x31, "\\P{Lu} with i includes digit one")
+
+    let vi_upper = resolved_vi_folded("\\P{Lu}", "case negated Lu vi")
+    defer vi_upper.destroy()
+    assert_not_contains(vi_upper, 0x41, "\\P{Lu} vi excludes A")
+    assert_not_contains(vi_upper, 0x61, "\\P{Lu} vi excludes a")
+    assert_not_contains(vi_upper, 0x212A, "\\P{Lu} vi excludes Kelvin sign")
+    assert_contains(vi_upper, 0x31, "\\P{Lu} vi includes digit one")
 
     let letters = resolved("\\p{L}", "case direct letters")
     defer letters.destroy()
