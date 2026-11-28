@@ -70,6 +70,9 @@ fn check_script(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue,
 
 fn conformance_source() -> String {
     let source =
+        "import { leftValue } from './left/entry.ts';\n" ++
+        "import { rightValue } from './right/entry.ts';\n" ++
+        "check(leftValue === 'left' && rightValue === 'right', 'relative imports use the referrer directory');\n" ++
         "const original = [3, 1, 2];\n" ++
         "const sorted = original.toSorted();\n" ++
         "check(sorted.join(',') === '1,2,3' && original.join(',') === '3,1,2', 'ES2023 toSorted');\n" ++
@@ -155,6 +158,12 @@ fn run() -> i64 {
         println("failed to register check: " ++ error.format())
         return 1
     }
+    rt.add_module("./left/helper.ts", "export const label = 'left';")
+    rt.add_module("./left/entry.ts",
+        "import { label } from './helper.ts'; export const leftValue = label;")
+    rt.add_module("./right/helper.ts", "export const label = 'right';")
+    rt.add_module("./right/entry.ts",
+        "import { label } from './helper.ts'; export const rightValue = label;")
     let result = rt.eval(conformance_source())
     rt.destroy()
     match result {

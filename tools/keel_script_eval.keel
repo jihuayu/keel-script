@@ -274,8 +274,10 @@ fn normalize_path(path: String) -> String {
         let part = segments.iter_get(index)
         if part != "" && part != "." {
             if part == ".." {
-                if parts.len() > 0 {
+                if parts.len() > 0 && parts.iter_get(parts.len() - 1) != ".." {
                     let _ = parts.pop()
+                } else if !absolute {
+                    parts.push(part)
                 }
             } else {
                 parts.push(part)
@@ -305,6 +307,27 @@ fn relative_import_specifiers(source: String) -> Vec[String] {
     let mut index = 0
     while index < size {
         let byte = unsafe { keel_str_byte_at(source, index) }
+        if byte == 47 && index + 1 < size &&
+           unsafe { keel_str_byte_at(source, index + 1) } == 47 {
+            index += 2
+            while index < size && unsafe { keel_str_byte_at(source, index) } != 10 {
+                index += 1
+            }
+            continue
+        }
+        if byte == 47 && index + 1 < size &&
+           unsafe { keel_str_byte_at(source, index + 1) } == 42 {
+            index += 2
+            while index + 1 < size {
+                if unsafe { keel_str_byte_at(source, index) } == 42 &&
+                   unsafe { keel_str_byte_at(source, index + 1) } == 47 {
+                    index += 2
+                    break
+                }
+                index += 1
+            }
+            continue
+        }
         if byte != 39 && byte != 34 {
             index += 1
             continue
@@ -346,8 +369,8 @@ fn preload_imports(rt: TsRuntime, parent_path: String, source: String,
     let mut index = 0
     while index < specifiers.len() {
         let specifier = specifiers.iter_get(index)
-        if !string_list_has(loaded, specifier) {
-            let resolved = normalize_path(path_join(path_dirname(parent_path), specifier))
+        let resolved = normalize_path(path_join(path_dirname(parent_path), specifier))
+        if !string_list_has(loaded, resolved) {
             let module_source = match read_file(resolved) {
                 Ok(value) => value,
                 Err(_) => {
@@ -355,9 +378,9 @@ fn preload_imports(rt: TsRuntime, parent_path: String, source: String,
                     continue
                 },
             }
-            loaded.push(specifier)
-            rt.add_module(specifier, module_source)
-            if !ends_with(specifier, ".json") {
+            loaded.push(resolved)
+            rt.add_module(resolved, module_source)
+            if !ends_with(resolved, ".json") {
                 preload_imports(rt, resolved, module_source, loaded, depth + 1)
             }
         }
@@ -454,12 +477,13 @@ fn run_eval(options: Options, source: String) -> i64 {
     }
     rt.realm.set_global("__keelDoneCalled", ScriptValue.from_bool(false), false)
     rt.realm.set_global("__keelAsyncError", ScriptValue.null(), false)
+    let module_name = normalize_path(options.file)
     if options.is_module {
         let loaded = Vec[String].new()
         defer loaded.destroy()
-        preload_imports(rt, options.file, source, loaded, 0)
+        preload_imports(rt, module_name, source, loaded, 0)
     }
-    let evaluation = rt.eval_named(options.file, source)
+    let evaluation = rt.eval_named(module_name, source)
     match evaluation {
         Ok(_) => {
             let done_error = rt.realm.get_global_by_name("__keelAsyncError")

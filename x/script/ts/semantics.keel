@@ -41,9 +41,10 @@ import x.script.{
 }
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
+import std.fs.{path_dirname, path_join}
 import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
 import std.math.{abs_f64, ceil, cos, exp, floor, is_inf, is_nan, log, max_f64, min_f64, pow, round, sin, sqrt, tan}
-import std.text.{contains, ends_with, find_byte_offset, starts_with, to_lower, to_upper, trim, trim_end, trim_start}
+import std.text.{contains, ends_with, find_byte_offset, split_vec, starts_with, to_lower, to_upper, trim, trim_end, trim_start}
 
 pub struct TsSemantics {
     pub dummy: u8,
@@ -67,6 +68,50 @@ fn parse_array_index(name: String) -> i64 {
     }
     if acc > 2147483647 { return -1 }
     return acc
+}
+
+pub fn normalize_module_path(path: String) -> String {
+    let absolute = starts_with(path, "/")
+    let segments = split_vec(path, "/")
+    defer segments.destroy()
+    let parts = Vec[String].new()
+    defer parts.destroy()
+    let mut index = 0
+    while index < segments.len() {
+        let part = segments.iter_get(index)
+        if part != "" && part != "." {
+            if part == ".." {
+                if parts.len() > 0 && parts.iter_get(parts.len() - 1) != ".." {
+                    let _ = parts.pop()
+                } else if !absolute {
+                    parts.push(part)
+                }
+            } else {
+                parts.push(part)
+            }
+        }
+        index += 1
+    }
+    let mut normalized = ""
+    index = 0
+    while index < parts.len() {
+        if absolute || normalized != "" {
+            normalized = normalized ++ "/"
+        }
+        normalized = normalized ++ parts.iter_get(index)
+        index += 1
+    }
+    if absolute && parts.len() == 0 {
+        return "/"
+    }
+    return normalized
+}
+
+pub fn resolve_module_specifier(referrer: String, specifier: String) -> String {
+    if !starts_with(specifier, "./") && !starts_with(specifier, "../") {
+        return specifier
+    }
+    return normalize_module_path(path_join(path_dirname(referrer), specifier))
 }
 
 fn js_to_primitive(vm: RegisterVm, val: ScriptValue, prefer_string: bool) -> Result[ScriptValue, ScriptError] {
@@ -765,16 +810,16 @@ impl LangSemantics for TsSemantics {
     }
 
     pub fn resolve_import(self, vm: RegisterVm, referrer: String, specifier: String, is_json: bool) -> Result[u32, ScriptError] {
-        let _ = referrer
-        if let Some(existing) = vm.realm.module_by_name.get(specifier) {
+        let resolved = resolve_module_specifier(referrer, specifier)
+        if let Some(existing) = vm.realm.module_by_name.get(resolved) {
             return Ok(existing as u32)
         }
-        let src = vm.realm.module_sources.get(specifier) orelse {
+        let src = vm.realm.module_sources.get(resolved) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot resolve module '" ++ specifier ++ "'"))
         }
-        if is_json || ends_with(specifier, ".json") {
+        if is_json || ends_with(resolved, ".json") {
             let parsed_json = try exec_json_parse(vm, src, ScriptValue.undefined())
-            let synth = try compile_ts_module(specifier, "export default undefined;")
+            let synth = try compile_ts_module(resolved, "export default undefined;")
             let midx = try vm.realm.register_module_owned(synth, true)
             let mut lm = vm.realm.modules.iter_get(midx as i64)
             let _ = lm.bindings.insert(ATOM_DEFAULT as i64, parsed_json)
@@ -787,7 +832,7 @@ impl LangSemantics for TsSemantics {
             let _ = vm.realm.modules.set(midx as i64, lm)
             return Ok(midx)
         }
-        let compiled = try compile_ts_module(specifier, src)
+        let compiled = try compile_ts_module(resolved, src)
         let midx = try vm.realm.register_module_owned(compiled, true)
         let mut lm = vm.realm.modules.iter_get(midx as i64)
         lm.isolated = true
