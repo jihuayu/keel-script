@@ -1,0 +1,417 @@
+//! Acceptance vectors for the pinned Temporal implementation.
+
+package dwu.temporal_test
+
+import builtins.temporal.{
+    Disambiguation, Duration, DurationUnit, Instant, Overflow, PlainDate,
+    PlainDateTime, PlainMonthDay, PlainTime, PlainYearMonth, RoundingMode,
+    TemporalErrorKind, ZonedDateTime, i128_text, parse_duration_unit,
+}
+
+fn hours_unit() -> DurationUnit {
+    return parse_duration_unit("hours") catch |_| {
+        assert_msg(false, "hours is a valid duration unit")
+        return DurationUnit.Hour
+    }
+}
+
+fn test_instant_exactness() -> void {
+    let positive = Instant.from_string("2024-01-01T00:00:00.123456789+05:30") catch |err| {
+        assert_msg(false, "positive instant: " ++ err.format())
+        return
+    }
+    assert_eq(positive.to_string(), "2023-12-31T18:30:00.123456789Z")
+
+    let same = Instant.from_string("2023-12-31T18:30:00.123456789Z") catch |err| {
+        assert_msg(false, "UTC instant: " ++ err.format())
+        return
+    }
+    assert_msg(positive.equals(same), "offset spelling preserves the instant")
+
+    let leaf = Instant.from_string("2016-12-31T23:59:60Z") catch |err| {
+        assert_msg(false, "leap-second clamp: " ++ err.format())
+        return
+    }
+    assert_eq(leaf.to_string(), "2016-12-31T23:59:59Z")
+
+    match Instant.from_string("2016-12-31T23:59:59.1234567890Z") {
+        Ok(_) => assert_msg(false, "ten fractional digits must be rejected"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidSyntax,
+            "fraction width error",
+        ),
+    }
+    match Instant.from_string("2024-01-01T00:00:00+24:00") {
+        Ok(_) => assert_msg(false, "offset hour must reject"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidOffset,
+            "offset hour error",
+        ),
+    }
+    match Instant.from_string("2024-01-01T00:00:00+05:60") {
+        Ok(_) => assert_msg(false, "offset minute must reject"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidOffset,
+            "offset minute error",
+        ),
+    }
+}
+
+fn test_expanded_years_and_annotations() -> void {
+    let negative = PlainDate.from_string("-0001-02-03") catch |err| {
+        assert_msg(false, "negative year: " ++ err.format())
+        return
+    }
+    assert_eq(negative.to_string(), "-000001-02-03")
+    let positive = PlainDate.from_string("+010000-01-02") catch |err| {
+        assert_msg(false, "expanded positive year: " ++ err.format())
+        return
+    }
+    assert_eq(positive.to_string(), "+010000-01-02")
+
+    let cal_ok = PlainDate.from_string("2024-02-29[!u-ca=iso8601]") catch |err| {
+        assert_msg(false, "ISO calendar annotation: " ++ err.format())
+        return
+    }
+    assert_eq(cal_ok.to_string(), "2024-02-29")
+
+    match PlainDate.from_string("2024-02-29[u-ca=gregory]") {
+        Ok(_) => assert_msg(false, "non-ISO calendars must be rejected"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidCalendar,
+            "calendar error",
+        ),
+    }
+    match PlainDate.from_string("2024-02-29[!x-unknown=value]") {
+        Ok(_) => assert_msg(false, "unknown critical annotations must reject"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidAnnotation,
+            "critical annotation error",
+        ),
+    }
+    match PlainDate.from_string("2023-02-29") {
+        Ok(_) => assert_msg(false, "invalid leap day must reject"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidDate,
+            "invalid date error",
+        ),
+    }
+}
+
+fn test_calendar_overflow() -> void {
+    let january = PlainDate.from_string("2024-01-31") catch |_| {
+        assert_msg(false, "January fixture")
+        return
+    }
+    let month = Duration.new(0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+    let constrained = january.add_with_overflow(month, Overflow.Constrain) catch |err| {
+        assert_msg(false, "constrained month: " ++ err.format())
+        return
+    }
+    assert_eq(constrained.to_string(), "2024-02-29")
+    match january.add_with_overflow(month, Overflow.Reject) {
+        Ok(_) => assert_msg(false, "month overflow must reject"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidDate,
+            "month overflow error",
+        ),
+    }
+
+    let leap_day = PlainDate.from_string("2024-02-29") catch |_| {
+        assert_msg(false, "leap-day fixture")
+        return
+    }
+    let year = Duration.new(1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    let constrained_year = leap_day.add_with_overflow(year, Overflow.Constrain) catch |err| {
+        assert_msg(false, "constrained year: " ++ err.format())
+        return
+    }
+    assert_eq(constrained_year.to_string(), "2025-02-28")
+    match leap_day.add_with_overflow(year, Overflow.Reject) {
+        Ok(_) => assert_msg(false, "year overflow must reject"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidDate,
+            "year overflow error",
+        ),
+    }
+
+    let days = PlainDate.from_string("2024-01-31") catch |_| {
+        return
+    }
+    let next = days.add(Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)) catch |_| {
+        assert_msg(false, "day arithmetic")
+        return
+    }
+    assert_eq(next.to_string(), "2024-02-01")
+    let difference = days.until(next) catch |_| {
+        assert_msg(false, "date until")
+        return
+    }
+    assert_eq(difference.days, 1)
+}
+
+fn test_plain_types() -> void {
+    let time = PlainTime.from_string("12:34:56.123456789") catch |err| {
+        assert_msg(false, "plain time: " ++ err.format())
+        return
+    }
+    assert_eq(time.to_string(), "12:34:56.123456789")
+
+    let date_time = PlainDateTime.from_string(
+        "2024-02-29T23:30:00.000000001") catch |err| {
+            assert_msg(false, "plain date-time: " ++ err.format())
+            return
+        }
+    assert_eq(date_time.to_string(), "2024-02-29T23:30:00.000000001")
+    let carried = date_time.add(Duration.new(0, 0, 0, 0, 0, 30, 0, 0, 0, 0)) catch |_| {
+        assert_msg(false, "date-time carry")
+        return
+    }
+    assert_eq(carried.to_string(), "2024-03-01T00:00:00.000000001")
+
+    let year_month = PlainYearMonth.from_string("2024-02") catch |err| {
+        assert_msg(false, "year-month: " ++ err.format())
+        return
+    }
+    assert_eq(year_month.to_string(), "2024-02")
+    let month_day = PlainMonthDay.from_string("--02-29") catch |err| {
+        assert_msg(false, "month-day: " ++ err.format())
+        return
+    }
+    assert_eq(month_day.to_string(), "02-29")
+    let materialized = month_day.to_plain_date(2024) catch |_| {
+        assert_msg(false, "materialize month-day")
+        return
+    }
+    assert_eq(materialized.to_string(), "2024-02-29")
+}
+
+fn test_new_york_gap() -> void {
+    let compatible = ZonedDateTime.from_string(
+        "2024-03-10T02:30[America/New_York]") catch |err| {
+            assert_msg(false, "gap compatible: " ++ err.format())
+            return
+        }
+    assert_msg(compatible.to_string() ==
+        "2024-03-10T03:30:00-04:00[America/New_York]", "gap compatible text",
+    )
+    assert_eq(compatible.epoch_milliseconds(), 1710055800000)
+
+    let earlier = ZonedDateTime.from_string_with(
+        "2024-03-10T02:30[America/New_York]", Disambiguation.Earlier,
+    ) catch |err| {
+        assert_msg(false, "gap earlier: " ++ err.format())
+        return
+    }
+    assert_msg(earlier.to_string() ==
+        "2024-03-10T01:30:00-05:00[America/New_York]", "gap earlier text",
+    )
+
+    let later = ZonedDateTime.from_string_with(
+        "2024-03-10T02:30[America/New_York]", Disambiguation.Later,
+    ) catch |err| {
+        assert_msg(false, "gap later: " ++ err.format())
+        return
+    }
+    assert_msg(later.to_string() ==
+        "2024-03-10T03:30:00-04:00[America/New_York]", "gap later text",
+    )
+
+    match ZonedDateTime.from_string_with(
+        "2024-03-10T02:30[America/New_York]", Disambiguation.Reject,
+    ) {
+        Ok(_) => assert_msg(false, "nonexistent time must reject"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.NonexistentTime,
+            "nonexistent time error",
+        ),
+    }
+}
+
+fn test_new_york_fold() -> void {
+    let compatible = ZonedDateTime.from_string(
+        "2024-11-03T01:30[America/New_York]") catch |err| {
+            assert_msg(false, "fold compatible: " ++ err.format())
+            return
+        }
+    assert_msg(compatible.to_string() ==
+        "2024-11-03T01:30:00-04:00[America/New_York]", "fold compatible text",
+    )
+    assert_eq(compatible.epoch_milliseconds(), 1730611800000)
+
+    let earlier = ZonedDateTime.from_string_with(
+        "2024-11-03T01:30[America/New_York]", Disambiguation.Earlier,
+    ) catch |err| {
+        assert_msg(false, "fold earlier: " ++ err.format())
+        return
+    }
+    assert_msg(earlier.to_string() ==
+        "2024-11-03T01:30:00-04:00[America/New_York]", "fold earlier text",
+    )
+
+    let later = ZonedDateTime.from_string_with(
+        "2024-11-03T01:30[America/New_York]", Disambiguation.Later,
+    ) catch |err| {
+        assert_msg(false, "fold later: " ++ err.format())
+        return
+    }
+    assert_msg(later.to_string() ==
+        "2024-11-03T01:30:00-05:00[America/New_York]", "fold later text",
+    )
+    assert_msg(later.epoch_nanoseconds() - earlier.epoch_nanoseconds() ==
+        3600000000000, "fold instants differ by one hour",
+    )
+
+    match ZonedDateTime.from_string_with(
+        "2024-11-03T01:30[America/New_York]", Disambiguation.Reject,
+    ) {
+        Ok(_) => assert_msg(false, "ambiguous time must reject"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.AmbiguousTime,
+            "ambiguous time error",
+        ),
+    }
+}
+
+fn test_zones() -> void {
+    let berlin = ZonedDateTime.from_string(
+        "2024-03-31T02:30[Europe/Berlin]") catch |err| {
+            assert_msg(false, "Berlin gap: " ++ err.format())
+            return
+        }
+    assert_msg(berlin.to_string() ==
+        "2024-03-31T03:30:00+02:00[Europe/Berlin]", "Berlin gap text",
+    )
+
+    let berlin_fold = ZonedDateTime.from_string_with(
+        "2024-10-27T02:30[Europe/Berlin]", Disambiguation.Later,
+    ) catch |err| {
+        assert_msg(false, "Berlin fold: " ++ err.format())
+        return
+    }
+    assert_msg(berlin_fold.to_string() ==
+        "2024-10-27T02:30:00+01:00[Europe/Berlin]", "Berlin fold text",
+    )
+
+    let tokyo = ZonedDateTime.from_string(
+        "2024-01-01T00:00[Asia/Tokyo]") catch |err| {
+            assert_msg(false, "Tokyo: " ++ err.format())
+            return
+        }
+    assert_eq(tokyo.to_string(), "2024-01-01T00:00:00+09:00[Asia/Tokyo]")
+
+    let shanghai = ZonedDateTime.from_string(
+        "2024-01-01T00:00[Asia/Shanghai]") catch |err| {
+            assert_msg(false, "Shanghai: " ++ err.format())
+            return
+        }
+    assert_eq(shanghai.to_string(), "2024-01-01T00:00:00+08:00[Asia/Shanghai]")
+
+    let fixed = ZonedDateTime.from_string(
+        "2024-01-01T00:00[!+05:30]") catch |err| {
+            assert_msg(false, "fixed offset: " ++ err.format())
+            return
+        }
+    assert_eq(fixed.to_string(), "2024-01-01T00:00:00+05:30[+05:30]")
+
+    let critical_berlin = ZonedDateTime.from_string(
+        "2024-01-01T00:00[!Europe/Berlin]") catch |err| {
+            assert_msg(false, "critical Berlin: " ++ err.format())
+            return
+        }
+    assert_msg(critical_berlin.to_string() ==
+        "2024-01-01T00:00:00+01:00[Europe/Berlin]", "critical Berlin text",
+    )
+
+    let utc = ZonedDateTime.from_string("2024-01-01T00:00Z[UTC]") catch |err| {
+        assert_msg(false, "UTC: " ++ err.format())
+        return
+    }
+    assert_eq(utc.to_string(), "2024-01-01T00:00:00+00:00[UTC]")
+
+    match ZonedDateTime.from_string("2050-01-01T00:00[America/New_York]") {
+        Ok(_) => assert_msg(false, "unpinned years must reject"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.ZoneRuleOutOfRange,
+            "zone pin error",
+        ),
+    }
+    match ZonedDateTime.from_string("2024-01-01T00:00[!Unknown/Zone]") {
+        Ok(_) => assert_msg(false, "unknown critical zone must reject"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidTimeZone,
+            "unknown zone error",
+        ),
+    }
+}
+
+fn test_durations() -> void {
+    let duration = Duration.from_string("P1DT2H3M4.5S") catch |err| {
+        assert_msg(false, "duration parse: " ++ err.format())
+        return
+    }
+    assert_eq(duration.to_string(), "P1DT2H3M4.5S")
+    assert_eq(duration.nanoseconds, 500000000)
+
+    let hour_minutes = Duration.from_string("PT1H29M") catch |_| {
+        assert_msg(false, "round fixture")
+        return
+    }
+    let rounded = hour_minutes.round_with("hours",
+        RoundingMode.HalfExpand,
+    ) catch |err| {
+        assert_msg(false, "duration round: " ++ err.format())
+        return
+    }
+    assert_eq(rounded.to_string(), "PT1H")
+
+    let negative = Duration.from_string("-PT1.5S") catch |err| {
+        assert_msg(false, "negative duration: " ++ err.format())
+        return
+    }
+    assert_eq(negative.to_string(), "-PT1.5S")
+    assert_eq(negative.seconds, -1)
+    assert_eq(negative.nanoseconds, -500000000)
+
+    let total = Duration.new(0, 0, 0, 0, 1, 30, 0, 0, 0, 0).total(
+        "minutes") catch |_| {
+            assert_msg(false, "duration total")
+            return
+        }
+    assert_msg(total == 90.0, "ninety minutes")
+}
+
+fn test_maximum_instant() -> void {
+    let maximum = Instant.from_epoch_seconds(8640000000000) catch |err| {
+        assert_msg(false, "maximum instant: " ++ err.format())
+        return
+    }
+    let almost = maximum.subtract(
+        Duration.new(0, 0, 0, 0, 0, 0, 0, 0, 0, 1)) catch |err| {
+            assert_msg(false, "one nanosecond subtraction: " ++ err.format())
+            return
+        }
+    assert_eq(maximum.epoch_nanoseconds() - almost.epoch_nanoseconds(), 1)
+    let parsed = Instant.from_string(almost.to_string()) catch |err| {
+        assert_msg(false, "maximum round trip: " ++ err.format())
+        return
+    }
+    assert_msg(parsed.equals(almost), "maximum round trip is exact")
+
+    let millis = almost.epoch_milliseconds()
+    assert_eq(millis, 8639999999999999)
+    assert_msg(i128_text(almost.epoch_nanoseconds() + 1) ==
+        i128_text(maximum.epoch_nanoseconds()), "maximum text",
+    )
+}
+
+fn main() -> i64 {
+    test_instant_exactness()
+    println("instant exactness ok")
+    test_expanded_years_and_annotations()
+    println("expanded years and annotations ok")
+    test_calendar_overflow()
+    println("calendar overflow ok")
+    test_plain_types()
+    println("plain types ok")
+    test_new_york_gap()
+    println("New York gap ok")
+    test_new_york_fold()
+    println("New York fold ok")
+    test_zones()
+    println("zones ok")
+    test_durations()
+    println("durations ok")
+    test_maximum_instant()
+    println("maximum instant ok")
+    println("DWU 116: 9 groups passed, 0 skipped")
+    return 0
+}

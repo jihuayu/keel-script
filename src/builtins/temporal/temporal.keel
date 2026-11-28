@@ -1,0 +1,3360 @@
+//! Pinned-scope TC39 Temporal primitives over the ISO 8601 calendar.
+
+package builtins.temporal
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+
+import date_math.{
+    MAX_ISO_YEAR, MIN_ISO_YEAR,
+    NANOS_PER_DAY, NANOS_PER_HOUR, NANOS_PER_MICROSECOND, NANOS_PER_MILLISECOND,
+    NANOS_PER_MINUTE, NANOS_PER_SECOND, SECONDS_PER_DAY,
+    add_days, add_years_months, civil_from_days, compare_dates, day_of_year,
+    days_between, days_from_civil,
+    floor_div_i128, floor_div_i64, floor_mod_i128, floor_mod_i64, format_date,
+    format_frac, format_time, format_year, i128_text, is_digit, iso_weekday,
+    leap_year, max_epoch_nanoseconds, min_epoch_nanoseconds, month_days,
+    pad_i128, pad_i64, read_digits, text_byte, text_len,
+    text_slice, valid_date, valid_time, weekday_from_date,
+}
+import timezone.{
+    TimeZone, ZONE_BERLIN, ZONE_FIXED, ZONE_NEW_YORK, ZONE_SHANGHAI, ZONE_TOKYO,
+    ZONE_UTC, ZoneError, ZoneKind, ZoneSpec, candidate_offsets_spec, format_offset,
+    offset_at_spec, parse_time_zone,
+}
+pub const CALENDAR_ISO8601: String = "iso8601"
+pub enum TemporalErrorKind {
+    InvalidSyntax,
+    InvalidDate,
+    InvalidTime,
+    InvalidOffset,
+    InvalidTimeZone,
+    InvalidCalendar,
+    InvalidAnnotation,
+    InvalidDuration,
+    InvalidUnit,
+    InvalidRoundingMode,
+    OutOfRange,
+    NonexistentTime,
+    AmbiguousTime,
+    ZoneRuleOutOfRange,
+}
+
+pub struct TemporalError {
+    pub kind: TemporalErrorKind,
+    pub message: String,
+}
+
+impl TemporalError {
+    pub fn name(self) -> String {
+        return match self.kind {
+            TemporalErrorKind.InvalidSyntax => "RangeError",
+            TemporalErrorKind.InvalidDate => "RangeError",
+            TemporalErrorKind.InvalidTime => "RangeError",
+            TemporalErrorKind.InvalidOffset => "RangeError",
+            TemporalErrorKind.InvalidTimeZone => "RangeError",
+            TemporalErrorKind.InvalidCalendar => "RangeError",
+            TemporalErrorKind.InvalidAnnotation => "RangeError",
+            TemporalErrorKind.InvalidDuration => "RangeError",
+            TemporalErrorKind.InvalidUnit => "RangeError",
+            TemporalErrorKind.InvalidRoundingMode => "RangeError",
+            TemporalErrorKind.OutOfRange => "RangeError",
+            TemporalErrorKind.NonexistentTime => "RangeError",
+            TemporalErrorKind.AmbiguousTime => "RangeError",
+            TemporalErrorKind.ZoneRuleOutOfRange => "RangeError",
+        }
+    }
+
+    pub fn code(self) -> String {
+        return match self.kind {
+            TemporalErrorKind.InvalidSyntax => "invalid_syntax",
+            TemporalErrorKind.InvalidDate => "invalid_date",
+            TemporalErrorKind.InvalidTime => "invalid_time",
+            TemporalErrorKind.InvalidOffset => "invalid_offset",
+            TemporalErrorKind.InvalidTimeZone => "invalid_time_zone",
+            TemporalErrorKind.InvalidCalendar => "invalid_calendar",
+            TemporalErrorKind.InvalidAnnotation => "invalid_annotation",
+            TemporalErrorKind.InvalidDuration => "invalid_duration",
+            TemporalErrorKind.InvalidUnit => "invalid_unit",
+            TemporalErrorKind.InvalidRoundingMode => "invalid_rounding_mode",
+            TemporalErrorKind.OutOfRange => "out_of_range",
+            TemporalErrorKind.NonexistentTime => "nonexistent_time",
+            TemporalErrorKind.AmbiguousTime => "ambiguous_time",
+            TemporalErrorKind.ZoneRuleOutOfRange => "zone_rule_out_of_range",
+        }
+    }
+
+    pub fn format(self) -> String {
+        return self.name() ++ ": " ++ self.message ++ " [" ++ self.code() ++ "]"
+    }
+}
+
+fn temporal_error(kind: TemporalErrorKind, message: String) -> TemporalError {
+    return TemporalError { kind: kind, message: message }
+}
+
+pub enum Overflow {
+    Constrain,
+    Reject,
+}
+
+pub enum Disambiguation {
+    Compatible,
+    Earlier,
+    Later,
+    Reject,
+}
+
+pub enum RoundingMode {
+    Ceil,
+    Floor,
+    Expand,
+    Trunc,
+    HalfCeil,
+    HalfFloor,
+    HalfExpand,
+    HalfTrunc,
+    HalfEven,
+}
+
+pub enum DurationUnit {
+    Year,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+    Microsecond,
+    Nanosecond,
+}
+
+pub struct Duration {
+    pub years: i64,
+    pub months: i64,
+    pub weeks: i64,
+    pub days: i64,
+    pub hours: i64,
+    pub minutes: i64,
+    pub seconds: i64,
+    pub milliseconds: i64,
+    pub microseconds: i64,
+    pub nanoseconds: i64,
+}
+
+pub struct Instant {
+    pub epoch_nanoseconds: i128,
+}
+
+pub struct PlainDate {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub calendar: String,
+}
+
+pub struct PlainTime {
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub millisecond: i64,
+    pub microsecond: i64,
+    pub nanosecond: i64,
+    pub calendar: String,
+}
+
+pub struct PlainDateTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub millisecond: i64,
+    pub microsecond: i64,
+    pub nanosecond: i64,
+    pub calendar: String,
+}
+
+pub struct PlainYearMonth {
+    pub year: i64,
+    pub month: i64,
+    pub reference_day: i64,
+    pub calendar: String,
+}
+
+pub struct PlainMonthDay {
+    pub month: i64,
+    pub day: i64,
+    pub reference_year: i64,
+    pub calendar: String,
+}
+
+pub struct ZonedDateTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub millisecond: i64,
+    pub microsecond: i64,
+    pub nanosecond: i64,
+    pub epoch_nanoseconds: i128,
+    pub offset_seconds: i64,
+    pub time_zone: String,
+    pub zone_code: i64,
+    pub fixed_offset_seconds: i64,
+    pub calendar: String,
+}
+
+pub fn parse_overflow(text: String) -> Result[Overflow, TemporalError] {
+    if text == "constrain" {
+        return Ok(Overflow.Constrain)
+    }
+    if text == "reject" {
+        return Ok(Overflow.Reject)
+    }
+    return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+        "overflow must be 'constrain' or 'reject'",
+    ))
+}
+
+pub fn parse_disambiguation(text: String) -> Result[Disambiguation, TemporalError] {
+    if text == "compatible" {
+        return Ok(Disambiguation.Compatible)
+    }
+    if text == "earlier" {
+        return Ok(Disambiguation.Earlier)
+    }
+    if text == "later" {
+        return Ok(Disambiguation.Later)
+    }
+    if text == "reject" {
+        return Ok(Disambiguation.Reject)
+    }
+    return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+        "disambiguation must be compatible, earlier, later, or reject",
+    ))
+}
+
+pub fn parse_rounding_mode(text: String) -> Result[RoundingMode, TemporalError] {
+    if text == "ceil" {
+        return Ok(RoundingMode.Ceil)
+    }
+    if text == "floor" {
+        return Ok(RoundingMode.Floor)
+    }
+    if text == "expand" {
+        return Ok(RoundingMode.Expand)
+    }
+    if text == "trunc" {
+        return Ok(RoundingMode.Trunc)
+    }
+    if text == "halfCeil" {
+        return Ok(RoundingMode.HalfCeil)
+    }
+    if text == "halfFloor" {
+        return Ok(RoundingMode.HalfFloor)
+    }
+    if text == "halfExpand" {
+        return Ok(RoundingMode.HalfExpand)
+    }
+    if text == "halfTrunc" {
+        return Ok(RoundingMode.HalfTrunc)
+    }
+    if text == "halfEven" {
+        return Ok(RoundingMode.HalfEven)
+    }
+    return Err(temporal_error(TemporalErrorKind.InvalidRoundingMode,
+        "unknown rounding mode: " ++ text,
+    ))
+}
+
+pub fn parse_duration_unit(text: String) -> Result[DurationUnit, TemporalError] {
+    if text == "year" || text == "years" {
+        return Ok(DurationUnit.Year)
+    }
+    if text == "month" || text == "months" {
+        return Ok(DurationUnit.Month)
+    }
+    if text == "week" || text == "weeks" {
+        return Ok(DurationUnit.Week)
+    }
+    if text == "day" || text == "days" {
+        return Ok(DurationUnit.Day)
+    }
+    if text == "hour" || text == "hours" {
+        return Ok(DurationUnit.Hour)
+    }
+    if text == "minute" || text == "minutes" {
+        return Ok(DurationUnit.Minute)
+    }
+    if text == "second" || text == "seconds" {
+        return Ok(DurationUnit.Second)
+    }
+    if text == "millisecond" || text == "milliseconds" {
+        return Ok(DurationUnit.Millisecond)
+    }
+    if text == "microsecond" || text == "microseconds" {
+        return Ok(DurationUnit.Microsecond)
+    }
+    if text == "nanosecond" || text == "nanoseconds" {
+        return Ok(DurationUnit.Nanosecond)
+    }
+    return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+        "unknown duration unit: " ++ text,
+    ))
+}
+
+pub fn validate_calendar(name: String) -> Result[String, TemporalError] {
+    if name == "iso8601" || name == "ISO8601" {
+        return Ok(CALENDAR_ISO8601)
+    }
+    return Err(temporal_error(TemporalErrorKind.InvalidCalendar,
+        "unsupported calendar: " ++ name,
+    ))
+}
+
+fn parse_zone_or_error(name: String) -> Result[TimeZone, TemporalError] {
+    return match parse_time_zone(name) {
+        Ok(zone) => Ok(zone),
+        Err(error) => match error {
+            ZoneError.InvalidName => Err(temporal_error(
+                TemporalErrorKind.InvalidTimeZone, "invalid time zone identifier: " ++ name,
+            )),
+            ZoneError.UnknownZone => Err(temporal_error(
+                TemporalErrorKind.InvalidTimeZone, "unsupported time zone identifier: " ++ name,
+            )),
+            ZoneError.RuleOutOfRange => Err(temporal_error(
+                TemporalErrorKind.ZoneRuleOutOfRange, "time zone rule is outside the pinned years",
+            )),
+        },
+    }
+}
+
+pub fn time_zone_from(name: String) -> Result[TimeZone, TemporalError] {
+    return parse_zone_or_error(name)
+}
+
+pub fn time_zone_utc() -> TimeZone {
+    return TimeZone {
+        name: "UTC",
+        kind: ZoneKind.Utc,
+        fixed_offset_seconds: 0,
+        code: 0,
+    }
+}
+
+fn option_text(value: Option[String]) -> String {
+    return match value {
+        Some(text) => text,
+        None => "",
+    }
+}
+
+struct DateScan {
+    year: i64,
+    month: i64,
+    day: i64,
+    end: i64,
+}
+
+struct TimeScan {
+    hour: i64,
+    minute: i64,
+    second: i64,
+    nanosecond: i64,
+    end: i64,
+}
+
+struct OffsetScan {
+    seconds: i64,
+    end: i64,
+}
+
+struct ParsedDateTime {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    nanosecond: i64,
+    has_date: bool,
+    has_time: bool,
+    has_offset: bool,
+    offset_seconds: i64,
+    time_zone: Option[String],
+    calendar: String,
+}
+
+fn scan_date(text: String, start: i64) -> Result[DateScan, TemporalError] {
+    let size = text_len(text)
+    let mut position = start
+    let sign = if position < size &&
+    (text_byte(text, position) == 43 || text_byte(text, position) == 45) {
+        text_byte(text, position)
+    } else {
+        0
+    }
+    if sign != 0 {
+        position += 1
+    }
+    let digits_start = position
+    while position < size && is_digit(text_byte(text, position)) {
+        position += 1
+    }
+    let digit_count = position - digits_start
+    if (sign == 0 && digit_count != 4) || (sign != 0 && (digit_count < 4 || digit_count > 6)) {
+        return Err(temporal_error(TemporalErrorKind.InvalidSyntax, "invalid ISO year"))
+    }
+    let mut year = read_digits(text, digits_start, digit_count)
+    if sign == 45 {
+        year = -year
+    }
+    if position >= size || text_byte(text, position) != 45 {
+        return Err(temporal_error(TemporalErrorKind.InvalidSyntax, "expected '-' after year"))
+    }
+    position += 1
+    let month = read_digits(text, position, 2)
+    position += 2
+    if position >= size || text_byte(text, position) != 45 {
+        return Err(temporal_error(TemporalErrorKind.InvalidSyntax, "expected '-' after month"))
+    }
+    position += 1
+    let day = read_digits(text, position, 2)
+    position += 2
+    if month < 0 || day < 0 || !valid_date(year, month, day) {
+        return Err(temporal_error(TemporalErrorKind.InvalidDate, "invalid ISO date"))
+    }
+    return Ok(DateScan { year: year, month: month, day: day, end: position })
+}
+
+fn scan_time(text: String, start: i64) -> Result[TimeScan, TemporalError] {
+    let size = text_len(text)
+    let hour = read_digits(text, start, 2)
+    if hour < 0 || start + 2 >= size || text_byte(text, start + 2) != 58 {
+        return Err(temporal_error(TemporalErrorKind.InvalidSyntax, "invalid ISO time"))
+    }
+    let minute = read_digits(text, start + 3, 2)
+    let mut position = start + 5
+    let mut second = 0
+    let mut nanosecond = 0
+    if position < size && text_byte(text, position) == 58 {
+        second = read_digits(text, position + 1, 2)
+        position += 3
+        if second == 60 {
+            second = 59
+        }
+        if position < size &&
+        (text_byte(text, position) == 46 || text_byte(text, position) == 44) {
+            position += 1
+            let fraction_start = position
+            while position < size && is_digit(text_byte(text, position)) {
+                position += 1
+            }
+            let width = position - fraction_start
+            if width == 0 || width > 9 {
+                return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                    "fractional seconds must contain 1 through 9 digits",
+                ))
+            }
+            nanosecond = read_digits(text, fraction_start, width)
+            let mut scale = width
+            while scale < 9 {
+                nanosecond *= 10
+                scale += 1
+            }
+        }
+    }
+    if minute < 0 || second < 0 || second > 59 ||
+    !valid_time(hour, minute, second, nanosecond) {
+        return Err(temporal_error(TemporalErrorKind.InvalidTime, "invalid ISO time"))
+    }
+    return Ok(TimeScan {
+        hour: hour, minute: minute, second: second, nanosecond: nanosecond, end: position,
+    })
+}
+
+fn scan_offset(text: String, start: i64) -> Result[OffsetScan, TemporalError] {
+    let size = text_len(text)
+    let first = text_byte(text, start)
+    if first == 90 || first == 122 {
+        return Ok(OffsetScan { seconds: 0, end: start + 1 })
+    }
+    if first != 43 && first != 45 {
+        return Err(temporal_error(TemporalErrorKind.InvalidOffset, "invalid UTC offset"))
+    }
+    let hour = read_digits(text, start + 1, 2)
+    if start + 3 >= size || text_byte(text, start + 3) != 58 {
+        return Err(temporal_error(TemporalErrorKind.InvalidOffset, "invalid UTC offset"))
+    }
+    let minute = read_digits(text, start + 4, 2)
+    let mut position = start + 6
+    let mut second = 0
+    if position < size && text_byte(text, position) == 58 {
+        second = read_digits(text, position + 1, 2)
+        position += 3
+    }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
+    second < 0 || second > 59 {
+        return Err(temporal_error(TemporalErrorKind.InvalidOffset, "UTC offset is out of range"))
+    }
+    let magnitude = hour * 3600 + minute * 60 + second
+    return Ok(OffsetScan {
+        seconds: if first == 45 { -magnitude } else { magnitude },
+        end: position,
+    })
+}
+
+struct AnnotationScan {
+    time_zone: Option[String],
+    calendar: String,
+    end: i64,
+}
+
+fn annotation_has_prefix(text: String, prefix: String) -> bool {
+    if text_len(text) < text_len(prefix) {
+        return false
+    }
+    let mut index = 0
+    while index < text_len(prefix) {
+        let left = text_byte(text, index)
+        let right = text_byte(prefix, index)
+        let folded_left = if left >= 65 && left <= 90 { left + 32 } else { left }
+        if folded_left != right {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn scan_annotations(text: String, start: i64) -> Result[AnnotationScan, TemporalError] {
+    let size = text_len(text)
+    let mut position = start
+    let mut zone: Option[String] = None
+    let mut calendar = CALENDAR_ISO8601
+    while position < size && text_byte(text, position) == 91 {
+        let content_start_full = position + 1
+        let mut content_start = content_start_full
+        let critical = content_start < size && text_byte(text, content_start) == 33
+        if critical {
+            content_start += 1
+        }
+        let mut close = content_start
+        while close < size && text_byte(text, close) != 93 {
+            close += 1
+        }
+        if close >= size || close == content_start {
+            return Err(temporal_error(TemporalErrorKind.InvalidAnnotation,
+                "unterminated or empty annotation",
+            ))
+        }
+        let content = text_slice(text, content_start, close)
+        let equals = find_byte_in(content, 61)
+        if equals >= 0 {
+            let key = text_slice(content, 0, equals)
+            let value = text_slice(content, equals + 1, text_len(content))
+            if annotation_has_prefix(key ++ "=", "u-ca=") {
+                calendar = try validate_calendar(value)
+            } else if critical {
+                return Err(temporal_error(TemporalErrorKind.InvalidAnnotation,
+                    "unsupported critical annotation: " ++ content,
+                ))
+            }
+        } else {
+            let parsed = try parse_zone_or_error(content)
+            let has_zone = match zone {
+                Some(_) => true,
+                None => false,
+            }
+            if has_zone {
+                return Err(temporal_error(TemporalErrorKind.InvalidAnnotation,
+                    "multiple time zone annotations",
+                ))
+            }
+            zone = Some(parsed.name)
+        }
+        position = close + 1
+    }
+    return Ok(AnnotationScan { time_zone: zone, calendar: calendar, end: position })
+}
+
+fn find_byte_in(text: String, target: i64) -> i64 {
+    let mut index = 0
+    while index < text_len(text) {
+        if text_byte(text, index) == target {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+fn parse_iso_value(text: String) -> Result[ParsedDateTime, TemporalError] {
+    let size = text_len(text)
+    if size == 0 {
+        return Err(temporal_error(TemporalErrorKind.InvalidSyntax, "empty ISO value"))
+    }
+    let mut position = 0
+    let time_only = text_byte(text, 0) == 84 || text_byte(text, 0) == 116 ||
+    (size >= 3 && text_byte(text, 2) == 58)
+    let mut year = 1972
+    let mut month = 1
+    let mut day = 1
+    let mut has_date = false
+    if !time_only {
+        let date = try scan_date(text, 0)
+        year = date.year
+        month = date.month
+        day = date.day
+        position = date.end
+        has_date = true
+    }
+    let mut has_time = time_only
+    let mut hour = 0
+    let mut minute = 0
+    let mut second = 0
+    let mut nanosecond = 0
+    if time_only {
+        if text_byte(text, position) == 84 || text_byte(text, position) == 116 {
+            position += 1
+        }
+        let time = try scan_time(text, position)
+        hour = time.hour
+        minute = time.minute
+        second = time.second
+        nanosecond = time.nanosecond
+        position = time.end
+    } else if position < size &&
+    (text_byte(text, position) == 84 || text_byte(text, position) == 116 ||
+        text_byte(text, position) == 32) {
+            position += 1
+            let time = try scan_time(text, position)
+            hour = time.hour
+            minute = time.minute
+            second = time.second
+            nanosecond = time.nanosecond
+            position = time.end
+            has_time = true
+        }
+    let mut has_offset = false
+    let mut offset_seconds = 0
+    if has_time && position < size {
+        let byte = text_byte(text, position)
+        if byte == 90 || byte == 122 || byte == 43 || byte == 45 {
+            let offset = try scan_offset(text, position)
+            offset_seconds = offset.seconds
+            position = offset.end
+            has_offset = true
+        }
+    }
+    let annotations = try scan_annotations(text, position)
+    position = annotations.end
+    if position != size {
+        return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+            "unexpected trailing characters in ISO value",
+        ))
+    }
+    return Ok(ParsedDateTime {
+        year: year, month: month, day: day,
+        hour: hour, minute: minute, second: second, nanosecond: nanosecond,
+        has_date: has_date, has_time: has_time,
+        has_offset: has_offset, offset_seconds: offset_seconds,
+        time_zone: annotations.time_zone, calendar: annotations.calendar,
+    })
+}
+
+fn local_seconds(year: i64, month: i64, day: i64,
+    hour: i64, minute: i64, second: i64,
+) -> i128 {
+    return (days_from_civil(year, month, day) as i128) * SECONDS_PER_DAY as i128 +
+    (hour * 3600 + minute * 60 + second) as i128
+}
+
+fn local_nanoseconds(year: i64, month: i64, day: i64,
+    hour: i64, minute: i64, second: i64, nanosecond: i64,
+) -> i128 {
+    return local_seconds(year, month, day, hour, minute, second) * NANOS_PER_SECOND +
+    nanosecond as i128
+}
+
+fn local_from_epoch_nanoseconds(epoch_nanoseconds: i128) -> ParsedDateTime {
+    let days128 = floor_div_i128(epoch_nanoseconds, NANOS_PER_DAY)
+    let within_day = floor_mod_i128(epoch_nanoseconds, NANOS_PER_DAY)
+    let civil = civil_from_days(days128 as i64)
+    let seconds = (within_day / NANOS_PER_SECOND) as i64
+    let nanosecond = (within_day % NANOS_PER_SECOND) as i64
+    return ParsedDateTime {
+        year: civil.year, month: civil.month, day: civil.day,
+        hour: seconds / 3600, minute: seconds / 60 % 60, second: seconds % 60,
+        nanosecond: nanosecond, has_date: true, has_time: true,
+        has_offset: false, offset_seconds: 0, time_zone: None,
+        calendar: CALENDAR_ISO8601,
+    }
+}
+
+fn checked_instant_value(value: i128) -> Result[i128, TemporalError] {
+    if value < min_epoch_nanoseconds() || value > max_epoch_nanoseconds() {
+        return Err(temporal_error(TemporalErrorKind.OutOfRange,
+            "instant is outside the supported range",
+        ))
+    }
+    return Ok(value)
+}
+
+pub fn duration_unit_nanoseconds(unit: DurationUnit) -> Result[i128, TemporalError] {
+    return match unit {
+        DurationUnit.Nanosecond => Ok(1),
+        DurationUnit.Microsecond => Ok(NANOS_PER_MICROSECOND),
+        DurationUnit.Millisecond => Ok(NANOS_PER_MILLISECOND),
+        DurationUnit.Second => Ok(NANOS_PER_SECOND),
+        DurationUnit.Minute => Ok(NANOS_PER_MINUTE),
+        DurationUnit.Hour => Ok(NANOS_PER_HOUR),
+        DurationUnit.Day => Ok(NANOS_PER_DAY),
+        DurationUnit.Week => Ok(7 * NANOS_PER_DAY),
+        _ => Err(temporal_error(TemporalErrorKind.InvalidUnit,
+            "a relative date is required for year or month units",
+        )),
+    }
+}
+
+fn unit_is_calendar(unit: DurationUnit) -> bool {
+    let code = duration_unit_code(unit)
+    return code >= 0 && code <= 3
+}
+
+fn unit_larger_than_day(unit: DurationUnit) -> bool {
+    let code = duration_unit_code(unit)
+    return code == 0 || code == 1
+}
+
+fn duration_unit_code(unit: DurationUnit) -> i64 {
+    return match unit {
+        DurationUnit.Year => 0,
+        DurationUnit.Month => 1,
+        DurationUnit.Week => 2,
+        DurationUnit.Day => 3,
+        DurationUnit.Hour => 4,
+        DurationUnit.Minute => 5,
+        DurationUnit.Second => 6,
+        DurationUnit.Millisecond => 7,
+        DurationUnit.Microsecond => 8,
+        DurationUnit.Nanosecond => 9,
+    }
+}
+
+pub fn round_i128(value: i128, increment: i128,
+    mode: RoundingMode,
+) -> Result[i128, TemporalError] {
+    if increment <= 0 {
+        return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+            "rounding increment must be positive",
+        ))
+    }
+    let lower = floor_div_i128(value, increment) * increment
+    let remainder = value - lower
+    if remainder == 0 {
+        return Ok(value)
+    }
+    let upper = lower + increment
+    let truncated = if value < 0 { upper } else { lower }
+    return match mode {
+        RoundingMode.Floor => Ok(lower),
+        RoundingMode.Ceil => Ok(upper),
+        RoundingMode.Trunc => Ok(truncated),
+        RoundingMode.Expand => Ok(if value < 0 { lower } else { upper }),
+        RoundingMode.HalfFloor => {
+            Ok(if remainder * 2 >= increment { upper } else { lower })
+        },
+        RoundingMode.HalfCeil => {
+            Ok(if remainder * 2 > increment { upper } else { lower })
+        },
+        RoundingMode.HalfTrunc => {
+            Ok(if remainder * 2 > increment { upper } else { lower })
+        },
+        RoundingMode.HalfExpand => {
+            Ok(if remainder * 2 >= increment { upper } else { lower })
+        },
+        RoundingMode.HalfEven => {
+            let twice = remainder * 2
+            if twice > increment {
+                Ok(upper)
+            } else if twice < increment {
+                Ok(lower)
+            } else {
+                let quotient = lower / increment
+                Ok(if quotient % 2 == 0 { lower } else { upper })
+            }
+        },
+    }
+}
+
+impl Duration {
+    pub fn new(years: i64, months: i64, weeks: i64, days: i64,
+        hours: i64, minutes: i64, seconds: i64,
+        milliseconds: i64, microseconds: i64, nanoseconds: i64,
+    ) -> Duration {
+        return Duration {
+            years: years, months: months, weeks: weeks, days: days,
+            hours: hours, minutes: minutes, seconds: seconds,
+            milliseconds: milliseconds, microseconds: microseconds,
+            nanoseconds: nanoseconds,
+        }
+    }
+
+    pub fn from_fields(years: i64, months: i64, weeks: i64, days: i64,
+        hours: i64, minutes: i64, seconds: i64,
+        milliseconds: i64, microseconds: i64, nanoseconds: i64,
+    ) -> Duration {
+        return Duration.new(years, months, weeks, days, hours, minutes, seconds,
+            milliseconds, microseconds, nanoseconds,
+        )
+    }
+
+    pub fn zero() -> Duration {
+        return Duration.new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    }
+
+    pub fn from_string(text: String) -> Result[Duration, TemporalError] {
+        return parse_duration(text)
+    }
+
+    pub fn from(text: String) -> Result[Duration, TemporalError] {
+        return parse_duration(text)
+    }
+
+    pub fn parse(text: String) -> Result[Duration, TemporalError] {
+        return parse_duration(text)
+    }
+
+    pub fn years(self) -> i64 {
+        return self.years
+    }
+
+    pub fn months(self) -> i64 {
+        return self.months
+    }
+
+    pub fn weeks(self) -> i64 {
+        return self.weeks
+    }
+
+    pub fn days(self) -> i64 {
+        return self.days
+    }
+
+    pub fn hours(self) -> i64 {
+        return self.hours
+    }
+
+    pub fn minutes(self) -> i64 {
+        return self.minutes
+    }
+
+    pub fn seconds(self) -> i64 {
+        return self.seconds
+    }
+
+    pub fn milliseconds(self) -> i64 {
+        return self.milliseconds
+    }
+
+    pub fn microseconds(self) -> i64 {
+        return self.microseconds
+    }
+
+    pub fn nanoseconds(self) -> i64 {
+        return self.nanoseconds
+    }
+
+    pub fn negated(self) -> Duration {
+        return Duration.new(-self.years, -self.months, -self.weeks, -self.days,
+            -self.hours, -self.minutes, -self.seconds, -self.milliseconds,
+            -self.microseconds, -self.nanoseconds,
+        )
+    }
+
+    pub fn abs(self) -> Duration {
+        return Duration.new(
+            if self.years < 0 { -self.years } else { self.years },
+            if self.months < 0 { -self.months } else { self.months },
+            if self.weeks < 0 { -self.weeks } else { self.weeks },
+            if self.days < 0 { -self.days } else { self.days },
+            if self.hours < 0 { -self.hours } else { self.hours },
+            if self.minutes < 0 { -self.minutes } else { self.minutes },
+            if self.seconds < 0 { -self.seconds } else { self.seconds },
+            if self.milliseconds < 0 { -self.milliseconds } else { self.milliseconds },
+            if self.microseconds < 0 { -self.microseconds } else { self.microseconds },
+            if self.nanoseconds < 0 { -self.nanoseconds } else { self.nanoseconds },
+        )
+    }
+
+    pub fn add(self, other: Duration) -> Duration {
+        return Duration.new(
+            self.years + other.years, self.months + other.months,
+            self.weeks + other.weeks, self.days + other.days,
+            self.hours + other.hours, self.minutes + other.minutes,
+            self.seconds + other.seconds, self.milliseconds + other.milliseconds,
+            self.microseconds + other.microseconds, self.nanoseconds + other.nanoseconds,
+        )
+    }
+
+    pub fn subtract(self, other: Duration) -> Duration {
+        return self.add(other.negated())
+    }
+
+    pub fn is_zero(self) -> bool {
+        return self.years == 0 && self.months == 0 && self.weeks == 0 &&
+        self.days == 0 && self.hours == 0 && self.minutes == 0 &&
+        self.seconds == 0 && self.milliseconds == 0 &&
+        self.microseconds == 0 && self.nanoseconds == 0
+    }
+
+    pub fn sign(self) -> i64 {
+        if self.years < 0 || self.months < 0 || self.weeks < 0 || self.days < 0 ||
+        self.hours < 0 || self.minutes < 0 || self.seconds < 0 ||
+        self.milliseconds < 0 || self.microseconds < 0 || self.nanoseconds < 0 {
+            return -1
+        }
+        if self.is_zero() {
+            return 0
+        }
+        return 1
+    }
+
+    pub fn total_nanoseconds(self) -> Result[i128, TemporalError] {
+        if self.years != 0 || self.months != 0 {
+            return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                "years and months require a relative date",
+            ))
+        }
+        let weeks_ns = (self.weeks as i128) * 7 * NANOS_PER_DAY
+        let days_ns = (self.days as i128) * NANOS_PER_DAY
+        let time_ns = try duration_time_nanoseconds(self)
+        return Ok(weeks_ns + days_ns + time_ns)
+    }
+
+    pub fn total(self, unit: String) -> Result[f64, TemporalError] {
+        let parsed = try parse_duration_unit(unit)
+        return self.total_unit(parsed)
+    }
+
+    pub fn total_unit(self, unit: DurationUnit) -> Result[f64, TemporalError] {
+        let total = try self.total_nanoseconds()
+        let increment = try duration_unit_nanoseconds(unit)
+        return Ok((total as f64) / (increment as f64))
+    }
+
+    pub fn total_whole(self, unit: String) -> Result[i128, TemporalError] {
+        let parsed = try parse_duration_unit(unit)
+        return self.total_whole_unit(parsed)
+    }
+
+    pub fn total_whole_unit(self, unit: DurationUnit) -> Result[i128, TemporalError] {
+        let total = try self.total_nanoseconds()
+        let increment = try duration_unit_nanoseconds(unit)
+        return Ok(total / increment)
+    }
+
+    pub fn round(self, smallest_unit: String) -> Result[Duration, TemporalError] {
+        return self.round_with(smallest_unit, RoundingMode.HalfExpand)
+    }
+
+    pub fn round_with(self, smallest_unit: String,
+        mode: RoundingMode,
+    ) -> Result[Duration, TemporalError] {
+        let unit = try parse_duration_unit(smallest_unit)
+        return self.round_unit(unit, mode)
+    }
+
+    pub fn round_unit(self, unit: DurationUnit,
+        mode: RoundingMode,
+    ) -> Result[Duration, TemporalError] {
+        if unit_larger_than_day(unit) {
+            return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+                "rounding to years or months requires a relative date",
+            ))
+        }
+        let total = try self.total_nanoseconds()
+        let increment = try duration_unit_nanoseconds(unit)
+        let rounded = try round_i128(total, increment, mode)
+        return duration_from_nanoseconds(rounded, largest_time_unit(self))
+    }
+
+    pub fn to_string(self) -> String {
+        return duration_string(self)
+    }
+
+    pub fn format(self) -> String {
+        return duration_string(self)
+    }
+
+    pub fn equals(self, other: Duration) -> bool {
+        return self.years == other.years && self.months == other.months &&
+        self.weeks == other.weeks && self.days == other.days &&
+        self.hours == other.hours && self.minutes == other.minutes &&
+        self.seconds == other.seconds && self.milliseconds == other.milliseconds &&
+        self.microseconds == other.microseconds && self.nanoseconds == other.nanoseconds
+    }
+}
+
+fn duration_time_nanoseconds(duration: Duration) -> Result[i128, TemporalError] {
+    let total = (duration.hours as i128) * NANOS_PER_HOUR +
+    (duration.minutes as i128) * NANOS_PER_MINUTE +
+    (duration.seconds as i128) * NANOS_PER_SECOND +
+    (duration.milliseconds as i128) * NANOS_PER_MILLISECOND +
+    (duration.microseconds as i128) * NANOS_PER_MICROSECOND +
+    duration.nanoseconds as i128
+    return Ok(total)
+}
+
+fn duration_has_calendar_fields(duration: Duration) -> bool {
+    return duration.years != 0 || duration.months != 0 || duration.weeks != 0 ||
+    duration.days != 0
+}
+
+fn largest_time_unit(duration: Duration) -> DurationUnit {
+    if duration.days != 0 || duration.weeks != 0 ||
+    duration.years != 0 || duration.months != 0 {
+        return DurationUnit.Day
+    }
+    if duration.hours != 0 {
+        return DurationUnit.Hour
+    }
+    if duration.minutes != 0 {
+        return DurationUnit.Minute
+    }
+    if duration.seconds != 0 {
+        return DurationUnit.Second
+    }
+    if duration.milliseconds != 0 {
+        return DurationUnit.Millisecond
+    }
+    if duration.microseconds != 0 {
+        return DurationUnit.Microsecond
+    }
+    return DurationUnit.Nanosecond
+}
+
+fn duration_from_nanoseconds(value: i128,
+    largest: DurationUnit,
+) -> Result[Duration, TemporalError] {
+    let largest_code = duration_unit_code(largest)
+    if largest_code == 0 || largest_code == 1 {
+        return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+            "a relative date is required to balance years or months",
+        ))
+    }
+    let mut remaining = value
+    let mut years = 0
+    let mut months = 0
+    let mut weeks = 0
+    let mut days = 0
+    if largest_code == 2 {
+        weeks = (remaining / (7 * NANOS_PER_DAY)) as i64
+        remaining -= (weeks as i128) * 7 * NANOS_PER_DAY
+    }
+    if largest_code == 2 || largest_code == 3 {
+        days = (remaining / NANOS_PER_DAY) as i64
+        remaining -= (days as i128) * NANOS_PER_DAY
+    }
+    let hours = (remaining / NANOS_PER_HOUR) as i64
+    remaining -= (hours as i128) * NANOS_PER_HOUR
+    let minutes = (remaining / NANOS_PER_MINUTE) as i64
+    remaining -= (minutes as i128) * NANOS_PER_MINUTE
+    let seconds = (remaining / NANOS_PER_SECOND) as i64
+    remaining -= (seconds as i128) * NANOS_PER_SECOND
+    let milliseconds = (remaining / NANOS_PER_MILLISECOND) as i64
+    remaining -= (milliseconds as i128) * NANOS_PER_MILLISECOND
+    let microseconds = (remaining / NANOS_PER_MICROSECOND) as i64
+    remaining -= (microseconds as i128) * NANOS_PER_MICROSECOND
+    return Ok(Duration.new(years, months, weeks, days, hours, minutes, seconds,
+        milliseconds, microseconds, remaining as i64,
+    ))
+}
+
+fn parse_duration(text: String) -> Result[Duration, TemporalError] {
+    let size = text_len(text)
+    if size == 0 {
+        return Err(temporal_error(TemporalErrorKind.InvalidDuration, "empty duration"))
+    }
+    let mut position = 0
+    let mut sign = 1
+    let first = text_byte(text, position)
+    if first == 43 || first == 45 {
+        if first == 45 {
+            sign = -1
+        }
+        position += 1
+    }
+    if position >= size || (text_byte(text, position) != 80 && text_byte(text, position) != 112) {
+        return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+            "duration must start with 'P'",
+        ))
+    }
+    position += 1
+    let mut years = 0
+    let mut months = 0
+    let mut weeks = 0
+    let mut days = 0
+    let mut hours = 0
+    let mut minutes = 0
+    let mut seconds = 0
+    let mut nanoseconds = 0
+    let mut in_time = false
+    let mut components = 0
+    while position < size {
+        if text_byte(text, position) == 84 || text_byte(text, position) == 116 {
+            if in_time {
+                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                    "duplicate time separator in duration",
+                ))
+            }
+            in_time = true
+            position += 1
+            continue
+        }
+        let number_start = position
+        while position < size && is_digit(text_byte(text, position)) {
+            position += 1
+        }
+        if position == number_start {
+            return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                "duration component must start with digits",
+            ))
+        }
+        let component = read_digits(text, number_start, position - number_start)
+        if component < 0 {
+            return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                "duration component is out of range",
+            ))
+        }
+        let mut fraction = 0
+        let mut has_fraction = false
+        if position < size &&
+        (text_byte(text, position) == 46 || text_byte(text, position) == 44) {
+            has_fraction = true
+            position += 1
+            let fraction_start = position
+            while position < size && is_digit(text_byte(text, position)) {
+                position += 1
+            }
+            let width = position - fraction_start
+            if width == 0 || width > 9 {
+                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                    "duration fraction must contain 1 through 9 digits",
+                ))
+            }
+            fraction = read_digits(text, fraction_start, width)
+            let mut scale = width
+            while scale < 9 {
+                fraction *= 10
+                scale += 1
+            }
+        }
+        if position >= size {
+            return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                "duration component is missing a designator",
+            ))
+        }
+        let designator = text_byte(text, position)
+        position += 1
+        if in_time {
+            if designator == 72 || designator == 104 {
+                if has_fraction {
+                    return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                        "fractional hours are not supported",
+                    ))
+                }
+                hours = component * sign
+            } else if designator == 77 || designator == 109 {
+                if has_fraction {
+                    return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                        "fractional minutes are not supported",
+                    ))
+                }
+                minutes = component * sign
+            } else if designator == 83 || designator == 115 {
+                seconds = component * sign
+                nanoseconds = fraction * sign
+            } else {
+                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                    "invalid time component designator",
+                ))
+            }
+        } else {
+            if has_fraction {
+                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                    "fractional date components are not supported",
+                ))
+            }
+            if designator == 89 || designator == 121 {
+                years = component * sign
+            } else if designator == 77 || designator == 109 {
+                months = component * sign
+            } else if designator == 87 || designator == 119 {
+                weeks = component * sign
+            } else if designator == 68 || designator == 100 {
+                days = component * sign
+            } else {
+                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                    "invalid date component designator",
+                ))
+            }
+        }
+        components += 1
+    }
+    if components == 0 {
+        return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+            "duration has no components",
+        ))
+    }
+    return Ok(Duration.new(years, months, weeks, days, hours, minutes, seconds,
+        0, 0, nanoseconds,
+    ))
+}
+
+fn duration_string(duration: Duration) -> String {
+    let negative = duration.sign() < 0
+    let years = if duration.years < 0 { -duration.years } else { duration.years }
+    let months = if duration.months < 0 { -duration.months } else { duration.months }
+    let weeks = if duration.weeks < 0 { -duration.weeks } else { duration.weeks }
+    let days = if duration.days < 0 { -duration.days } else { duration.days }
+    let hours = if duration.hours < 0 { -duration.hours } else { duration.hours }
+    let minutes = if duration.minutes < 0 { -duration.minutes } else { duration.minutes }
+    let seconds = if duration.seconds < 0 { -duration.seconds } else { duration.seconds }
+    let milliseconds = if duration.milliseconds < 0 { -duration.milliseconds } else { duration.milliseconds }
+    let microseconds = if duration.microseconds < 0 { -duration.microseconds } else { duration.microseconds }
+    let nanoseconds = if duration.nanoseconds < 0 { -duration.nanoseconds } else { duration.nanoseconds }
+    let subsecond = milliseconds as i128 * NANOS_PER_MILLISECOND +
+    microseconds as i128 * NANOS_PER_MICROSECOND + nanoseconds as i128
+    let mut output = if negative { "-P" } else { "P" }
+    if years != 0 {
+        output = output ++ fmt_i64(years) ++ "Y"
+    }
+    if months != 0 {
+        output = output ++ fmt_i64(months) ++ "M"
+    }
+    if weeks != 0 {
+        output = output ++ fmt_i64(weeks) ++ "W"
+    }
+    if days != 0 {
+        output = output ++ fmt_i64(days) ++ "D"
+    }
+    let has_time = hours != 0 || minutes != 0 || seconds != 0 || subsecond != 0
+    if has_time {
+        output = output ++ "T"
+        if hours != 0 {
+            output = output ++ fmt_i64(hours) ++ "H"
+        }
+        if minutes != 0 {
+            output = output ++ fmt_i64(minutes) ++ "M"
+        }
+        if seconds != 0 || subsecond != 0 {
+            output = output ++ fmt_i64(seconds)
+            if subsecond != 0 {
+                let fraction = pad_i128(subsecond, 9)
+                let mut end = 9
+                while end > 0 && text_byte(fraction, end - 1) == 48 {
+                    end -= 1
+                }
+                output = output ++ "." ++ text_slice(fraction, 0, end)
+            }
+            output = output ++ "S"
+        }
+    }
+    if output == "P" || output == "-P" {
+        return "PT0S"
+    }
+    return output
+}
+
+impl Instant {
+    pub fn from_epoch_nanoseconds(value: i128) -> Result[Instant, TemporalError] {
+        return Ok(Instant { epoch_nanoseconds: try checked_instant_value(value) })
+    }
+
+    pub fn from_epoch_microseconds(value: i64) -> Result[Instant, TemporalError] {
+        return Instant.from_epoch_nanoseconds((value as i128) * NANOS_PER_MICROSECOND)
+    }
+
+    pub fn from_epoch_milliseconds(value: i64) -> Result[Instant, TemporalError] {
+        return Instant.from_epoch_nanoseconds((value as i128) * NANOS_PER_MILLISECOND)
+    }
+
+    pub fn from_epoch_seconds(value: i64) -> Result[Instant, TemporalError] {
+        return Instant.from_epoch_nanoseconds((value as i128) * NANOS_PER_SECOND)
+    }
+
+    pub fn from_string(text: String) -> Result[Instant, TemporalError] {
+        let parsed = try parse_iso_value(text)
+        if !parsed.has_date || !parsed.has_time || !parsed.has_offset {
+            return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                "Instant requires a date, time, and UTC offset",
+            ))
+        }
+        let local = local_nanoseconds(parsed.year, parsed.month, parsed.day,
+            parsed.hour, parsed.minute, parsed.second, parsed.nanosecond,
+        )
+        return Instant.from_epoch_nanoseconds(local -
+            (parsed.offset_seconds as i128) * NANOS_PER_SECOND)
+    }
+
+    pub fn from(text: String) -> Result[Instant, TemporalError] {
+        return Instant.from_string(text)
+    }
+
+    pub fn parse(text: String) -> Result[Instant, TemporalError] {
+        return Instant.from_string(text)
+    }
+
+    pub fn epoch_nanoseconds(self) -> i128 {
+        return self.epoch_nanoseconds
+    }
+
+    pub fn epoch_microseconds(self) -> i128 {
+        return floor_div_i128(self.epoch_nanoseconds, NANOS_PER_MICROSECOND)
+    }
+
+    pub fn epoch_milliseconds(self) -> i128 {
+        return floor_div_i128(self.epoch_nanoseconds, NANOS_PER_MILLISECOND)
+    }
+
+    pub fn epoch_seconds(self) -> i128 {
+        return floor_div_i128(self.epoch_nanoseconds, NANOS_PER_SECOND)
+    }
+
+    pub fn add(self, duration: Duration) -> Result[Instant, TemporalError] {
+        if duration_has_calendar_fields(duration) {
+            return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                "Instant cannot add calendar units",
+            ))
+        }
+        return Instant.from_epoch_nanoseconds(self.epoch_nanoseconds +
+            (try duration_time_nanoseconds(duration)))
+    }
+
+    pub fn subtract(self, duration: Duration) -> Result[Instant, TemporalError] {
+        return self.add(duration.negated())
+    }
+
+    pub fn until(self, other: Instant) -> Result[Duration, TemporalError] {
+        return self.until_with_largest(other, DurationUnit.Second)
+    }
+
+    pub fn until_with_largest(self, other: Instant,
+        largest: DurationUnit,
+    ) -> Result[Duration, TemporalError] {
+        if unit_larger_than_day(largest) {
+            return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+                "Instant differences cannot use year or month units",
+            ))
+        }
+        return duration_from_nanoseconds(other.epoch_nanoseconds - self.epoch_nanoseconds,
+            largest,
+        )
+    }
+
+    pub fn since(self, other: Instant) -> Result[Duration, TemporalError] {
+        return other.until(self)
+    }
+
+    pub fn since_with_largest(self, other: Instant,
+        largest: DurationUnit,
+    ) -> Result[Duration, TemporalError] {
+        return other.until_with_largest(self, largest)
+    }
+
+    pub fn round(self, smallest_unit: String) -> Result[Instant, TemporalError] {
+        return self.round_with(smallest_unit, RoundingMode.HalfExpand)
+    }
+
+    pub fn round_with(self, smallest_unit: String,
+        mode: RoundingMode,
+    ) -> Result[Instant, TemporalError] {
+        let unit = try parse_duration_unit(smallest_unit)
+        if unit_larger_than_day(unit) {
+            return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+                "Instant cannot round to years or months",
+            ))
+        }
+        let increment = try duration_unit_nanoseconds(unit)
+        return Instant.from_epoch_nanoseconds(
+            try round_i128(self.epoch_nanoseconds, increment, mode))
+    }
+
+    pub fn to_string(self) -> String {
+        let civil = local_from_epoch_nanoseconds(self.epoch_nanoseconds)
+        return format_date(civil.year, civil.month, civil.day) ++ "T" ++
+        format_time(civil.hour, civil.minute, civil.second, civil.nanosecond) ++ "Z"
+    }
+
+    pub fn format(self) -> String {
+        return self.to_string()
+    }
+
+    pub fn equals(self, other: Instant) -> bool {
+        return self.epoch_nanoseconds == other.epoch_nanoseconds
+    }
+
+    pub fn compare(self, other: Instant) -> i64 {
+        return if self.epoch_nanoseconds < other.epoch_nanoseconds { -1 }
+        else if self.epoch_nanoseconds > other.epoch_nanoseconds { 1 }
+        else { 0 }
+    }
+
+    pub fn compare_static(left: Instant, right: Instant) -> i64 {
+        return left.compare(right)
+    }
+}
+
+fn overflow_constrains(overflow: Overflow) -> bool {
+    return overflow == Overflow.Constrain
+}
+
+fn date_from_fields(year: i64, month: i64, day: i64,
+    calendar: String,
+) -> Result[PlainDate, TemporalError] {
+    let checked_calendar = try validate_calendar(calendar)
+    if !valid_date(year, month, day) {
+        return Err(temporal_error(TemporalErrorKind.InvalidDate, "invalid ISO date"))
+    }
+    return Ok(PlainDate {
+        year: year, month: month, day: day, calendar: checked_calendar,
+    })
+}
+
+fn date_add_fields(year: i64, month: i64, day: i64,
+    duration: Duration, overflow: Overflow,
+) -> Result[PlainDate, TemporalError] {
+    let adjusted = add_years_months(year, month, day,
+        duration.years, duration.months, overflow_constrains(overflow),
+    ) orelse {
+        if !overflow_constrains(overflow) {
+            return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                "date overflow is not allowed with overflow=reject",
+            ))
+        }
+        return Err(temporal_error(TemporalErrorKind.OutOfRange,
+            "date arithmetic is outside the supported range",
+        ))
+    }
+    let day_delta = (duration.weeks as i128) * 7 + duration.days as i128
+    let final_date = add_days(adjusted.year, adjusted.month, adjusted.day, day_delta) orelse {
+        return Err(temporal_error(TemporalErrorKind.OutOfRange,
+            "date arithmetic is outside the supported range",
+        ))
+    }
+    if !valid_date(final_date.year, final_date.month, final_date.day) {
+        return Err(temporal_error(TemporalErrorKind.InvalidDate,
+            "date arithmetic produced an invalid date",
+        ))
+    }
+    return Ok(PlainDate {
+        year: final_date.year, month: final_date.month, day: final_date.day,
+        calendar: CALENDAR_ISO8601,
+    })
+}
+
+fn date_until_duration(start: PlainDate, end: PlainDate,
+    largest: DurationUnit,
+) -> Result[Duration, TemporalError] {
+    let largest_code = duration_unit_code(largest)
+    let comparison = compare_dates(start.year, start.month, start.day,
+        end.year, end.month, end.day,
+    )
+    if comparison == 0 {
+        return Ok(Duration.zero())
+    }
+    if comparison > 0 {
+        let reverse = try date_until_duration(end, start, largest)
+        return Ok(reverse.negated())
+    }
+    let total_days = days_between(start.year, start.month, start.day,
+        end.year, end.month, end.day,
+    )
+    if largest_code == 0 || largest_code == 1 {
+        let mut total_months = (end.year - start.year) * 12 + end.month - start.month
+        let mut candidate = add_years_months(start.year, start.month, start.day,
+            0, total_months, true,
+        ) orelse {
+            return Err(temporal_error(TemporalErrorKind.OutOfRange,
+                "date difference is outside the supported range",
+            ))
+        }
+        while compare_dates(candidate.year, candidate.month, candidate.day,
+            end.year, end.month, end.day,
+        ) > 0 {
+            total_months -= 1
+            candidate = add_years_months(start.year, start.month, start.day,
+                0, total_months, true,
+            ) orelse {
+                return Err(temporal_error(TemporalErrorKind.OutOfRange,
+                    "date difference is outside the supported range",
+                ))
+            }
+        }
+        let days = days_between(candidate.year, candidate.month, candidate.day,
+            end.year, end.month, end.day,
+        )
+        if largest_code == 0 {
+            return Ok(Duration.new(total_months / 12, total_months % 12, 0, days,
+                0, 0, 0, 0, 0, 0,
+            ))
+        }
+        return Ok(Duration.new(0, total_months, 0, days, 0, 0, 0, 0, 0, 0))
+    }
+    if largest_code == 2 {
+        return Ok(Duration.new(0, 0, total_days / 7, total_days % 7,
+            0, 0, 0, 0, 0, 0,
+        ))
+    }
+    if largest_code == 3 {
+        return Ok(Duration.new(0, 0, 0, total_days, 0, 0, 0, 0, 0, 0))
+    }
+    let nanoseconds = (total_days as i128) * NANOS_PER_DAY
+    return duration_from_nanoseconds(nanoseconds, largest)
+}
+
+impl PlainDate {
+    pub fn new(year: i64, month: i64, day: i64) -> Result[PlainDate, TemporalError] {
+        return date_from_fields(year, month, day, CALENDAR_ISO8601)
+    }
+
+    pub fn create(year: i64, month: i64, day: i64) -> Result[PlainDate, TemporalError] {
+        return date_from_fields(year, month, day, CALENDAR_ISO8601)
+    }
+
+    pub fn from_fields(year: i64, month: i64, day: i64,
+        calendar: String,
+    ) -> Result[PlainDate, TemporalError] {
+        return date_from_fields(year, month, day, calendar)
+    }
+
+    pub fn from_string(text: String) -> Result[PlainDate, TemporalError] {
+        let parsed = try parse_iso_value(text)
+        if !parsed.has_date {
+            return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                "PlainDate requires an ISO date",
+            ))
+        }
+        return date_from_fields(parsed.year, parsed.month, parsed.day, parsed.calendar)
+    }
+
+    pub fn from(text: String) -> Result[PlainDate, TemporalError] {
+        return PlainDate.from_string(text)
+    }
+
+    pub fn parse(text: String) -> Result[PlainDate, TemporalError] {
+        return PlainDate.from_string(text)
+    }
+
+    pub fn year(self) -> i64 {
+        return self.year
+    }
+
+    pub fn month(self) -> i64 {
+        return self.month
+    }
+
+    pub fn day(self) -> i64 {
+        return self.day
+    }
+
+    pub fn calendar(self) -> String {
+        return self.calendar
+    }
+
+    pub fn days_in_month(self) -> i64 {
+        return month_days(self.year, self.month)
+    }
+
+    pub fn in_leap_year(self) -> bool {
+        return leap_year(self.year)
+    }
+
+    pub fn day_of_week(self) -> i64 {
+        let weekday = weekday_from_date(self.year, self.month, self.day)
+        return if weekday == 0 { 7 } else { weekday }
+    }
+
+    pub fn day_of_year(self) -> i64 {
+        return day_of_year(self.year, self.month, self.day)
+    }
+
+    pub fn week_of_year(self) -> i64 {
+        let weekday = self.day_of_week()
+        let mut week = (self.day_of_year() - weekday + 10) / 7
+        if week < 1 {
+            week = weeks_in_iso_year(self.year - 1)
+        } else if week > self.weeks_in_year() {
+            week = 1
+        }
+        return week
+    }
+
+    fn weeks_in_year(self) -> i64 {
+        return weeks_in_iso_year(self.year)
+    }
+
+    pub fn with_fields(self, year: i64, month: i64, day: i64,
+        overflow: Overflow,
+    ) -> Result[PlainDate, TemporalError] {
+        let mut target_month = month
+        let mut target_year = year
+        if target_month < 1 || target_month > 12 {
+            if overflow == Overflow.Reject {
+                return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                    "month is outside 1..12",
+                ))
+            }
+            let total = (year as i128) * 12 + (month as i128) - 1
+            target_year = floor_div_i128(total, 12) as i64
+            target_month = (floor_mod_i128(total, 12) + 1) as i64
+        }
+        let maximum = month_days(target_year, target_month)
+        let target_day = if day < 1 {
+            if overflow == Overflow.Reject {
+                return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                    "day is outside the valid month range",
+                ))
+            }
+            1
+        } else if day > maximum {
+            if overflow == Overflow.Reject {
+                return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                    "day is outside the valid month range",
+                ))
+            }
+            maximum
+        } else {
+            day
+        }
+        return date_from_fields(target_year, target_month, target_day, CALENDAR_ISO8601)
+    }
+
+    pub fn add(self, duration: Duration) -> Result[PlainDate, TemporalError] {
+        return self.add_with_overflow(duration, Overflow.Constrain)
+    }
+
+    pub fn add_with_overflow(self, duration: Duration,
+        overflow: Overflow,
+    ) -> Result[PlainDate, TemporalError] {
+        return date_add_fields(self.year, self.month, self.day, duration, overflow)
+    }
+
+    pub fn subtract(self, duration: Duration) -> Result[PlainDate, TemporalError] {
+        return self.subtract_with_overflow(duration, Overflow.Constrain)
+    }
+
+    pub fn subtract_with_overflow(self, duration: Duration,
+        overflow: Overflow,
+    ) -> Result[PlainDate, TemporalError] {
+        return date_add_fields(self.year, self.month, self.day,
+            duration.negated(), overflow,
+        )
+    }
+
+    pub fn until(self, other: PlainDate) -> Result[Duration, TemporalError] {
+        return date_until_duration(self, other, DurationUnit.Day)
+    }
+
+    pub fn until_with_largest(self, other: PlainDate,
+        largest: DurationUnit,
+    ) -> Result[Duration, TemporalError] {
+        return date_until_duration(self, other, largest)
+    }
+
+    pub fn since(self, other: PlainDate) -> Result[Duration, TemporalError] {
+        return date_until_duration(other, self, DurationUnit.Day)
+    }
+
+    pub fn since_with_largest(self, other: PlainDate,
+        largest: DurationUnit,
+    ) -> Result[Duration, TemporalError] {
+        return date_until_duration(other, self, largest)
+    }
+
+    pub fn to_plain_date_time(self, time: PlainTime) -> PlainDateTime {
+        return PlainDateTime {
+            year: self.year, month: self.month, day: self.day,
+            hour: time.hour, minute: time.minute, second: time.second,
+            millisecond: time.millisecond, microsecond: time.microsecond,
+            nanosecond: time.nanosecond, calendar: self.calendar,
+        }
+    }
+
+    pub fn to_string(self) -> String {
+        return format_date(self.year, self.month, self.day)
+    }
+
+    pub fn format(self) -> String {
+        return self.to_string()
+    }
+
+    pub fn equals(self, other: PlainDate) -> bool {
+        return self.year == other.year && self.month == other.month &&
+        self.day == other.day
+    }
+
+    pub fn compare(self, other: PlainDate) -> i64 {
+        return compare_dates(self.year, self.month, self.day,
+            other.year, other.month, other.day,
+        )
+    }
+
+    pub fn compare_static(left: PlainDate, right: PlainDate) -> i64 {
+        return left.compare(right)
+    }
+}
+
+fn weeks_in_iso_year(year: i64) -> i64 {
+    let jan1 = weekday_from_date(year, 1, 1)
+    let first_weekday = if jan1 == 0 { 7 } else { jan1 }
+    if first_weekday == 4 || (first_weekday == 3 && leap_year(year)) {
+        return 53
+    }
+    return 52
+}
+
+fn time_nanoseconds(hour: i64, minute: i64, second: i64,
+    millisecond: i64, microsecond: i64, nanosecond: i64,
+) -> i128 {
+    return (hour as i128) * NANOS_PER_HOUR +
+    (minute as i128) * NANOS_PER_MINUTE +
+    (second as i128) * NANOS_PER_SECOND +
+    (millisecond as i128) * NANOS_PER_MILLISECOND +
+    (microsecond as i128) * NANOS_PER_MICROSECOND +
+    nanosecond as i128
+}
+
+fn time_from_day_nanoseconds(value: i128) -> PlainTime {
+    let within_day = floor_mod_i128(value, NANOS_PER_DAY)
+    let hour = (within_day / NANOS_PER_HOUR) as i64
+    let after_hour = within_day - (hour as i128) * NANOS_PER_HOUR
+    let minute = (after_hour / NANOS_PER_MINUTE) as i64
+    let after_minute = after_hour - (minute as i128) * NANOS_PER_MINUTE
+    let second = (after_minute / NANOS_PER_SECOND) as i64
+    let after_second = after_minute - (second as i128) * NANOS_PER_SECOND
+    let millisecond = (after_second / NANOS_PER_MILLISECOND) as i64
+    let after_millisecond = after_second - (millisecond as i128) * NANOS_PER_MILLISECOND
+    let microsecond = (after_millisecond / NANOS_PER_MICROSECOND) as i64
+    let nanosecond = (after_millisecond -
+        (microsecond as i128) * NANOS_PER_MICROSECOND) as i64
+    return PlainTime {
+        hour: hour, minute: minute, second: second,
+        millisecond: millisecond, microsecond: microsecond,
+        nanosecond: nanosecond, calendar: CALENDAR_ISO8601,
+    }
+}
+
+impl PlainTime {
+    pub fn new(hour: i64, minute: i64, second: i64,
+        millisecond: i64, microsecond: i64, nanosecond: i64,
+    ) -> Result[PlainTime, TemporalError] {
+        return PlainTime.from_fields(hour, minute, second, millisecond, microsecond,
+            nanosecond, CALENDAR_ISO8601,
+        )
+    }
+
+    pub fn create(hour: i64, minute: i64, second: i64,
+        millisecond: i64, microsecond: i64, nanosecond: i64,
+    ) -> Result[PlainTime, TemporalError] {
+        return PlainTime.new(hour, minute, second, millisecond, microsecond, nanosecond)
+    }
+
+    pub fn from_fields(hour: i64, minute: i64, second: i64,
+        millisecond: i64, microsecond: i64, nanosecond: i64,
+        calendar: String,
+    ) -> Result[PlainTime, TemporalError] {
+        let checked_calendar = try validate_calendar(calendar)
+        if !valid_time(hour, minute, second, nanosecond) ||
+        millisecond < 0 || millisecond > 999 ||
+        microsecond < 0 || microsecond > 999 {
+            return Err(temporal_error(TemporalErrorKind.InvalidTime, "invalid ISO time"))
+        }
+        return Ok(PlainTime {
+            hour: hour, minute: minute, second: second,
+            millisecond: millisecond, microsecond: microsecond,
+            nanosecond: nanosecond, calendar: checked_calendar,
+        })
+    }
+
+    pub fn from_string(text: String) -> Result[PlainTime, TemporalError] {
+        let parsed = try parse_iso_value(text)
+        if !parsed.has_time {
+            return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                "PlainTime requires an ISO time",
+            ))
+        }
+        let nanoseconds = parsed.nanosecond
+        return PlainTime.from_fields(parsed.hour, parsed.minute, parsed.second,
+            nanoseconds / 1000000, nanoseconds / 1000 % 1000,
+            nanoseconds % 1000, parsed.calendar,
+        )
+    }
+
+    pub fn from(text: String) -> Result[PlainTime, TemporalError] {
+        return PlainTime.from_string(text)
+    }
+
+    pub fn parse(text: String) -> Result[PlainTime, TemporalError] {
+        return PlainTime.from_string(text)
+    }
+
+    pub fn hour(self) -> i64 {
+        return self.hour
+    }
+
+    pub fn minute(self) -> i64 {
+        return self.minute
+    }
+
+    pub fn second(self) -> i64 {
+        return self.second
+    }
+
+    pub fn millisecond(self) -> i64 {
+        return self.millisecond
+    }
+
+    pub fn microsecond(self) -> i64 {
+        return self.microsecond
+    }
+
+    pub fn nanosecond(self) -> i64 {
+        return self.nanosecond
+    }
+
+    pub fn calendar(self) -> String {
+        return self.calendar
+    }
+
+    pub fn total_nanoseconds(self) -> i128 {
+        return time_nanoseconds(self.hour, self.minute, self.second,
+            self.millisecond, self.microsecond, self.nanosecond,
+        )
+    }
+
+    pub fn add(self, duration: Duration) -> Result[PlainTime, TemporalError] {
+        if duration_has_calendar_fields(duration) {
+            return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                "PlainTime cannot add calendar units",
+            ))
+        }
+        return Ok(time_from_day_nanoseconds(self.total_nanoseconds() +
+            (try duration_time_nanoseconds(duration))))
+    }
+
+    pub fn subtract(self, duration: Duration) -> Result[PlainTime, TemporalError] {
+        return self.add(duration.negated())
+    }
+
+    pub fn until(self, other: PlainTime) -> Result[Duration, TemporalError] {
+        return self.until_with_largest(other, DurationUnit.Hour)
+    }
+
+    pub fn until_with_largest(self, other: PlainTime,
+        largest: DurationUnit,
+    ) -> Result[Duration, TemporalError] {
+        if unit_is_calendar(largest) {
+            return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+                "PlainTime differences cannot use calendar units",
+            ))
+        }
+        return duration_from_nanoseconds(other.total_nanoseconds() -
+            self.total_nanoseconds(), largest,
+        )
+    }
+
+    pub fn since(self, other: PlainTime) -> Result[Duration, TemporalError] {
+        return other.until(self)
+    }
+
+    pub fn since_with_largest(self, other: PlainTime,
+        largest: DurationUnit,
+    ) -> Result[Duration, TemporalError] {
+        return other.until_with_largest(self, largest)
+    }
+
+    pub fn round(self, smallest_unit: String) -> Result[PlainTime, TemporalError] {
+        return self.round_with(smallest_unit, RoundingMode.HalfExpand)
+    }
+
+    pub fn round_with(self, smallest_unit: String,
+        mode: RoundingMode,
+    ) -> Result[PlainTime, TemporalError] {
+        let unit = try parse_duration_unit(smallest_unit)
+        if unit_is_calendar(unit) {
+            return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+                "PlainTime cannot round to calendar units",
+            ))
+        }
+        let increment = try duration_unit_nanoseconds(unit)
+        let rounded = try round_i128(self.total_nanoseconds(), increment, mode)
+        return Ok(time_from_day_nanoseconds(rounded))
+    }
+
+    pub fn with_fields(self, hour: i64, minute: i64, second: i64,
+        millisecond: i64, microsecond: i64, nanosecond: i64,
+        overflow: Overflow,
+    ) -> Result[PlainTime, TemporalError] {
+        let mut target_hour = hour
+        if target_hour < 0 || target_hour > 23 {
+            if overflow == Overflow.Reject {
+                return Err(temporal_error(TemporalErrorKind.InvalidTime,
+                    "hour is outside 0..23",
+                ))
+            }
+            target_hour = if target_hour < 0 { 0 } else { 23 }
+        }
+        let target_minute = clamp_field(minute, 0, 59, overflow) orelse {
+            return Err(temporal_error(TemporalErrorKind.InvalidTime, "minute is invalid"))
+        }
+        let target_second = clamp_field(second, 0, 59, overflow) orelse {
+            return Err(temporal_error(TemporalErrorKind.InvalidTime, "second is invalid"))
+        }
+        let target_millisecond = clamp_field(millisecond, 0, 999, overflow) orelse {
+            return Err(temporal_error(TemporalErrorKind.InvalidTime, "millisecond is invalid"))
+        }
+        let target_microsecond = clamp_field(microsecond, 0, 999, overflow) orelse {
+            return Err(temporal_error(TemporalErrorKind.InvalidTime, "microsecond is invalid"))
+        }
+        let target_nanosecond = clamp_field(nanosecond, 0, 999, overflow) orelse {
+            return Err(temporal_error(TemporalErrorKind.InvalidTime, "nanosecond is invalid"))
+        }
+        return PlainTime.from_fields(target_hour, target_minute, target_second,
+            target_millisecond, target_microsecond, target_nanosecond, CALENDAR_ISO8601,
+        )
+    }
+
+    pub fn to_string(self) -> String {
+        return format_time(self.hour, self.minute, self.second,
+            self.millisecond * 1000000 + self.microsecond * 1000 + self.nanosecond,
+        )
+    }
+
+    pub fn format(self) -> String {
+        return self.to_string()
+    }
+
+    pub fn equals(self, other: PlainTime) -> bool {
+        return self.total_nanoseconds() == other.total_nanoseconds()
+    }
+
+    pub fn compare(self, other: PlainTime) -> i64 {
+        let left = self.total_nanoseconds()
+        let right = other.total_nanoseconds()
+        return if left < right { -1 } else if left > right { 1 } else { 0 }
+    }
+
+    pub fn compare_static(left: PlainTime, right: PlainTime) -> i64 {
+        return left.compare(right)
+    }
+}
+
+fn clamp_field(value: i64, minimum: i64, maximum: i64,
+    overflow: Overflow,
+) -> Option[i64] {
+    if value < minimum {
+        if overflow == Overflow.Reject {
+            return None
+        }
+        return Some(minimum)
+    }
+    if value > maximum {
+        if overflow == Overflow.Reject {
+            return None
+        }
+        return Some(maximum)
+    }
+    return Some(value)
+}
+
+fn date_time_from_fields(year: i64, month: i64, day: i64,
+    hour: i64, minute: i64, second: i64,
+    millisecond: i64, microsecond: i64, nanosecond: i64,
+    calendar: String,
+) -> Result[PlainDateTime, TemporalError] {
+    let date = try date_from_fields(year, month, day, calendar)
+    let time = try PlainTime.from_fields(hour, minute, second,
+        millisecond, microsecond, nanosecond, date.calendar,
+    )
+    return Ok(PlainDateTime {
+        year: date.year, month: date.month, day: date.day,
+        hour: time.hour, minute: time.minute, second: time.second,
+        millisecond: time.millisecond, microsecond: time.microsecond,
+        nanosecond: time.nanosecond, calendar: date.calendar,
+    })
+}
+
+fn date_time_local_nanoseconds(value: PlainDateTime) -> i128 {
+    let date_seconds = (days_from_civil(value.year, value.month, value.day) as i128) *
+    SECONDS_PER_DAY as i128
+    let clock = (value.hour * 3600 + value.minute * 60 + value.second) as i128
+    return (date_seconds + clock) * NANOS_PER_SECOND +
+    value.millisecond as i128 * NANOS_PER_MILLISECOND +
+    value.microsecond as i128 * NANOS_PER_MICROSECOND + value.nanosecond as i128
+}
+
+fn date_time_from_local_nanoseconds(value: i128) -> PlainDateTime {
+    let days = floor_div_i128(value, NANOS_PER_DAY)
+    let within = floor_mod_i128(value, NANOS_PER_DAY)
+    let civil = civil_from_days(days as i64)
+    let seconds = (within / NANOS_PER_SECOND) as i64
+    let fraction = (within % NANOS_PER_SECOND) as i64
+    return PlainDateTime {
+        year: civil.year, month: civil.month, day: civil.day,
+        hour: seconds / 3600, minute: seconds / 60 % 60, second: seconds % 60,
+        millisecond: fraction / 1000000, microsecond: fraction / 1000 % 1000,
+        nanosecond: fraction % 1000, calendar: CALENDAR_ISO8601,
+    }
+}
+
+impl PlainDateTime {
+    pub fn new(year: i64, month: i64, day: i64,
+        hour: i64, minute: i64, second: i64,
+        millisecond: i64, microsecond: i64, nanosecond: i64,
+    ) -> Result[PlainDateTime, TemporalError] {
+        return date_time_from_fields(year, month, day, hour, minute, second,
+            millisecond, microsecond, nanosecond, CALENDAR_ISO8601,
+        )
+    }
+
+    pub fn create(year: i64, month: i64, day: i64,
+        hour: i64, minute: i64, second: i64,
+        millisecond: i64, microsecond: i64, nanosecond: i64,
+    ) -> Result[PlainDateTime, TemporalError] {
+        return PlainDateTime.new(year, month, day, hour, minute, second,
+            millisecond, microsecond, nanosecond,
+        )
+    }
+
+    pub fn from_fields(year: i64, month: i64, day: i64,
+        hour: i64, minute: i64, second: i64,
+        millisecond: i64, microsecond: i64, nanosecond: i64,
+        calendar: String,
+    ) -> Result[PlainDateTime, TemporalError] {
+        return date_time_from_fields(year, month, day, hour, minute, second,
+            millisecond, microsecond, nanosecond, calendar,
+        )
+    }
+
+    pub fn from_string(text: String) -> Result[PlainDateTime, TemporalError] {
+        let parsed = try parse_iso_value(text)
+        if !parsed.has_date || !parsed.has_time {
+            return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                "PlainDateTime requires an ISO date and time",
+            ))
+        }
+        let nanoseconds = parsed.nanosecond
+        return date_time_from_fields(parsed.year, parsed.month, parsed.day,
+            parsed.hour, parsed.minute, parsed.second,
+            nanoseconds / 1000000, nanoseconds / 1000 % 1000,
+            nanoseconds % 1000, parsed.calendar,
+        )
+    }
+
+    pub fn from(text: String) -> Result[PlainDateTime, TemporalError] {
+        return PlainDateTime.from_string(text)
+    }
+
+    pub fn parse(text: String) -> Result[PlainDateTime, TemporalError] {
+        return PlainDateTime.from_string(text)
+    }
+
+    pub fn year(self) -> i64 { return self.year }
+    pub fn month(self) -> i64 { return self.month }
+    pub fn day(self) -> i64 { return self.day }
+    pub fn hour(self) -> i64 { return self.hour }
+    pub fn minute(self) -> i64 { return self.minute }
+    pub fn second(self) -> i64 { return self.second }
+    pub fn millisecond(self) -> i64 { return self.millisecond }
+    pub fn microsecond(self) -> i64 { return self.microsecond }
+    pub fn nanosecond(self) -> i64 { return self.nanosecond }
+    pub fn calendar(self) -> String { return self.calendar }
+
+    pub fn to_plain_date(self) -> PlainDate {
+        return PlainDate {
+            year: self.year, month: self.month, day: self.day,
+            calendar: self.calendar,
+        }
+    }
+
+    pub fn to_plain_time(self) -> PlainTime {
+        return PlainTime {
+            hour: self.hour, minute: self.minute, second: self.second,
+            millisecond: self.millisecond, microsecond: self.microsecond,
+            nanosecond: self.nanosecond, calendar: self.calendar,
+        }
+    }
+
+    pub fn day_of_week(self) -> i64 {
+        let weekday = weekday_from_date(self.year, self.month, self.day)
+        return if weekday == 0 { 7 } else { weekday }
+    }
+
+    pub fn day_of_year(self) -> i64 {
+        return day_of_year(self.year, self.month, self.day)
+    }
+
+    pub fn add(self, duration: Duration) -> Result[PlainDateTime, TemporalError] {
+        return self.add_with_overflow(duration, Overflow.Constrain)
+    }
+
+    pub fn add_with_overflow(self, duration: Duration,
+        overflow: Overflow,
+    ) -> Result[PlainDateTime, TemporalError] {
+        let date_part = try date_add_fields(self.year, self.month, self.day,
+            duration, overflow,
+        )
+        let time_delta = try duration_time_nanoseconds(Duration.new(0, 0, 0, 0,
+            duration.hours, duration.minutes, duration.seconds,
+            duration.milliseconds, duration.microseconds, duration.nanoseconds,
+        ))
+        let time_ns = time_nanoseconds(self.hour, self.minute, self.second,
+            self.millisecond, self.microsecond, self.nanosecond,
+        ) + time_delta
+        let carry_days = floor_div_i128(time_ns, NANOS_PER_DAY)
+        let final_date = add_days(date_part.year, date_part.month, date_part.day,
+            carry_days,
+        ) orelse {
+            return Err(temporal_error(TemporalErrorKind.OutOfRange,
+                "date-time arithmetic is outside the supported range",
+            ))
+        }
+        let final_time = time_from_day_nanoseconds(time_ns)
+        return Ok(PlainDateTime {
+            year: final_date.year, month: final_date.month, day: final_date.day,
+            hour: final_time.hour, minute: final_time.minute,
+            second: final_time.second, millisecond: final_time.millisecond,
+            microsecond: final_time.microsecond, nanosecond: final_time.nanosecond,
+            calendar: self.calendar,
+        })
+    }
+
+    pub fn subtract(self, duration: Duration) -> Result[PlainDateTime, TemporalError] {
+        return self.add_with_overflow(duration.negated(), Overflow.Constrain)
+    }
+
+    pub fn subtract_with_overflow(self, duration: Duration,
+        overflow: Overflow,
+    ) -> Result[PlainDateTime, TemporalError] {
+        return self.add_with_overflow(duration.negated(), overflow)
+    }
+
+    pub fn until(self, other: PlainDateTime) -> Result[Duration, TemporalError] {
+        return self.until_with_largest(other, DurationUnit.Day)
+    }
+
+    pub fn until_with_largest(self, other: PlainDateTime,
+        largest: DurationUnit,
+    ) -> Result[Duration, TemporalError] {
+        let largest_code = duration_unit_code(largest)
+        if largest_code <= 2 {
+            let comparison = compare_dates(self.year, self.month, self.day,
+                other.year, other.month, other.day,
+            )
+            if comparison > 0 || (comparison == 0 &&
+                date_time_local_nanoseconds(self) > date_time_local_nanoseconds(other)) {
+                    return Ok((try other.until_with_largest(self, largest)).negated())
+                }
+            let mut date_part = try date_until_duration(self.to_plain_date(),
+                other.to_plain_date(), largest,
+            )
+            let mut candidate_date = try date_add_fields(self.year, self.month, self.day,
+                date_part, Overflow.Constrain,
+            )
+            let mut candidate = PlainDateTime {
+                year: candidate_date.year, month: candidate_date.month,
+                day: candidate_date.day, hour: self.hour, minute: self.minute,
+                second: self.second, millisecond: self.millisecond,
+                microsecond: self.microsecond, nanosecond: self.nanosecond,
+                calendar: self.calendar,
+            }
+            if date_time_local_nanoseconds(candidate) >
+            date_time_local_nanoseconds(other) {
+                let adjusted = try date_add_fields(candidate_date.year,
+                    candidate_date.month, candidate_date.day,
+                    Duration.new(0, 0, 0, -1, 0, 0, 0, 0, 0, 0), Overflow.Constrain,
+                )
+                candidate = PlainDateTime {
+                    year: adjusted.year, month: adjusted.month, day: adjusted.day,
+                    hour: candidate.hour, minute: candidate.minute,
+                    second: candidate.second, millisecond: candidate.millisecond,
+                    microsecond: candidate.microsecond,
+                    nanosecond: candidate.nanosecond, calendar: candidate.calendar,
+                }
+                date_part = try date_until_duration(self.to_plain_date(),
+                    candidate.to_plain_date(), largest,
+                )
+                return combine_date_time_duration(date_part, candidate, other)
+            }
+            return combine_date_time_duration(date_part, candidate, other)
+        }
+        let difference = date_time_local_nanoseconds(other) -
+        date_time_local_nanoseconds(self)
+        return duration_from_nanoseconds(difference, largest)
+    }
+
+    pub fn since(self, other: PlainDateTime) -> Result[Duration, TemporalError] {
+        return other.until(self)
+    }
+
+    pub fn since_with_largest(self, other: PlainDateTime,
+        largest: DurationUnit,
+    ) -> Result[Duration, TemporalError] {
+        return other.until_with_largest(self, largest)
+    }
+
+    pub fn round(self, smallest_unit: String) -> Result[PlainDateTime, TemporalError] {
+        return self.round_with(smallest_unit, RoundingMode.HalfExpand)
+    }
+
+    pub fn round_with(self, smallest_unit: String,
+        mode: RoundingMode,
+    ) -> Result[PlainDateTime, TemporalError] {
+        let unit = try parse_duration_unit(smallest_unit)
+        if unit_larger_than_day(unit) {
+            return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+                "PlainDateTime cannot round to years or months",
+            ))
+        }
+        let increment = try duration_unit_nanoseconds(unit)
+        let rounded = try round_i128(date_time_local_nanoseconds(self), increment, mode)
+        return Ok(date_time_from_local_nanoseconds(rounded))
+    }
+
+    pub fn to_string(self) -> String {
+        return format_date(self.year, self.month, self.day) ++ "T" ++
+        format_time(self.hour, self.minute, self.second,
+            self.millisecond * 1000000 + self.microsecond * 1000 + self.nanosecond,
+        )
+    }
+
+    pub fn format(self) -> String {
+        return self.to_string()
+    }
+
+    pub fn equals(self, other: PlainDateTime) -> bool {
+        return date_time_local_nanoseconds(self) == date_time_local_nanoseconds(other)
+    }
+
+    pub fn compare(self, other: PlainDateTime) -> i64 {
+        let left = date_time_local_nanoseconds(self)
+        let right = date_time_local_nanoseconds(other)
+        return if left < right { -1 } else if left > right { 1 } else { 0 }
+    }
+
+    pub fn compare_static(left: PlainDateTime, right: PlainDateTime) -> i64 {
+        return left.compare(right)
+    }
+}
+
+fn combine_date_time_duration(date_part: Duration, candidate: PlainDateTime,
+    end: PlainDateTime,
+) -> Result[Duration, TemporalError] {
+    let remainder = date_time_local_nanoseconds(end) -
+    date_time_local_nanoseconds(candidate)
+    let time_part = try duration_from_nanoseconds(remainder, DurationUnit.Hour)
+    return Ok(Duration.new(
+        date_part.years, date_part.months, date_part.weeks, date_part.days,
+        time_part.hours, time_part.minutes, time_part.seconds,
+        time_part.milliseconds, time_part.microseconds, time_part.nanoseconds,
+    ))
+}
+
+impl PlainYearMonth {
+    pub fn new(year: i64, month: i64) -> Result[PlainYearMonth, TemporalError] {
+        return PlainYearMonth.from_fields(year, month, 1, CALENDAR_ISO8601)
+    }
+
+    pub fn create(year: i64, month: i64) -> Result[PlainYearMonth, TemporalError] {
+        return PlainYearMonth.new(year, month)
+    }
+
+    pub fn from_fields(year: i64, month: i64, reference_day: i64,
+        calendar: String,
+    ) -> Result[PlainYearMonth, TemporalError] {
+        let checked_calendar = try validate_calendar(calendar)
+        if year < MIN_ISO_YEAR || year > MAX_ISO_YEAR || month < 1 || month > 12 {
+            return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                "invalid year-month",
+            ))
+        }
+        if reference_day < 1 || reference_day > month_days(year, month) {
+            return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                "invalid reference day",
+            ))
+        }
+        return Ok(PlainYearMonth {
+            year: year, month: month, reference_day: reference_day,
+            calendar: checked_calendar,
+        })
+    }
+
+    pub fn from_string(text: String) -> Result[PlainYearMonth, TemporalError] {
+        let size = text_len(text)
+        if size >= 10 && text_byte(text, 4) == 45 && text_byte(text, 7) == 45 {
+            let parsed = try parse_iso_value(text)
+            if !parsed.has_date {
+                return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                    "PlainYearMonth requires an ISO date",
+                ))
+            }
+            return PlainYearMonth.from_fields(parsed.year, parsed.month, parsed.day,
+                parsed.calendar,
+            )
+        }
+        if size == 0 {
+            return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                "empty PlainYearMonth",
+            ))
+        }
+        let mut position = 0
+        let sign = if text_byte(text, position) == 43 ||
+        text_byte(text, position) == 45 {
+            let value = text_byte(text, position)
+            position += 1
+            value
+        } else {
+            0
+        }
+        let digits_start = position
+        while position < size && is_digit(text_byte(text, position)) {
+            position += 1
+        }
+        let digit_count = position - digits_start
+        if (sign == 0 && digit_count != 4) || (sign != 0 && (digit_count < 4 || digit_count > 6)) {
+            return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                "invalid ISO year-month",
+            ))
+        }
+        let mut year = read_digits(text, digits_start, digit_count)
+        if sign == 45 {
+            year = -year
+        }
+        if position >= size || text_byte(text, position) != 45 {
+            return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                "expected '-' in year-month",
+            ))
+        }
+        position += 1
+        let month = read_digits(text, position, 2)
+        position += 2
+        let annotations = try scan_annotations(text, position)
+        if annotations.end != size {
+            return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                "unexpected trailing characters in PlainYearMonth",
+            ))
+        }
+        return PlainYearMonth.from_fields(year, month, 1, annotations.calendar)
+    }
+
+    pub fn from(text: String) -> Result[PlainYearMonth, TemporalError] {
+        return PlainYearMonth.from_string(text)
+    }
+
+    pub fn parse(text: String) -> Result[PlainYearMonth, TemporalError] {
+        return PlainYearMonth.from_string(text)
+    }
+
+    pub fn year(self) -> i64 { return self.year }
+    pub fn month(self) -> i64 { return self.month }
+    pub fn reference_day(self) -> i64 { return self.reference_day }
+    pub fn calendar(self) -> String { return self.calendar }
+
+    pub fn days_in_month(self) -> i64 {
+        return month_days(self.year, self.month)
+    }
+
+    pub fn in_leap_year(self) -> bool {
+        return leap_year(self.year)
+    }
+
+    pub fn with_fields(self, year: i64, month: i64,
+        overflow: Overflow,
+    ) -> Result[PlainYearMonth, TemporalError] {
+        let normalized = normalize_year_month(year, month, overflow) orelse {
+            return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                "year-month is outside the supported range",
+            ))
+        }
+        let reference = if self.reference_day > month_days(normalized.year, normalized.month) {
+            if overflow == Overflow.Reject {
+                return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                    "reference day is invalid in the target month",
+                ))
+            }
+            month_days(normalized.year, normalized.month)
+        } else {
+            self.reference_day
+        }
+        return PlainYearMonth.from_fields(normalized.year, normalized.month,
+            reference, CALENDAR_ISO8601,
+        )
+    }
+
+    pub fn add(self, duration: Duration) -> Result[PlainYearMonth, TemporalError] {
+        return self.add_with_overflow(duration, Overflow.Constrain)
+    }
+
+    pub fn add_with_overflow(self, duration: Duration,
+        overflow: Overflow,
+    ) -> Result[PlainYearMonth, TemporalError] {
+        if duration.days != 0 || duration.weeks != 0 || duration.hours != 0 ||
+        duration.minutes != 0 || duration.seconds != 0 ||
+        duration.milliseconds != 0 || duration.microseconds != 0 ||
+        duration.nanoseconds != 0 {
+            return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                "PlainYearMonth supports only years and months",
+            ))
+        }
+        let adjusted = add_years_months(self.year, self.month, self.reference_day,
+            duration.years, duration.months, overflow_constrains(overflow),
+        ) orelse {
+            return Err(temporal_error(TemporalErrorKind.OutOfRange,
+                "year-month arithmetic is outside the supported range",
+            ))
+        }
+        return PlainYearMonth.from_fields(adjusted.year, adjusted.month,
+            adjusted.day, CALENDAR_ISO8601,
+        )
+    }
+
+    pub fn subtract(self, duration: Duration) -> Result[PlainYearMonth, TemporalError] {
+        return self.add_with_overflow(duration.negated(), Overflow.Constrain)
+    }
+
+    pub fn subtract_with_overflow(self, duration: Duration,
+        overflow: Overflow,
+    ) -> Result[PlainYearMonth, TemporalError] {
+        return self.add_with_overflow(duration.negated(), overflow)
+    }
+
+    pub fn until(self, other: PlainYearMonth) -> Result[Duration, TemporalError] {
+        return self.until_with_largest(other, DurationUnit.Year)
+    }
+
+    pub fn until_with_largest(self, other: PlainYearMonth,
+        largest: DurationUnit,
+    ) -> Result[Duration, TemporalError] {
+        let largest_code = duration_unit_code(largest)
+        if largest_code != 0 && largest_code != 1 {
+            return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+                "PlainYearMonth differences use years or months",
+            ))
+        }
+        let months = (other.year - self.year) * 12 + other.month - self.month
+        if largest_code == 1 {
+            return Ok(Duration.new(0, months, 0, 0, 0, 0, 0, 0, 0, 0))
+        }
+        return Ok(Duration.new(months / 12, months % 12, 0, 0, 0, 0, 0, 0, 0, 0))
+    }
+
+    pub fn since(self, other: PlainYearMonth) -> Result[Duration, TemporalError] {
+        return other.until(self)
+    }
+
+    pub fn to_plain_date(self, day: i64) -> Result[PlainDate, TemporalError] {
+        return date_from_fields(self.year, self.month, day, CALENDAR_ISO8601)
+    }
+
+    pub fn to_string(self) -> String {
+        return format_year(self.year) ++ "-" ++ pad_i64(self.month, 2)
+    }
+
+    pub fn format(self) -> String {
+        return self.to_string()
+    }
+
+    pub fn equals(self, other: PlainYearMonth) -> bool {
+        return self.year == other.year && self.month == other.month
+    }
+
+    pub fn compare(self, other: PlainYearMonth) -> i64 {
+        let left = self.year * 12 + self.month
+        let right = other.year * 12 + other.month
+        return if left < right { -1 } else if left > right { 1 } else { 0 }
+    }
+
+    pub fn compare_static(left: PlainYearMonth, right: PlainYearMonth) -> i64 {
+        return left.compare(right)
+    }
+}
+
+fn normalize_year_month(year: i64, month: i64,
+    overflow: Overflow,
+) -> Option[IsoDate] {
+    if month < 1 || month > 12 {
+        if overflow == Overflow.Reject {
+            return None
+        }
+    }
+    let total = (year as i128) * 12 + (month as i128) - 1
+    let normalized_year = floor_div_i128(total, 12)
+    if normalized_year < MIN_ISO_YEAR as i128 || normalized_year > MAX_ISO_YEAR as i128 {
+        return None
+    }
+    return Some(IsoDate {
+        year: normalized_year as i64,
+        month: (floor_mod_i128(total, 12) + 1) as i64,
+        day: 1,
+    })
+}
+
+impl PlainMonthDay {
+    pub fn new(month: i64, day: i64) -> Result[PlainMonthDay, TemporalError] {
+        return PlainMonthDay.from_fields(month, day, 1972, CALENDAR_ISO8601)
+    }
+
+    pub fn create(month: i64, day: i64) -> Result[PlainMonthDay, TemporalError] {
+        return PlainMonthDay.new(month, day)
+    }
+
+    pub fn from_fields(month: i64, day: i64, reference_year: i64,
+        calendar: String,
+    ) -> Result[PlainMonthDay, TemporalError] {
+        let checked_calendar = try validate_calendar(calendar)
+        if month < 1 || month > 12 || reference_year < MIN_ISO_YEAR ||
+        reference_year > MAX_ISO_YEAR {
+            return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                "invalid month-day",
+            ))
+        }
+        if day < 1 || day > month_days(1972, month) {
+            return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                "invalid month-day",
+            ))
+        }
+        return Ok(PlainMonthDay {
+            month: month, day: day, reference_year: reference_year,
+            calendar: checked_calendar,
+        })
+    }
+
+    pub fn from_string(text: String) -> Result[PlainMonthDay, TemporalError] {
+        let size = text_len(text)
+        if size == 0 {
+            return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                "empty PlainMonthDay",
+            ))
+        }
+        let mut position = 0
+        let mut month = 0
+        let mut day = 0
+        let mut reference_year = 1972
+        if text_byte(text, 0) == 45 && size >= 2 && text_byte(text, 1) == 45 {
+            position = 2
+            month = read_digits(text, position, 2)
+            position += 2
+            if position >= size || text_byte(text, position) != 45 {
+                return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                    "invalid '--MM-DD' month-day",
+                ))
+            }
+            position += 1
+            day = read_digits(text, position, 2)
+            position += 2
+        } else if size >= 10 && text_byte(text, 4) == 45 &&
+        text_byte(text, 7) == 45 {
+            let parsed = try parse_iso_value(text)
+            month = parsed.month
+            day = parsed.day
+            reference_year = parsed.year
+            position = size
+        } else {
+            month = read_digits(text, 0, 2)
+            if size < 5 || text_byte(text, 2) != 45 {
+                return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                    "invalid 'MM-DD' month-day",
+                ))
+            }
+            day = read_digits(text, 3, 2)
+            position = 5
+        }
+        if position < size {
+            let annotations = try scan_annotations(text, position)
+            let _ = annotations.calendar
+            if annotations.end != size {
+                return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                    "unexpected trailing characters in PlainMonthDay",
+                ))
+            }
+        }
+        return PlainMonthDay.from_fields(month, day, reference_year,
+            CALENDAR_ISO8601,
+        )
+    }
+
+    pub fn from(text: String) -> Result[PlainMonthDay, TemporalError] {
+        return PlainMonthDay.from_string(text)
+    }
+
+    pub fn parse(text: String) -> Result[PlainMonthDay, TemporalError] {
+        return PlainMonthDay.from_string(text)
+    }
+
+    pub fn month(self) -> i64 { return self.month }
+    pub fn day(self) -> i64 { return self.day }
+    pub fn reference_year(self) -> i64 { return self.reference_year }
+    pub fn calendar(self) -> String { return self.calendar }
+
+    pub fn with_fields(self, month: i64, day: i64,
+        overflow: Overflow,
+    ) -> Result[PlainMonthDay, TemporalError] {
+        let mut target_month = month
+        if target_month < 1 || target_month > 12 {
+            if overflow == Overflow.Reject {
+                return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                    "month is outside 1..12",
+                ))
+            }
+            target_month = if target_month < 1 { 1 } else { 12 }
+        }
+        let maximum = month_days(self.reference_year, target_month)
+        let target_day = if day < 1 {
+            if overflow == Overflow.Reject {
+                return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                    "day is outside the valid month range",
+                ))
+            }
+            1
+        } else if day > maximum {
+            if overflow == Overflow.Reject {
+                return Err(temporal_error(TemporalErrorKind.InvalidDate,
+                    "day is outside the valid month range",
+                ))
+            }
+            maximum
+        } else {
+            day
+        }
+        return PlainMonthDay.from_fields(target_month, target_day,
+            self.reference_year, CALENDAR_ISO8601,
+        )
+    }
+
+    pub fn to_plain_date(self, year: i64) -> Result[PlainDate, TemporalError] {
+        return date_from_fields(year, self.month, self.day, CALENDAR_ISO8601)
+    }
+
+    pub fn to_string(self) -> String {
+        return pad_i64(self.month, 2) ++ "-" ++ pad_i64(self.day, 2)
+    }
+
+    pub fn format(self) -> String {
+        return self.to_string()
+    }
+
+    pub fn equals(self, other: PlainMonthDay) -> bool {
+        return self.month == other.month && self.day == other.day
+    }
+
+    pub fn compare(self, other: PlainMonthDay) -> i64 {
+        let left = self.month * 32 + self.day
+        let right = other.month * 32 + other.day
+        return if left < right { -1 } else if left > right { 1 } else { 0 }
+    }
+
+    pub fn compare_static(left: PlainMonthDay, right: PlainMonthDay) -> i64 {
+        return left.compare(right)
+    }
+}
+
+struct ResolvedZoned {
+    epoch_nanoseconds: i128,
+    offset_seconds: i64,
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    millisecond: i64,
+    microsecond: i64,
+    nanosecond: i64,
+}
+
+struct CandidatePair {
+    count: i64,
+    first_epoch_seconds: i64,
+    first_offset: i64,
+    second_epoch_seconds: i64,
+    second_offset: i64,
+}
+
+struct LocalResolveRequest {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    nanosecond: i64,
+    disambiguation: i64,
+    has_expected: i64,
+    expected_offset: i64,
+}
+
+fn disambiguation_code(value: Disambiguation) -> i64 {
+    return match value {
+        Disambiguation.Compatible => 0,
+        Disambiguation.Earlier => 1,
+        Disambiguation.Later => 2,
+        Disambiguation.Reject => 3,
+    }
+}
+
+fn map_zone_error(error: ZoneError) -> TemporalError {
+    return match error {
+        ZoneError.InvalidName => temporal_error(TemporalErrorKind.InvalidTimeZone,
+            "invalid time zone identifier",
+        ),
+        ZoneError.UnknownZone => temporal_error(TemporalErrorKind.InvalidTimeZone,
+            "unsupported time zone identifier",
+        ),
+        ZoneError.RuleOutOfRange => temporal_error(TemporalErrorKind.ZoneRuleOutOfRange,
+            "time zone rule is outside the pinned years",
+        ),
+    }
+}
+
+fn zone_spec_for_code(code: i64, fixed_offset_seconds: i64) -> ZoneSpec {
+    return ZoneSpec { code: code, fixed_offset_seconds: fixed_offset_seconds }
+}
+
+fn zone_from_zoned(value: ZonedDateTime) -> ZoneSpec {
+    return zone_spec_for_code(value.zone_code, value.fixed_offset_seconds)
+}
+
+fn add_candidate(pair: CandidatePair, epoch_seconds: i64, offset: i64) -> CandidatePair {
+    if pair.count == 0 {
+        return CandidatePair {
+            count: 1, first_epoch_seconds: epoch_seconds, first_offset: offset,
+            second_epoch_seconds: 0, second_offset: 0,
+        }
+    }
+    if epoch_seconds == pair.first_epoch_seconds {
+        return pair
+    }
+    if pair.count == 1 {
+        return CandidatePair {
+            count: 2, first_epoch_seconds: pair.first_epoch_seconds,
+            first_offset: pair.first_offset,
+            second_epoch_seconds: epoch_seconds, second_offset: offset,
+        }
+    }
+    return pair
+}
+
+fn resolved_local_fields(instant_nanoseconds: i128, offset_seconds: i64) -> ResolvedZoned {
+    let local_nanoseconds = instant_nanoseconds +
+    (offset_seconds as i128) * NANOS_PER_SECOND
+    let civil = local_from_epoch_nanoseconds(local_nanoseconds)
+    return ResolvedZoned {
+        epoch_nanoseconds: instant_nanoseconds,
+        offset_seconds: offset_seconds,
+        year: civil.year, month: civil.month, day: civil.day,
+        hour: civil.hour, minute: civil.minute, second: civil.second,
+        millisecond: civil.nanosecond / 1000000,
+        microsecond: civil.nanosecond / 1000 % 1000,
+        nanosecond: civil.nanosecond % 1000,
+    }
+}
+
+fn resolved_at_epoch(zone: ZoneSpec,
+    instant_nanoseconds: i128,
+) -> Result[ResolvedZoned, TemporalError] {
+    let seconds = floor_div_i128(instant_nanoseconds, NANOS_PER_SECOND) as i64
+    let offset = offset_at_spec(zone, seconds) catch |error| {
+        return Err(map_zone_error(error))
+    }
+    return Ok(resolved_local_fields(instant_nanoseconds, offset))
+}
+
+fn resolve_local_zoned(zone: ZoneSpec,
+    request: LocalResolveRequest,
+) -> Result[ResolvedZoned, TemporalError] {
+    let year = request.year
+    let month = request.month
+    let day = request.day
+    let hour = request.hour
+    let minute = request.minute
+    let second = request.second
+    let nanosecond = request.nanosecond
+    let disambiguation = request.disambiguation
+    let has_expected = request.has_expected != 0
+    let expected_offset = request.expected_offset
+    let nominal_seconds128 = local_seconds(year, month, day, hour, minute, second)
+    let nominal_seconds = nominal_seconds128 as i64
+    let offsets = candidate_offsets_spec(zone, year) catch |error| {
+        return Err(map_zone_error(error))
+    }
+    let mut pair = CandidatePair {
+        count: 0, first_epoch_seconds: 0, first_offset: 0,
+        second_epoch_seconds: 0, second_offset: 0,
+    }
+    let expected = expected_offset
+    let mut expected_epoch = 0
+    let mut expected_zone_offset = 0
+    let mut found_expected = false
+    let mut index = 0
+    while index < offsets.len() {
+        let candidate_offset = offsets.iter_get(index)
+        let candidate_epoch = nominal_seconds - candidate_offset
+        let actual = offset_at_spec(zone, candidate_epoch) catch |error| {
+            return Err(map_zone_error(error))
+        }
+        if has_expected && candidate_offset == expected {
+            expected_epoch = candidate_epoch
+            expected_zone_offset = actual
+            found_expected = true
+        }
+        if actual == candidate_offset {
+            pair = add_candidate(pair, candidate_epoch, candidate_offset)
+        }
+        index += 1
+    }
+    if has_expected {
+        if !found_expected {
+            return Err(temporal_error(TemporalErrorKind.InvalidOffset,
+                "offset does not match the supplied time zone",
+            ))
+        }
+        let instant = (expected_epoch as i128) * NANOS_PER_SECOND +
+        nanosecond as i128
+        return Ok(resolved_local_fields(instant, expected_zone_offset))
+    }
+    if pair.count == 1 {
+        let instant = (pair.first_epoch_seconds as i128) * NANOS_PER_SECOND +
+        nanosecond as i128
+        return Ok(resolved_local_fields(instant, pair.first_offset))
+    }
+    if pair.count == 2 {
+        let earlier_epoch = if pair.first_epoch_seconds < pair.second_epoch_seconds {
+            pair.first_epoch_seconds
+        } else {
+            pair.second_epoch_seconds
+        }
+        let later_epoch = if pair.first_epoch_seconds < pair.second_epoch_seconds {
+            pair.second_epoch_seconds
+        } else {
+            pair.first_epoch_seconds
+        }
+        if disambiguation == 3 {
+            return Err(temporal_error(TemporalErrorKind.AmbiguousTime,
+                "local time is ambiguous",
+            ))
+        }
+        let chosen = if disambiguation == 2 { later_epoch } else { earlier_epoch }
+        let offset = offset_at_spec(zone, chosen) catch |error| {
+            return Err(map_zone_error(error))
+        }
+        return Ok(resolved_local_fields(
+            (chosen as i128) * NANOS_PER_SECOND + nanosecond as i128, offset,
+        ))
+    }
+    if disambiguation == 3 {
+        return Err(temporal_error(TemporalErrorKind.NonexistentTime,
+            "local time does not exist in this time zone",
+        ))
+    }
+    let mut earlier_epoch = 0
+    let mut later_epoch = 0
+    let mut initialized = false
+    index = 0
+    while index < offsets.len() {
+        let candidate_offset = offsets.iter_get(index)
+        let candidate_epoch = nominal_seconds - candidate_offset
+        if !initialized {
+            earlier_epoch = candidate_epoch
+            later_epoch = candidate_epoch
+            initialized = true
+        } else if candidate_epoch < earlier_epoch {
+            earlier_epoch = candidate_epoch
+        } else if candidate_epoch > later_epoch {
+            later_epoch = candidate_epoch
+        }
+        index += 1
+    }
+    let chosen = if disambiguation == 1 {
+        earlier_epoch
+    } else {
+        later_epoch
+    }
+    let offset = offset_at_spec(zone, chosen) catch |error| {
+        return Err(map_zone_error(error))
+    }
+    return Ok(resolved_local_fields(
+        (chosen as i128) * NANOS_PER_SECOND + nanosecond as i128, offset,
+    ))
+}
+
+impl ZonedDateTime {
+    pub fn from_string(text: String) -> Result[ZonedDateTime, TemporalError] {
+        return ZonedDateTime.from_string_with(text, Disambiguation.Compatible)
+    }
+
+    pub fn from(text: String) -> Result[ZonedDateTime, TemporalError] {
+        return ZonedDateTime.from_string(text)
+    }
+
+    pub fn from_string_with(text: String,
+        disambiguation: Disambiguation,
+    ) -> Result[ZonedDateTime, TemporalError] {
+        let parsed = try parse_iso_value(text)
+        if !parsed.has_date || !parsed.has_time {
+            return Err(temporal_error(TemporalErrorKind.InvalidSyntax,
+                "ZonedDateTime requires an ISO date and time",
+            ))
+        }
+        let mut zone = time_zone_utc()
+        let annotation = match parsed.time_zone {
+            Some(name) => name,
+            None => "",
+        }
+        if annotation != "" {
+            zone = try parse_zone_or_error(annotation)
+        } else if parsed.has_offset {
+            if parsed.offset_seconds == 0 {
+                zone = time_zone_utc()
+            } else {
+                zone = TimeZone {
+                    name: format_offset(parsed.offset_seconds),
+                    kind: ZoneKind.Fixed,
+                    fixed_offset_seconds: parsed.offset_seconds,
+                    code: ZONE_FIXED,
+                }
+            }
+        } else {
+            return Err(temporal_error(TemporalErrorKind.InvalidTimeZone,
+                "ZonedDateTime requires a time zone annotation",
+            ))
+        }
+        let spec = zone_spec_for_code(zone.code, zone.fixed_offset_seconds)
+        let resolved = try resolve_local_zoned(spec, LocalResolveRequest {
+            year: parsed.year, month: parsed.month, day: parsed.day,
+            hour: parsed.hour, minute: parsed.minute, second: parsed.second,
+            nanosecond: parsed.nanosecond,
+            disambiguation: disambiguation_code(disambiguation),
+            has_expected: if parsed.has_offset { 1 } else { 0 },
+            expected_offset: parsed.offset_seconds,
+        },
+        )
+        return Ok(ZonedDateTime {
+            year: resolved.year, month: resolved.month, day: resolved.day,
+            hour: resolved.hour, minute: resolved.minute, second: resolved.second,
+            millisecond: resolved.millisecond, microsecond: resolved.microsecond,
+            nanosecond: resolved.nanosecond,
+            epoch_nanoseconds: resolved.epoch_nanoseconds,
+            offset_seconds: resolved.offset_seconds,
+            time_zone: zone.name,
+            zone_code: zone.code,
+            fixed_offset_seconds: zone.fixed_offset_seconds,
+            calendar: parsed.calendar,
+        })
+    }
+
+    pub fn parse(text: String) -> Result[ZonedDateTime, TemporalError] {
+        return ZonedDateTime.from_string(text)
+    }
+
+    pub fn from_fields(year: i64, month: i64, day: i64,
+        hour: i64, minute: i64, second: i64,
+        millisecond: i64, microsecond: i64, nanosecond: i64,
+        time_zone: String, disambiguation: Disambiguation,
+    ) -> Result[ZonedDateTime, TemporalError] {
+        let zone = try parse_zone_or_error(time_zone)
+        let date_time = try date_time_from_fields(year, month, day,
+            hour, minute, second, millisecond, microsecond, nanosecond,
+            CALENDAR_ISO8601,
+        )
+        let spec = zone_spec_for_code(zone.code, zone.fixed_offset_seconds)
+        let resolved = try resolve_local_zoned(spec, LocalResolveRequest {
+            year: date_time.year, month: date_time.month, day: date_time.day,
+            hour: date_time.hour, minute: date_time.minute, second: date_time.second,
+            nanosecond: date_time.nanosecond,
+            disambiguation: disambiguation_code(disambiguation),
+            has_expected: 0, expected_offset: 0,
+        },
+        )
+        return Ok(ZonedDateTime {
+            year: resolved.year, month: resolved.month, day: resolved.day,
+            hour: resolved.hour, minute: resolved.minute, second: resolved.second,
+            millisecond: resolved.millisecond, microsecond: resolved.microsecond,
+            nanosecond: resolved.nanosecond,
+            epoch_nanoseconds: resolved.epoch_nanoseconds,
+            offset_seconds: resolved.offset_seconds,
+            time_zone: zone.name,
+            zone_code: zone.code,
+            fixed_offset_seconds: zone.fixed_offset_seconds,
+            calendar: CALENDAR_ISO8601,
+        })
+    }
+
+    pub fn from_instant(instant: Instant,
+        time_zone: String,
+    ) -> Result[ZonedDateTime, TemporalError] {
+        let zone = try parse_zone_or_error(time_zone)
+        let spec = zone_spec_for_code(zone.code, zone.fixed_offset_seconds)
+        let resolved = try resolved_at_epoch(spec, instant.epoch_nanoseconds)
+        return Ok(ZonedDateTime {
+            year: resolved.year, month: resolved.month, day: resolved.day,
+            hour: resolved.hour, minute: resolved.minute, second: resolved.second,
+            millisecond: resolved.millisecond, microsecond: resolved.microsecond,
+            nanosecond: resolved.nanosecond,
+            epoch_nanoseconds: resolved.epoch_nanoseconds,
+            offset_seconds: resolved.offset_seconds,
+            time_zone: zone.name,
+            zone_code: zone.code,
+            fixed_offset_seconds: zone.fixed_offset_seconds,
+            calendar: CALENDAR_ISO8601,
+        })
+    }
+
+    pub fn from_epoch_nanoseconds(value: i128,
+        time_zone: String,
+    ) -> Result[ZonedDateTime, TemporalError] {
+        let instant = try Instant.from_epoch_nanoseconds(value)
+        return ZonedDateTime.from_instant(instant, time_zone)
+    }
+
+    pub fn year(self) -> i64 { return self.year }
+    pub fn month(self) -> i64 { return self.month }
+    pub fn day(self) -> i64 { return self.day }
+    pub fn hour(self) -> i64 { return self.hour }
+    pub fn minute(self) -> i64 { return self.minute }
+    pub fn second(self) -> i64 { return self.second }
+    pub fn millisecond(self) -> i64 { return self.millisecond }
+    pub fn microsecond(self) -> i64 { return self.microsecond }
+    pub fn nanosecond(self) -> i64 { return self.nanosecond }
+    pub fn calendar(self) -> String { return self.calendar }
+    pub fn time_zone(self) -> String { return self.time_zone }
+    pub fn epoch_nanoseconds(self) -> i128 { return self.epoch_nanoseconds }
+    pub fn offset_seconds(self) -> i64 { return self.offset_seconds }
+
+    pub fn offset_string(self) -> String {
+        return format_offset(self.offset_seconds)
+    }
+
+    pub fn epoch_milliseconds(self) -> i128 {
+        return floor_div_i128(self.epoch_nanoseconds, NANOS_PER_MILLISECOND)
+    }
+
+    pub fn to_instant(self) -> Instant {
+        return Instant { epoch_nanoseconds: self.epoch_nanoseconds }
+    }
+
+    pub fn to_plain_date(self) -> PlainDate {
+        return PlainDate {
+            year: self.year, month: self.month, day: self.day,
+            calendar: self.calendar,
+        }
+    }
+
+    pub fn to_plain_time(self) -> PlainTime {
+        return PlainTime {
+            hour: self.hour, minute: self.minute, second: self.second,
+            millisecond: self.millisecond, microsecond: self.microsecond,
+            nanosecond: self.nanosecond, calendar: self.calendar,
+        }
+    }
+
+    pub fn to_plain_date_time(self) -> PlainDateTime {
+        return PlainDateTime {
+            year: self.year, month: self.month, day: self.day,
+            hour: self.hour, minute: self.minute, second: self.second,
+            millisecond: self.millisecond, microsecond: self.microsecond,
+            nanosecond: self.nanosecond, calendar: self.calendar,
+        }
+    }
+
+    pub fn add(self, duration: Duration) -> Result[ZonedDateTime, TemporalError] {
+        return self.add_with(duration, Overflow.Constrain, Disambiguation.Compatible)
+    }
+
+    pub fn add_with(self, duration: Duration, overflow: Overflow,
+        disambiguation: Disambiguation,
+    ) -> Result[ZonedDateTime, TemporalError] {
+        let zone = zone_from_zoned(self)
+        let date_duration = Duration.new(duration.years, duration.months,
+            duration.weeks, duration.days, 0, 0, 0, 0, 0, 0,
+        )
+        let time_duration = Duration.new(0, 0, 0, 0, duration.hours,
+            duration.minutes, duration.seconds, duration.milliseconds,
+            duration.microseconds, duration.nanoseconds,
+        )
+        let time_ns = try duration_time_nanoseconds(time_duration)
+        let mut epoch = self.epoch_nanoseconds
+        if duration_has_calendar_fields(duration) {
+            let local = self.to_plain_date_time()
+            let local_result = try local.add_with_overflow(date_duration, overflow)
+            let resolved = try resolve_local_zoned(zone, LocalResolveRequest {
+                year: local_result.year, month: local_result.month,
+                day: local_result.day, hour: local_result.hour,
+                minute: local_result.minute, second: local_result.second,
+                nanosecond: local_result.nanosecond,
+                disambiguation: disambiguation_code(disambiguation),
+                has_expected: 0, expected_offset: 0,
+            },
+            )
+            epoch = resolved.epoch_nanoseconds
+        }
+        epoch += time_ns
+        let final_resolved = try resolved_at_epoch(zone, epoch)
+        return Ok(ZonedDateTime {
+            year: final_resolved.year, month: final_resolved.month,
+            day: final_resolved.day, hour: final_resolved.hour,
+            minute: final_resolved.minute, second: final_resolved.second,
+            millisecond: final_resolved.millisecond,
+            microsecond: final_resolved.microsecond,
+            nanosecond: final_resolved.nanosecond,
+            epoch_nanoseconds: final_resolved.epoch_nanoseconds,
+            offset_seconds: final_resolved.offset_seconds,
+            time_zone: self.time_zone,
+            zone_code: self.zone_code,
+            fixed_offset_seconds: self.fixed_offset_seconds,
+            calendar: self.calendar,
+        })
+    }
+
+    pub fn subtract(self, duration: Duration) -> Result[ZonedDateTime, TemporalError] {
+        return self.add_with(duration.negated(), Overflow.Constrain,
+            Disambiguation.Compatible,
+        )
+    }
+
+    pub fn subtract_with(self, duration: Duration, overflow: Overflow,
+        disambiguation: Disambiguation,
+    ) -> Result[ZonedDateTime, TemporalError] {
+        return self.add_with(duration.negated(), overflow, disambiguation)
+    }
+
+    pub fn until(self, other: ZonedDateTime) -> Result[Duration, TemporalError] {
+        return self.until_with_largest(other, DurationUnit.Hour)
+    }
+
+    pub fn until_with_largest(self, other: ZonedDateTime,
+        largest: DurationUnit,
+    ) -> Result[Duration, TemporalError] {
+        let largest_code = duration_unit_code(largest)
+        if !unit_is_calendar(largest) {
+            return duration_from_nanoseconds(other.epoch_nanoseconds -
+                self.epoch_nanoseconds, largest,
+            )
+        }
+        if other.epoch_nanoseconds == self.epoch_nanoseconds {
+            return Ok(Duration.zero())
+        }
+        if other.epoch_nanoseconds < self.epoch_nanoseconds {
+            return Ok((try other.until_with_largest(self, largest)).negated())
+        }
+        if largest_code == 0 || largest_code == 1 {
+            let plain = try self.to_plain_date_time().until_with_largest(
+                other.to_plain_date_time(), largest,
+            )
+            return Ok(plain)
+        }
+        let mut days = days_between(self.year, self.month, self.day,
+            other.year, other.month, other.day,
+        )
+        let self_nanos = self.hour * 3600 + self.minute * 60 + self.second
+        let other_nanos = other.hour * 3600 + other.minute * 60 + other.second
+        if other_nanos < self_nanos {
+            days -= 1
+        }
+        if days < 0 {
+            days = 0
+        }
+        let zone = zone_from_zoned(self)
+        let mut candidate = self
+        let mut guard = 0
+        while guard < 8 {
+            let local = self.to_plain_date_time()
+            let shifted = try local.add_with_overflow(
+                Duration.new(0, 0, 0, days, 0, 0, 0, 0, 0, 0), Overflow.Constrain,
+            )
+            let resolved = try resolve_local_zoned(zone, LocalResolveRequest {
+                year: shifted.year, month: shifted.month, day: shifted.day,
+                hour: shifted.hour, minute: shifted.minute, second: shifted.second,
+                nanosecond: shifted.nanosecond,
+                disambiguation: disambiguation_code(Disambiguation.Compatible),
+                has_expected: 0, expected_offset: 0,
+            },
+            )
+            candidate = ZonedDateTime {
+                year: resolved.year, month: resolved.month, day: resolved.day,
+                hour: resolved.hour, minute: resolved.minute, second: resolved.second,
+                millisecond: resolved.millisecond, microsecond: resolved.microsecond,
+                nanosecond: resolved.nanosecond,
+                epoch_nanoseconds: resolved.epoch_nanoseconds,
+                offset_seconds: resolved.offset_seconds,
+                time_zone: self.time_zone, zone_code: self.zone_code,
+                fixed_offset_seconds: self.fixed_offset_seconds,
+                calendar: self.calendar,
+            }
+            if candidate.epoch_nanoseconds <= other.epoch_nanoseconds {
+                break
+            }
+            days -= 1
+            guard += 1
+        }
+        let remainder = other.epoch_nanoseconds - candidate.epoch_nanoseconds
+        let time_part = try duration_from_nanoseconds(remainder, DurationUnit.Hour)
+        if largest_code == 2 {
+            return Ok(Duration.new(0, 0, days / 7, days % 7,
+                time_part.hours, time_part.minutes, time_part.seconds,
+                time_part.milliseconds, time_part.microseconds,
+                time_part.nanoseconds,
+            ))
+        }
+        return Ok(Duration.new(0, 0, 0, days, time_part.hours,
+            time_part.minutes, time_part.seconds, time_part.milliseconds,
+            time_part.microseconds, time_part.nanoseconds,
+        ))
+    }
+
+    pub fn since(self, other: ZonedDateTime) -> Result[Duration, TemporalError] {
+        return other.until(self)
+    }
+
+    pub fn since_with_largest(self, other: ZonedDateTime,
+        largest: DurationUnit,
+    ) -> Result[Duration, TemporalError] {
+        return other.until_with_largest(self, largest)
+    }
+
+    pub fn round(self, smallest_unit: String) -> Result[ZonedDateTime, TemporalError] {
+        return self.round_with(smallest_unit, RoundingMode.HalfExpand)
+    }
+
+    pub fn round_with(self, smallest_unit: String,
+        mode: RoundingMode,
+    ) -> Result[ZonedDateTime, TemporalError] {
+        let unit = try parse_duration_unit(smallest_unit)
+        let rounded_local = try self.to_plain_date_time().round_with(
+            smallest_unit, mode,
+        )
+        let zone = zone_from_zoned(self)
+        let resolved = try resolve_local_zoned(zone, LocalResolveRequest {
+            year: rounded_local.year, month: rounded_local.month,
+            day: rounded_local.day, hour: rounded_local.hour,
+            minute: rounded_local.minute, second: rounded_local.second,
+            nanosecond: rounded_local.nanosecond,
+            disambiguation: disambiguation_code(Disambiguation.Compatible),
+            has_expected: 0, expected_offset: 0,
+        },
+        )
+        return Ok(ZonedDateTime {
+            year: resolved.year, month: resolved.month, day: resolved.day,
+            hour: resolved.hour, minute: resolved.minute, second: resolved.second,
+            millisecond: resolved.millisecond, microsecond: resolved.microsecond,
+            nanosecond: resolved.nanosecond,
+            epoch_nanoseconds: resolved.epoch_nanoseconds,
+            offset_seconds: resolved.offset_seconds,
+            time_zone: self.time_zone, zone_code: self.zone_code,
+            fixed_offset_seconds: self.fixed_offset_seconds,
+            calendar: self.calendar,
+        })
+    }
+
+    pub fn start_of_day(self) -> Result[ZonedDateTime, TemporalError] {
+        let zone = zone_from_zoned(self)
+        let resolved = try resolve_local_zoned(zone, LocalResolveRequest {
+            year: self.year, month: self.month, day: self.day,
+            hour: 0, minute: 0, second: 0, nanosecond: 0,
+            disambiguation: 0, has_expected: 0, expected_offset: 0,
+        },
+        )
+        return Ok(ZonedDateTime {
+            year: resolved.year, month: resolved.month, day: resolved.day,
+            hour: resolved.hour, minute: resolved.minute, second: resolved.second,
+            millisecond: resolved.millisecond, microsecond: resolved.microsecond,
+            nanosecond: resolved.nanosecond,
+            epoch_nanoseconds: resolved.epoch_nanoseconds,
+            offset_seconds: resolved.offset_seconds,
+            time_zone: self.time_zone, zone_code: self.zone_code,
+            fixed_offset_seconds: self.fixed_offset_seconds,
+            calendar: self.calendar,
+        })
+    }
+
+    pub fn to_string(self) -> String {
+        return format_date(self.year, self.month, self.day) ++ "T" ++
+        format_time(self.hour, self.minute, self.second,
+            self.millisecond * 1000000 + self.microsecond * 1000 +
+            self.nanosecond,
+        ) ++ format_offset(self.offset_seconds) ++
+        "[" ++ self.time_zone ++ "]"
+    }
+
+    pub fn format(self) -> String {
+        return self.to_string()
+    }
+
+    pub fn equals(self, other: ZonedDateTime) -> bool {
+        return self.epoch_nanoseconds == other.epoch_nanoseconds
+    }
+
+    pub fn compare(self, other: ZonedDateTime) -> i64 {
+        return if self.epoch_nanoseconds < other.epoch_nanoseconds { -1 }
+        else if self.epoch_nanoseconds > other.epoch_nanoseconds { 1 }
+        else { 0 }
+    }
+
+    pub fn compare_static(left: ZonedDateTime, right: ZonedDateTime) -> i64 {
+        return left.compare(right)
+    }
+}
+
+impl Instant {
+    pub fn to_zoned_date_time(self, time_zone: String,
+        _disambiguation: Disambiguation,
+    ) -> Result[ZonedDateTime, TemporalError] {
+        return ZonedDateTime.from_instant(self, time_zone)
+    }
+}
+
+impl Duration {
+    pub fn total_with_zoned(self, unit: String,
+        start: ZonedDateTime,
+    ) -> Result[f64, TemporalError] {
+        let parsed = try parse_duration_unit(unit)
+        return self.total_unit_with_zoned(parsed, start)
+    }
+
+    pub fn total_unit_with_zoned(self, unit: DurationUnit,
+        start: ZonedDateTime,
+    ) -> Result[f64, TemporalError] {
+        let end = try start.add(self)
+        let elapsed = end.epoch_nanoseconds - start.epoch_nanoseconds
+        let increment = try duration_unit_nanoseconds(unit)
+        return Ok((elapsed as f64) / (increment as f64))
+    }
+
+    pub fn total_whole_with_zoned(self, unit: String,
+        start: ZonedDateTime,
+    ) -> Result[i128, TemporalError] {
+        let parsed = try parse_duration_unit(unit)
+        let end = try start.add(self)
+        let elapsed = end.epoch_nanoseconds - start.epoch_nanoseconds
+        let increment = try duration_unit_nanoseconds(parsed)
+        return Ok(elapsed / increment)
+    }
+
+    pub fn round_with_zoned(self, smallest_unit: String, mode: RoundingMode,
+        start: ZonedDateTime,
+    ) -> Result[Duration, TemporalError] {
+        let unit = try parse_duration_unit(smallest_unit)
+        let end = try start.add(self)
+        let elapsed = end.epoch_nanoseconds - start.epoch_nanoseconds
+        let increment = try duration_unit_nanoseconds(unit)
+        let rounded = try round_i128(elapsed, increment, mode)
+        return duration_from_nanoseconds(rounded, unit)
+    }
+}

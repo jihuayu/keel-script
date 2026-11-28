@@ -1,0 +1,372 @@
+//! Pinned IANA time-zone rules for the Temporal subset.
+
+package builtins.temporal
+
+import std.collections.{Vec}
+
+import date_math.{
+    SECONDS_PER_DAY, civil_from_days, days_from_civil, floor_div_i64,
+    format_date, format_time, last_weekday_of_month, nth_weekday_of_month, pad_i64,
+    text_byte, text_len,
+}
+
+pub const TZDB_VERSION: String = "2024a-pinned-subset-v1"
+pub const NEW_YORK_RULE_FIRST_YEAR: i64 = 1987
+pub const NEW_YORK_RULE_LAST_YEAR: i64 = 2037
+pub const BERLIN_RULE_FIRST_YEAR: i64 = 1996
+pub const BERLIN_RULE_LAST_YEAR: i64 = 2037
+pub const ZONE_UTC: i64 = 0
+pub const ZONE_NEW_YORK: i64 = 1
+pub const ZONE_BERLIN: i64 = 2
+pub const ZONE_TOKYO: i64 = 3
+pub const ZONE_SHANGHAI: i64 = 4
+pub const ZONE_FIXED: i64 = 5
+
+pub enum ZoneKind {
+    Utc,
+    Iana,
+    Fixed,
+}
+
+pub enum ZoneError {
+    InvalidName,
+    UnknownZone,
+    RuleOutOfRange,
+}
+
+pub struct TimeZone {
+    pub name: String,
+    pub kind: ZoneKind,
+    pub fixed_offset_seconds: i64,
+    pub code: i64,
+}
+
+pub struct ZoneSpec {
+    pub code: i64,
+    pub fixed_offset_seconds: i64,
+}
+
+pub struct TransitionBounds {
+    pub start_unix_seconds: i64,
+    pub end_unix_seconds: i64,
+}
+
+pub fn parse_fixed_offset(text: String) -> Result[i64, ZoneError] {
+    let size = text_len(text)
+    if size != 6 && size != 9 {
+        return Err(ZoneError.InvalidName)
+    }
+    let sign = text_byte(text, 0)
+    if sign != 43 && sign != 45 {
+        return Err(ZoneError.InvalidName)
+    }
+    if text_byte(text, 3) != 58 || (size == 9 && text_byte(text, 6) != 58) {
+        return Err(ZoneError.InvalidName)
+    }
+    let hour = digit_pair(text, 1)
+    let minute = digit_pair(text, 4)
+    let second = if size == 9 { digit_pair(text, 7) } else { 0 }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
+    second < 0 || second > 59 {
+        return Err(ZoneError.InvalidName)
+    }
+    let magnitude = hour * 3600 + minute * 60 + second
+    return Ok(if sign == 45 { -magnitude } else { magnitude })
+}
+
+fn digit_pair(text: String, start: i64) -> i64 {
+    let high = text_byte(text, start)
+    let low = text_byte(text, start + 1)
+    if high < 48 || high > 57 || low < 48 || low > 57 {
+        return -1
+    }
+    return (high - 48) * 10 + low - 48
+}
+
+pub fn format_offset(offset_seconds: i64) -> String {
+    let sign = if offset_seconds < 0 { "-" } else { "+" }
+    let magnitude = if offset_seconds < 0 { -offset_seconds } else { offset_seconds }
+    let hour = magnitude / 3600
+    let minute = magnitude / 60 % 60
+    let second = magnitude % 60
+    let mut output = sign ++ pad_i64(hour, 2) ++ ":" ++ pad_i64(minute, 2)
+    if second != 0 {
+        output = output ++ ":" ++ pad_i64(second, 2)
+    }
+    return output
+}
+
+pub fn parse_time_zone(name: String) -> Result[TimeZone, ZoneError] {
+    if name == "" {
+        return Err(ZoneError.InvalidName)
+    }
+    if name == "UTC" || name == "Etc/UTC" || name == "GMT" || name == "Z" {
+        return Ok(TimeZone {
+            name: "UTC", kind: ZoneKind.Utc, fixed_offset_seconds: 0, code: ZONE_UTC,
+        })
+    }
+    if name == "America/New_York" {
+        return Ok(TimeZone {
+            name: name, kind: ZoneKind.Iana, fixed_offset_seconds: 0, code: ZONE_NEW_YORK,
+        })
+    }
+    if name == "Europe/Berlin" {
+        return Ok(TimeZone {
+            name: name, kind: ZoneKind.Iana, fixed_offset_seconds: 0, code: ZONE_BERLIN,
+        })
+    }
+    if name == "Asia/Tokyo" {
+        return Ok(TimeZone {
+            name: name, kind: ZoneKind.Iana, fixed_offset_seconds: 0, code: ZONE_TOKYO,
+        })
+    }
+    if name == "Asia/Shanghai" {
+        return Ok(TimeZone {
+            name: name, kind: ZoneKind.Iana, fixed_offset_seconds: 0, code: ZONE_SHANGHAI,
+        })
+    }
+    match parse_fixed_offset(name) {
+        Ok(offset) => {
+            return Ok(TimeZone {
+                name: format_offset(offset),
+                kind: ZoneKind.Fixed,
+                fixed_offset_seconds: offset,
+                code: ZONE_FIXED,
+            })
+        },
+        Err(error) => {
+            return match error {
+                ZoneError.InvalidName => {
+                    // A well-formed IANA-style identifier outside the pin is
+                    // reported as unknown rather than syntactically invalid.
+                    if looks_like_iana_name(name) {
+                        Err(ZoneError.UnknownZone)
+                    } else {
+                        Err(ZoneError.InvalidName)
+                    }
+                },
+                _ => Err(error),
+            }
+        },
+    }
+}
+
+fn looks_like_iana_name(name: String) -> bool {
+    let size = text_len(name)
+    if size == 0 || text_byte(name, 0) == 47 {
+        return false
+    }
+    let mut index = 0
+    let mut previous_slash = true
+    while index < size {
+        let byte = text_byte(name, index)
+        let valid = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) ||
+        (byte >= 48 && byte <= 57) || byte == 47 || byte == 95 ||
+        byte == 45 || byte == 43
+        if !valid {
+            return false
+        }
+        if byte == 47 {
+            if previous_slash {
+                return false
+            }
+            previous_slash = true
+        } else {
+            previous_slash = false
+        }
+        index += 1
+    }
+    return !previous_slash
+}
+
+pub fn time_zone_name(zone: TimeZone) -> String {
+    return zone.name
+}
+
+fn unchecked_offset_at(zone: TimeZone, unix_seconds: i64) -> i64 {
+    if zone.code == ZONE_UTC {
+        return 0
+    }
+    if zone.code == ZONE_FIXED {
+        return zone.fixed_offset_seconds
+    }
+    if zone.code == ZONE_TOKYO {
+        return 9 * 3600
+    }
+    if zone.code == ZONE_SHANGHAI {
+        return 8 * 3600
+    }
+    let days = floor_div_i64(unix_seconds, SECONDS_PER_DAY)
+    let civil = civil_from_days(days)
+    if zone.code == ZONE_NEW_YORK {
+        let transition = new_york_transitions(civil.year)
+        let daylight = unix_seconds >= transition.start_unix_seconds &&
+        unix_seconds < transition.end_unix_seconds
+        return if daylight { -4 * 3600 } else { -5 * 3600 }
+    }
+    let transition = berlin_transitions(civil.year)
+    let daylight = unix_seconds >= transition.start_unix_seconds &&
+    unix_seconds < transition.end_unix_seconds
+    return if daylight { 2 * 3600 } else { 3600 }
+}
+
+pub fn offset_at(zone: TimeZone, unix_seconds: i64) -> Result[i64, ZoneError] {
+    if zone.code != ZONE_NEW_YORK && zone.code != ZONE_BERLIN {
+        return Ok(unchecked_offset_at(zone, unix_seconds))
+    }
+    let days = floor_div_i64(unix_seconds, SECONDS_PER_DAY)
+    let civil = civil_from_days(days)
+    if zone.code == ZONE_NEW_YORK {
+        if civil.year < NEW_YORK_RULE_FIRST_YEAR || civil.year > NEW_YORK_RULE_LAST_YEAR {
+            return Err(ZoneError.RuleOutOfRange)
+        }
+    } else if civil.year < BERLIN_RULE_FIRST_YEAR || civil.year > BERLIN_RULE_LAST_YEAR {
+        return Err(ZoneError.RuleOutOfRange)
+    }
+    return Ok(unchecked_offset_at(zone, unix_seconds))
+}
+
+pub fn candidate_offsets(zone: TimeZone, year: i64) -> Result[Vec[i64], ZoneError] {
+    let values = Vec[i64].with_capacity(2)
+    if zone.code == ZONE_UTC {
+        values.push(0)
+        return Ok(values)
+    }
+    if zone.code == ZONE_FIXED {
+        values.push(zone.fixed_offset_seconds)
+        return Ok(values)
+    }
+    if zone.code == ZONE_TOKYO {
+        values.push(9 * 3600)
+        return Ok(values)
+    }
+    if zone.code == ZONE_SHANGHAI {
+        values.push(8 * 3600)
+        return Ok(values)
+    }
+    if zone.code == ZONE_NEW_YORK {
+        if year < NEW_YORK_RULE_FIRST_YEAR || year > NEW_YORK_RULE_LAST_YEAR {
+            return Err(ZoneError.RuleOutOfRange)
+        }
+        values.push(-5 * 3600)
+        values.push(-4 * 3600)
+        return Ok(values)
+    }
+    if year < BERLIN_RULE_FIRST_YEAR || year > BERLIN_RULE_LAST_YEAR {
+        return Err(ZoneError.RuleOutOfRange)
+    }
+    values.push(3600)
+    values.push(2 * 3600)
+    return Ok(values)
+}
+
+pub fn offset_at_spec(zone: ZoneSpec,
+    unix_seconds: i64,
+) -> Result[i64, ZoneError] {
+    if zone.code != ZONE_NEW_YORK && zone.code != ZONE_BERLIN {
+        return Ok(unchecked_offset_at_spec(zone, unix_seconds))
+    }
+    let days = floor_div_i64(unix_seconds, SECONDS_PER_DAY)
+    let civil = civil_from_days(days)
+    if zone.code == ZONE_NEW_YORK {
+        if civil.year < NEW_YORK_RULE_FIRST_YEAR || civil.year > NEW_YORK_RULE_LAST_YEAR {
+            return Err(ZoneError.RuleOutOfRange)
+        }
+    } else if civil.year < BERLIN_RULE_FIRST_YEAR || civil.year > BERLIN_RULE_LAST_YEAR {
+        return Err(ZoneError.RuleOutOfRange)
+    }
+    return Ok(unchecked_offset_at_spec(zone, unix_seconds))
+}
+
+pub fn candidate_offsets_spec(zone: ZoneSpec,
+    year: i64,
+) -> Result[Vec[i64], ZoneError] {
+    let values = Vec[i64].with_capacity(2)
+    if zone.code == ZONE_UTC {
+        values.push(0)
+        return Ok(values)
+    }
+    if zone.code == ZONE_FIXED {
+        values.push(zone.fixed_offset_seconds)
+        return Ok(values)
+    }
+    if zone.code == ZONE_TOKYO {
+        values.push(9 * 3600)
+        return Ok(values)
+    }
+    if zone.code == ZONE_SHANGHAI {
+        values.push(8 * 3600)
+        return Ok(values)
+    }
+    if zone.code == ZONE_NEW_YORK {
+        if year < NEW_YORK_RULE_FIRST_YEAR || year > NEW_YORK_RULE_LAST_YEAR {
+            return Err(ZoneError.RuleOutOfRange)
+        }
+        values.push(-5 * 3600)
+        values.push(-4 * 3600)
+        return Ok(values)
+    }
+    if year < BERLIN_RULE_FIRST_YEAR || year > BERLIN_RULE_LAST_YEAR {
+        return Err(ZoneError.RuleOutOfRange)
+    }
+    values.push(3600)
+    values.push(2 * 3600)
+    return Ok(values)
+}
+
+fn unchecked_offset_at_spec(zone: ZoneSpec, unix_seconds: i64) -> i64 {
+    if zone.code == ZONE_UTC {
+        return 0
+    }
+    if zone.code == ZONE_FIXED {
+        return zone.fixed_offset_seconds
+    }
+    if zone.code == ZONE_TOKYO {
+        return 9 * 3600
+    }
+    if zone.code == ZONE_SHANGHAI {
+        return 8 * 3600
+    }
+    let days = floor_div_i64(unix_seconds, SECONDS_PER_DAY)
+    let civil = civil_from_days(days)
+    if zone.code == ZONE_NEW_YORK {
+        let transition = new_york_transitions(civil.year)
+        let daylight = unix_seconds >= transition.start_unix_seconds &&
+        unix_seconds < transition.end_unix_seconds
+        return if daylight { -4 * 3600 } else { -5 * 3600 }
+    }
+    let transition = berlin_transitions(civil.year)
+    let daylight = unix_seconds >= transition.start_unix_seconds &&
+    unix_seconds < transition.end_unix_seconds
+    return if daylight { 2 * 3600 } else { 3600 }
+}
+
+fn new_york_transitions(year: i64) -> TransitionBounds {
+    let start_day = if year >= 2007 {
+        nth_weekday_of_month(year, 3, 0, 2)
+    } else {
+        nth_weekday_of_month(year, 4, 0, 1)
+    }
+    let end_day = if year >= 2007 {
+        nth_weekday_of_month(year, 11, 0, 1)
+    } else {
+        last_weekday_of_month(year, 10, 0)
+    }
+    return TransitionBounds {
+        start_unix_seconds: days_from_civil(year, if year >= 2007 { 3 } else { 4 },
+            start_day,
+        ) * SECONDS_PER_DAY + 7 * 3600,
+        end_unix_seconds: days_from_civil(year, if year >= 2007 { 11 } else { 10 },
+            end_day,
+        ) * SECONDS_PER_DAY + 6 * 3600,
+    }
+}
+
+fn berlin_transitions(year: i64) -> TransitionBounds {
+    let start_day = last_weekday_of_month(year, 3, 0)
+    let end_day = last_weekday_of_month(year, 10, 0)
+    return TransitionBounds {
+        start_unix_seconds: days_from_civil(year, 3, start_day) * SECONDS_PER_DAY + 3600,
+        end_unix_seconds: days_from_civil(year, 10, end_day) * SECONDS_PER_DAY + 3600,
+    }
+}

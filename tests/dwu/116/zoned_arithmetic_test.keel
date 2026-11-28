@@ -1,0 +1,239 @@
+//! DST-relative ZonedDateTime and Duration acceptance vectors.
+
+package dwu.temporal_zoned_test
+
+import builtins.temporal.{
+    Duration, DurationUnit, RoundingMode, ZonedDateTime, parse_duration_unit,
+}
+
+fn hours_unit() -> DurationUnit {
+    return match parse_duration_unit("hours") {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "hours is a valid duration unit: " ++ error.format())
+            return DurationUnit.Hour
+        },
+    }
+}
+
+fn test_spring_add() -> void {
+    let start = match ZonedDateTime.from_string(
+        "2024-03-10T00:00[America/New_York]") {
+            Ok(value) => value,
+            Err(error) => {
+                assert_msg(false, "spring add fixture: " ++ error.format())
+                return
+            },
+        }
+    let day = Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+    let next = match start.add(day) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "spring add: " ++ error.format())
+            return
+        },
+    }
+    assert_msg(next.to_string() ==
+        "2024-03-11T00:00:00-04:00[America/New_York]", "spring add text",
+    )
+}
+
+fn test_elapsed_hours() -> void {
+    let start = match ZonedDateTime.from_string(
+        "2024-03-10T00:00[America/New_York]") {
+            Ok(value) => value,
+            Err(error) => {
+                assert_msg(false, "elapsed hours fixture: " ++ error.format())
+                return
+            },
+        }
+    let next = match start.add(
+        Duration.new(0, 0, 0, 0, 24, 0, 0, 0, 0, 0)) {
+            Ok(value) => value,
+            Err(error) => {
+                assert_msg(false, "elapsed hours add: " ++ error.format())
+                return
+            },
+        }
+    assert_msg(next.to_string() ==
+        "2024-03-11T01:00:00-04:00[America/New_York]", "24 elapsed hours text",
+    )
+}
+
+fn test_spring_total() -> void {
+    let start = match ZonedDateTime.from_string(
+        "2024-03-10T00:00[America/New_York]") {
+            Ok(value) => value,
+            Err(error) => {
+                assert_msg(false, "spring total fixture: " ++ error.format())
+                return
+            },
+        }
+    let day = Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+    let total = match day.total_with_zoned("hours", start) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "spring total: " ++ error.format())
+            return
+        },
+    }
+    assert_msg(total == 23.0, "spring day has 23 hours")
+}
+
+fn test_spring_total_whole() -> void {
+    let start = match ZonedDateTime.from_string(
+        "2024-03-10T00:00[America/New_York]") {
+            Ok(value) => value,
+            Err(error) => {
+                assert_msg(false, "spring whole fixture: " ++ error.format())
+                return
+            },
+        }
+    let day = Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+    let total = match day.total_whole_with_zoned("hours", start) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "spring whole total: " ++ error.format())
+            return
+        },
+    }
+    assert_eq(total, 23)
+}
+
+fn test_spring_round() -> void {
+    let start = match ZonedDateTime.from_string(
+        "2024-03-10T00:00[America/New_York]") {
+            Ok(value) => value,
+            Err(error) => {
+                assert_msg(false, "spring round fixture: " ++ error.format())
+                return
+            },
+        }
+    let day = Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+    let rounded = match day.round_with_zoned(
+        "hours", RoundingMode.HalfExpand, start,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "spring round: " ++ error.format())
+            return
+        },
+    }
+    assert_eq(rounded.to_string(), "PT23H")
+}
+
+fn test_spring_until() -> void {
+    let start = match ZonedDateTime.from_string(
+        "2024-03-10T00:00[America/New_York]") {
+            Ok(value) => value,
+            Err(error) => {
+                assert_msg(false, "spring until fixture: " ++ error.format())
+                return
+            },
+        }
+    let next = match start.add(Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "until add fixture: " ++ error.format())
+            return
+        },
+    }
+    let elapsed = match start.until_with_largest(next, hours_unit()) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "zoned until: " ++ error.format())
+            return
+        },
+    }
+    assert_eq(elapsed.hours, 23)
+}
+
+fn test_spring_since() -> void {
+    let start = match ZonedDateTime.from_string(
+        "2024-03-10T00:00[America/New_York]") {
+            Ok(value) => value,
+            Err(error) => {
+                assert_msg(false, "spring since fixture: " ++ error.format())
+                return
+            },
+        }
+    let next = match start.add(Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "since add fixture: " ++ error.format())
+            return
+        },
+    }
+    let reversed = match next.since_with_largest(start, hours_unit()) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "zoned since: " ++ error.format())
+            return
+        },
+    }
+    assert_eq(reversed.hours, 23)
+}
+
+fn test_fall_total() -> void {
+    let fall = match ZonedDateTime.from_string(
+        "2024-11-03T00:00[America/New_York]") {
+            Ok(value) => value,
+            Err(error) => {
+                assert_msg(false, "fall fixture: " ++ error.format())
+                return
+            },
+        }
+    let day = Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+    let total = match day.total_with_zoned("hours", fall) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "fall total: " ++ error.format())
+            return
+        },
+    }
+    assert_msg(total == 25.0, "fall day has 25 hours")
+}
+
+fn test_zoned_round() -> void {
+    let start = match ZonedDateTime.from_string(
+        "2024-03-10T01:40[America/New_York]") {
+            Ok(value) => value,
+            Err(error) => {
+                assert_msg(false, "round fixture: " ++ error.format())
+                return
+            },
+        }
+    let rounded = match start.round_with("hour", RoundingMode.HalfExpand) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "zoned round: " ++ error.format())
+            return
+        },
+    }
+    assert_msg(rounded.to_string() ==
+        "2024-03-10T03:00:00-04:00[America/New_York]", "rounded gap time",
+    )
+}
+
+fn main() -> i64 {
+    test_spring_add()
+    println("spring add ok")
+    test_elapsed_hours()
+    println("elapsed hours ok")
+    test_spring_total()
+    println("spring total ok")
+    test_spring_total_whole()
+    println("spring total whole ok")
+    test_spring_round()
+    println("spring round ok")
+    test_spring_until()
+    println("spring until ok")
+    test_spring_since()
+    println("spring since ok")
+    test_fall_total()
+    println("fall total ok")
+    test_zoned_round()
+    println("zoned round ok")
+    println("DWU 116 zoned arithmetic: 9 groups passed, 0 skipped")
+    return 0
+}
