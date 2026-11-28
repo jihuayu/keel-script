@@ -834,6 +834,82 @@ test "sparse array indices clone in numeric order under a depth limit" {
     assert_eq(entries.iter_get(0).key, "66")
 }
 
+// While visiting the nested array, two nodes (128 bytes), three properties
+// (54 bytes), and two sort buffers (64 bytes) are charged at the same time.
+const NESTED_ARRAY_SORT_PEAK_BYTES: i64 = 246
+
+fn nested_unsorted_arrays() -> CloneGraph {
+    let mut source = CloneGraph.new()
+    let root = source.add_array(0)
+    let nested = source.add_array(0)
+    source.set_root(root)
+    source.array_set(root, 66, root)
+    source.array_set(root, 65, nested)
+    source.array_set(nested, 66, root)
+    source.array_set(nested, 65, root)
+    return source
+}
+
+test "nested unsorted arrays share the serialization byte budget" {
+    let source = nested_unsorted_arrays()
+    defer source.destroy()
+    let mut options = CloneOptions.standard()
+    defer options.destroy()
+    options.limits.max_bytes = NESTED_ARRAY_SORT_PEAK_BYTES - 1
+    match structured_serialize(source, options) {
+        Ok(serialized) => {
+            serialized.destroy()
+            assert_msg(false, "serialization accepted overlapping sort buffers over max_bytes")
+        },
+        Err(err) => assert_eq(err.kind, CloneErrorKind.AllocationLimit),
+    }
+
+    options.limits.max_bytes = NESTED_ARRAY_SORT_PEAK_BYTES
+    let serialized = structured_serialize(source, options) catch |err| {
+        assert_msg(false, "serialization at peak byte budget: " ++ err.format())
+        return
+    }
+    serialized.destroy()
+}
+
+test "nested unsorted arrays share the deserialization byte budget" {
+    let source = nested_unsorted_arrays()
+    defer source.destroy()
+    let options = CloneOptions.standard()
+    defer options.destroy()
+    let mut serialized = structured_serialize(source, options) catch |err| {
+        assert_msg(false, "serializing nested arrays: " ++ err.format())
+        return
+    }
+    defer serialized.destroy()
+
+    // Restore insertion order in both arrays to exercise the deserializer's sort.
+    let mut i = 0
+    while i < serialized.nodes.len() {
+        let entries = serialized.nodes.iter_get(i).value.properties
+        let first = entries.iter_get(0)
+        let _ = entries.set(0, entries.iter_get(1))
+        let _ = entries.set(1, first)
+        i += 1
+    }
+
+    serialized.limits.max_bytes = NESTED_ARRAY_SORT_PEAK_BYTES - 1
+    match structured_deserialize(serialized) {
+        Ok(clone) => {
+            clone.destroy()
+            assert_msg(false, "deserialization accepted overlapping sort buffers over max_bytes")
+        },
+        Err(err) => assert_eq(err.kind, CloneErrorKind.AllocationLimit),
+    }
+
+    serialized.limits.max_bytes = NESTED_ARRAY_SORT_PEAK_BYTES
+    let restored = structured_deserialize(serialized) catch |err| {
+        assert_msg(false, "deserialization at peak byte budget: " ++ err.format())
+        return
+    }
+    restored.destroy()
+}
+
 test "two-phase serialization detaches before deserialization" {
     let mut source = CloneGraph.new()
     defer source.destroy()
