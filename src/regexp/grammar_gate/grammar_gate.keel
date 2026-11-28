@@ -1,0 +1,2403 @@
+//! Unified ECMAScript RegExp grammar gate for legacy, `u`, and `v` modes.
+//!
+//! The gate validates flags, rejects Unicode-incompatible Annex B syntax,
+//! composes Unicode property escapes with `/v` class-set algebra, and exposes
+//! the linked Unicode 16.0.0 dataset identity used by both upstream modules.
+
+package regexp.grammar_gate
+
+import std.collections.{Vec}
+import std.fmt.{fmt_hex_lower, fmt_i64}
+import std.unicode.properties.{
+    dataset_integrity_ok,
+    dataset_sha256,
+    matches_property,
+    ranges,
+    unicode_version,
+}
+
+import regexp.property_escape.aliases.{
+    PROPERTY_UNICODE_VERSION,
+    canonical_binary_property,
+    canonical_general_category,
+    canonical_property_alias,
+    canonical_script,
+    canonical_string_property,
+}
+import regexp.v_sets.codepoints.{
+    byte_at, byte_len, count, from_code_points, scalar_at, slice,
+}
+import regexp.v_sets.parser.{
+    ParseError,
+    ParseErrorKind,
+    parse_class_set,
+}
+import regexp.v_sets.sets.{
+    ClassSet, SetRange, empty, from_parts, from_range,
+}
+import regexp.v_sets.unicode.{PropertyError, property_expression}
+
+pub const MAX_CODE_POINT: i64 = 0x10FFFF
+pub const UNICODE_VERSION: String = "16.0.0"
+pub const DATASET_SHA256: String =
+"2a6f2d6a242e53bbfb7bc3a9fcf5dfcf7182cbcb798abf9465412565d64f0515"
+pub const DATASET_FNV1A64: String = "f96e7db945892f36"
+pub const MAX_PATTERN_DEPTH: i64 = 256
+
+pub enum RegexpMode {
+    Legacy,
+    Unicode,
+    UnicodeSets,
+}
+
+impl RegexpMode {
+    pub fn name(self) -> String {
+        return match self {
+            RegexpMode.Legacy => "legacy",
+            RegexpMode.Unicode => "u",
+            RegexpMode.UnicodeSets => "v",
+        }
+    }
+
+    pub fn is_unicode(self) -> bool {
+        return self != RegexpMode.Legacy
+    }
+
+    pub fn is_unicode_sets(self) -> bool {
+        return self == RegexpMode.UnicodeSets
+    }
+}
+
+pub struct RegexpFlags {
+    pub source: String,
+    pub has_indices: bool,
+    pub global: bool,
+    pub ignore_case: bool,
+    pub multiline: bool,
+    pub dot_all: bool,
+    pub unicode: bool,
+    pub unicode_sets: bool,
+    pub sticky: bool,
+}
+
+impl RegexpFlags {
+    pub fn mode(self) -> RegexpMode {
+        if self.unicode_sets {
+            return RegexpMode.UnicodeSets
+        }
+        if self.unicode {
+            return RegexpMode.Unicode
+        }
+        return RegexpMode.Legacy
+    }
+
+    pub fn parse(text: String) -> Result[RegexpFlags, GateError] {
+        return parse_regexp_flags(text)
+    }
+}
+
+pub enum GateErrorKind {
+    InvalidFlags,
+    InvalidPattern,
+    InvalidEscape,
+    InvalidUnicodeEscape,
+    InvalidProperty,
+    InvalidCharacterClass,
+    InvalidRange,
+    UnclosedClass,
+    UnclosedGroup,
+    UnmatchedGroup,
+    InvalidGroup,
+    InvalidQuantifier,
+    IncompleteQuantifier,
+    LoneQuantifier,
+    NothingToRepeat,
+    InvalidBackreference,
+    InvalidNamedCapture,
+    DuplicateNamedCapture,
+    InvalidNamedCaptureReference,
+    NegatedStringClass,
+    PropertyOfStringsComplement,
+    ClassNestingLimit,
+    PatternTooDeep,
+    DatasetMismatch,
+}
+
+pub struct GateError {
+    pub kind: GateErrorKind,
+    pub offset: i64,
+    pub length: i64,
+    pub message: String,
+}
+
+impl GateError {
+    pub fn code(self) -> String {
+        return match self.kind {
+            GateErrorKind.InvalidFlags => "invalid_flags",
+            GateErrorKind.InvalidPattern => "invalid_pattern",
+            GateErrorKind.InvalidEscape => "invalid_escape",
+            GateErrorKind.InvalidUnicodeEscape => "invalid_unicode_escape",
+            GateErrorKind.InvalidProperty => "invalid_property",
+            GateErrorKind.InvalidCharacterClass => "invalid_character_class",
+            GateErrorKind.InvalidRange => "invalid_range",
+            GateErrorKind.UnclosedClass => "unclosed_class",
+            GateErrorKind.UnclosedGroup => "unclosed_group",
+            GateErrorKind.UnmatchedGroup => "unmatched_group",
+            GateErrorKind.InvalidGroup => "invalid_group",
+            GateErrorKind.InvalidQuantifier => "invalid_quantifier",
+            GateErrorKind.IncompleteQuantifier => "incomplete_quantifier",
+            GateErrorKind.LoneQuantifier => "lone_quantifier",
+            GateErrorKind.NothingToRepeat => "nothing_to_repeat",
+            GateErrorKind.InvalidBackreference => "invalid_backreference",
+            GateErrorKind.InvalidNamedCapture => "invalid_named_capture",
+            GateErrorKind.DuplicateNamedCapture => "duplicate_named_capture",
+            GateErrorKind.InvalidNamedCaptureReference => "invalid_named_capture_reference",
+            GateErrorKind.NegatedStringClass => "negated_string_class",
+            GateErrorKind.PropertyOfStringsComplement => "property_of_strings_complement",
+            GateErrorKind.ClassNestingLimit => "class_nesting_limit",
+            GateErrorKind.PatternTooDeep => "pattern_too_deep",
+            GateErrorKind.DatasetMismatch => "dataset_mismatch",
+        }
+    }
+
+    pub fn format(self) -> String {
+        return self.code() ++ " at byte " ++ fmt_i64(self.offset) ++ ": " ++ self.message
+    }
+}
+
+fn make_error(
+    kind: GateErrorKind,
+    offset: i64,
+    length: i64,
+    message: String,
+) -> GateError {
+    return GateError {
+        kind: kind,
+        offset: offset,
+        length: length,
+        message: message,
+    }
+}
+
+pub enum UnicodePropertyKind {
+    GeneralCategory,
+    Script,
+    ScriptExtensions,
+    Binary,
+    String,
+}
+
+pub struct UnicodePropertyEscape {
+    pub negated: bool,
+    pub kind: UnicodePropertyKind,
+    pub property: String,
+    pub value: String,
+    pub start: i64,
+    pub end: i64,
+}
+
+impl UnicodePropertyEscape {
+    pub fn consumed(self) -> i64 {
+        return self.end - self.start
+    }
+
+    pub fn is_string_property(self) -> bool {
+        return self.kind == UnicodePropertyKind.String
+    }
+}
+
+pub struct UnicodeDatasetMetadata {
+    pub unicode_version: String,
+    pub sha256: String,
+    pub fnv1a64: String,
+    pub code_point_max: i64,
+    pub alias_unicode_version: String,
+    pub sdk_unicode_version: String,
+    pub sdk_sha256: String,
+    pub sdk_integrity_ok: bool,
+}
+
+pub fn canonical_dataset_identity() -> String {
+    return UNICODE_VERSION ++ "\n" ++ DATASET_SHA256
+}
+
+fn fnv_u64_bytes(value: u64, width: i64) -> String {
+    let raw = fmt_hex_lower(value as i64)
+    let mut padding = width - byte_len(raw)
+    let mut output = ""
+    while padding > 0 {
+        output = output ++ "0"
+        padding -= 1
+    }
+    return output ++ raw
+}
+
+pub fn fnv1a64_hex(text: String) -> String {
+    let mut hash: u64 = 14695981039346656037
+    let mut index = 0
+    while index < byte_len(text) {
+        hash = (hash ^ (byte_at(text, index) as u64)).wrapping_mul(1099511628211)
+        index += 1
+    }
+    return fnv_u64_bytes(hash, 16)
+}
+
+pub fn dataset_metadata() -> UnicodeDatasetMetadata {
+    return UnicodeDatasetMetadata {
+        unicode_version: UNICODE_VERSION,
+        sha256: DATASET_SHA256,
+        fnv1a64: fnv1a64_hex(canonical_dataset_identity()),
+        code_point_max: MAX_CODE_POINT,
+        alias_unicode_version: PROPERTY_UNICODE_VERSION,
+        sdk_unicode_version: unicode_version(),
+        sdk_sha256: dataset_sha256(),
+        sdk_integrity_ok: dataset_integrity_ok(),
+    }
+}
+
+pub fn verify_dataset_metadata() -> Result[UnicodeDatasetMetadata, GateError] {
+    let metadata = dataset_metadata()
+    if metadata.unicode_version != "16.0.0" {
+        return Err(make_error(
+            GateErrorKind.DatasetMismatch,
+            0,
+            0,
+            "gate is not pinned to Unicode 16.0.0",
+        ))
+    }
+    if metadata.sha256 != DATASET_SHA256 {
+        return Err(make_error(
+            GateErrorKind.DatasetMismatch,
+            0,
+            0,
+            "gate Unicode dataset digest differs from the pinned digest",
+        ))
+    }
+    if metadata.fnv1a64 != DATASET_FNV1A64 {
+        return Err(make_error(
+            GateErrorKind.DatasetMismatch,
+            0,
+            0,
+            "FNV-1a digest differs from the pinned metadata digest",
+        ))
+    }
+    if metadata.sdk_unicode_version != UNICODE_VERSION ||
+    metadata.sdk_sha256 != DATASET_SHA256 {
+        return Err(make_error(
+            GateErrorKind.DatasetMismatch,
+            0,
+            0,
+            "linked std.unicode.properties dataset does not match the gate",
+        ))
+    }
+    if metadata.alias_unicode_version != UNICODE_VERSION {
+        return Err(make_error(
+            GateErrorKind.DatasetMismatch,
+            0,
+            0,
+            "property escape alias tables do not match the gate",
+        ))
+    }
+    if !metadata.sdk_integrity_ok {
+        return Err(make_error(
+            GateErrorKind.DatasetMismatch,
+            0,
+            0,
+            "linked std.unicode.properties dataset failed its integrity check",
+        ))
+    }
+    return Ok(metadata)
+}
+
+pub fn dataset_parity_ok() -> bool {
+    return match verify_dataset_metadata() {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn linked_unicode_version() -> String {
+    return UNICODE_VERSION
+}
+
+pub fn linked_dataset_sha256() -> String {
+    return DATASET_SHA256
+}
+
+pub fn linked_dataset_fnv1a64() -> String {
+    return fnv1a64_hex(canonical_dataset_identity())
+}
+
+fn flag_error(offset: i64, length: i64, message: String) -> GateError {
+    return make_error(GateErrorKind.InvalidFlags, offset, length, message)
+}
+
+pub fn parse_regexp_flags(flags: String) -> Result[RegexpFlags, GateError] {
+    let length = byte_len(flags)
+    let mut mask = 0
+    let mut index = 0
+    while index < length {
+        let code = byte_at(flags, index)
+        let bit = match code {
+            100 => 1,
+            103 => 2,
+            105 => 4,
+            109 => 8,
+            115 => 16,
+            117 => 32,
+            118 => 64,
+            121 => 128,
+            _ => 0,
+        }
+        if bit == 0 {
+            return Err(flag_error(
+                index,
+                1,
+                "unknown RegExp flag byte " ++ fmt_i64(code),
+            ))
+        }
+        if (mask & bit) != 0 {
+            return Err(flag_error(
+                index,
+                1,
+                "duplicate RegExp flag",
+            ))
+        }
+        mask |= bit
+        index += 1
+    }
+    if (mask & 32) != 0 && (mask & 64) != 0 {
+        return Err(flag_error(
+            0,
+            length,
+            "the u and v flags cannot be combined",
+        ))
+    }
+    return Ok(RegexpFlags {
+        source: "" ++ flags,
+        has_indices: (mask & 1) != 0,
+        global: (mask & 2) != 0,
+        ignore_case: (mask & 4) != 0,
+        multiline: (mask & 8) != 0,
+        dot_all: (mask & 16) != 0,
+        unicode: (mask & 32) != 0,
+        unicode_sets: (mask & 64) != 0,
+        sticky: (mask & 128) != 0,
+    })
+}
+
+pub fn validate_flags(flags: String) -> Result[void, GateError] {
+    let _ = try parse_regexp_flags(flags)
+    return Ok(void)
+}
+
+pub struct ParsedPattern {
+    pub source: String,
+    pub flags: RegexpFlags,
+    pub mode: RegexpMode,
+    pub capturing_groups: i64,
+    pub named_groups: i64,
+    pub character_classes: i64,
+    pub has_properties_of_strings: bool,
+}
+
+enum GroupKind {
+    Capturing,
+    NonCapturing,
+    Lookahead,
+    Lookbehind,
+}
+
+struct DecimalReference {
+    value: i64,
+    offset: i64,
+}
+
+struct NamedReference {
+    name: String,
+    offset: i64,
+}
+
+struct NameCapture {
+    name: String,
+    offset: i64,
+    choices: Vec[i64],
+}
+
+enum BraceQuantifierKind {
+    None,
+    Valid,
+    InvalidOrder,
+    Incomplete,
+}
+
+struct BraceQuantifier {
+    kind: BraceQuantifierKind,
+    end: i64,
+}
+
+struct PatternParser {
+    source: String,
+    length: i64,
+    pos: i64,
+    flags: RegexpFlags,
+    mode: RegexpMode,
+    depth: i64,
+    capturing_groups: i64,
+    named_groups: i64,
+    character_classes: i64,
+    has_properties_of_strings: bool,
+    name_captures: Vec[NameCapture],
+    decimal_refs: Vec[DecimalReference],
+    named_refs: Vec[NamedReference],
+    branches: Vec[i64],
+    next_disjunction: i64,
+}
+
+fn is_syntax_character(code: i64) -> bool {
+    return code == 94 || code == 36 || code == 92 || code == 46 ||
+    code == 42 || code == 43 || code == 63 || code == 40 ||
+    code == 41 || code == 91 || code == 93 || code == 123 ||
+    code == 125 || code == 124
+}
+
+fn is_hex(code: i64) -> bool {
+    return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) ||
+    (code >= 97 && code <= 102)
+}
+
+fn gg_hex_value(code: i64) -> i64 {
+    if code >= 48 && code <= 57 {
+        return code - 48
+    }
+    if code >= 65 && code <= 70 {
+        return code - 55
+    }
+    if code >= 97 && code <= 102 {
+        return code - 87
+    }
+    return -1
+}
+
+fn decimal_digit(code: i64) -> bool {
+    return code >= 48 && code <= 57
+}
+
+fn saturating_decimal(source: String, start: i64, end: i64) -> i64 {
+    let mut value = 0
+    let mut index = start
+    while index < end {
+        let digit = byte_at(source, index) - 48
+        if value > 922337203685477580 {
+            value = 9223372036854775807
+        } else {
+            value = value * 10 + digit
+        }
+        index += 1
+    }
+    return value
+}
+
+fn brace_quantifier(source: String, start: i64, after_atom: bool) -> BraceQuantifier {
+    let length = byte_len(source)
+    if start >= length || byte_at(source, start) != 123 {
+        return BraceQuantifier { kind: BraceQuantifierKind.None, end: start }
+    }
+    let mut index = start + 1
+    let minimum_start = index
+    if index >= length {
+        return BraceQuantifier {
+            kind: if after_atom {
+                BraceQuantifierKind.Incomplete
+            } else {
+                BraceQuantifierKind.None
+            },
+            end: index,
+        }
+    }
+    while index < length && decimal_digit(byte_at(source, index)) {
+        index += 1
+    }
+    if index == minimum_start {
+        if index < length && byte_at(source, index) == 44 {
+            return BraceQuantifier {
+                kind: BraceQuantifierKind.Incomplete,
+                end: index,
+            }
+        }
+        return BraceQuantifier { kind: BraceQuantifierKind.None, end: start }
+    }
+    let minimum_end = index
+    let mut has_maximum = false
+    let mut maximum_start = index
+    let mut maximum_end = index
+    if index < length && byte_at(source, index) == 44 {
+        index += 1
+        maximum_start = index
+        while index < length && decimal_digit(byte_at(source, index)) {
+            index += 1
+        }
+        maximum_end = index
+        has_maximum = maximum_end > maximum_start
+    }
+    if index >= length || byte_at(source, index) != 125 {
+        return BraceQuantifier {
+            kind: BraceQuantifierKind.Incomplete,
+            end: index,
+        }
+    }
+    if has_maximum {
+        let minimum = saturating_decimal(source, minimum_start, minimum_end)
+        let maximum = saturating_decimal(source, maximum_start, maximum_end)
+        if maximum < minimum {
+            return BraceQuantifier {
+                kind: BraceQuantifierKind.InvalidOrder,
+                end: index + 1,
+            }
+        }
+    }
+    return BraceQuantifier {
+        kind: BraceQuantifierKind.Valid,
+        end: index + 1,
+    }
+}
+
+fn set_from_code(code: i64) -> ClassSet {
+    return from_range(code, code)
+}
+
+fn ascii_digit_class() -> ClassSet {
+    return from_range(48, 57)
+}
+
+fn ascii_word_class() -> ClassSet {
+    let ranges = Vec[SetRange].with_capacity(4)
+    ranges.push(SetRange { first: 48, last: 57 })
+    ranges.push(SetRange { first: 65, last: 90 })
+    ranges.push(SetRange { first: 95, last: 95 })
+    ranges.push(SetRange { first: 97, last: 122 })
+    return from_parts(ranges, Vec[String].new())
+}
+
+fn ecmascript_space_class() -> ClassSet {
+    let ranges = Vec[SetRange].with_capacity(12)
+    ranges.push(SetRange { first: 9, last: 13 })
+    ranges.push(SetRange { first: 32, last: 32 })
+    ranges.push(SetRange { first: 0xa0, last: 0xa0 })
+    ranges.push(SetRange { first: 0x1680, last: 0x1680 })
+    ranges.push(SetRange { first: 0x2000, last: 0x200a })
+    ranges.push(SetRange { first: 0x2028, last: 0x2029 })
+    ranges.push(SetRange { first: 0x202f, last: 0x202f })
+    ranges.push(SetRange { first: 0x205f, last: 0x205f })
+    ranges.push(SetRange { first: 0x3000, last: 0x3000 })
+    ranges.push(SetRange { first: 0xfeff, last: 0xfeff })
+    return from_parts(ranges, Vec[String].new())
+}
+
+fn fold_unicode_class(set: ClassSet, ignore_case: bool) -> ClassSet {
+    if ignore_case {
+        return set.case_fold_closure()
+    }
+    return set
+}
+
+struct GrammarClassAtom {
+    set: ClassSet,
+    single: i64,
+    is_single: bool,
+}
+
+struct GrammarClassParser {
+    source: String,
+    length: i64,
+    pos: i64,
+    mode: RegexpMode,
+    ignore_case: bool,
+}
+
+fn property_fail(offset: i64, length: i64, message: String) -> GateError {
+    return make_error(GateErrorKind.InvalidProperty, offset, length, message)
+}
+
+fn parse_property_expression(
+    content: String,
+    content_offset: i64,
+    negated: bool,
+    v_mode: bool,
+    start: i64,
+    end: i64,
+) -> Result[UnicodePropertyEscape, GateError] {
+    let length = byte_len(content)
+    let mut equals_at = -1
+    let mut equals_count = 0
+    let mut index = 0
+    while index < length {
+        if byte_at(content, index) == 61 {
+            if equals_at < 0 {
+                equals_at = index
+            }
+            equals_count += 1
+        }
+        index += 1
+    }
+    if equals_count > 1 {
+        return Err(property_fail(
+            content_offset,
+            length,
+            "property expression must contain at most one '='",
+        ))
+    }
+    if equals_count == 0 {
+        if let Some(binary) = canonical_binary_property(content) {
+            return Ok(UnicodePropertyEscape {
+                negated: negated,
+                kind: UnicodePropertyKind.Binary,
+                property: binary,
+                value: "Yes",
+                start: start,
+                end: end,
+            })
+        }
+        if let Some(general_category) = canonical_general_category(content) {
+            return Ok(UnicodePropertyEscape {
+                negated: negated,
+                kind: UnicodePropertyKind.GeneralCategory,
+                property: "General_Category",
+                value: general_category,
+                start: start,
+                end: end,
+            })
+        }
+        if let Some(string_property) = canonical_string_property(content) {
+            if !v_mode {
+                return Err(property_fail(
+                    content_offset,
+                    length,
+                    "`" ++ string_property ++ "` is a property of strings and requires v mode",
+                ))
+            }
+            if negated {
+                return Err(make_error(
+                    GateErrorKind.PropertyOfStringsComplement,
+                    content_offset,
+                    length,
+                    "a property of strings cannot be complemented",
+                ))
+            }
+            return Ok(UnicodePropertyEscape {
+                negated: false,
+                kind: UnicodePropertyKind.String,
+                property: string_property,
+                value: "",
+                start: start,
+                end: end,
+            })
+        }
+        return Err(property_fail(
+            content_offset,
+            length,
+            "unknown Unicode property or General_Category value `" ++ content ++ "`",
+        ))
+    }
+    if equals_at == 0 || equals_at + 1 == length {
+        return Err(property_fail(
+            content_offset,
+            length,
+            "property name and value must both be non-empty",
+        ))
+    }
+    let property_text = slice(content, 0, equals_at)
+    let value_text = slice(content, equals_at + 1, length)
+    let property = canonical_property_alias(property_text) orelse {
+        return Err(property_fail(
+            content_offset,
+            equals_at,
+            "unknown or value-taking Unicode property `" ++ property_text ++ "`",
+        ))
+    }
+    if property == "General_Category" {
+        let value = canonical_general_category(value_text) orelse {
+            return Err(property_fail(
+                content_offset + equals_at + 1,
+                length - equals_at - 1,
+                "unknown General_Category value `" ++ value_text ++ "`",
+            ))
+        }
+        return Ok(UnicodePropertyEscape {
+            negated: negated,
+            kind: UnicodePropertyKind.GeneralCategory,
+            property: "General_Category",
+            value: value,
+            start: start,
+            end: end,
+        })
+    }
+    if property == "Script" || property == "Script_Extensions" {
+        let value = canonical_script(value_text) orelse {
+            return Err(property_fail(
+                content_offset + equals_at + 1,
+                length - equals_at - 1,
+                "unknown script value `" ++ value_text ++ "`",
+            ))
+        }
+        return Ok(UnicodePropertyEscape {
+            negated: negated,
+            kind: if property == "Script" {
+                UnicodePropertyKind.Script
+            } else {
+                UnicodePropertyKind.ScriptExtensions
+            },
+            property: property,
+            value: value,
+            start: start,
+            end: end,
+        })
+    }
+    return Err(property_fail(
+        content_offset,
+        length,
+        "binary and string properties do not take an explicit value",
+    ))
+}
+
+fn parse_property_at(
+    text: String,
+    offset: i64,
+    v_mode: bool,
+    require_end: bool,
+) -> Result[UnicodePropertyEscape, GateError] {
+    let size = byte_len(text)
+    if offset < 0 || offset >= size || byte_at(text, offset) != 92 {
+        return Err(property_fail(
+            offset,
+            0,
+            "expected a Unicode property escape",
+        ))
+    }
+    if offset + 1 >= size || (byte_at(text, offset + 1) != 112 &&
+        byte_at(text, offset + 1) != 80) {
+            return Err(property_fail(
+                offset,
+                1,
+                "expected `\\p` or `\\P`",
+            ))
+        }
+    let negated = byte_at(text, offset + 1) == 80
+    if offset + 2 >= size || byte_at(text, offset + 2) != 123 {
+        return Err(property_fail(
+            offset,
+            2,
+            "expected `{` after the property escape marker",
+        ))
+    }
+    let content_start = offset + 3
+    let mut close = content_start
+    while close < size && byte_at(text, close) != 125 {
+        if byte_at(text, close) == 123 {
+            return Err(property_fail(
+                close,
+                1,
+                "nested `{` is not valid in a property escape",
+            ))
+        }
+        close += 1
+    }
+    if close >= size {
+        return Err(property_fail(
+            content_start,
+            size - content_start,
+            "property escape is missing `}`",
+        ))
+    }
+    let end = close + 1
+    if require_end && end != size {
+        return Err(property_fail(
+            end,
+            size - end,
+            "unexpected characters after the property escape",
+        ))
+    }
+    if close == content_start {
+        return Err(property_fail(
+            offset + 2,
+            2,
+            "property escape braces must not be empty",
+        ))
+    }
+    let content = slice(text, content_start, close)
+    return parse_property_expression(
+        content,
+        content_start,
+        negated,
+        v_mode,
+        offset,
+        end,
+    )
+}
+
+fn property_body(escape: UnicodePropertyEscape) -> String {
+    return match escape.kind {
+        UnicodePropertyKind.GeneralCategory => {
+            "General_Category=" ++ escape.value
+        },
+        UnicodePropertyKind.Script => "Script=" ++ escape.value,
+        UnicodePropertyKind.ScriptExtensions => "Script_Extensions=" ++ escape.value,
+        UnicodePropertyKind.Binary => escape.property,
+        UnicodePropertyKind.String => escape.property,
+    }
+}
+
+fn property_class_from_sdk(
+    escape: UnicodePropertyEscape,
+) -> Result[ClassSet, GateError] {
+    let mut walk = ranges(escape.property, escape.value) orelse {
+        return Err(make_error(
+            GateErrorKind.DatasetMismatch,
+            escape.start,
+            escape.consumed(),
+            "linked Unicode dataset has no ranges for the property",
+        ))
+    }
+    let values = Vec[SetRange].with_capacity(64)
+    while true {
+        match walk.next() {
+            Some(range) => {
+                values.push(SetRange { first: range.first, last: range.last })
+            },
+            None => { break },
+        }
+    }
+    return Ok(from_parts(values, Vec[String].new()))
+}
+
+fn resolve_v_property(
+    escape: UnicodePropertyEscape,
+    ignore_case: bool,
+) -> Result[ClassSet, GateError] {
+    let body = property_body(escape)
+    let resolved = property_expression(body, escape.negated, ignore_case) catch |error| {
+        return Err(match error {
+            PropertyError.StringPropertyComplement => make_error(
+                GateErrorKind.PropertyOfStringsComplement,
+                escape.start,
+                escape.consumed(),
+                "a property of strings cannot be complemented",
+            ),
+            _ => make_error(
+                GateErrorKind.InvalidProperty,
+                escape.start,
+                escape.consumed(),
+                "unknown Unicode property",
+            ),
+        })
+    }
+    return Ok(resolved)
+}
+
+fn resolve_unicode_property(
+    escape: UnicodePropertyEscape,
+    ignore_case: bool,
+) -> Result[ClassSet, GateError] {
+    let base = try property_class_from_sdk(escape)
+    let complemented = if escape.negated {
+        base.complement() catch |_| {
+            return Err(make_error(
+                GateErrorKind.InvalidProperty,
+                escape.start,
+                escape.consumed(),
+                "property complement failed",
+            ))
+        }
+    } else {
+        base
+    }
+    if ignore_case {
+        return Ok(complemented.case_fold_closure())
+    }
+    return Ok(complemented)
+}
+
+fn resolve_property(
+    escape: UnicodePropertyEscape,
+    mode: RegexpMode,
+    ignore_case: bool,
+) -> Result[ClassSet, GateError] {
+    if mode == RegexpMode.UnicodeSets {
+        return resolve_v_property(escape, ignore_case)
+    }
+    if escape.kind == UnicodePropertyKind.String {
+        return Err(make_error(
+            GateErrorKind.InvalidProperty,
+            escape.start,
+            escape.consumed(),
+            "a property of strings requires v mode",
+        ))
+    }
+    return resolve_unicode_property(escape, ignore_case)
+}
+
+fn vset_error(error: ParseError, base: i64) -> GateError {
+    let kind = match error.kind {
+        ParseErrorKind.InvalidFlags => GateErrorKind.InvalidFlags,
+        ParseErrorKind.UnclosedClass => GateErrorKind.UnclosedClass,
+        ParseErrorKind.InvalidEscape => GateErrorKind.InvalidEscape,
+        ParseErrorKind.InvalidRange => GateErrorKind.InvalidRange,
+        ParseErrorKind.NegatedStringClass => GateErrorKind.NegatedStringClass,
+        ParseErrorKind.PropertyOfStringsComplement => GateErrorKind.PropertyOfStringsComplement,
+        ParseErrorKind.InvalidProperty => GateErrorKind.InvalidProperty,
+        ParseErrorKind.ClassNestingLimit => GateErrorKind.ClassNestingLimit,
+        _ => GateErrorKind.InvalidCharacterClass,
+    }
+    return make_error(kind, base + error.offset, 1, error.message())
+}
+
+impl GrammarClassParser {
+    fn peek(self) -> i64 {
+        return byte_at(self.source, self.pos)
+    }
+
+    fn peek_next(self) -> i64 {
+        return byte_at(self.source, self.pos + 1)
+    }
+
+    fn at_end(self) -> bool {
+        return self.pos >= self.length
+    }
+
+    fn advance(mut self, count: i64) -> void {
+        self.pos += count
+    }
+
+    fn fail(self, kind: GateErrorKind, message: String) -> GateError {
+        return make_error(kind, self.pos, 1, message)
+    }
+
+    fn read_hex(mut self, count: i64) -> Result[i64, GateError] {
+        let start = self.pos
+        let mut value = 0
+        let mut index = 0
+        while index < count {
+            let digit = gg_hex_value(self.peek())
+            if digit < 0 {
+                self.pos = start
+                return Err(self.fail(
+                    GateErrorKind.InvalidUnicodeEscape,
+                    "incomplete hexadecimal escape",
+                ))
+            }
+            value = (value << 4) | digit
+            self.advance(1)
+            index += 1
+        }
+        return Ok(value)
+    }
+
+    fn read_unicode_escape(mut self) -> Result[i64, GateError] {
+        if self.peek() == 123 {
+            if self.mode == RegexpMode.Legacy {
+                return Err(self.fail(
+                    GateErrorKind.InvalidUnicodeEscape,
+                    "code-point escapes require u or v mode",
+                ))
+            }
+            self.advance(1)
+            let mut value = 0
+            let mut digits = 0
+            while self.peek() != 125 {
+                let digit = gg_hex_value(self.peek())
+                if digit < 0 {
+                    return Err(self.fail(
+                        GateErrorKind.InvalidUnicodeEscape,
+                        "invalid code-point escape",
+                    ))
+                }
+                if value > (MAX_CODE_POINT >> 4) {
+                    return Err(self.fail(
+                        GateErrorKind.InvalidUnicodeEscape,
+                        "code-point escape exceeds U+10FFFF",
+                    ))
+                }
+                value = (value << 4) | digit
+                if value > MAX_CODE_POINT {
+                    return Err(self.fail(
+                        GateErrorKind.InvalidUnicodeEscape,
+                        "code-point escape exceeds U+10FFFF",
+                    ))
+                }
+                digits += 1
+                self.advance(1)
+            }
+            if digits == 0 {
+                return Err(self.fail(
+                    GateErrorKind.InvalidUnicodeEscape,
+                    "empty code-point escape",
+                ))
+            }
+            self.advance(1)
+            return Ok(value)
+        }
+        return self.read_hex(4)
+    }
+
+    fn make_atom(self, set: ClassSet, single: i64, is_single: bool) -> GrammarClassAtom {
+        return GrammarClassAtom { set: set, single: single, is_single: is_single }
+    }
+
+    fn single_atom(self, code: i64) -> GrammarClassAtom {
+        return self.make_atom(set_from_code(code), code, true)
+    }
+
+    fn property_atom(mut self, start: i64) -> Result[GrammarClassAtom, GateError] {
+        let escape = parse_property_at(self.source, start, false, false) catch |error| {
+            return Err(error)
+        }
+        if escape.kind == UnicodePropertyKind.String {
+            return Err(make_error(
+                GateErrorKind.InvalidProperty,
+                start,
+                escape.consumed(),
+                "a property of strings requires v mode and a v-mode class",
+            ))
+        }
+        let resolved = try resolve_property(escape, RegexpMode.Unicode, self.ignore_case)
+        self.pos = escape.end
+        return Ok(self.make_atom(resolved, 0, false))
+    }
+
+    fn class_escape_atom(mut self, escaped: i64) -> Result[GrammarClassAtom, GateError] {
+        let base = if escaped == 100 || escaped == 68 {
+            ascii_digit_class()
+        } else if escaped == 119 || escaped == 87 {
+            ascii_word_class()
+        } else {
+            ecmascript_space_class()
+        }
+        let folded = fold_unicode_class(base, self.ignore_case)
+        if escaped == 68 || escaped == 87 || escaped == 83 {
+            let complement = folded.complement() catch |_| {
+                return Err(self.fail(
+                    GateErrorKind.InvalidCharacterClass,
+                    "class escape complement failed",
+                ))
+            }
+            return Ok(self.make_atom(complement, 0, false))
+        }
+        return Ok(self.make_atom(folded, 0, false))
+    }
+
+    fn legacy_octal(mut self, first: i64) -> i64 {
+        let mut value = first - 48
+        let mut count = 1
+        while count < 3 {
+            let code = self.peek()
+            if code < 48 || code > 55 {
+                break
+            }
+            value = value * 8 + code - 48
+            self.advance(1)
+            count += 1
+        }
+        return value
+    }
+
+    fn parse_escape_atom(mut self) -> Result[GrammarClassAtom, GateError] {
+        let start = self.pos
+        self.advance(1)
+        if self.at_end() {
+            return Err(self.fail(
+                GateErrorKind.InvalidEscape,
+                "trailing backslash in character class",
+            ))
+        }
+        let escaped = self.peek()
+        self.advance(1)
+        if (escaped == 112 || escaped == 80) && self.mode != RegexpMode.Legacy {
+            return self.property_atom(start)
+        }
+        if escaped == 98 {
+            return Ok(self.single_atom(8))
+        }
+        if escaped == 100 || escaped == 68 || escaped == 115 ||
+        escaped == 83 || escaped == 119 || escaped == 87 {
+            return self.class_escape_atom(escaped)
+        }
+        if escaped == 102 {
+            return Ok(self.single_atom(12))
+        }
+        if escaped == 110 {
+            return Ok(self.single_atom(10))
+        }
+        if escaped == 114 {
+            return Ok(self.single_atom(13))
+        }
+        if escaped == 116 {
+            return Ok(self.single_atom(9))
+        }
+        if escaped == 118 {
+            return Ok(self.single_atom(11))
+        }
+        if escaped == 99 {
+            let letter = self.peek()
+            if (letter >= 65 && letter <= 90) || (letter >= 97 && letter <= 122) {
+                self.advance(1)
+                return Ok(self.single_atom(letter & 0x1f))
+            }
+            if self.mode == RegexpMode.Legacy {
+                return Ok(self.single_atom(99))
+            }
+            return Err(self.fail(
+                GateErrorKind.InvalidUnicodeEscape,
+                "control escape requires an ASCII letter",
+            ))
+        }
+        if escaped == 48 {
+            if self.mode == RegexpMode.Legacy {
+                let code = self.legacy_octal(48)
+                return Ok(self.single_atom(code))
+            }
+            if decimal_digit(self.peek()) {
+                return Err(self.fail(
+                    GateErrorKind.InvalidEscape,
+                    "\\0 cannot be followed by a decimal digit",
+                ))
+            }
+            return Ok(self.single_atom(0))
+        }
+        if escaped >= 49 && escaped <= 57 {
+            if self.mode == RegexpMode.Legacy {
+                if escaped <= 55 {
+                    let code = self.legacy_octal(escaped)
+                    return Ok(self.single_atom(code))
+                }
+                return Ok(self.single_atom(escaped))
+            }
+            return Err(self.fail(
+                GateErrorKind.InvalidEscape,
+                "decimal escapes are not allowed in a Unicode character class",
+            ))
+        }
+        if escaped == 120 {
+            let saved = self.pos
+            match self.read_hex(2) {
+                Ok(code) => {
+                    return Ok(self.single_atom(code))
+                },
+                Err(error) => {
+                    if self.mode != RegexpMode.Legacy {
+                        return Err(error)
+                    }
+                    self.pos = saved
+                    return Ok(self.single_atom(120))
+                },
+            }
+        }
+        if escaped == 117 {
+            let saved = self.pos
+            match self.read_unicode_escape() {
+                Ok(code) => {
+                    return Ok(self.single_atom(code))
+                },
+                Err(error) => {
+                    if self.mode != RegexpMode.Legacy {
+                        return Err(error)
+                    }
+                    self.pos = saved
+                    return Ok(self.single_atom(117))
+                },
+            }
+        }
+        if self.mode == RegexpMode.Legacy {
+            return Ok(self.single_atom(escaped))
+        }
+        if escaped == 45 || escaped == 47 || is_syntax_character(escaped) {
+            return Ok(self.single_atom(escaped))
+        }
+        return Err(self.fail(
+            GateErrorKind.InvalidEscape,
+            "invalid identity escape in Unicode character class",
+        ))
+    }
+
+    fn parse_atom(mut self) -> Result[GrammarClassAtom, GateError] {
+        if self.peek() == 92 {
+            return self.parse_escape_atom()
+        }
+        let scalar = scalar_at(self.source, self.pos)
+        if scalar.width <= 0 {
+            return Err(self.fail(
+                GateErrorKind.InvalidCharacterClass,
+                "invalid scalar in character class",
+            ))
+        }
+        self.advance(scalar.width)
+        return Ok(self.single_atom(scalar.code))
+    }
+
+    fn union_atom(
+        mut self,
+        accumulated: ClassSet,
+        atom: GrammarClassAtom,
+    ) -> ClassSet {
+        let folded = fold_unicode_class(atom.set, self.ignore_case)
+        return accumulated.union(folded)
+    }
+
+    fn parse(mut self) -> Result[ClassSet, GateError] {
+        if self.peek() != 91 {
+            return Err(self.fail(
+                GateErrorKind.InvalidCharacterClass,
+                "expected a character class",
+            ))
+        }
+        self.advance(1)
+        let negated = self.peek() == 94
+        if negated {
+            self.advance(1)
+        }
+        let mut accumulated = empty()
+        errdefer accumulated.destroy()
+        while !self.at_end() && self.peek() != 93 {
+            if self.peek() == 45 {
+                self.advance(1)
+                accumulated = self.union_atom(accumulated, self.single_atom(45))
+                continue
+            }
+            let first = try self.parse_atom()
+            if self.peek() == 45 && self.peek_next() != 93 && self.pos + 1 < self.length {
+                self.advance(1)
+                let last = try self.parse_atom()
+                if first.is_single && last.is_single {
+                    let first_set = first.set
+                    let last_set = last.set
+                    first_set.destroy()
+                    last_set.destroy()
+                    if first.single > last.single {
+                        return Err(self.fail(
+                            GateErrorKind.InvalidRange,
+                            "character range is out of order",
+                        ))
+                    }
+                    let range = from_range(first.single, last.single)
+                    accumulated = self.union_atom(accumulated, self.make_atom(range, 0, false))
+                } else if self.mode == RegexpMode.Legacy {
+                    accumulated = self.union_atom(accumulated, first)
+                    accumulated = self.union_atom(accumulated, self.single_atom(45))
+                    accumulated = self.union_atom(accumulated, last)
+                } else {
+                    first.set.destroy()
+                    last.set.destroy()
+                    return Err(self.fail(
+                        GateErrorKind.InvalidCharacterClass,
+                        "Unicode class ranges require single-character endpoints",
+                    ))
+                }
+            } else {
+                accumulated = self.union_atom(accumulated, first)
+            }
+        }
+        if self.at_end() {
+            return Err(self.fail(
+                GateErrorKind.UnclosedClass,
+                "unclosed character class",
+            ))
+        }
+        self.advance(1)
+        if negated {
+            let inverted = accumulated.complement() catch |_| {
+                return Err(self.fail(
+                    GateErrorKind.InvalidCharacterClass,
+                    "character class complement failed",
+                ))
+            }
+            return Ok(inverted)
+        }
+        return Ok(accumulated)
+    }
+}
+
+fn resolve_class_with_flags(
+    source: String,
+    flags: RegexpFlags,
+) -> Result[ClassSet, GateError] {
+    if source == "" || byte_at(source, 0) != 91 {
+        return Err(make_error(
+            GateErrorKind.InvalidCharacterClass,
+            0,
+            0,
+            "expected a character class",
+        ))
+    }
+    if flags.mode() == RegexpMode.UnicodeSets {
+        let parsed = parse_class_set(source, flags.source) catch |error| {
+            return Err(vset_error(error, 0))
+        }
+        return Ok(parsed)
+    }
+    let mut parser = GrammarClassParser {
+        source: source,
+        length: byte_len(source),
+        pos: 0,
+        mode: flags.mode(),
+        ignore_case: flags.ignore_case,
+    }
+    let parsed = try parser.parse()
+    if parser.pos != parser.length {
+        parsed.destroy()
+        return Err(make_error(
+            GateErrorKind.InvalidCharacterClass,
+            parser.pos,
+            parser.length - parser.pos,
+            "unexpected data after the character class",
+        ))
+    }
+    return Ok(parsed)
+}
+
+pub fn resolve_character_class(
+    source: String,
+    flags_text: String,
+) -> Result[ClassSet, GateError] {
+    let flags = try parse_regexp_flags(flags_text)
+    return resolve_class_with_flags(source, flags)
+}
+
+pub fn parse_class(
+    source: String,
+    flags_text: String,
+) -> Result[ClassSet, GateError] {
+    return resolve_character_class(source, flags_text)
+}
+
+pub fn validate_character_class(
+    source: String,
+    flags_text: String,
+) -> Result[void, GateError] {
+    let set = try resolve_character_class(source, flags_text)
+    set.destroy()
+    return Ok(void)
+}
+
+pub fn parse_unicode_property(
+    text: String,
+    flags_text: String,
+) -> Result[UnicodePropertyEscape, GateError] {
+    let flags = try parse_regexp_flags(flags_text)
+    if !flags.mode().is_unicode() {
+        return Err(make_error(
+            GateErrorKind.InvalidProperty,
+            0,
+            byte_len(text),
+            "Unicode property escapes require u or v mode",
+        ))
+    }
+    return parse_property_at(text, 0, flags.mode().is_unicode_sets(), true)
+}
+
+pub fn resolve_property_escape(
+    text: String,
+    flags_text: String,
+) -> Result[ClassSet, GateError] {
+    let flags = try parse_regexp_flags(flags_text)
+    if !flags.mode().is_unicode() {
+        return Err(make_error(
+            GateErrorKind.InvalidProperty,
+            0,
+            byte_len(text),
+            "Unicode property escapes require u or v mode",
+        ))
+    }
+    let escape = try parse_property_at(
+        text,
+        0,
+        flags.mode().is_unicode_sets(),
+        true,
+    )
+    return resolve_property(escape, flags.mode(), flags.ignore_case)
+}
+
+pub fn class_matches_code_point(
+    values: ClassSet,
+    mode: RegexpMode,
+    ignore_case: bool,
+    code: i64,
+) -> bool {
+    return values.matches_code_point(code, ignore_case)
+}
+
+pub fn class_matches_string(
+    values: ClassSet,
+    mode: RegexpMode,
+    ignore_case: bool,
+    text: String,
+) -> bool {
+    if mode != RegexpMode.UnicodeSets && count(text) != 1 {
+        return false
+    }
+    return values.matches_string(text, ignore_case)
+}
+
+fn class_end(source: String, start: i64, mode: RegexpMode) -> Result[i64, GateError] {
+    let length = byte_len(source)
+    let mut pos = start + 1
+    let mut depth = 1
+    while pos < length {
+        let code = byte_at(source, pos)
+        if code == 92 {
+            pos += 1
+            if pos >= length {
+                break
+            }
+            let escaped = byte_at(source, pos)
+            pos += 1
+            if (escaped == 113 || escaped == 112 || escaped == 80 ||
+                escaped == 117) && pos < length && byte_at(source, pos) == 123 {
+                    let mut braces = 1
+                    pos += 1
+                    while pos < length && braces > 0 {
+                        let inner = byte_at(source, pos)
+                        if inner == 92 {
+                            pos += 2
+                            continue
+                        }
+                        if inner == 123 {
+                            braces += 1
+                        } else if inner == 125 {
+                            braces -= 1
+                        }
+                        pos += 1
+                    }
+                }
+            continue
+        }
+        if code == 91 && mode == RegexpMode.UnicodeSets {
+            depth += 1
+            pos += 1
+            continue
+        }
+        if code == 93 {
+            depth -= 1
+            pos += 1
+            if depth == 0 {
+                return Ok(pos)
+            }
+            continue
+        }
+        let scalar = scalar_at(source, pos)
+        pos += if scalar.width > 0 { scalar.width } else { 1 }
+    }
+    return Err(make_error(
+        GateErrorKind.UnclosedClass,
+        start,
+        length - start,
+        "unclosed character class",
+    ))
+}
+
+fn name_paths_conflict(left: Vec[i64], right: Vec[i64]) -> bool {
+    let mut left_index = 0
+    while left_index + 1 < left.len() {
+        let branch = left.iter_get(left_index)
+        let alternative = left.iter_get(left_index + 1)
+        let mut right_index = 0
+        while right_index + 1 < right.len() {
+            if right.iter_get(right_index) == branch &&
+            right.iter_get(right_index + 1) != alternative {
+                return true
+            }
+            right_index += 2
+        }
+        left_index += 2
+    }
+    return false
+}
+
+impl PatternParser {
+    fn peek(self) -> i64 {
+        return byte_at(self.source, self.pos)
+    }
+
+    fn peek_next(self) -> i64 {
+        return byte_at(self.source, self.pos + 1)
+    }
+
+    fn at_end(self) -> bool {
+        return self.pos >= self.length
+    }
+
+    fn advance(mut self, count: i64) -> void {
+        self.pos += count
+    }
+
+    fn fail(self, kind: GateErrorKind, message: String) -> GateError {
+        return make_error(kind, self.pos, 1, message)
+    }
+
+    fn begin_branch(mut self, disjunction: i64, alternative: i64) -> void {
+        self.branches.push(disjunction)
+        self.branches.push(alternative)
+    }
+
+    fn end_branch(mut self) -> void {
+        let _ = self.branches.pop()
+        let _ = self.branches.pop()
+    }
+
+    fn add_name(mut self, name: String, offset: i64) -> Result[void, GateError] {
+        let mut index = 0
+        while index < self.name_captures.len() {
+            let capture = self.name_captures.iter_get(index)
+            if capture.name == name &&
+            !name_paths_conflict(capture.choices, self.branches) {
+                return Err(make_error(
+                    GateErrorKind.DuplicateNamedCapture,
+                    offset,
+                    byte_len(name),
+                    "duplicate named capture group",
+                ))
+            }
+            index += 1
+        }
+        let choices = Vec[i64].with_capacity(self.branches.len())
+        index = 0
+        while index < self.branches.len() {
+            choices.push(self.branches.iter_get(index))
+            index += 1
+        }
+        self.name_captures.push(NameCapture {
+            name: name,
+            offset: offset,
+            choices: choices,
+        })
+        return Ok(void)
+    }
+
+    fn parse_group_name(mut self, start: i64) -> Result[String, GateError] {
+        let values = Vec[i64].with_capacity(8)
+        errdefer values.destroy()
+        let mut first = true
+        while !self.at_end() && self.peek() != 62 {
+            let code = if self.peek() == 92 {
+                self.advance(1)
+                if self.peek() != 117 {
+                    return Err(make_error(
+                        GateErrorKind.InvalidNamedCapture,
+                        self.pos,
+                        1,
+                        "capture group names only support Unicode escapes",
+                    ))
+                }
+                self.advance(1)
+                let value = self.read_unicode_escape() catch |error| {
+                    return Err(error)
+                }
+                value
+            } else {
+                let scalar = scalar_at(self.source, self.pos)
+                if scalar.width <= 0 {
+                    return Err(make_error(
+                        GateErrorKind.InvalidNamedCapture,
+                        self.pos,
+                        1,
+                        "invalid scalar in capture group name",
+                    ))
+                }
+                self.advance(scalar.width)
+                scalar.code
+            }
+            let valid = if first {
+                code == 36 || code == 95 || matches_property(code, "ID_Start")
+            } else {
+                code == 36 || code == 95 || matches_property(code, "ID_Continue")
+            }
+            if !valid {
+                return Err(make_error(
+                    GateErrorKind.InvalidNamedCapture,
+                    start,
+                    self.pos - start,
+                    "invalid capture group name",
+                ))
+            }
+            values.push(code)
+            first = false
+        }
+        if self.at_end() || self.peek() != 62 {
+            return Err(make_error(
+                GateErrorKind.InvalidNamedCapture,
+                start,
+                self.pos - start,
+                "capture group name is missing `>`",
+            ))
+        }
+        if first {
+            return Err(make_error(
+                GateErrorKind.InvalidNamedCapture,
+                start,
+                0,
+                "capture group name must not be empty",
+            ))
+        }
+        self.advance(1)
+        return Ok(from_code_points(values))
+    }
+
+    fn read_hex_digits(mut self, count: i64) -> Result[i64, GateError] {
+        let start = self.pos
+        let mut value = 0
+        let mut index = 0
+        while index < count {
+            let digit = gg_hex_value(self.peek())
+            if digit < 0 {
+                return Err(make_error(
+                    GateErrorKind.InvalidUnicodeEscape,
+                    start,
+                    self.pos - start,
+                    "incomplete hexadecimal escape",
+                ))
+            }
+            value = (value << 4) | digit
+            self.advance(1)
+            index += 1
+        }
+        return Ok(value)
+    }
+
+    fn read_unicode_escape(mut self) -> Result[i64, GateError] {
+        if self.peek() == 123 {
+            self.advance(1)
+            let mut value = 0
+            let mut digits = 0
+            while self.peek() != 125 {
+                let digit = gg_hex_value(self.peek())
+                if digit < 0 {
+                    return Err(make_error(
+                        GateErrorKind.InvalidUnicodeEscape,
+                        self.pos,
+                        1,
+                        "invalid code-point escape",
+                    ))
+                }
+                if value > (MAX_CODE_POINT >> 4) {
+                    return Err(make_error(
+                        GateErrorKind.InvalidUnicodeEscape,
+                        self.pos,
+                        1,
+                        "code-point escape exceeds U+10FFFF",
+                    ))
+                }
+                value = (value << 4) | digit
+                if value > MAX_CODE_POINT {
+                    return Err(make_error(
+                        GateErrorKind.InvalidUnicodeEscape,
+                        self.pos,
+                        1,
+                        "code-point escape exceeds U+10FFFF",
+                    ))
+                }
+                digits += 1
+                self.advance(1)
+            }
+            if digits == 0 {
+                return Err(make_error(
+                    GateErrorKind.InvalidUnicodeEscape,
+                    self.pos,
+                    1,
+                    "empty code-point escape",
+                ))
+            }
+            self.advance(1)
+            return Ok(value)
+        }
+        return self.read_hex_digits(4)
+    }
+
+    fn parse_group(mut self) -> Result[GroupKind, GateError] {
+        let group_start = self.pos
+        self.advance(1)
+        if self.depth >= MAX_PATTERN_DEPTH {
+            return Err(make_error(
+                GateErrorKind.PatternTooDeep,
+                group_start,
+                1,
+                "pattern group nesting exceeds 256 levels",
+            ))
+        }
+        self.depth += 1
+        defer {
+            self.depth -= 1
+        }
+        let mut kind = GroupKind.Capturing
+        if self.peek() == 63 {
+            self.advance(1)
+            let marker = self.peek()
+            if marker == 58 {
+                self.advance(1)
+                kind = GroupKind.NonCapturing
+            } else if marker == 61 || marker == 33 {
+                self.advance(1)
+                kind = GroupKind.Lookahead
+            } else if marker == 60 {
+                self.advance(1)
+                let after = self.peek()
+                if after == 61 || after == 33 {
+                    self.advance(1)
+                    kind = GroupKind.Lookbehind
+                } else {
+                    let name = try self.parse_group_name(self.pos)
+                    try self.add_name(name, group_start)
+                    self.named_groups += 1
+                    self.capturing_groups += 1
+                    kind = GroupKind.Capturing
+                }
+            } else {
+                return Err(make_error(
+                    GateErrorKind.InvalidGroup,
+                    group_start,
+                    self.pos - group_start + 1,
+                    "invalid group prefix",
+                ))
+            }
+        } else {
+            self.capturing_groups += 1
+        }
+        try self.parse_disjunction(true)
+        if self.at_end() || self.peek() != 41 {
+            return Err(make_error(
+                GateErrorKind.UnclosedGroup,
+                group_start,
+                self.pos - group_start,
+                "unclosed group",
+            ))
+        }
+        self.advance(1)
+        return Ok(kind)
+    }
+
+    fn parse_named_reference(mut self, start: i64) -> Result[void, GateError] {
+        if self.peek() != 60 {
+            return Err(make_error(
+                GateErrorKind.InvalidEscape,
+                start,
+                self.pos - start,
+                "invalid named backreference",
+            ))
+        }
+        self.advance(1)
+        let name = try self.parse_group_name(self.pos)
+        self.named_refs.push(NamedReference { name: name, offset: start })
+        return Ok(void)
+    }
+
+    fn parse_decimal_reference(mut self, start: i64, first: i64) -> Result[void, GateError] {
+        let mut value = first - 48
+        while decimal_digit(self.peek()) {
+            let digit = self.peek() - 48
+            if value > 922337203685477580 {
+                value = 9223372036854775807
+            } else {
+                value = value * 10 + digit
+            }
+            self.advance(1)
+        }
+        if self.mode.is_unicode() {
+            self.decimal_refs.push(DecimalReference { value: value, offset: start })
+        }
+        return Ok(void)
+    }
+
+    fn parse_escape_atom(mut self) -> Result[void, GateError] {
+        let start = self.pos
+        self.advance(1)
+        if self.at_end() {
+            return Err(make_error(
+                GateErrorKind.InvalidEscape,
+                start,
+                1,
+                "trailing backslash",
+            ))
+        }
+        let escaped = self.peek()
+        self.advance(1)
+        if escaped == 112 || escaped == 80 {
+            if self.mode == RegexpMode.Legacy {
+                return Ok(void)
+            }
+            let property = parse_property_at(
+                self.source,
+                start,
+                self.mode.is_unicode_sets(),
+                false,
+            ) catch |error| {
+                return Err(error)
+            }
+            self.pos = property.end
+            if property.kind == UnicodePropertyKind.String {
+                self.has_properties_of_strings = true
+                if self.mode != RegexpMode.UnicodeSets {
+                    return Err(make_error(
+                        GateErrorKind.InvalidProperty,
+                        start,
+                        property.consumed(),
+                        "a property of strings requires v mode",
+                    ))
+                }
+            }
+            return Ok(void)
+        }
+        if escaped == 100 || escaped == 68 || escaped == 115 ||
+        escaped == 83 || escaped == 119 || escaped == 87 {
+            return Ok(void)
+        }
+        if escaped == 107 {
+            if self.mode == RegexpMode.Legacy {
+                return Ok(void)
+            }
+            return self.parse_named_reference(start)
+        }
+        if escaped >= 49 && escaped <= 57 {
+            return self.parse_decimal_reference(start, escaped)
+        }
+        if escaped == 48 {
+            if self.mode.is_unicode() && decimal_digit(self.peek()) {
+                return Err(make_error(
+                    GateErrorKind.InvalidEscape,
+                    start,
+                    2,
+                    "\\0 cannot be followed by a decimal digit",
+                ))
+            }
+            if self.mode == RegexpMode.Legacy {
+                let mut count = 0
+                while count < 2 {
+                    let code = self.peek()
+                    if code < 48 || code > 55 {
+                        break
+                    }
+                    self.advance(1)
+                    count += 1
+                }
+            }
+            return Ok(void)
+        }
+        if escaped == 99 {
+            let letter = self.peek()
+            if (letter >= 65 && letter <= 90) || (letter >= 97 && letter <= 122) {
+                self.advance(1)
+                return Ok(void)
+            }
+            if self.mode == RegexpMode.Legacy {
+                return Ok(void)
+            }
+            return Err(make_error(
+                GateErrorKind.InvalidUnicodeEscape,
+                start,
+                2,
+                "control escape requires an ASCII letter",
+            ))
+        }
+        if escaped == 102 || escaped == 110 || escaped == 114 ||
+        escaped == 116 || escaped == 118 {
+            return Ok(void)
+        }
+        if escaped == 120 {
+            let saved = self.pos
+            match self.read_hex_digits(2) {
+                Ok(_) => {
+                    return Ok(void)
+                },
+                Err(error) => {
+                    if self.mode != RegexpMode.Legacy {
+                        return Err(error)
+                    }
+                    self.pos = saved
+                    return Ok(void)
+                },
+            }
+        }
+        if escaped == 117 {
+            let saved = self.pos
+            match self.read_unicode_escape() {
+                Ok(_) => {
+                    return Ok(void)
+                },
+                Err(error) => {
+                    if self.mode != RegexpMode.Legacy {
+                        return Err(error)
+                    }
+                    self.pos = saved
+                    return Ok(void)
+                },
+            }
+        }
+        if self.mode == RegexpMode.Legacy {
+            return Ok(void)
+        }
+        if escaped == 47 || is_syntax_character(escaped) {
+            return Ok(void)
+        }
+        return Err(make_error(
+            GateErrorKind.InvalidEscape,
+            start,
+            2,
+            "invalid identity escape in Unicode pattern",
+        ))
+    }
+
+    fn parse_class(mut self) -> Result[void, GateError] {
+        let start = self.pos
+        let end = try class_end(self.source, start, self.mode)
+        let source = slice(self.source, start, end)
+        let set = resolve_class_with_flags(source, self.flags) catch |error| {
+            return Err(make_error(
+                error.kind,
+                start + error.offset,
+                error.length,
+                error.message,
+            ))
+        }
+        if set.string_len() > 0 {
+            self.has_properties_of_strings = true
+        }
+        set.destroy()
+        self.character_classes += 1
+        self.pos = end
+        return Ok(void)
+    }
+
+    fn quantifier_start(self) -> bool {
+        let code = self.peek()
+        if code == 42 || code == 43 || code == 63 {
+            return true
+        }
+        if code == 123 {
+            let status = brace_quantifier(self.source, self.pos, true)
+            return status.kind != BraceQuantifierKind.None
+        }
+        return false
+    }
+
+    fn reject_repeated_quantifier(mut self) -> Result[void, GateError] {
+        let code = self.peek()
+        if code == 42 || code == 43 || code == 63 {
+            return Err(make_error(
+                GateErrorKind.NothingToRepeat,
+                self.pos,
+                1,
+                "nothing to repeat",
+            ))
+        }
+        if code == 123 {
+            let status = brace_quantifier(self.source, self.pos, true)
+            if status.kind == BraceQuantifierKind.Valid ||
+            status.kind == BraceQuantifierKind.InvalidOrder {
+                return Err(make_error(
+                    GateErrorKind.NothingToRepeat,
+                    self.pos,
+                    1,
+                    "nothing to repeat",
+                ))
+            }
+        }
+        return Ok(void)
+    }
+
+    fn parse_quantifier(mut self) -> Result[void, GateError] {
+        let code = self.peek()
+        if code == 42 || code == 43 || code == 63 {
+            self.advance(1)
+            if self.peek() == 63 {
+                self.advance(1)
+            }
+            return self.reject_repeated_quantifier()
+        }
+        if code == 123 {
+            let status = brace_quantifier(self.source, self.pos, true)
+            if status.kind == BraceQuantifierKind.Valid {
+                self.advance(status.end - self.pos)
+                if self.peek() == 63 {
+                    self.advance(1)
+                }
+                return self.reject_repeated_quantifier()
+            }
+            if status.kind == BraceQuantifierKind.InvalidOrder {
+                return Err(make_error(
+                    GateErrorKind.InvalidQuantifier,
+                    self.pos,
+                    status.end - self.pos,
+                    "quantifier maximum is smaller than its minimum",
+                ))
+            }
+            if status.kind == BraceQuantifierKind.Incomplete && self.mode.is_unicode() {
+                return Err(make_error(
+                    GateErrorKind.IncompleteQuantifier,
+                    self.pos,
+                    status.end - self.pos,
+                    "incomplete braced quantifier",
+                ))
+            }
+        }
+        return Ok(void)
+    }
+
+    fn parse_assertion(mut self) -> Result[void, GateError] {
+        if self.quantifier_start() {
+            return Err(make_error(
+                GateErrorKind.InvalidQuantifier,
+                self.pos,
+                1,
+                "assertions cannot be quantified",
+            ))
+        }
+        return Ok(void)
+    }
+
+    fn parse_term(mut self) -> Result[void, GateError] {
+        let code = self.peek()
+        if code == 94 || code == 36 {
+            self.advance(1)
+            return self.parse_assertion()
+        }
+        if code == 40 {
+            let kind = try self.parse_group()
+            let assertion = kind == GroupKind.Lookahead || kind == GroupKind.Lookbehind
+            if !assertion {
+                return self.parse_quantifier()
+            }
+            if kind == GroupKind.Lookahead && self.mode == RegexpMode.Legacy {
+                return self.parse_quantifier()
+            }
+            return self.parse_assertion()
+        }
+        if code == 91 {
+            try self.parse_class()
+            return self.parse_quantifier()
+        }
+        if code == 92 {
+            if self.peek_next() == 98 || self.peek_next() == 66 {
+                self.advance(2)
+                return self.parse_assertion()
+            }
+            try self.parse_escape_atom()
+            return self.parse_quantifier()
+        }
+        if code == 42 || code == 43 || code == 63 {
+            return Err(make_error(
+                GateErrorKind.NothingToRepeat,
+                self.pos,
+                1,
+                "nothing to repeat",
+            ))
+        }
+        if code == 123 {
+            let status = brace_quantifier(self.source, self.pos, false)
+            if status.kind != BraceQuantifierKind.None {
+                if self.mode.is_unicode() {
+                    if status.kind == BraceQuantifierKind.Incomplete {
+                        return Err(make_error(
+                            GateErrorKind.LoneQuantifier,
+                            self.pos,
+                            status.end - self.pos,
+                            "lone quantifier bracket",
+                        ))
+                    }
+                    return Err(make_error(
+                        GateErrorKind.NothingToRepeat,
+                        self.pos,
+                        status.end - self.pos,
+                        "nothing to repeat",
+                    ))
+                }
+                if status.kind == BraceQuantifierKind.Valid ||
+                status.kind == BraceQuantifierKind.InvalidOrder {
+                    return Err(make_error(
+                        GateErrorKind.NothingToRepeat,
+                        self.pos,
+                        1,
+                        "nothing to repeat",
+                    ))
+                }
+            }
+            if self.mode.is_unicode() {
+                return Err(make_error(
+                    GateErrorKind.LoneQuantifier,
+                    self.pos,
+                    1,
+                    "lone quantifier bracket",
+                ))
+            }
+            self.advance(1)
+            return Ok(void)
+        }
+        if code == 125 || code == 93 {
+            if self.mode.is_unicode() {
+                return Err(make_error(
+                    GateErrorKind.LoneQuantifier,
+                    self.pos,
+                    1,
+                    "lone quantifier bracket",
+                ))
+            }
+            self.advance(1)
+            return self.parse_quantifier()
+        }
+        if code == 41 {
+            return Err(make_error(
+                GateErrorKind.UnmatchedGroup,
+                self.pos,
+                1,
+                "unmatched closing parenthesis",
+            ))
+        }
+        if code == 124 {
+            return Ok(void)
+        }
+        if code < 0 {
+            return Err(make_error(
+                GateErrorKind.InvalidPattern,
+                self.pos,
+                1,
+                "unexpected end of pattern",
+            ))
+        }
+        if code == 46 {
+            self.advance(1)
+        } else {
+            let scalar = scalar_at(self.source, self.pos)
+            if scalar.width <= 0 {
+                return Err(make_error(
+                    GateErrorKind.InvalidPattern,
+                    self.pos,
+                    1,
+                    "invalid scalar in pattern",
+                ))
+            }
+            self.advance(scalar.width)
+        }
+        return self.parse_quantifier()
+    }
+
+    fn parse_alternative(mut self, in_group: bool) -> Result[void, GateError] {
+        while !self.at_end() {
+            let code = self.peek()
+            if code == 124 {
+                break
+            }
+            if code == 41 {
+                if in_group {
+                    break
+                }
+                return Err(make_error(
+                    GateErrorKind.UnmatchedGroup,
+                    self.pos,
+                    1,
+                    "unmatched closing parenthesis",
+                ))
+            }
+            try self.parse_term()
+        }
+        return Ok(void)
+    }
+
+    fn parse_disjunction(mut self, in_group: bool) -> Result[void, GateError] {
+        let disjunction = self.next_disjunction
+        self.next_disjunction += 1
+        let mut alternative = 0
+        self.begin_branch(disjunction, alternative)
+        try self.parse_alternative(in_group)
+        self.end_branch()
+        while self.peek() == 124 {
+            self.advance(1)
+            alternative += 1
+            self.begin_branch(disjunction, alternative)
+            try self.parse_alternative(in_group)
+            self.end_branch()
+        }
+        return Ok(void)
+    }
+}
+
+fn validate_pattern_body(
+    source: String,
+    flags: RegexpFlags,
+) -> Result[ParsedPattern, GateError] {
+    let name_captures = Vec[NameCapture].new()
+    defer {
+        let mut capture_index = 0
+        while capture_index < name_captures.len() {
+            let capture = name_captures.iter_get(capture_index)
+            capture.choices.destroy()
+            capture_index += 1
+        }
+        name_captures.destroy()
+    }
+    let branches = Vec[i64].new()
+    defer branches.destroy()
+    let decimal_refs = Vec[DecimalReference].new()
+    defer decimal_refs.destroy()
+    let named_refs = Vec[NamedReference].new()
+    defer named_refs.destroy()
+    let mut parser = PatternParser {
+        source: source,
+        length: byte_len(source),
+        pos: 0,
+        flags: flags,
+        mode: flags.mode(),
+        depth: 0,
+        capturing_groups: 0,
+        named_groups: 0,
+        character_classes: 0,
+        has_properties_of_strings: false,
+        name_captures: name_captures,
+        decimal_refs: decimal_refs,
+        named_refs: named_refs,
+        branches: branches,
+        next_disjunction: 0,
+    }
+    try parser.parse_disjunction(false)
+    if parser.pos != parser.length {
+        return Err(make_error(
+            GateErrorKind.InvalidPattern,
+            parser.pos,
+            parser.length - parser.pos,
+            "unexpected trailing pattern data",
+        ))
+    }
+    if flags.mode().is_unicode() {
+        let mut index = 0
+        while index < parser.decimal_refs.len() {
+            let reference = parser.decimal_refs.iter_get(index)
+            if reference.value <= 0 || reference.value > parser.capturing_groups {
+                return Err(make_error(
+                    GateErrorKind.InvalidBackreference,
+                    reference.offset,
+                    1 + decimal_digits(reference.value),
+                    "backreference does not name an existing capture group",
+                ))
+            }
+            index += 1
+        }
+        index = 0
+        while index < parser.named_refs.len() {
+            let reference = parser.named_refs.iter_get(index)
+            let mut found = false
+            let mut name_index = 0
+            while name_index < parser.name_captures.len() {
+                if parser.name_captures.iter_get(name_index).name == reference.name {
+                    found = true
+                    break
+                }
+                name_index += 1
+            }
+            if !found {
+                return Err(make_error(
+                    GateErrorKind.InvalidNamedCaptureReference,
+                    reference.offset,
+                    1,
+                    "named backreference does not name an existing capture group",
+                ))
+            }
+            index += 1
+        }
+    }
+    return Ok(ParsedPattern {
+        source: source,
+        flags: flags,
+        mode: flags.mode(),
+        capturing_groups: parser.capturing_groups,
+        named_groups: parser.named_groups,
+        character_classes: parser.character_classes,
+        has_properties_of_strings: parser.has_properties_of_strings,
+    })
+}
+
+fn decimal_digits(value: i64) -> i64 {
+    if value < 10 {
+        return 1
+    }
+    let mut remaining = value
+    let mut count = 0
+    while remaining > 0 {
+        remaining /= 10
+        count += 1
+    }
+    return count
+}
+
+pub fn parse_pattern(
+    source: String,
+    flags_text: String,
+) -> Result[ParsedPattern, GateError] {
+    let flags = try parse_regexp_flags(flags_text)
+    return validate_pattern_body(source, flags)
+}
+
+pub fn parse(
+    source: String,
+    flags_text: String,
+) -> Result[ParsedPattern, GateError] {
+    return parse_pattern(source, flags_text)
+}
+
+pub fn validate_pattern(
+    source: String,
+    flags_text: String,
+) -> Result[RegexpMode, GateError] {
+    let parsed = try parse_pattern(source, flags_text)
+    return Ok(parsed.mode)
+}
+
+pub fn parse_regexp_literal(text: String) -> Result[ParsedPattern, GateError] {
+    let length = byte_len(text)
+    if length == 0 || byte_at(text, 0) != 47 {
+        return Err(make_error(
+            GateErrorKind.InvalidPattern,
+            0,
+            0,
+            "RegExp literal must start with `/`",
+        ))
+    }
+    let mut pos = 1
+    let mut in_class = false
+    let mut escaped = false
+    let mut closing = -1
+    while pos < length {
+        let code = byte_at(text, pos)
+        if escaped {
+            escaped = false
+            pos += 1
+            continue
+        }
+        if code == 92 {
+            escaped = true
+            pos += 1
+            continue
+        }
+        if code == 91 {
+            in_class = true
+        } else if code == 93 && in_class {
+            in_class = false
+        } else if code == 47 && !in_class {
+            closing = pos
+            break
+        }
+        pos += 1
+    }
+    if closing < 0 {
+        return Err(make_error(
+            GateErrorKind.InvalidPattern,
+            0,
+            length,
+            "unterminated RegExp literal",
+        ))
+    }
+    let pattern = slice(text, 1, closing)
+    let flags = slice(text, closing + 1, length)
+    let parsed = parse_pattern(pattern, flags) catch |error| {
+        return Err(make_error(
+            error.kind,
+            error.offset + 1,
+            error.length,
+            error.message,
+        ))
+    }
+    return Ok(parsed)
+}

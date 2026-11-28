@@ -1,0 +1,617 @@
+//! DWU 113 acceptance vectors for the unified RegExp u/v grammar gate.
+
+package tests.dwu_113
+
+import std.fmt.{fmt_i64}
+import std.unicode.properties.{
+    dataset_integrity_ok,
+    dataset_sha256,
+    string_sequence_count,
+    unicode_version,
+}
+
+import regexp.grammar_gate.{
+    DATASET_FNV1A64,
+    DATASET_SHA256,
+    MAX_CODE_POINT,
+    RegexpFlags,
+    RegexpMode,
+    UnicodePropertyKind,
+    class_matches_code_point,
+    class_matches_string,
+    dataset_metadata,
+    dataset_parity_ok,
+    fnv1a64_hex,
+    linked_dataset_fnv1a64,
+    linked_dataset_sha256,
+    linked_unicode_version,
+    parse,
+    parse_class,
+    parse_pattern,
+    parse_regexp_flags,
+    parse_regexp_literal,
+    parse_unicode_property,
+    resolve_character_class,
+    resolve_property_escape,
+    verify_dataset_metadata,
+    validate_character_class,
+}
+import regexp.grammar_gate.{GateErrorKind}
+import regexp.v_sets.sets.{ClassSet, empty}
+
+fn expect_flags_error(text: String, label: String) -> void {
+    match RegexpFlags.parse(text) {
+        Err(error) => {
+            if error.kind != GateErrorKind.InvalidFlags {
+                assert_msg(false, label ++ ": expected invalid_flags, got " ++ error.code())
+            }
+            if error.message == "" {
+                assert_msg(false, label ++ ": empty diagnostic")
+            }
+        },
+        Ok(_) => {
+            assert_msg(false, label ++ ": flags were accepted")
+        },
+    }
+}
+
+fn expect_pattern_error(
+    source: String,
+    flags: String,
+    expected: GateErrorKind,
+    label: String,
+) -> void {
+    match parse_pattern(source, flags) {
+        Err(error) => {
+            if error.kind != expected {
+                assert_msg(
+                    false,
+                    label ++ ": expected " ++ error_kind_name(expected) ++
+                    ", got " ++ error.code(),
+                )
+            }
+            if error.message == "" {
+                assert_msg(false, label ++ ": empty diagnostic")
+            }
+        },
+        Ok(_) => {
+            assert_msg(false, label ++ ": pattern was accepted")
+        },
+    }
+}
+
+fn error_kind_name(kind: GateErrorKind) -> String {
+    return match kind {
+        GateErrorKind.InvalidFlags => "invalid_flags",
+        GateErrorKind.InvalidPattern => "invalid_pattern",
+        GateErrorKind.InvalidEscape => "invalid_escape",
+        GateErrorKind.InvalidUnicodeEscape => "invalid_unicode_escape",
+        GateErrorKind.InvalidProperty => "invalid_property",
+        GateErrorKind.InvalidCharacterClass => "invalid_character_class",
+        GateErrorKind.InvalidRange => "invalid_range",
+        GateErrorKind.UnclosedClass => "unclosed_class",
+        GateErrorKind.UnclosedGroup => "unclosed_group",
+        GateErrorKind.UnmatchedGroup => "unmatched_group",
+        GateErrorKind.InvalidGroup => "invalid_group",
+        GateErrorKind.InvalidQuantifier => "invalid_quantifier",
+        GateErrorKind.IncompleteQuantifier => "incomplete_quantifier",
+        GateErrorKind.LoneQuantifier => "lone_quantifier",
+        GateErrorKind.NothingToRepeat => "nothing_to_repeat",
+        GateErrorKind.InvalidBackreference => "invalid_backreference",
+        GateErrorKind.InvalidNamedCapture => "invalid_named_capture",
+        GateErrorKind.DuplicateNamedCapture => "duplicate_named_capture",
+        GateErrorKind.InvalidNamedCaptureReference => "invalid_named_capture_reference",
+        GateErrorKind.NegatedStringClass => "negated_string_class",
+        GateErrorKind.PropertyOfStringsComplement => "property_of_strings_complement",
+        GateErrorKind.ClassNestingLimit => "class_nesting_limit",
+        GateErrorKind.PatternTooDeep => "pattern_too_deep",
+        GateErrorKind.DatasetMismatch => "dataset_mismatch",
+    }
+}
+
+fn must_class(source: String, flags: String, label: String) -> ClassSet {
+    let set = resolve_character_class(source, flags) catch |error| {
+        assert_msg(false, label ++ ": " ++ error.format())
+        return empty()
+    }
+    return set
+}
+
+fn must_property(source: String, flags: String, label: String) -> ClassSet {
+    let set = resolve_property_escape(source, flags) catch |error| {
+        assert_msg(false, label ++ ": " ++ error.format())
+        return empty()
+    }
+    return set
+}
+
+fn require_code(
+    set: ClassSet,
+    mode: RegexpMode,
+    ignore_case: bool,
+    code: i64,
+    expected: bool,
+    label: String,
+) -> void {
+    if class_matches_code_point(set, mode, ignore_case, code) != expected {
+        assert_msg(false, label ++ ": U+" ++ fmt_i64(code))
+    }
+}
+
+fn require_string(
+    set: ClassSet,
+    mode: RegexpMode,
+    ignore_case: bool,
+    text: String,
+    expected: bool,
+    label: String,
+) -> void {
+    if class_matches_string(set, mode, ignore_case, text) != expected {
+        assert_msg(false, label ++ ": " ++ text)
+    }
+}
+
+test "flags select exactly one grammar mode" {
+    let legacy = RegexpFlags.parse("") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(legacy.mode(), RegexpMode.Legacy)
+    assert_eq(legacy.has_indices, false)
+    assert_eq(legacy.global, false)
+    assert_eq(legacy.ignore_case, false)
+
+    let unicode = RegexpFlags.parse("dgimsuy") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(unicode.mode(), RegexpMode.Unicode)
+    assert_eq(unicode.has_indices, true)
+    assert_eq(unicode.global, true)
+    assert_eq(unicode.ignore_case, true)
+    assert_eq(unicode.multiline, true)
+    assert_eq(unicode.dot_all, true)
+    assert_eq(unicode.sticky, true)
+
+    let sets = parse_regexp_flags("dgivy") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(sets.mode(), RegexpMode.UnicodeSets)
+    assert_eq(sets.unicode_sets, true)
+    assert_eq(sets.unicode, false)
+    assert_eq(sets.mode().name(), "v")
+}
+
+test "flags reject uv, duplicates, unknown bytes, and non-ASCII names" {
+    expect_flags_error("uv", "combined uv")
+    expect_flags_error("vu", "combined vu")
+    expect_flags_error("uu", "duplicate u")
+    expect_flags_error("vv", "duplicate v")
+    expect_flags_error("gg", "duplicate g")
+    expect_flags_error("U", "uppercase U")
+    expect_flags_error("V", "uppercase V")
+    expect_flags_error("x", "unknown x")
+    expect_flags_error("u\u{00E9}", "non-ASCII flag")
+}
+
+test "u and v reject Annex B extensions that legacy accepts" {
+    let patterns = [
+        "\\z",
+        "]",
+        "{",
+        "a{1x}",
+        "(?=a)*",
+        "[\\d-a]",
+        "[\\z]",
+        "[\\c1]",
+        "[\\00]",
+    ]
+    for pattern in patterns {
+        let legacy = parse_pattern(pattern, "") catch |error| {
+            assert_msg(false, "legacy should accept " ++ pattern ++ ": " ++ error.format())
+            return
+        }
+        assert_eq(legacy.mode, RegexpMode.Legacy)
+        match parse_pattern(pattern, "u") {
+            Ok(_) => assert_msg(false, "u should reject " ++ pattern),
+            Err(_) => {},
+        }
+        match parse_pattern(pattern, "v") {
+            Ok(_) => assert_msg(false, "v should reject " ++ pattern),
+            Err(_) => {},
+        }
+    }
+
+    expect_pattern_error("\\z", "u", GateErrorKind.InvalidEscape, "u identity escape")
+    expect_pattern_error("\\z", "v", GateErrorKind.InvalidEscape, "v identity escape")
+    expect_pattern_error("]", "u", GateErrorKind.LoneQuantifier, "u lone ]")
+    expect_pattern_error("a{1x}", "u", GateErrorKind.IncompleteQuantifier, "u incomplete")
+    expect_pattern_error("(?=a)*", "u", GateErrorKind.InvalidQuantifier, "u quantified lookahead")
+    expect_pattern_error(
+        "[\\d-a]",
+        "u",
+        GateErrorKind.InvalidCharacterClass,
+        "u class escape range endpoint",
+    )
+}
+
+test "pattern parser accepts standard groups, references, and quantifiers" {
+    let cases = [
+        "",
+        "a|",
+        "(?:)",
+        "(?=a)",
+        "(?!a)",
+        "(?<=a)",
+        "(?<!a)",
+        "(?<name>a)\\k<name>",
+        "\\1(a)",
+        "(a)\\1",
+        "\\d\\D\\s\\S\\w\\W",
+        "a{2,4}?",
+        "a+?",
+        "[]",
+        "[^]",
+        "[a&&b]",
+        "\\u{1F600}",
+        "\\p{L}",
+    ]
+    for pattern in cases {
+        let parsed = parse_pattern(pattern, "u") catch |error| {
+            assert_msg(false, "u should accept " ++ pattern ++ ": " ++ error.format())
+            return
+        }
+        assert_eq(parsed.mode, RegexpMode.Unicode)
+    }
+    let named = parse_pattern("(?<name>a)\\k<name>", "u") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(named.capturing_groups, 1)
+    assert_eq(named.named_groups, 1)
+
+    let forward = parse_pattern("\\1(a)", "u") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(forward.capturing_groups, 1)
+
+    let disjoint_names = parse_pattern("(?<x>a)|(?<x>b)", "u") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(disjoint_names.capturing_groups, 2)
+    assert_eq(disjoint_names.named_groups, 2)
+
+    let nested_disjoint = parse_pattern(
+        "(?:(?<x>a)|(?<x>b))\\k<x>",
+        "v",
+    ) catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(nested_disjoint.named_groups, 2)
+}
+
+test "pattern parser reports strict early errors" {
+    expect_pattern_error("(", "u", GateErrorKind.UnclosedGroup, "unclosed group")
+    expect_pattern_error("a)", "u", GateErrorKind.UnmatchedGroup, "unmatched group")
+    expect_pattern_error("a**", "u", GateErrorKind.NothingToRepeat, "double quantifier")
+    expect_pattern_error("*", "u", GateErrorKind.NothingToRepeat, "leading quantifier")
+    expect_pattern_error("{1", "u", GateErrorKind.LoneQuantifier, "lone quantifier start")
+    expect_pattern_error("a{", "u", GateErrorKind.IncompleteQuantifier, "open quantifier")
+    expect_pattern_error("a{,2}", "u", GateErrorKind.IncompleteQuantifier, "missing minimum")
+    expect_pattern_error(
+        "a{2,1}",
+        "u",
+        GateErrorKind.InvalidQuantifier,
+        "reversed quantifier",
+    )
+    expect_pattern_error(
+        "a{2,1}",
+        "",
+        GateErrorKind.InvalidQuantifier,
+        "legacy reversed quantifier",
+    )
+    expect_pattern_error("(?<>a)", "u", GateErrorKind.InvalidNamedCapture, "empty group name")
+    expect_pattern_error("(?<1>a)", "u", GateErrorKind.InvalidNamedCapture, "numeric group name")
+    expect_pattern_error(
+        "(?<x>a)(?<x>b)",
+        "u",
+        GateErrorKind.DuplicateNamedCapture,
+        "duplicate group name",
+    )
+    expect_pattern_error(
+        "(?<x>a)(?:b|(?<x>c))",
+        "u",
+        GateErrorKind.DuplicateNamedCapture,
+        "duplicate group on a compatible path",
+    )
+    expect_pattern_error(
+        "\\k<x>",
+        "u",
+        GateErrorKind.InvalidNamedCaptureReference,
+        "unknown named reference",
+    )
+    expect_pattern_error(
+        "\\2(a)",
+        "u",
+        GateErrorKind.InvalidBackreference,
+        "backreference outside group count",
+    )
+    expect_pattern_error("\\01", "u", GateErrorKind.InvalidEscape, "decimal after NUL")
+    expect_pattern_error("\\c1", "u", GateErrorKind.InvalidUnicodeEscape, "bad control escape")
+    expect_pattern_error(
+        "\\u{110000}",
+        "u",
+        GateErrorKind.InvalidUnicodeEscape,
+        "out-of-range code point",
+    )
+    expect_pattern_error(
+        "\\u{FFFFFFFFFFFFFFFF}",
+        "u",
+        GateErrorKind.InvalidUnicodeEscape,
+        "overflowing code point",
+    )
+    expect_pattern_error(
+        "[a||b]",
+        "v",
+        GateErrorKind.InvalidCharacterClass,
+        "reserved v punctuator",
+    )
+    match parse_pattern("x[\\q{a|b}]", "u") {
+        Ok(_) => assert_msg(false, "u q class was accepted"),
+        Err(error) => {
+            assert_eq(error.kind, GateErrorKind.InvalidEscape)
+            assert_eq(error.offset, 4)
+        },
+    }
+    expect_pattern_error(
+        "[a--b]",
+        "u",
+        GateErrorKind.InvalidRange,
+        "u descending range",
+    )
+}
+
+test "property escapes combine with u and v class resolution" {
+    let ascii_u = must_class("[\\p{ASCII}]", "u", "ASCII u")
+    defer ascii_u.destroy()
+    require_code(ascii_u, RegexpMode.Unicode, false, 0x41, true, "u ASCII A")
+    require_code(ascii_u, RegexpMode.Unicode, false, 0x80, false, "u ASCII high")
+
+    let ascii_v = must_class("[\\p{ASCII}]", "v", "ASCII v")
+    defer ascii_v.destroy()
+    require_code(ascii_v, RegexpMode.UnicodeSets, false, 0x41, true, "v ASCII A")
+    require_code(ascii_v, RegexpMode.UnicodeSets, false, 0x80, false, "v ASCII high")
+
+    let nested = must_class(
+        "[[\\p{ASCII}--[0-9]]&&\\p{Hex_Digit}]",
+        "v",
+        "nested v algebra",
+    )
+    defer nested.destroy()
+    require_code(nested, RegexpMode.UnicodeSets, false, 0x30, false, "nested excludes digit")
+    require_code(nested, RegexpMode.UnicodeSets, false, 0x41, true, "nested keeps A")
+    require_code(nested, RegexpMode.UnicodeSets, false, 0x46, true, "nested keeps F")
+    require_code(nested, RegexpMode.UnicodeSets, false, 0x47, false, "nested excludes G")
+
+    let strings = must_class("[\\q{ab|cd|}]", "v", "q alternatives")
+    defer strings.destroy()
+    assert_eq(strings.string_len(), 3)
+    require_string(strings, RegexpMode.UnicodeSets, false, "ab", true, "q ab")
+    require_string(strings, RegexpMode.UnicodeSets, false, "cd", true, "q cd")
+    require_string(strings, RegexpMode.UnicodeSets, false, "", true, "q empty")
+    require_string(strings, RegexpMode.UnicodeSets, false, "abc", false, "q exact")
+
+    let singles = must_class("[\\q{a|b}]", "v", "q single code points")
+    defer singles.destroy()
+    assert_eq(singles.string_len(), 0)
+    require_code(singles, RegexpMode.UnicodeSets, false, 0x61, true, "q single a")
+    require_code(singles, RegexpMode.UnicodeSets, false, 0x62, true, "q single b")
+
+    let rgi = must_property("\\p{RGI_Emoji}", "v", "RGI_Emoji property")
+    defer rgi.destroy()
+    require_string(rgi, RegexpMode.UnicodeSets, false, "🇨🇳", true, "RGI flag")
+    require_string(rgi, RegexpMode.UnicodeSets, false, "A", false, "RGI rejects A")
+    let rgi_escape = parse_unicode_property("\\p{RGI_Emoji}", "v") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(rgi_escape.kind, UnicodePropertyKind.String)
+    assert_eq(rgi_escape.is_string_property(), true)
+
+    expect_pattern_error(
+        "[\\q{a|ab}]",
+        "u",
+        GateErrorKind.InvalidEscape,
+        "q requires v",
+    )
+    expect_pattern_error(
+        "[^\\q{a|ab}]",
+        "v",
+        GateErrorKind.NegatedStringClass,
+        "negated string class",
+    )
+    expect_pattern_error(
+        "\\P{Basic_Emoji}",
+        "v",
+        GateErrorKind.PropertyOfStringsComplement,
+        "v string property complement",
+    )
+    expect_pattern_error(
+        "[\\P{Basic_Emoji}]",
+        "v",
+        GateErrorKind.PropertyOfStringsComplement,
+        "v class string property complement",
+    )
+    expect_pattern_error(
+        "\\p{Basic_Emoji}",
+        "u",
+        GateErrorKind.InvalidProperty,
+        "u string property",
+    )
+}
+
+test "u and v complement under ignoreCase have distinct algebra" {
+    let negated_u = must_class("[^a]", "iu", "u [^a]")
+    defer negated_u.destroy()
+    require_code(negated_u, RegexpMode.Unicode, true, 0x41, false, "u [^a] excludes A")
+    require_code(negated_u, RegexpMode.Unicode, true, 0x61, false, "u [^a] excludes a")
+    require_code(negated_u, RegexpMode.Unicode, true, 0x62, true, "u [^a] keeps b")
+
+    let negated_v = must_class("[^a]", "iv", "v [^a]")
+    defer negated_v.destroy()
+    require_code(negated_v, RegexpMode.UnicodeSets, true, 0x41, false, "v [^a] excludes A")
+    require_code(negated_v, RegexpMode.UnicodeSets, true, 0x61, false, "v [^a] excludes a")
+    require_code(negated_v, RegexpMode.UnicodeSets, true, 0x62, true, "v [^a] keeps b")
+
+    let lower_u = must_property("\\P{Lower}", "iu", "u \\P{Lower}")
+    defer lower_u.destroy()
+    require_code(lower_u, RegexpMode.Unicode, true, 0x41, true, "u \\P{Lower} keeps A")
+    require_code(lower_u, RegexpMode.Unicode, true, 0x61, true, "u \\P{Lower} keeps a")
+
+    let lower_v = must_property("\\P{Lower}", "iv", "v \\P{Lower}")
+    defer lower_v.destroy()
+    require_code(lower_v, RegexpMode.UnicodeSets, true, 0x41, false, "v \\P{Lower} excludes A")
+    require_code(lower_v, RegexpMode.UnicodeSets, true, 0x61, false, "v \\P{Lower} excludes a")
+
+    let nested_u = must_class("[^\\P{Lower}]", "iu", "u nested \\P{Lower}")
+    defer nested_u.destroy()
+    require_code(nested_u, RegexpMode.Unicode, true, 0x41, false, "u nested excludes A")
+    require_code(nested_u, RegexpMode.Unicode, true, 0x61, false, "u nested excludes a")
+
+    let nested_v = must_class("[^\\P{Lower}]", "iv", "v nested \\P{Lower}")
+    defer nested_v.destroy()
+    require_code(nested_v, RegexpMode.UnicodeSets, true, 0x41, true, "v nested keeps A")
+    require_code(nested_v, RegexpMode.UnicodeSets, true, 0x61, true, "v nested keeps a")
+
+    let upper_u = must_property("\\P{Lu}", "iu", "u \\P{Lu}")
+    defer upper_u.destroy()
+    require_code(upper_u, RegexpMode.Unicode, true, 0x41, true, "u \\P{Lu} keeps A")
+    let upper_v = must_property("\\P{Lu}", "iv", "v \\P{Lu}")
+    defer upper_v.destroy()
+    require_code(upper_v, RegexpMode.UnicodeSets, true, 0x41, false, "v \\P{Lu} excludes A")
+
+    let ascii_neg_u = must_property("\\P{ASCII}", "iu", "u \\P{ASCII}")
+    defer ascii_neg_u.destroy()
+    require_code(
+        ascii_neg_u,
+        RegexpMode.Unicode,
+        true,
+        0x4B,
+        true,
+        "u \\P{ASCII} reintroduces K after folding",
+    )
+    require_code(
+        ascii_neg_u,
+        RegexpMode.Unicode,
+        true,
+        0x212A,
+        true,
+        "u \\P{ASCII} keeps Kelvin sign",
+    )
+
+    let ascii_neg_v = must_property("\\P{ASCII}", "iv", "v \\P{ASCII}")
+    defer ascii_neg_v.destroy()
+    require_code(
+        ascii_neg_v,
+        RegexpMode.UnicodeSets,
+        true,
+        0x4B,
+        false,
+        "v \\P{ASCII} excludes K",
+    )
+    require_code(
+        ascii_neg_v,
+        RegexpMode.UnicodeSets,
+        true,
+        0x212A,
+        false,
+        "v \\P{ASCII} excludes Kelvin sign",
+    )
+    require_code(
+        ascii_neg_v,
+        RegexpMode.UnicodeSets,
+        true,
+        0x80,
+        true,
+        "v \\P{ASCII} keeps U+0080",
+    )
+}
+
+test "dataset metadata matches the linked Unicode 16 stdlib" {
+    assert_eq(unicode_version(), "16.0.0")
+    assert_eq(dataset_sha256(), DATASET_SHA256)
+    assert_eq(dataset_integrity_ok(), true)
+    assert_eq(MAX_CODE_POINT, 0x10FFFF)
+    assert_eq(fnv1a64_hex("hello"), "a430d84680aabd0b")
+    assert_eq(DATASET_FNV1A64, "f96e7db945892f36")
+
+    let metadata = dataset_metadata()
+    assert_eq(metadata.unicode_version, "16.0.0")
+    assert_eq(metadata.sha256, DATASET_SHA256)
+    assert_eq(metadata.fnv1a64, DATASET_FNV1A64)
+    assert_eq(metadata.alias_unicode_version, "16.0.0")
+    assert_eq(metadata.sdk_unicode_version, "16.0.0")
+    assert_eq(metadata.sdk_sha256, DATASET_SHA256)
+    assert_eq(metadata.sdk_integrity_ok, true)
+    assert_eq(linked_unicode_version(), "16.0.0")
+    assert_eq(linked_dataset_sha256(), DATASET_SHA256)
+    assert_eq(linked_dataset_fnv1a64(), DATASET_FNV1A64)
+
+    let verified = verify_dataset_metadata() catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(verified.fnv1a64, DATASET_FNV1A64)
+    assert_eq(dataset_parity_ok(), true)
+    assert_eq(string_sequence_count("RGI_Emoji"), Some(3790))
+}
+
+test "literal parsing reports the selected mode and class inventory" {
+    let aliased = parse("[a-z]+", "u") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(aliased.mode, RegexpMode.Unicode)
+    let class_set = parse_class("[a-z]", "u") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    defer class_set.destroy()
+    require_code(class_set, RegexpMode.Unicode, false, 0x61, true, "parse_class a")
+    match validate_character_class("[a-z]", "u") {
+        Ok(_) => {},
+        Err(error) => assert_msg(false, error.format()),
+    }
+
+    let literal = parse_regexp_literal("/a[b-d]+/iv") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(literal.mode, RegexpMode.UnicodeSets)
+    assert_eq(literal.flags.ignore_case, true)
+    assert_eq(literal.character_classes, 1)
+
+    let escaped_slash = parse_regexp_literal("/a\\/b/g") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(escaped_slash.character_classes, 0)
+
+    let strings = parse_pattern("[\\p{RGI_Emoji}]\\p{Basic_Emoji}", "v") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    assert_eq(strings.has_properties_of_strings, true)
+    assert_eq(strings.character_classes, 1)
+
+    match parse_regexp_literal("/unterminated") {
+        Ok(_) => assert_msg(false, "unterminated literal was accepted"),
+        Err(error) => {
+            assert_eq(error.kind, GateErrorKind.InvalidPattern)
+        },
+    }
+}
