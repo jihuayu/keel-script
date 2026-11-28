@@ -16,6 +16,7 @@ import std.unicode.properties.{
     unicode_version,
 }
 
+import legacy_case.{legacy_canonicalize, legacy_case_closure}
 import regexp.property_escape.aliases.{
     PROPERTY_UNICODE_VERSION,
     canonical_binary_property,
@@ -442,6 +443,7 @@ struct PatternParser {
     pos: i64,
     flags: RegexpFlags,
     mode: RegexpMode,
+    has_named_captures: bool,
     depth: i64,
     capturing_groups: i64,
     named_groups: i64,
@@ -483,19 +485,34 @@ fn decimal_digit(code: i64) -> bool {
     return code >= 48 && code <= 57
 }
 
-fn saturating_decimal(source: String, start: i64, end: i64) -> i64 {
-    let mut value = 0
-    let mut index = start
-    while index < end {
-        let digit = byte_at(source, index) - 48
-        if value > 922337203685477580 {
-            value = 9223372036854775807
-        } else {
-            value = value * 10 + digit
-        }
-        index += 1
+fn decimal_greater(
+    source: String,
+    left_start: i64,
+    left_end: i64,
+    right_start: i64,
+    right_end: i64,
+) -> bool {
+    let mut left = left_start
+    let mut right = right_start
+    while left < left_end && byte_at(source, left) == 48 {
+        left += 1
     }
-    return value
+    while right < right_end && byte_at(source, right) == 48 {
+        right += 1
+    }
+    if left_end - left != right_end - right {
+        return left_end - left > right_end - right
+    }
+    while left < left_end {
+        let a = byte_at(source, left)
+        let b = byte_at(source, right)
+        if a != b {
+            return a > b
+        }
+        left += 1
+        right += 1
+    }
+    return false
 }
 
 fn brace_quantifier(source: String, start: i64, after_atom: bool) -> BraceQuantifier {
@@ -546,14 +563,16 @@ fn brace_quantifier(source: String, start: i64, after_atom: bool) -> BraceQuanti
             end: index,
         }
     }
-    if has_maximum {
-        let minimum = saturating_decimal(source, minimum_start, minimum_end)
-        let maximum = saturating_decimal(source, maximum_start, maximum_end)
-        if maximum < minimum {
-            return BraceQuantifier {
-                kind: BraceQuantifierKind.InvalidOrder,
-                end: index + 1,
-            }
+    if has_maximum && decimal_greater(
+        source,
+        minimum_start,
+        minimum_end,
+        maximum_start,
+        maximum_end,
+    ) {
+        return BraceQuantifier {
+            kind: BraceQuantifierKind.InvalidOrder,
+            end: index + 1,
         }
     }
     return BraceQuantifier {
@@ -613,6 +632,7 @@ struct GrammarClassParser {
     pos: i64,
     mode: RegexpMode,
     ignore_case: bool,
+    has_named_captures: bool,
 }
 
 fn property_fail(offset: i64, length: i64, message: String) -> GateError {
@@ -1036,7 +1056,22 @@ impl GrammarClassParser {
             self.advance(1)
             return Ok(value)
         }
-        return self.read_hex(4)
+        let value = try self.read_hex(4)
+        if self.mode.is_unicode() && value >= 0xd800 && value <= 0xdbff &&
+        self.peek() == 92 && self.peek_next() == 117 {
+            let saved = self.pos
+            self.advance(2)
+            match self.read_hex(4) {
+                Ok(trail) => {
+                    if trail >= 0xdc00 && trail <= 0xdfff {
+                        return Ok(0x10000 + ((value - 0xd800) << 10) + (trail - 0xdc00))
+                    }
+                },
+                Err(_) => {},
+            }
+            self.pos = saved
+        }
+        return Ok(value)
     }
 
     fn make_atom(self, set: ClassSet, single: i64, is_single: bool) -> GrammarClassAtom {
@@ -1072,7 +1107,8 @@ impl GrammarClassParser {
         } else {
             ecmascript_space_class()
         }
-        let folded = fold_unicode_class(base, self.ignore_case)
+        // Legacy canonicalization preserves the ASCII word set, digit set, and whitespace.
+        let folded = fold_unicode_class(base, self.ignore_case && self.mode.is_unicode())
         if escaped == 68 || escaped == 87 || escaped == 83 {
             let complement = folded.complement() catch |_| {
                 return Err(self.fail(
@@ -1088,7 +1124,8 @@ impl GrammarClassParser {
     fn legacy_octal(mut self, first: i64) -> i64 {
         let mut value = first - 48
         let mut count = 1
-        while count < 3 {
+        let limit = if first <= 51 { 3 } else { 2 }
+        while count < limit {
             let code = self.peek()
             if code < 48 || code > 55 {
                 break
@@ -1138,12 +1175,16 @@ impl GrammarClassParser {
         }
         if escaped == 99 {
             let letter = self.peek()
-            if (letter >= 65 && letter <= 90) || (letter >= 97 && letter <= 122) {
+            let legacy_control = self.mode == RegexpMode.Legacy &&
+            (decimal_digit(letter) || letter == 95)
+            if (letter >= 65 && letter <= 90) || (letter >= 97 && letter <= 122) ||
+            legacy_control {
                 self.advance(1)
                 return Ok(self.single_atom(letter & 0x1f))
             }
             if self.mode == RegexpMode.Legacy {
-                return Ok(self.single_atom(99))
+                self.pos = start + 1
+                return Ok(self.single_atom(92))
             }
             return Err(self.fail(
                 GateErrorKind.InvalidUnicodeEscape,
@@ -1207,6 +1248,12 @@ impl GrammarClassParser {
             }
         }
         if self.mode == RegexpMode.Legacy {
+            if escaped == 107 && self.has_named_captures {
+                return Err(self.fail(
+                    GateErrorKind.InvalidEscape,
+                    "named backreferences are not allowed in character classes",
+                ))
+            }
             return Ok(self.single_atom(escaped))
         }
         if escaped == 45 || escaped == 47 || is_syntax_character(escaped) {
@@ -1238,7 +1285,7 @@ impl GrammarClassParser {
         accumulated: ClassSet,
         atom: GrammarClassAtom,
     ) -> ClassSet {
-        let folded = fold_unicode_class(atom.set, self.ignore_case)
+        let folded = fold_unicode_class(atom.set, self.ignore_case && self.mode.is_unicode())
         return accumulated.union(folded)
     }
 
@@ -1257,15 +1304,13 @@ impl GrammarClassParser {
         let mut accumulated = empty()
         errdefer accumulated.destroy()
         while !self.at_end() && self.peek() != 93 {
-            if self.peek() == 45 {
-                self.advance(1)
-                accumulated = self.union_atom(accumulated, self.single_atom(45))
-                continue
-            }
             let first = try self.parse_atom()
             if self.peek() == 45 && self.peek_next() != 93 && self.pos + 1 < self.length {
                 self.advance(1)
-                let last = try self.parse_atom()
+                let last = self.parse_atom() catch |error| {
+                    first.set.destroy()
+                    return Err(error)
+                }
                 if first.is_single && last.is_single {
                     let first_set = first.set
                     let last_set = last.set
@@ -1302,6 +1347,9 @@ impl GrammarClassParser {
             ))
         }
         self.advance(1)
+        if self.mode == RegexpMode.Legacy && self.ignore_case {
+            accumulated = legacy_case_closure(accumulated)
+        }
         if negated {
             let inverted = accumulated.complement() catch |_| {
                 return Err(self.fail(
@@ -1315,9 +1363,11 @@ impl GrammarClassParser {
     }
 }
 
-fn resolve_class_with_flags(
+fn resolve_class(
     source: String,
-    flags: RegexpFlags,
+    mode: RegexpMode,
+    ignore_case: bool,
+    has_named_captures: bool,
 ) -> Result[ClassSet, GateError] {
     if source == "" || byte_at(source, 0) != 91 {
         return Err(make_error(
@@ -1327,8 +1377,8 @@ fn resolve_class_with_flags(
             "expected a character class",
         ))
     }
-    if flags.mode() == RegexpMode.UnicodeSets {
-        let parsed = parse_class_set(source, flags.source) catch |error| {
+    if mode == RegexpMode.UnicodeSets {
+        let parsed = parse_class_set(source, if ignore_case { "iv" } else { "v" }) catch |error| {
             return Err(vset_error(error, 0))
         }
         return Ok(parsed)
@@ -1337,8 +1387,9 @@ fn resolve_class_with_flags(
         source: source,
         length: byte_len(source),
         pos: 0,
-        mode: flags.mode(),
-        ignore_case: flags.ignore_case,
+        mode: mode,
+        ignore_case: ignore_case,
+        has_named_captures: has_named_captures,
     }
     let parsed = try parser.parse()
     if parser.pos != parser.length {
@@ -1358,7 +1409,7 @@ pub fn resolve_character_class(
     flags_text: String,
 ) -> Result[ClassSet, GateError] {
     let flags = try parse_regexp_flags(flags_text)
-    return resolve_class_with_flags(source, flags)
+    return resolve_class(source, flags.mode(), flags.ignore_case, false)
 }
 
 pub fn parse_class(
@@ -1421,6 +1472,9 @@ pub fn class_matches_code_point(
     ignore_case: bool,
     code: i64,
 ) -> bool {
+    if mode == RegexpMode.Legacy && ignore_case {
+        return values.contains_code_point(legacy_canonicalize(code))
+    }
     return values.matches_code_point(code, ignore_case)
 }
 
@@ -1430,8 +1484,9 @@ pub fn class_matches_string(
     ignore_case: bool,
     text: String,
 ) -> bool {
-    if mode != RegexpMode.UnicodeSets && count(text) != 1 {
-        return false
+    if mode != RegexpMode.UnicodeSets {
+        return count(text) == 1 &&
+        class_matches_code_point(values, mode, ignore_case, scalar_at(text, 0).code)
     }
     return values.matches_string(text, ignore_case)
 }
@@ -1449,24 +1504,25 @@ fn class_end(source: String, start: i64, mode: RegexpMode) -> Result[i64, GateEr
             }
             let escaped = byte_at(source, pos)
             pos += 1
-            if (escaped == 113 || escaped == 112 || escaped == 80 ||
-                escaped == 117) && pos < length && byte_at(source, pos) == 123 {
-                    let mut braces = 1
-                    pos += 1
-                    while pos < length && braces > 0 {
-                        let inner = byte_at(source, pos)
-                        if inner == 92 {
-                            pos += 2
-                            continue
-                        }
-                        if inner == 123 {
-                            braces += 1
-                        } else if inner == 125 {
-                            braces -= 1
-                        }
-                        pos += 1
+            let braced = (mode.is_unicode() && (escaped == 112 || escaped == 80 || escaped == 117)) ||
+            (mode.is_unicode_sets() && escaped == 113)
+            if braced && pos < length && byte_at(source, pos) == 123 {
+                let mut braces = 1
+                pos += 1
+                while pos < length && braces > 0 {
+                    let inner = byte_at(source, pos)
+                    if inner == 92 {
+                        pos += 2
+                        continue
                     }
+                    if inner == 123 {
+                        braces += 1
+                    } else if inner == 125 {
+                        braces -= 1
+                    }
+                    pos += 1
                 }
+            }
             continue
         }
         if code == 91 && mode == RegexpMode.UnicodeSets {
@@ -1491,6 +1547,37 @@ fn class_end(source: String, start: i64, mode: RegexpMode) -> Result[i64, GateEr
         length - start,
         "unclosed character class",
     ))
+}
+
+fn legacy_has_named_capture(source: String) -> bool {
+    let length = byte_len(source)
+    let mut pos = 0
+    while pos < length {
+        let code = byte_at(source, pos)
+        if code == 92 {
+            pos += 2
+        } else if code == 91 {
+            pos = class_end(source, pos, RegexpMode.Legacy) catch |_| { return false }
+        } else {
+            if code == 40 && byte_at(source, pos + 1) == 63 && byte_at(source, pos + 2) == 60 {
+                let next = byte_at(source, pos + 3)
+                if next != 61 && next != 33 {
+                    return true
+                }
+            }
+            pos += 1
+        }
+    }
+    return false
+}
+
+fn modifier_bit(code: i64) -> i64 {
+    return match code {
+        105 => 1,
+        109 => 2,
+        115 => 4,
+        _ => 0,
+    }
 }
 
 fn name_paths_conflict(left: Vec[i64], right: Vec[i64]) -> bool {
@@ -1710,8 +1797,43 @@ impl PatternParser {
         return self.read_hex_digits(4)
     }
 
+    fn parse_modifiers(mut self) -> Result[void, GateError] {
+        let mut added = 0
+        let mut removed = 0
+        let mut removing = false
+        while self.peek() != 58 {
+            let code = self.peek()
+            if code == 45 && !removing {
+                removing = true
+            } else {
+                let bit = modifier_bit(code)
+                if bit == 0 || ((added | removed) & bit) != 0 {
+                    return Err(self.fail(
+                        GateErrorKind.InvalidGroup,
+                        "invalid or duplicate group modifier",
+                    ))
+                }
+                if removing {
+                    removed |= bit
+                } else {
+                    added |= bit
+                }
+            }
+            self.advance(1)
+        }
+        if removing && removed == 0 {
+            return Err(self.fail(GateErrorKind.InvalidGroup, "expected a modifier after `-`"))
+        }
+        self.advance(1)
+        self.flags.ignore_case = ((self.flags.ignore_case || (added & 1) != 0) && (removed & 1) == 0)
+        self.flags.multiline = ((self.flags.multiline || (added & 2) != 0) && (removed & 2) == 0)
+        self.flags.dot_all = ((self.flags.dot_all || (added & 4) != 0) && (removed & 4) == 0)
+        return Ok(void)
+    }
+
     fn parse_group(mut self) -> Result[GroupKind, GateError] {
         let group_start = self.pos
+        let saved_flags = self.flags
         self.advance(1)
         if self.depth >= MAX_PATTERN_DEPTH {
             return Err(make_error(
@@ -1724,6 +1846,7 @@ impl PatternParser {
         self.depth += 1
         defer {
             self.depth -= 1
+            self.flags = saved_flags
         }
         let mut kind = GroupKind.Capturing
         if self.peek() == 63 {
@@ -1748,6 +1871,9 @@ impl PatternParser {
                     self.capturing_groups += 1
                     kind = GroupKind.Capturing
                 }
+            } else if marker == 45 || modifier_bit(marker) != 0 {
+                try self.parse_modifiers()
+                kind = GroupKind.NonCapturing
             } else {
                 return Err(make_error(
                     GateErrorKind.InvalidGroup,
@@ -1848,7 +1974,7 @@ impl PatternParser {
             return Ok(void)
         }
         if escaped == 107 {
-            if self.mode == RegexpMode.Legacy {
+            if self.mode == RegexpMode.Legacy && !self.has_named_captures {
                 return Ok(void)
             }
             return self.parse_named_reference(start)
@@ -1946,7 +2072,12 @@ impl PatternParser {
         let start = self.pos
         let end = try class_end(self.source, start, self.mode)
         let source = slice(self.source, start, end)
-        let set = resolve_class_with_flags(source, self.flags) catch |error| {
+        let set = resolve_class(
+            source,
+            self.mode,
+            self.flags.ignore_case,
+            self.has_named_captures,
+        ) catch |error| {
             return Err(make_error(
                 error.kind,
                 start + error.offset,
@@ -2235,12 +2366,14 @@ fn validate_pattern_body(
     defer decimal_refs.destroy()
     let named_refs = Vec[NamedReference].new()
     defer named_refs.destroy()
+    let mode = flags.mode()
     let mut parser = PatternParser {
         source: source,
         length: byte_len(source),
         pos: 0,
         flags: flags,
-        mode: flags.mode(),
+        mode: mode,
+        has_named_captures: mode.is_unicode() || legacy_has_named_capture(source),
         depth: 0,
         capturing_groups: 0,
         named_groups: 0,
@@ -2261,7 +2394,7 @@ fn validate_pattern_body(
             "unexpected trailing pattern data",
         ))
     }
-    if flags.mode().is_unicode() {
+    if mode.is_unicode() {
         let mut index = 0
         while index < parser.decimal_refs.len() {
             let reference = parser.decimal_refs.iter_get(index)
@@ -2275,33 +2408,33 @@ fn validate_pattern_body(
             }
             index += 1
         }
-        index = 0
-        while index < parser.named_refs.len() {
-            let reference = parser.named_refs.iter_get(index)
-            let mut found = false
-            let mut name_index = 0
-            while name_index < parser.name_captures.len() {
-                if parser.name_captures.iter_get(name_index).name == reference.name {
-                    found = true
-                    break
-                }
-                name_index += 1
+    }
+    let mut index = 0
+    while index < parser.named_refs.len() {
+        let reference = parser.named_refs.iter_get(index)
+        let mut found = false
+        let mut name_index = 0
+        while name_index < parser.name_captures.len() {
+            if parser.name_captures.iter_get(name_index).name == reference.name {
+                found = true
+                break
             }
-            if !found {
-                return Err(make_error(
-                    GateErrorKind.InvalidNamedCaptureReference,
-                    reference.offset,
-                    1,
-                    "named backreference does not name an existing capture group",
-                ))
-            }
-            index += 1
+            name_index += 1
         }
+        if !found {
+            return Err(make_error(
+                GateErrorKind.InvalidNamedCaptureReference,
+                reference.offset,
+                1,
+                "named backreference does not name an existing capture group",
+            ))
+        }
+        index += 1
     }
     return Ok(ParsedPattern {
         source: source,
         flags: flags,
-        mode: flags.mode(),
+        mode: mode,
         capturing_groups: parser.capturing_groups,
         named_groups: parser.named_groups,
         character_classes: parser.character_classes,
@@ -2361,6 +2494,16 @@ pub fn parse_regexp_literal(text: String) -> Result[ParsedPattern, GateError] {
     let mut closing = -1
     while pos < length {
         let code = byte_at(text, pos)
+        let line_separator = code == 0xe2 && byte_at(text, pos + 1) == 0x80 &&
+        (byte_at(text, pos + 2) == 0xa8 || byte_at(text, pos + 2) == 0xa9)
+        if code == 10 || code == 13 || line_separator {
+            return Err(make_error(
+                GateErrorKind.InvalidPattern,
+                pos,
+                if line_separator { 3 } else { 1 },
+                "line terminator in RegExp literal",
+            ))
+        }
         if escaped {
             escaped = false
             pos += 1
@@ -2388,6 +2531,9 @@ pub fn parse_regexp_literal(text: String) -> Result[ParsedPattern, GateError] {
             length,
             "unterminated RegExp literal",
         ))
+    }
+    if closing == 1 {
+        return Err(make_error(GateErrorKind.InvalidPattern, 1, 0, "RegExp literal body is empty"))
     }
     let pattern = slice(text, 1, closing)
     let flags = slice(text, closing + 1, length)

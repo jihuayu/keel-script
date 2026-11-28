@@ -113,7 +113,7 @@ run_gate_suite() {
 cd "$root"
 echo "==> Checking formatting"
 "$compiler" fmt --check \
-    src/regexp/grammar_gate/grammar_gate.keel \
+    src/regexp/grammar_gate \
     tests/dwu/113/grammar_gate_test.keel
 
 cd "$project"
