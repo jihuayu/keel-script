@@ -385,6 +385,105 @@ test "unregister cancels queued cells and releases their held object" {
     assert_msg(heap.unpin_root(token), "unpin queued token")
 }
 
+test "cleanupSome applies a per-invocation callback override" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let default_calls = Vec[i64].new()
+    defer default_calls.destroy()
+    let override_calls = Vec[i64].new()
+    defer override_calls.destroy()
+    let registry = registry_ok(
+        heap,
+        FinalizationRegistry.new(
+            heap,
+            Some(|entry: CleanupEntry| -> void {
+                default_calls.push(held_integer(entry))
+            }),
+        ),
+        "callback override registry",
+    )
+    defer registry.destroy()
+
+    let target = heap.new_object()
+    register_ok(
+        registry,
+        WeakValue.object(target),
+        WeakValue.integer(3),
+        None,
+        "callback override registration",
+    )
+    let _ = registry.collect_garbage()
+    assert_eq(registry.queued_count(), 1)
+
+    let delivered = registry.cleanupSome(
+        Some(|entry: CleanupEntry| -> void {
+            override_calls.push(held_integer(entry))
+        }),
+        -1,
+    )
+    assert_eq(delivered, 1)
+    assert_eq(default_calls.len(), 0)
+    assert_eq(override_calls.len(), 1)
+    assert_eq(override_calls.iter_get(0), 3)
+    assert_eq(registry.delivered_count(), 1)
+}
+
+test "destruction requested inside cleanup is deferred until unwind" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let seen = Vec[i64].new()
+    defer seen.destroy()
+    let registry = registry_ok(
+        heap,
+        FinalizationRegistry.new(
+            heap,
+            Some(|entry: CleanupEntry| -> void {
+                let held = held_integer(entry)
+                seen.push(held)
+                if held == 1 {
+                    entry.registry.destroy()
+                }
+            }),
+        ),
+        "deferred destroy registry",
+    )
+
+    let first_target = heap.new_object()
+    let second_target = heap.new_object()
+    register_ok(
+        registry,
+        WeakValue.object(first_target),
+        WeakValue.integer(1),
+        None,
+        "deferred destroy first cell",
+    )
+    register_ok(
+        registry,
+        WeakValue.object(second_target),
+        WeakValue.integer(2),
+        None,
+        "deferred destroy second cell",
+    )
+    let _ = registry.collect_garbage()
+    assert_eq(registry.queued_count(), 2)
+
+    let delivered = registry.cleanup_some(None, -1)
+    assert_eq(delivered, 2)
+    assert_eq(seen.len(), 2)
+    assert_eq(seen.iter_get(0), 1)
+    assert_eq(seen.iter_get(1), 2)
+    assert_eq(registry.cell_count(), 0)
+    assert_eq(registry.cleanup_some(None, -1), 0)
+    expect_register_error(
+        registry.register(WeakValue.object(first_target), WeakValue.integer(4), None),
+        "register after deferred destroy",
+    )
+
+    let _ = registry.collect_garbage()
+    assert_msg(!registry.is_alive(), "deferred destroy released the host root")
+    registry.destroy()
+}
+
 test "multiple registries finalize the same target independently" {
     let heap = WeakLiveness.new()
     defer heap.destroy()

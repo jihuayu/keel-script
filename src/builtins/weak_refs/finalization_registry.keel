@@ -147,7 +147,7 @@ impl FinalizationState {
     }
 
     fn deliver(self, record: CleanupRecord) -> void {
-        if self.is_destroyed() || self.destroy_requested() {
+        if self.is_destroyed() {
             return
         }
         let index = self.find_cell(record.held_value)
