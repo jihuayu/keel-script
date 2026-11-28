@@ -29,7 +29,7 @@ import x.script.{
     PROP_DEFAULT, PROP_METHOD,
     ScriptErrKind, ScriptError, ScriptModule, ScriptValue, UpvalDesc,
 }
-import std.collections.{HashMap, Vec}
+import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.mem.{ArenaMgr}
 
@@ -593,6 +593,9 @@ impl ModuleCompiler {
             pi += 1
         }
 
+        let home_binding = if fdecl.is_arrow {
+            self.active_frames.iter_get(self.top_idx()).self_fn_reg
+        } else { -1 as i32 }
         self.active_frames.push(FuncState {
             name_atom: self.atoms.intern(fdecl.name),
             param_count: formal_arity,
@@ -606,7 +609,7 @@ impl ModuleCompiler {
             is_generator: fdecl.is_generator,
             is_constructor: is_ctor,
             is_derived_ctor: is_derived,
-            self_fn_reg: -1,
+            self_fn_reg: home_binding,
             init_fields_fn_reg: init_fields_var_name_id as i32,
             code: Vec[Instr].new(),
             locals: Vec[LocalVar].new(),
@@ -1516,6 +1519,7 @@ impl ModuleCompiler {
 
         // 1. Register unique private symbols for all `#member` declarations in this class.
         let priv_scope = Vec[PrivEntry].new()
+        defer priv_scope.destroy()
         let mut mi = 0
         while mi < cls.members.len() {
             let m = cls.members.iter_get(mi)
@@ -1540,35 +1544,48 @@ impl ModuleCompiler {
         }
         self.priv_scopes.push(priv_scope)
 
-        // Bind class inner self-name & synthetic helper slots so methods/constructors can capture them via Upvalue!
-        let self_var_name = if cls.name != "" { cls.name } else { "__anon_cls_" ++ fmt_i64(class_id as i64) }
-        let cls_self_reg = self.declare_local(self_var_name, false, true)
-        let _ = self.emit(OP_LOAD_UNDEF, cls_self_reg, 0, 0, 0, cls.offset)
+        let self_var_name = if cls.name != "" { cls.name } else { "#class_" ++ fmt_i64(class_id as i64) }
+        let cls_self_reg = self.declare_local(self_var_name, true, false)
+        let _ = self.emit(OP_LOAD_UNINIT, cls_self_reg, 0, 0, 0, cls.offset)
+        let is_derived = cls.super_expr >= 0
+        let sup_reg = if is_derived { try self.compile_expr(cls.super_expr) } else { 0 as u16 }
 
-        // Check if we have any instance fields OR private instance methods/fields needing per-instance initialization.
+        // Evaluate computed names once, in source order, before static initializers run.
+        let computed_keys = Vec[u16].with_capacity(cls.members.len())
+        defer computed_keys.destroy()
+        let private_methods = Vec[u16].with_capacity(cls.members.len())
+        defer private_methods.destroy()
         let mut need_inst_init = false
         mi = 0
         while mi < cls.members.len() {
             let m = cls.members.iter_get(mi)
+            let mut key_reg: u16 = 0
+            if m.key_expr >= 0 {
+                let key = try self.compile_member_key(m.key_name, m.key_expr, cls.offset)
+                key_reg = self.declare_local(self.class_member_binding("#class_key", class_id, mi), true, true)
+                let _ = self.emit(OP_MOVE, key_reg, key, 0, 0, cls.offset)
+            }
+            computed_keys.push(key_reg)
+            let mut method_reg: u16 = 0
             if !m.is_static && (m.kind == CM_FIELD || m.is_private) {
                 need_inst_init = true
-                break
+                if m.is_private && m.kind != CM_FIELD {
+                    method_reg = self.declare_local(self.class_member_binding("#class_method", class_id, mi), true, true)
+                }
             }
+            private_methods.push(method_reg)
             mi += 1
         }
 
         let mut init_helper_atom: i64 = -1
-        let mut init_helper_reg: u16 = 0
         if need_inst_init {
-            let helper_name = "__cls_init_" ++ fmt_i64(class_id as i64)
+            let helper_name = "#class_init_" ++ fmt_i64(class_id as i64)
             init_helper_atom = self.atoms.intern(helper_name) as i64
-            init_helper_reg = self.declare_local(helper_name, false, true)
-            let fn_idx = try self.compile_instance_initializer_fn(cls)
+            let init_helper_reg = self.declare_local(helper_name, true, true)
+            let fn_idx = try self.compile_instance_initializer_fn(cls, class_id)
             let _ = self.emit(OP_CLOSURE, init_helper_reg, 0, 0, fn_idx as i64, cls.offset)
         }
 
-        // 2. Compile constructor (or synthesize default constructor).
-        let is_derived = cls.super_expr >= 0
         let ctor_fn_idx = if cls.ctor_func_id >= 0 {
             let mut cdecl = self.ast.funcs.iter_get(cls.ctor_func_id as i64)
             cdecl.name = cls.name
@@ -1576,74 +1593,66 @@ impl ModuleCompiler {
         } else {
             try self.synthesize_default_ctor(cls.name, is_derived, init_helper_atom, self_var_name, cls.offset)
         }
-
         let ctor_reg = self.alloc_reg()
         let _ = self.emit(OP_CLOSURE, ctor_reg, 0, 0, ctor_fn_idx as i64, cls.offset)
         let _ = self.emit(OP_MOVE, cls_self_reg, ctor_reg, 0, 0, cls.offset)
-
-        // 3. Wire `extends` prototype chain (`OP_CLASS_EXTENDS`).
+        self.mark_local_initialized(cls_self_reg)
         if is_derived {
-            let sup_reg = try self.compile_expr(cls.super_expr)
             let _ = self.emit(OP_CLASS_EXTENDS, ctor_reg, sup_reg, 0, 0, cls.offset)
         }
 
         let proto_reg = self.alloc_reg()
         let _ = self.emit(OP_GET_PROP_IC, proto_reg, ctor_reg, 65535, ATOM_PROTOTYPE as i64, cls.offset)
+        let _ = self.emit(OP_SET_HOME_OBJ, ctor_reg, proto_reg, 0, 0, cls.offset)
 
-        // 4. Install prototype methods/accessors, static methods/accessors, static fields, and `static {}` blocks!
         mi = 0
         while mi < cls.members.len() {
             let m = cls.members.iter_get(mi)
-            let target_holder = if m.is_static { ctor_reg } else { proto_reg }
-            if m.kind == CM_STATIC_BLOCK {
-                let sb_fn = FuncDeclData {
-                    name: "<static_init>", is_arrow: false, is_async: false, is_generator: false,
-                    is_expr_body: false, params: Vec[FuncParam].new(), body_stmt: m.block_stmt, body_expr: -1, offset: cls.offset,
-                }
-                let sb_idx = try self.compile_ast_func(sb_fn, false, false, -1)
-                let cb = self.alloc_reg_block(2)
-                let _ = self.emit(OP_MOVE, cb, ctor_reg, 0, 0, cls.offset)
-                let _ = self.emit(OP_CLOSURE, cb + 1, 0, 0, sb_idx as i64, cls.offset)
-                let tmp = self.alloc_reg()
-                let _ = self.emit(OP_CALL_METHOD, tmp, cb, 0, 0, cls.offset)
-            } else if m.kind == CM_FIELD {
-                if m.is_static {
-                    let fval = if m.init_expr >= 0 {
-                        try self.compile_expr(m.init_expr)
-                    } else {
-                        let u = self.alloc_reg()
-                        let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, cls.offset)
-                        u
-                    }
-                    if m.is_private {
-                        let patom = try self.resolve_priv_atom(m.key_name)
-                        let _ = self.emit(OP_DEF_PRIVATE, ctor_reg, fval, 0, patom as i64, cls.offset)
-                    } else {
-                        let key_r = try self.compile_member_key(m.key_name, m.key_expr, cls.offset)
-                        let _ = self.emit(OP_DEFINE_PROP, ctor_reg, key_r, fval, PROP_DEFAULT as i64, cls.offset)
-                    }
-                }
-            } else {
-                // Method or Getter/Setter
+            if m.kind != CM_FIELD && m.kind != CM_STATIC_BLOCK {
+                let holder = if m.is_static { ctor_reg } else { proto_reg }
                 let mdecl = self.ast.funcs.iter_get(m.func_id as i64)
-                let m_fn_idx = try self.compile_method_with_home(mdecl)
-                let fn_r = self.alloc_reg()
-                let _ = self.emit(OP_CLOSURE, fn_r, 0, 0, m_fn_idx as i64, cls.offset)
-                let _ = self.emit(OP_SET_HOME_OBJ, fn_r, target_holder, 0, 0, cls.offset)
+                let fn_r = try self.compile_method_with_home(mdecl, holder)
                 if m.is_private {
                     if m.is_static {
                         let patom = try self.resolve_priv_atom(m.key_name)
                         let _ = self.emit(OP_DEF_PRIVATE, ctor_reg, fn_r, 0, patom as i64, cls.offset)
+                    } else {
+                        let _ = self.emit(OP_MOVE, private_methods.iter_get(mi), fn_r, 0, 0, cls.offset)
                     }
                 } else {
-                    let key_r = try self.compile_member_key(m.key_name, m.key_expr, cls.offset)
-                    if m.kind == CM_GET {
-                        let _ = self.emit(OP_DEFINE_ACCESSOR, target_holder, key_r, fn_r, 0, cls.offset)
-                    } else if m.kind == CM_SET {
-                        let _ = self.emit(OP_DEFINE_ACCESSOR, target_holder, key_r, fn_r, 1, cls.offset)
+                    let key_r = if m.key_expr >= 0 { computed_keys.iter_get(mi) }
+                                else { try self.compile_member_key(m.key_name, -1, cls.offset) }
+                    if m.kind == CM_GET || m.kind == CM_SET {
+                        let _ = self.emit(OP_DEFINE_ACCESSOR, holder, key_r, fn_r, if m.kind == CM_SET { 1 } else { 0 }, cls.offset)
                     } else {
-                        let _ = self.emit(OP_DEFINE_PROP, target_holder, key_r, fn_r, PROP_METHOD as i64, cls.offset)
+                        let _ = self.emit(OP_DEFINE_PROP, holder, key_r, fn_r, PROP_METHOD as i64, cls.offset)
                     }
+                }
+            }
+            mi += 1
+        }
+
+        // Static fields and blocks run with the constructor as their receiver.
+        mi = 0
+        while mi < cls.members.len() {
+            let m = cls.members.iter_get(mi)
+            if m.kind == CM_STATIC_BLOCK {
+                let _ = try self.compile_class_static_initializer(ctor_reg, m.block_stmt, -1, cls.offset)
+            } else if m.is_static && m.kind == CM_FIELD {
+                let fval = if m.init_expr >= 0 {
+                    try self.compile_class_static_initializer(ctor_reg, -1, m.init_expr, cls.offset)
+                } else {
+                    let u = self.alloc_reg()
+                    let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, cls.offset)
+                    u
+                }
+                if m.is_private {
+                    let patom = try self.resolve_priv_atom(m.key_name)
+                    let _ = self.emit(OP_DEF_PRIVATE, ctor_reg, fval, 0, patom as i64, cls.offset)
+                } else {
+                    let key_r = if m.key_expr >= 0 { computed_keys.iter_get(mi) }
+                                else { try self.compile_member_key(m.key_name, -1, cls.offset) }
+                    let _ = self.emit(OP_DEFINE_PROP, ctor_reg, key_r, fval, PROP_DEFAULT as i64, cls.offset)
                 }
             }
             mi += 1
@@ -1656,7 +1665,27 @@ impl ModuleCompiler {
         return Ok(out_reg)
     }
 
-    fn compile_instance_initializer_fn(self, cls: ClassDeclData) -> Result[u32, ScriptError] {
+    fn class_member_binding(self, prefix: String, class_id: i32, member_idx: i64) -> String {
+        return prefix ++ fmt_i64(class_id as i64) ++ "_" ++ fmt_i64(member_idx)
+    }
+
+    fn compile_class_static_initializer(self, ctor_reg: u16, stmt_id: i32, expr_id: i32, off: i32) -> Result[u16, ScriptError] {
+        let params = Vec[FuncParam].new()
+        defer params.destroy()
+        let initializer = FuncDeclData {
+            name: "<static_init>", is_arrow: false, is_async: false, is_generator: false,
+            is_expr_body: expr_id >= 0, params: params, body_stmt: stmt_id, body_expr: expr_id, offset: off,
+        }
+        let fn_r = try self.compile_method_with_home(initializer, ctor_reg)
+        let cb = self.alloc_reg_block(2)
+        let _ = self.emit(OP_MOVE, cb, ctor_reg, 0, 0, off)
+        let _ = self.emit(OP_MOVE, cb + 1, fn_r, 0, 0, off)
+        let dst = self.alloc_reg()
+        let _ = self.emit(OP_CALL_METHOD, dst, cb, 0, 0, off)
+        return Ok(dst)
+    }
+
+    fn compile_instance_initializer_fn(self, cls: ClassDeclData, class_id: i32) -> Result[u32, ScriptError] {
         self.active_frames.push(FuncState {
             name_atom: self.atoms.intern("<init_fields>"),
             param_count: 0,
@@ -1687,10 +1716,8 @@ impl ModuleCompiler {
         while mi < cls.members.len() {
             let m = cls.members.iter_get(mi)
             if !m.is_static && m.is_private && m.kind != CM_FIELD {
-                let mdecl = self.ast.funcs.iter_get(m.func_id as i64)
-                let m_idx = try self.compile_method_with_home(mdecl)
                 let fn_r = self.alloc_reg()
-                let _ = self.emit(OP_CLOSURE, fn_r, 0, 0, m_idx as i64, cls.offset)
+                try self.emit_load_named_var(self.class_member_binding("#class_method", class_id, mi), fn_r, cls.offset)
                 let patom = try self.resolve_priv_atom(m.key_name)
                 let _ = self.emit(OP_DEF_PRIVATE, this_r, fn_r, 0, patom as i64, cls.offset)
             }
@@ -1711,7 +1738,13 @@ impl ModuleCompiler {
                     let patom = try self.resolve_priv_atom(m.key_name)
                     let _ = self.emit(OP_DEF_PRIVATE, this_r, val_r, 0, patom as i64, cls.offset)
                 } else {
-                    let key_r = try self.compile_member_key(m.key_name, m.key_expr, cls.offset)
+                    let key_r = if m.key_expr >= 0 {
+                        let r = self.alloc_reg()
+                        try self.emit_load_named_var(self.class_member_binding("#class_key", class_id, mi), r, cls.offset)
+                        r
+                    } else {
+                        try self.compile_member_key(m.key_name, -1, cls.offset)
+                    }
                     let _ = self.emit(OP_DEFINE_PROP, this_r, key_r, val_r, PROP_DEFAULT as i64, cls.offset)
                 }
             }
@@ -1852,12 +1885,10 @@ impl ModuleCompiler {
         return Ok(self.finish_active_func())
     }
 
-    fn compile_method_with_home(self, mdecl: FuncDeclData) -> Result[u32, ScriptError] {
-        // Bind a self-reference local so `super.prop` inside this method can pass the method closure to `OP_GET_SUPER_PROP`!
+    fn compile_method_with_home(self, mdecl: FuncDeclData, holder: u16) -> Result[u16, ScriptError] {
         self.enter_block_scope()
-        let self_m_name = "__method_self_" ++ fmt_i64(self.funcs.len())
-        let self_m_reg = self.declare_local(self_m_name, false, true)
-        let _ = self.emit(OP_LOAD_UNDEF, self_m_reg, 0, 0, 0, mdecl.offset)
+        let self_m_name = "#method_self_" ++ fmt_i64(self.active_frames.len()) ++ "_" ++ fmt_i64(self.funcs.len())
+        let self_m_reg = self.declare_local(self_m_name, true, true)
 
         let self_m_atom = self.atoms.intern(self_m_name)
         let mut formal_arity: u16 = 0
@@ -1929,28 +1960,37 @@ impl ModuleCompiler {
             }
             pi += 1
         }
-        let blk = self.ast.stmts.iter_get(mdecl.body_stmt as i64)
-        try self.hoist_stmts(blk.stmts, false)
-        let mut si = 0
-        while si < blk.stmts.len() {
-            try self.compile_stmt(blk.stmts.iter_get(si), false)
-            si += 1
+        if mdecl.is_expr_body {
+            let value = try self.compile_expr(mdecl.body_expr)
+            let _ = self.emit(OP_RETURN, value, 0, 0, 0, mdecl.offset)
+        } else {
+            let blk = self.ast.stmts.iter_get(mdecl.body_stmt as i64)
+            try self.hoist_stmts(blk.stmts, false)
+            let mut si = 0
+            while si < blk.stmts.len() {
+                try self.compile_stmt(blk.stmts.iter_get(si), false)
+                si += 1
+            }
+            let u = self.alloc_reg()
+            let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, mdecl.offset)
+            let _ = self.emit(OP_RETURN, u, 0, 0, 0, mdecl.offset)
         }
-        let cur_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
-        if cur_disp > 0 {
-            let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, 0, mdecl.offset)
-        }
-        let u = self.alloc_reg()
-        let _ = self.emit(OP_LOAD_UNDEF, u, 0, 0, 0, mdecl.offset)
-        let _ = self.emit(OP_RETURN, u, 0, 0, 0, mdecl.offset)
         let fn_idx = self.finish_active_func()
-
-        // Initialize `self_m_reg` with the closure? Note: caller creates its own closure via `OP_CLOSURE fn_idx`!
-        // Wait: if `super.prop` is used inside the method, `self_m_reg` must hold the closure object!
-        // Easy: find if `self_m_reg` was captured; even simpler, leave `leave_block_scope` after updating `self_m_reg`?
-        // Look: in `compile_class_def`, `fn_r` creates the closure! Instead, if `super.prop` looks up `self_fn_reg` from the enclosing class's `proto` via `this` fallback in `vm.get_super_prop` (which ALREADY falls back cleanly to `proto(proto(this))` when `cl.home_obj < 0` or `method_fn_v` is undefined!), let's ALSO emit `OP_CLOSURE self_m_reg` when captured!
+        let _ = self.emit(OP_CLOSURE, self_m_reg, 0, 0, fn_idx as i64, mdecl.offset)
+        let _ = self.emit(OP_SET_HOME_OBJ, self_m_reg, holder, 0, 0, mdecl.offset)
         self.leave_block_scope(mdecl.offset)
-        return Ok(fn_idx)
+        return Ok(self_m_reg)
+    }
+
+    fn emit_get_super_property(self, dst: u16, name: String, off: i32) -> Result[void, ScriptError] {
+        let binding = self.active_frames.iter_get(self.top_idx()).self_fn_reg
+        if binding < 0 {
+            return Err(ScriptError.syntax(self.file, 1, 1, "super property outside a class method"))
+        }
+        let method = self.alloc_reg()
+        try self.emit_load_named_var(self.atoms.resolve(binding as u32), method, off)
+        let _ = self.emit(OP_GET_SUPER_PROP, dst, method, 0, self.atoms.intern(name) as i64, off)
+        return Ok(void)
     }
 
     fn compile_member_key(self, key_name: String, key_expr: i32, off: i32) -> Result[u16, ScriptError] {
@@ -2259,16 +2299,8 @@ impl ModuleCompiler {
             return Ok(dst)
         }
         if ex.kind == EX_SUPER_PROP {
-            let m_fn_r = self.alloc_reg()
-            // Pass a dummy closure or current method ref; VM resolves `proto(proto(this))` cleanly when home_obj is absent!
-            let f = self.active_frames.iter_get(self.top_idx())
-            if f.self_fn_reg >= 0 {
-                try self.emit_load_named_var(self.atoms.resolve(f.self_fn_reg as u32), m_fn_r, off)
-            } else {
-                let _ = self.emit(OP_LOAD_UNDEF, m_fn_r, 0, 0, 0, off)
-            }
             let dst = self.alloc_reg()
-            let _ = self.emit(OP_GET_SUPER_PROP, dst, m_fn_r, 0, self.atoms.intern(ex.text) as i64, off)
+            try self.emit_get_super_property(dst, ex.text, off)
             return Ok(dst)
         }
         if ex.kind == EX_CALL {
@@ -2484,9 +2516,7 @@ impl ModuleCompiler {
                 let idx_r = try self.compile_expr(callee_node.b)
                 let _ = self.emit(OP_GET_ELEM, fn_r, recv_r, idx_r, 0, off)
             } else {
-                let m_self = self.alloc_reg()
-                let _ = self.emit(OP_LOAD_UNDEF, m_self, 0, 0, 0, off)
-                let _ = self.emit(OP_GET_SUPER_PROP, fn_r, m_self, 0, self.atoms.intern(callee_node.text) as i64, off)
+                try self.emit_get_super_property(fn_r, callee_node.text, off)
             }
 
             let mut j_opt_fn: i64 = -1
