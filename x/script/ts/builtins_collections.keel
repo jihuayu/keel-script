@@ -267,16 +267,7 @@ pub fn iterator_from_value(vm: RegisterVm, value: ScriptValue) -> Result[ScriptV
 pub fn step_script_iterator(vm: RegisterVm, iter: ScriptValue, next: ScriptValue) -> Result[IterStepResult, ScriptError] {
     let empty = Vec[ScriptValue].new()
     defer empty.destroy()
-    let step = try vm.call_value(next, iter, empty)
-    if !step.is_object() {
-        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator result is not an object"))
-    }
-    let done = try vm.get_prop_fast_or_slow(step, ATOM_DONE, -1)
-    if vm.lang.is_truthy(vm.realm, done) {
-        return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
-    }
-    let value = try vm.get_prop_fast_or_slow(step, ATOM_VALUE, -1)
-    return Ok(IterStepResult { value: value, done: false })
+    return vm.unpack_iterator_result(try vm.call_value(next, iter, empty))
 }
 
 pub fn close_iterator(vm: RegisterVm, iter: ScriptValue) -> Result[void, ScriptError] {

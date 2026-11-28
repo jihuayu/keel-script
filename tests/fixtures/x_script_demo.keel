@@ -609,6 +609,15 @@ fn iterators_collections() -> Result[void, ScriptError] {
         "check(returnError === 'close error' && breakError === 'close error' && throwError === 'body error', 'iterator close errors follow completion precedence');\n" ++
         "let visits = 0; for (const n of iterable(false)) { if (++visits === 1) continue; break; }\n" ++
         "check(visits === 2 && closeLog.join(',') === 'finally,close,finally,close,close,close,close', 'break and throw close the iterator once; continue stays in the loop');\n" ++
+        "let pulls = 0, body = 0; const pendingValue = Promise.resolve(42);\n" ++
+        "const asyncItems = { [Symbol.asyncIterator]() { return this; }, next() {\n" ++
+        "    return Promise.resolve(++pulls === 1 ? { done: false, value: pendingValue } : { done: true }); } };\n" ++
+        "for await (const n of asyncItems) { check(n === pendingValue, 'async result values retain their identity'); body++; }\n" ++
+        "check(pulls === 2 && body === 1, 'for await awaits next before reading done and value');\n" ++
+        "const rejecting = { [Symbol.asyncIterator]() { return this; }, next() { return Promise.reject('next error'); } };\n" ++
+        "let nextError; try { for await (const n of rejecting) { body++; } } catch (e) { nextError = e; }\n" ++
+        "for await (const n of [Promise.resolve(41)]) { body += n; }\n" ++
+        "check(nextError === 'next error' && body === 42, 'for await propagates next rejections and awaits sync iterator values');\n" ++
         "let callbackCount = 0;\n" ++
         "const lazy = Iterator.concat([1, 2, 3], new Set([4, 5]))\n" ++
         "    .map(n => { callbackCount++; return n * 2; }).filter(n => n >= 4)\n" ++

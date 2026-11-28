@@ -7,7 +7,7 @@ import lexer
 import parser
 import type_stripper
 import x.script.{
-    ATOM_DEFAULT, ATOM_LENGTH, ATOM_PROTOTYPE, ATOM_RAW, AtomTable,
+    ATOM_DEFAULT, ATOM_LENGTH, ATOM_NEXT, ATOM_PROTOTYPE, ATOM_RAW, AtomTable,
     BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_STRICT, BIN_MOD, BIN_MUL,
     BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
     CompiledFunc, ExportBinding, ImportBinding, Instr, LineMap,
@@ -16,9 +16,9 @@ import x.script.{
     OP_CLOSE_UPVALS, OP_CLOSURE, OP_CONSTRUCT, OP_CONSTRUCT_SPREAD, OP_COPY_DATA_PROPS,
     OP_DEF_GLOBAL, OP_DEF_PRIVATE, OP_DEFINE_ACCESSOR, OP_DEFINE_PROP,
     OP_DELETE_ELEM, OP_DELETE_PROP,
-    OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_ITER, OP_GET_PRIVATE, OP_GET_PROP_IC,
+    OP_GET_ASYNC_ITER, OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_ITER, OP_GET_PRIVATE, OP_GET_PROP_IC,
     OP_GET_SUPER_PROP, OP_GET_THIS, OP_GET_UPVAL, OP_HAS_PRIVATE,
-    OP_END_FINALLY, OP_ITER_CLOSE, OP_ITER_NEXT, OP_JUMP, OP_JUMP_UNWIND, OP_JUMP_IF_FALSE, OP_JUMP_IF_NOT_UNDEF,
+    OP_END_FINALLY, OP_ITER_CLOSE, OP_ITER_NEXT, OP_ITER_UNPACK, OP_JUMP, OP_JUMP_UNWIND, OP_JUMP_IF_FALSE, OP_JUMP_IF_NOT_UNDEF,
     OP_JUMP_IF_NULLISH, OP_JUMP_IF_TRUE, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT,
     OP_LOAD_NULL, OP_LOAD_UNDEF, OP_LOAD_UNINIT, OP_LOOP_BACKEDGE, OP_MOVE,
     OP_NEW_ARR, OP_NEW_OBJ, OP_NEW_REGEXP, OP_OBJ_SPREAD,
@@ -916,6 +916,7 @@ impl ModuleCompiler {
                 self.leave_block_scope(st.offset)
             }
             let iter_reg = self.alloc_reg()
+            let async_reg = if st.is_for_await { self.alloc_reg() } else { 0 as u16 }
             if st.kind == ST_FOR_IN {
                 // `Object.keys(rhs)` iterator
                 let obj_ctor = self.alloc_reg()
@@ -927,22 +928,42 @@ impl ModuleCompiler {
                 let keys_arr = self.alloc_reg()
                 let _ = self.emit(OP_CALL_METHOD, keys_arr, cb, 1, 0, st.offset)
                 let _ = self.emit(OP_GET_ITER, iter_reg, keys_arr, 0, 0, st.offset)
+            } else if st.is_for_await {
+                let _ = self.emit(OP_GET_ASYNC_ITER, iter_reg, rhs_reg, async_reg, 0, st.offset)
             } else {
-                let _ = self.emit(OP_GET_ITER, iter_reg, rhs_reg, if st.is_for_await { 1 } else { 0 }, 0, st.offset)
+                let _ = self.emit(OP_GET_ITER, iter_reg, rhs_reg, 0, 0, st.offset)
             }
 
             let val_reg = self.alloc_reg()
             let done_reg = self.alloc_reg()
             let closes_iterator = st.kind == ST_FOR_OF
             self.push_loop(st.label, closes_iterator, false)
-            let head_pc = self.cur_pc()
-            let _ = self.emit(OP_ITER_NEXT, val_reg, done_reg, iter_reg, 0, st.offset)
-            let jexit = self.emit(OP_JUMP_IF_TRUE, done_reg, 0, 0, 0, st.offset)
+            let mut next_call: u16 = 0
             if st.is_for_await {
-                let awaited = self.alloc_reg()
-                let _ = self.emit(OP_AWAIT, awaited, val_reg, 0, 0, st.offset)
-                let _ = self.emit(OP_MOVE, val_reg, awaited, 0, 0, st.offset)
+                next_call = self.alloc_reg_block(2)
+                let sync = self.emit(OP_JUMP_IF_FALSE, async_reg, 0, 0, 0, st.offset)
+                let _ = self.emit(OP_MOVE, next_call, iter_reg, 0, 0, st.offset)
+                let _ = self.emit(OP_GET_PROP_IC, next_call + 1, iter_reg, 65535, ATOM_NEXT as i64, st.offset)
+                self.patch_jump(sync, self.cur_pc())
             }
+            let head_pc = self.cur_pc()
+            if st.is_for_await {
+                let sync = self.emit(OP_JUMP_IF_FALSE, async_reg, 0, 0, 0, st.offset)
+                let result = self.alloc_reg()
+                let _ = self.emit(OP_CALL_METHOD, result, next_call, 0, 0, st.offset)
+                let _ = self.emit(OP_AWAIT, result, result, 0, 0, st.offset)
+                let _ = self.emit(OP_ITER_UNPACK, val_reg, done_reg, result, 0, st.offset)
+                let ready = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
+                self.patch_jump(sync, self.cur_pc())
+                let _ = self.emit(OP_ITER_NEXT, val_reg, done_reg, iter_reg, 0, st.offset)
+                let done = self.emit(OP_JUMP_IF_TRUE, done_reg, 0, 0, 0, st.offset)
+                let _ = self.emit(OP_AWAIT, val_reg, val_reg, 0, 0, st.offset)
+                self.patch_jump(ready, self.cur_pc())
+                self.patch_jump(done, self.cur_pc())
+            } else {
+                let _ = self.emit(OP_ITER_NEXT, val_reg, done_reg, iter_reg, 0, st.offset)
+            }
+            let jexit = self.emit(OP_JUMP_IF_TRUE, done_reg, 0, 0, 0, st.offset)
 
             let outer_try_depth = self.active_frames.iter_get(self.top_idx()).try_depth
             if closes_iterator {

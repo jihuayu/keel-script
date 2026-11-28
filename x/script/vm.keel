@@ -27,6 +27,11 @@ struct DisposeProgress {
     awaited: Option[ScriptValue],
 }
 
+struct AsyncIteratorSource {
+    iterator: ScriptValue,
+    is_async: bool,
+}
+
 struct ExecFrame {
     mod_idx: u32,
     func_idx: u32,
@@ -972,6 +977,37 @@ impl RegisterVm {
         return DisposeWork { target: target, after: DisposeAfter.Complete(completion), error: None, has_awaited: false }
     }
 
+    fn get_async_iterator(self, iterable: ScriptValue) -> Result[AsyncIteratorSource, ScriptError] {
+        if iterable.is_object() {
+            let method = try self.get_prop_fast_or_slow(iterable, symbol_to_prop_key(SYM_ASYNC_ITERATOR), -1)
+            if !method.is_nullish() {
+                let empty = Vec[ScriptValue].new()
+                defer empty.destroy()
+                let iter = try self.call_value(method, iterable, empty)
+                if !iter.is_object() {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator is not an object"))
+                }
+                return Ok(AsyncIteratorSource { iterator: iter, is_async: true })
+            }
+        }
+        return Ok(AsyncIteratorSource { iterator: try self.lang.get_iterator(self, iterable, false), is_async: false })
+    }
+
+    pub fn unpack_iterator_result(self, result: ScriptValue) -> Result[IterStepResult, ScriptError] {
+        if !result.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator result is not an object"))
+        }
+        let roots = self.realm.pinned_roots
+        roots.push(result)
+        defer { let _ = roots.pop() }
+        let done = try self.get_prop_fast_or_slow(result, ATOM_DONE, -1)
+        if self.lang.is_truthy(self.realm, done) {
+            return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
+        }
+        let value = try self.get_prop_fast_or_slow(result, ATOM_VALUE, -1)
+        return Ok(IterStepResult { value: value, done: false })
+    }
+
     pub fn close_iterator(self, iter: ScriptValue) -> Result[void, ScriptError] {
         if iter.is_undefined() { return Ok(void) }
         let method = try self.get_prop_fast_or_slow(iter, ATOM_RETURN, -1)
@@ -1897,10 +1933,20 @@ impl RegisterVm {
                     Ok(it) => { let _ = self.reg_stack.set(ra, it) },
                     Err(e) => { pending_err = Some(e) },
                 }
-            } else if op == OP_ITER_NEXT {
-                // `ra`: value dst, `rb`: done bool dst, `rc`: iterator reg
-                let iter_v = self.reg_stack.iter_get(rc)
-                match self.lang.iter_next(self, iter_v) {
+            } else if op == OP_GET_ASYNC_ITER {
+                let iterable = self.reg_stack.iter_get(rb)
+                match self.get_async_iterator(iterable) {
+                    Ok(source) => {
+                        let _ = self.reg_stack.set(ra, source.iterator)
+                        let _ = self.reg_stack.set(rc, ScriptValue.from_bool(source.is_async))
+                    },
+                    Err(e) => { pending_err = Some(e) },
+                }
+            } else if op == OP_ITER_NEXT || op == OP_ITER_UNPACK {
+                let input = self.reg_stack.iter_get(rc)
+                let step_result = if op == OP_ITER_NEXT { self.lang.iter_next(self, input) }
+                                  else { self.unpack_iterator_result(input) }
+                match step_result {
                     Ok(step) => {
                         let _ = self.reg_stack.set(ra, step.value)
                         let _ = self.reg_stack.set(rb, ScriptValue.from_bool(step.done))
