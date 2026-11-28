@@ -5,22 +5,22 @@
 - **归属模块**：`x/script`（跨语言共享寄存器 VM、模态堆、隐藏类 IC、沙箱计费与宿主 FFI）、`x/script/ts`（Deno 风格纯类型擦除前端、ES2026 标准内建库、ESM 模块图与 Promise 微任务运行时）
 - **前置与关联文档**：[`docs/DESIGN_GOALS.md`](../DESIGN_GOALS.md)、[`docs/design/v1-modal-kernel.md`](../design/v1-modal-kernel.md)（R1–R7 模态 `MemManager` 内核）、[`docs/design/coro-memory-tiers.md`](../design/coro-memory-tiers.md)
 
-> **交付说明**：本提案构建纯 Keel 实现的多语言嵌入式脚本引擎底座 `x.script` 与首发生产级语言前端 `x.script.ts`。`x.script.ts` 采用与 Deno / Node.js 一致的**零构建类型擦除（Type Stripping，对齐 TypeScript 5.8–7.0 `erasableSyntaxOnly` + `verbatimModuleSyntax` 默认严格 ESM 规范）**，直接解析并执行 `.ts` / `.js` / `.mjs` 与 `with { type: "json" }` 模块，运行期完整覆盖 ES6 至 **ECMAScript 2026（ES17）** 核心语法与内建标准库，全程零外部 C JS 引擎依赖、零全局 STW GC、100% 契合 Keel 模态孤岛与有栈纤程并发架构。
+> **交付说明**：本提案构建纯 Kovar 实现的多语言嵌入式脚本引擎底座 `x.script` 与首发生产级语言前端 `x.script.ts`。`x.script.ts` 采用与 Deno / Node.js 一致的**零构建类型擦除（Type Stripping，对齐 TypeScript 5.8–7.0 `erasableSyntaxOnly` + `verbatimModuleSyntax` 默认严格 ESM 规范）**，直接解析并执行 `.ts` / `.js` / `.mjs` 与 `with { type: "json" }` 模块，运行期完整覆盖 ES6 至 **ECMAScript 2026（ES17）** 核心语法与内建标准库，全程零外部 C JS 引擎依赖、零全局 STW GC、100% 契合 Kovar 模态孤岛与有栈纤程并发架构。
 
 ---
 
-## 1. 背景与第一性原理：为什么要在纯 Keel 中构建 `x.script`？
+## 1. 背景与第一性原理：为什么要在纯 Kovar 中构建 `x.script`？
 
 在现代高并发后端、AI Agent 工具沙箱、API 网关动态策略（如边缘路由/鉴权插件）、多租户 UDF 以及游戏/工作流编排场景中，宿主服务往往需要安全、低延迟地嵌入动态脚本（首选 TypeScript/JavaScript，其次为 Lua 或 Starlark）。
 
-然而，传统系统语言通过 C FFI 嵌入外部引擎（如 V8、QuickJS 或 Lua C API）在 Keel v1.0 架构下存在四项根本冲突：
+然而，传统系统语言通过 C FFI 嵌入外部引擎（如 V8、QuickJS 或 Lua C API）在 Kovar v1.0 架构下存在四项根本冲突：
 
-1. **双内存堆与跨边界拷贝税**：外部 C 引擎维护黑盒 `malloc` 堆与独立引用计数/GC，无法感知 Keel 的 24B German `String`（`<= 23B` SSO）与请求级 `ArenaMgr`；每次宿主调用都伴随 UTF-8/UTF-16 重复分配与序列化。
+1. **双内存堆与跨边界拷贝税**：外部 C 引擎维护黑盒 `malloc` 堆与独立引用计数/GC，无法感知 Kovar 的 24B German `String`（`<= 23B` SSO）与请求级 `ArenaMgr`；每次宿主调用都伴随 UTF-8/UTF-16 重复分配与序列化。
 2. **跨纤程字节码共享受阻**：QuickJS 的 `JSRuntime` 绑定单线程引用计数（连常量池原子串也带非原子 RC），导致十万并发连接无法零锁共享同一份已编译脚本模块，被迫按连接重复解析或加锁排队。
 3. **有栈协程栈膨胀与 C 栈重入风险**：在 C 解释器深层递归栈上挂起异步 I/O，极易击穿轻量纤程栈（见 [`coro-memory-tiers.md`](../design/coro-memory-tiers.md)）且无法安全执行确定性取消清理。
 4. **多脚本语言重复造轮子**：当同一套网关既支持 `.ts` 插件又支持 `.lua` / `.star` 规则时，若各自独立引入运行时，沙箱配额、隐藏类缓存、GC、源码诊断和宿主绑定代码将被迫重复维护多份。
 
-依托 Keel v1.0 的 **世界分级模态 `MemManager` 内核（R1–R7）**，我们可以用 100% 纯安全 Keel 代码构建一套**跨脚本语言共享底座 `x.script`**，在其上以插件化前端与慢路径语义钩子承载 `x.script.ts`（以及后续可选的 `x.script.lua` / `x.script.star`）。
+依托 Kovar v1.0 的 **世界分级模态 `MemManager` 内核（R1–R7）**，我们可以用 100% 纯安全 Kovar 代码构建一套**跨脚本语言共享底座 `x.script`**，在其上以插件化前端与慢路径语义钩子承载 `x.script.ts`（以及后续可选的 `x.script.lua` / `x.script.star`）。
 
 ---
 
@@ -64,14 +64,14 @@ flowchart LR
 
 ### 2.1 三平面模态内存生命周期映射
 
-| 内存平面 | 绑定 Keel 原语 | 存放内容 | 生命周期与并发收益 |
+| 内存平面 | 绑定 Kovar 原语 | 存放内容 | 生命周期与并发收益 |
 | :--- | :--- | :--- | :--- |
 | **1. 编译瞬时平面** | `ArenaMgr`（短命词法作用域） | Token 流、扁平索引 AST、作用域符号表、`ParseCheckpoint` 回溯栈 | 生成 `ScriptModule` 后直接 `arena.destroy()`，实现 **$O(1)$ 零遍历释放**全部前端中间结构 |
 | **2. 共享代码平面** | `FrozenIsland[ScriptModule]` | 紧凑寄存器字节码、常量池（24B SSO `String`）、函数原型表、源码 `LineMap` | 编译完成后 `freeze(move island)` 不可逆冻结，**零对象级 RC、零锁跨核共享**给任意多工作纤程 |
 | **3. 执行堆平面** | `Realm` 槽位池（`QuotaArenaMgr` 或位图 GC） | 32B 对象头表、命名属性槽、密集 `Elements` 数组、闭包 `Upvalue`、微任务队 | 解决 `LocalGcMgr` 仅能在静默期回收的限制，支持**字节码循环回边即时 GC** 与单请求配额硬熔断 |
 
 > **关键设计抉择（为何 `Realm` 内部使用 `u32` 代际/槽位索引而非裸 `ref mut`）**：
-> 根据 [`v1-modal-kernel.md`](../design/v1-modal-kernel.md) 法则 R1 与 R5，Keel 内核的 `LocalGcMgr.collect()` 仅允许在退出 `with_mut` 且栈上零裸指针的静默期运行；而动态脚本在单次 `eval()` 循环中可能分配数百万个临时对象，必须在 VM 栈帧活跃时执行堆内回收，且宿主 API 需要将 `ScriptValue` 作为满足 `ModeCrossing` 的纯值自由传递。将 `Realm` 对象收敛为连续槽表 + `u32` 索引后，精确根集严格收敛于 `(registers, call_frames, upvalues, globals, microtasks, pinned_handles)`，**100% 免栈扫描、零 `unsafe` 悬垂风险**。
+> 根据 [`v1-modal-kernel.md`](../design/v1-modal-kernel.md) 法则 R1 与 R5，Kovar 内核的 `LocalGcMgr.collect()` 仅允许在退出 `with_mut` 且栈上零裸指针的静默期运行；而动态脚本在单次 `eval()` 循环中可能分配数百万个临时对象，必须在 VM 栈帧活跃时执行堆内回收，且宿主 API 需要将 `ScriptValue` 作为满足 `ModeCrossing` 的纯值自由传递。将 `Realm` 对象收敛为连续槽表 + `u32` 索引后，精确根集严格收敛于 `(registers, call_frames, upvalues, globals, microtasks, pinned_handles)`，**100% 免栈扫描、零 `unsafe` 悬垂风险**。
 
 ### 2.2 跨脚本语言共用底座 vs 语言专属插件边界
 
@@ -119,7 +119,7 @@ flowchart LR
    - **私有成员 `#field` / `#method` 与 `#x in obj`**：编译期分配模块内唯一私有键符号，存储在对象私有槽段而非公开属性表，外部 `Object.keys` / `Proxy` 完全不可见，`#x in obj` 单指令检查私有槽存在性。
    - **显式资源管理 `using` / `await using`**：块退出或异常展开时，VM 沿着帧内 `DisposeStack` 逆序调用 `[Symbol.dispose]()` 或 `await [Symbol.asyncDispose]()`；若主体与清理函数双双抛错，自动构造标准 `SuppressedError(disposeErr, bodyErr)`（`error` 与 `suppressed` 双属性）。
 3. **双态 UTF-8 字符串与 32B 异构对象头（`ExoticKind`）**：
-   - ASCII 字符串直接 $O(1)$ 复用 Keel 24B `String` 字节寻址；含多字节 UTF-8 字符的字符串按 UTF-16 码元语义提供精确 `length`、`at()`、`charCodeAt()`、`codePointAt()`、`slice()` 与 ES2024 `isWellFormed()` / `toWellFormed()`。
+   - ASCII 字符串直接 $O(1)$ 复用 Kovar 24B `String` 字节寻址；含多字节 UTF-8 字符的字符串按 UTF-16 码元语义提供精确 `length`、`at()`、`charCodeAt()`、`codePointAt()`、`slice()` 与 ES2024 `isWellFormed()` / `toWellFormed()`。
    - 对象头显式区分 `Ordinary`、`Array`、`Closure`、`SuspendedFrame`、`PromiseObj`、`MapObj`、`SetObj`、`WeakMapObj`、`WeakSetObj`、`ArrayBufferObj`、`Uint8ArrayObj`、`Float16ArrayObj`、`ErrorObj`、`RegExpObj`、`IteratorObj`、`ProxyObj` 与 `RawJsonObj`。
 
 ### 3.3 对齐至 ES2025 / ES2026 的标准内建库清单
@@ -134,7 +134,7 @@ flowchart LR
   - **全局 `Iterator` 与惰性算子链**：`Iterator.from()`，以及原型链惰性方法 `.map()`、`.filter()`、`.take()`、`.drop()`、`.flatMap()`、`.reduce()`、`.toArray()`、`.forEach()`、`.some()`、`.every()`、`.find()`；
   - **`Set.prototype` 七大集合代数方法**：`union`、`intersection`、`difference`、`symmetricDifference`、`isSubsetOf`、`isSupersetOf`、`isDisjointFrom`；
   - **`Promise.try(fn, ...args)`**：统一捕获同步抛错与异步返回的 Promise 入口；
-  - **`RegExp.escape(str)`**：安全转义任意动态文本供正则构造使用（底层正则执行直接桥接 Keel `std.regex` 线性时间 Thompson NFA，免疫 ReDoS）；
+  - **`RegExp.escape(str)`**：安全转义任意动态文本供正则构造使用（底层正则执行直接桥接 Kovar `std.regex` 线性时间 Thompson NFA，免疫 ReDoS）；
   - **`Float16Array`**：原生 IEEE-754 半精度 16 位浮点类型化数组视图；
   - **Import Attributes 与 JSON Modules**：支持 `import cfg from "./config.json" with { type: "json" }`。
 - **ES2026（第 17 版）全部 7 项新增标准特性**：
@@ -156,16 +156,16 @@ flowchart LR
 - **`0x00..0x3F` 跨语言通用指令**：常量/寄存器加载移动、无条件/条件跳转（含回边燃料扣减）、函数调用/构造调用/方法调用、`Upvalue` 捕获取值与关闭、数组/对象快速构造、单态 `Shape` IC 属性读写、异常/Finally/`Dispose` 作用域压栈弹栈、以及 `Suspend`/`Resume` 协程帧挂起原语。
 - **`0x40..0x7F` 动态语义委托指令**：算术/位运算/比较快慢路径分流、迭代器 `GetIter`/`IterNext`、私有槽读写与品牌校验、动态属性枚举与剩余属性拷贝（`CopyDataProps` 支撑 `{ a, ...rest }` 对象解构）。
 
-### 4.2 双层事件循环与 Keel 宿主纤程互操作
+### 4.2 双层事件循环与 Kovar 宿主纤程互操作
 
 1. **同步微任务排空（`Realm.drain_microtasks()`）**：`Promise` 状态流转触发的回调推入 `Realm` 内置 FIFO 队列，在顶层脚本或宿主回调返回前循环执行至队列为空（受同一 `fuel` 燃料账本约束，防止微任务死循环耗尽 CPU）。
-2. **宿主能力零反射注入**：通过 `Runtime.register_host_fn(name, arity, callback)` 向脚本暴露受控 Keel 函数；通过 `ModuleLoader` 虚拟文件系统表或回调注入多模块 `.ts` / `.json` 源码，默认关闭一切隐式宿主文件系统与网络访问（Capability-by-Default-Deny）。
+2. **宿主能力零反射注入**：通过 `Runtime.register_host_fn(name, arity, callback)` 向脚本暴露受控 Kovar 函数；通过 `ModuleLoader` 虚拟文件系统表或回调注入多模块 `.ts` / `.json` 源码，默认关闭一切隐式宿主文件系统与网络访问（Capability-by-Default-Deny）。
 
 ### 4.3 `.bmeta` 增量编译隔离与验收测试门禁
 
-- **零编译税隔离**：`x/script` 与 `x/script/ts` 纯粹构建在 `std.mem`、`std.collections`、`std.text`、`std.fmt`、`std.math`、`std.regex` 与 `std.err` 公开契约之上，**对 `keelc` 编译器前端与 `libkeel_rt` C 运行时零侵入**；未导入 `x.script` 的业务工程不承担任何编译耗时或二进制体积增量。
-- **全量回归门禁（`tests/fixtures/x_script_demo.keel`）**：
+- **零编译税隔离**：`x/script` 与 `x/script/ts` 纯粹构建在 `std.mem`、`std.collections`、`std.text`、`std.fmt`、`std.math`、`std.regex` 与 `std.err` 公开契约之上，**对 `kovar` 编译器前端与 `libkovar_rt` C 运行时零侵入**；未导入 `x.script` 的业务工程不承担任何编译耗时或二进制体积增量。
+- **全量回归门禁（`tests/fixtures/x_script_demo.kova`）**：
   1. `x.script` 多语言底座验证：使用自定义极简规则语言插件验证 `LangSemantics` 真值差异、单态 `Shape` IC 命中、燃料耗尽拦截（`QuotaExceeded` / `FuelExhausted`）、位图 + Ephemeron GC 回收与 `FrozenIsland` 跨纤程并发共享；
   2. `x.script.ts` TypeScript 7.0 类型擦除验证：覆盖 `interface`、`type`、泛型函数/类 `<T extends U>`、`import type`、重载头、`this: T` 伪参数剥离、`as`/`satisfies`/后置 `!` 与成员可见性修饰符；
   3. ES6–ES2026 全景运行验证：覆盖闭包与 TDZ、解构与展开、`class extends`/`super`/`#private` 与 `#x in obj`、`using` 资源自动释放与 `SuppressedError`、Generator `function*`/`yield`、`async`/`await` + Top-Level `await` + ESM 跨模块实时绑定 + JSON 模块 `with { type: "json" }`，以及 ES2025/ES2026 全部标志性标准库（`Iterator` 惰性链与 `Iterator.concat`、`Set` 集合代数、`Map.getOrInsert`/`getOrInsertComputed`、`Promise.try`/`withResolvers`、`Array.fromAsync`/`toSorted`、`Error.isError`、`Math.sumPrecise`、`Uint8Array` Base64/Hex、`Float16Array`、`RegExp.escape`、`JSON.parse` `context.source` 与 `JSON.rawJSON`）；
-  4. 运行时零内存泄漏审计：通过 `keel_rt_audit_live_bytes()` 与 `keel_rt_audit_live_handles()` 严格断言脚本编译、并发执行、GC 回收与销毁全流程返回基线 `0` 泄漏。
+  4. 运行时零内存泄漏审计：通过 `kovar_rt_audit_live_bytes()` 与 `kovar_rt_audit_live_handles()` 严格断言脚本编译、并发执行、GC 回收与销毁全流程返回基线 `0` 泄漏。

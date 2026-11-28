@@ -1,10 +1,10 @@
-# `keel-script`
+# `kovar-script`
 
-Pure-Keel polyglot embedded scripting substrate (`x.script`) and zero-build type-stripping TypeScript 7.0 / ECMAScript 2026 runtime (`x.script.ts`), implementing [RFC-0009](docs/rfcs/0009-x-script-polyglot-and-ts-runtime.md).
+Pure-Kovar polyglot embedded scripting substrate (`x.script`) and zero-build type-stripping TypeScript 7.0 / ECMAScript 2026 runtime (`x.script.ts`), implementing [RFC-0009](docs/rfcs/0009-x-script-polyglot-and-ts-runtime.md).
 
 ## Overview
 
-`keel-script` provides a zero-C-JS-engine, zero-STW-GC scripting stack built exclusively on Keel's public `std.*` libraries (`std.mem`, `std.collections`, `std.text`, `std.fmt`, `std.math`, `std.regex`, `std.err`, `std.sync`):
+`kovar-script` provides a zero-C-JS-engine, zero-STW-GC scripting stack built exclusively on Kovar's public `std.*` libraries (`std.mem`, `std.collections`, `std.text`, `std.fmt`, `std.math`, `std.regex`, `std.err`, `std.sync`):
 
 - **`x.script` (Polyglot VM Substrate)**
   - 16-byte `ScriptValue`, German-`String`-backed `AtomTable`, and 16-byte `ParseCheckpoint` backtracking primitive
@@ -23,13 +23,13 @@ Pure-Keel polyglot embedded scripting substrate (`x.script`) and zero-build type
 
 - `x/script/` — Shared polyglot VM, heap/GC, Shape IC, host FFI, and `FrozenIsland` module substrate
 - `x/script/ts/` — TypeScript 7.0 type-stripping frontend, bytecode compiler, tagged-NFA RegExp engine, and ES2026 semantics/builtins
-- `tests/fixtures/x_script_demo.keel` — End-to-end acceptance suite covering all four RFC-0009 §4.3 gates (including `keel_rt_audit_live_bytes()` and `keel_rt_audit_live_handles()` zero-leak audits)
+- `tests/fixtures/x_script_demo.kova` — End-to-end acceptance suite covering all four RFC-0009 §4.3 gates (including `kovar_rt_audit_live_bytes()` and `kovar_rt_audit_live_handles()` zero-leak audits)
 - `docs/rfcs/0009-x-script-polyglot-and-ts-runtime.md` — Full architecture specification
 - `scripts/test.sh` — Standalone test runner
 
 ## Quick Start
 
-Requires an installed `keelc` (`>= 0.2.0`) in `PATH` (or passed via `KEELC=/path/to/keelc`):
+Requires an installed `kovar` (`>= 0.2.0`) in `PATH` (or passed via `KOVAR_BIN=/path/to/kovar`):
 
 ```bash
 ./scripts/test.sh
@@ -38,13 +38,13 @@ Requires an installed `keelc` (`>= 0.2.0`) in `PATH` (or passed via `KEELC=/path
 Or run directly:
 
 ```bash
-keelc run tests/fixtures/x_script_demo.keel
-keelc run --sanitize=mem tests/fixtures/x_script_demo.keel
+kovar run tests/fixtures/x_script_demo.kova
+kovar run --sanitize=mem tests/fixtures/x_script_demo.kova
 ```
 
 ## Example
 
-```keel
+```kovar
 import x.script.ts.{TsRuntime}
 
 fn main() -> i64 {

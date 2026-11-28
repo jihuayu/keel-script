@@ -3,9 +3,9 @@
 Generated directly from executed Test262-format cases. No compatibility counts are hardcoded.
 
 - Generated: `2026-11-28T06:37:24.226Z`
-- Command: `/Users/jihuayu/.local/share/mise/installs/node/26.4.0/bin/node /Users/jihuayu/code/keel-script/scripts/test262_runner.mjs --strict --markdown-out docs/es2023-2026-compatibility-matrix.md`
-- Evaluator: `tools/keel_script_eval.keel`
-- Builder: `/tmp/keel-script-toolchain/keelc`
+- Command: `/Users/jihuayu/.local/share/mise/installs/node/26.4.0/bin/node /Users/jihuayu/code/kovar-script/scripts/test262_runner.mjs --strict --markdown-out docs/es2023-2026-compatibility-matrix.md`
+- Evaluator: `tools/kovar_script_eval.kova`
+- Builder: `/tmp/kovar-script-toolchain/kovar`
 - Runtime: Node v26.4.0 on darwin/arm64
 - Wall time: 0.74s
 

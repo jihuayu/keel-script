@@ -11,11 +11,11 @@ the process ends with zero live-byte and zero live-handle deltas.
 ## Run
 
 ```bash
-keelc run examples/rule_engine_host/main.keel
-keelc run --sanitize=mem examples/rule_engine_host/main.keel
+kovar run examples/rule_engine_host/main.kova
+kovar run --sanitize=mem examples/rule_engine_host/main.kova
 ```
 
-Set `KEELC=/path/to/keelc` when using the repository test runner or a
+Set `KOVAR_BIN=/path/to/kovar` when using the repository test runner or a
 non-default toolchain. Worker-fiber output order can vary; the assertions use
 the complete set of results rather than line order.
 
@@ -88,7 +88,7 @@ Every request gets independent `SandboxLimits` and an arena budget:
 `TaskMgr.isolated` gives worker admission and cancellation boundaries.
 `std.err.isolate` catches runtime traps, so a plugin failure is converted into
 the middleware fallback instead of aborting the host. Request evaluation is
-entered through `keel_systemstack_call` because the VM interpreter requires
+entered through `kovar_systemstack_call` because the VM interpreter requires
 more native stack than a coroutine worker fiber provides; the host call remains
 per-request and returns normally after isolation.
 
