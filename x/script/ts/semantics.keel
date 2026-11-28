@@ -3,6 +3,7 @@
 package x.script.ts
 
 import builtins_collections
+import regexp
 import builtins_ids
 import compiler
 import x.script.{
@@ -41,7 +42,6 @@ import x.script.{
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
-import std.regex.{Match}
 import std.math.{abs_f64, ceil, cos, exp, floor, is_inf, is_nan, log, max_f64, min_f64, pow, round, sin, sqrt, tan}
 import std.text.{contains, ends_with, find_byte_offset, starts_with, to_lower, to_upper, trim, trim_end, trim_start}
 
@@ -867,7 +867,7 @@ impl LangSemantics for TsSemantics {
             let pat = if arg_at(args, 0).is_undefined() { "" } else { try self.to_string_val(vm, arg_at(args, 0)) }
             let flg = if arg_at(args, 1).is_undefined() { "" } else { try self.to_string_val(vm, arg_at(args, 1)) }
             try validate_regexp_flags(flg)
-            try validate_regexp_pattern(pat)
+            try validate_regexp_pattern(pat, flg)
             let ridx = vm.realm.regexps.len() as u32
             let roid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_REGEXP), EXOTIC_REGEXP, ridx)
             vm.realm.regexps.push(RegExpCell { pattern: pat, flags: flg })
@@ -2446,19 +2446,13 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
     }
     if bid == BI_STR_MATCH {
         let a0 = arg_at(args, 0)
-        let pat = if a0.is_object() && vm.realm.objects.iter_get(a0.obj_id() as i64).exotic_kind == EXOTIC_REGEXP {
-            vm.realm.regexps.iter_get(vm.realm.objects.iter_get(a0.obj_id() as i64).exotic_idx as i64).pattern
-        } else {
-            try sem.to_string_val(vm, a0)
+        if a0.is_object() && vm.realm.objects.iter_get(a0.obj_id() as i64).exotic_kind == EXOTIC_REGEXP {
+            let regex = vm.realm.regexps.iter_get(vm.realm.objects.iter_get(a0.obj_id() as i64).exotic_idx as i64)
+            if contains(regex.flags, "g") { return match_global_regexp(vm, a0, regex, s) }
+            return exec_regexp_value(vm, BI_REGEXP_EXEC, a0, regex, s, false)
         }
-        if let Some(m) = try exec_regexp_match_first(pat, s, 0) {
-            let aid = try vm.realm.alloc_array(1)
-            let mut ao = vm.realm.objects.iter_get(aid as i64)
-            ao.elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(m.text)))
-            vm.realm.update_object(aid, ao)
-            return Ok(ScriptValue.from_object(aid))
-        }
-        return Ok(ScriptValue.null())
+        let pattern = if a0.is_undefined() { "" } else { try sem.to_string_val(vm, a0) }
+        return exec_regexp_value(vm, BI_REGEXP_EXEC, ScriptValue.undefined(), RegExpCell { pattern: pattern, flags: "" }, s, false)
     }
     return Ok(ScriptValue.undefined())
 }
@@ -3216,27 +3210,6 @@ fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_va
     return Ok(ScriptValue.undefined())
 }
 
-fn validate_regexp_flags(flags: String) -> Result[void, ScriptError] {
-    let len = unsafe { keel_str_byte_len(flags) }
-    let valid = "dgimsuvy"
-    let mut seen: i64 = 0
-    let mut i = 0
-    while i < len {
-        let flag = unsafe { keel_str_byte_at(flags, i) }
-        let mut bit = 0
-        while bit < 8 && unsafe { keel_str_byte_at(valid, bit) } != flag { bit += 1 }
-        if bit == 8 || (seen & (1 << bit)) != 0 {
-            return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid regular expression flags"))
-        }
-        seen |= 1 << bit
-        i += 1
-    }
-    if contains(flags, "u") && contains(flags, "v") {
-        return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Incompatible regular expression flags"))
-    }
-    return Ok(void)
-}
-
 fn regexp_byte_offset(text: String, target: i64) -> i64 {
     let len = unsafe { keel_str_byte_len(text) }
     let mut bytes: i64 = 0
@@ -3259,8 +3232,13 @@ fn exec_regexp_builtin(sem: TsSemantics, vm: RegisterVm, builtin: i64, recv: Scr
     }
     let regex = vm.realm.regexps.iter_get(obj.exotic_idx as i64)
     let text = try sem.to_string_val(vm, arg_at(args, 0))
+    return exec_regexp_value(vm, builtin, recv, regex, text, contains(regex.flags, "g"))
+}
+
+fn exec_regexp_value(vm: RegisterVm, builtin: i64, recv: ScriptValue, regex: RegExpCell,
+    text: String, global: bool) -> Result[ScriptValue, ScriptError] {
     let sticky = contains(regex.flags, "y")
-    let stateful = sticky || contains(regex.flags, "g")
+    let stateful = sticky || global
     let last_index = vm.realm.atoms.intern("lastIndex")
     let from = if stateful {
         let number = try js_to_number(vm, try vm.get_prop_fast_or_slow(recv, last_index, -1))
@@ -3268,25 +3246,62 @@ fn exec_regexp_builtin(sem: TsSemantics, vm: RegisterVm, builtin: i64, recv: Scr
         else if number > 9007199254740991.0 { -1 }
         else { regexp_byte_offset(text, number as i64) }
     } else { 0 }
-    let matched: Option[Match] = if from < 0 { None } else { try exec_regexp_match_first(regex.pattern, text, from) }
-    if let Some(m) = matched {
-        if !sticky || m.start == from {
+    let groups = Vec[CaptureSpan].new()
+    defer groups.destroy()
+    if from >= 0 {
+        if let Some(m) = try exec_regexp_match_first(vm, regex.pattern, regex.flags, text, from, sticky, groups) {
             if stateful {
                 let end = utf16_len(byte_slice_raw(text, 0, m.end), false)
                 try vm.set_prop_fast_or_slow(recv, last_index, ScriptValue.from_i64(end), -1)
             }
             if builtin == BI_REGEXP_TEST { return Ok(ScriptValue.from_bool(true)) }
-            let aid = try vm.realm.alloc_array(1)
-            let elements = vm.realm.objects.iter_get(aid as i64).elements
-            elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(m.text)))
-            let index = utf16_len(byte_slice_raw(text, 0, m.start), false)
-            try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("index"), ScriptValue.from_i64(index), PROP_DEFAULT)
-            try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("input"), ScriptValue.from_atom(vm.realm.atoms.intern(text)), PROP_DEFAULT)
-            return Ok(ScriptValue.from_object(aid))
+            return regexp_result_array(vm, m, text)
         }
     }
     if stateful { try vm.set_prop_fast_or_slow(recv, last_index, ScriptValue.from_i64(0), -1) }
     return Ok(if builtin == BI_REGEXP_TEST { ScriptValue.from_bool(false) } else { ScriptValue.null() })
+}
+
+fn regexp_result_array(vm: RegisterVm, found: RegExpMatch, text: String) -> Result[ScriptValue, ScriptError] {
+    let aid = try vm.realm.alloc_array(1 + found.groups.len())
+    let elements = vm.realm.objects.iter_get(aid as i64).elements
+    elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(byte_slice_raw(text, found.start, found.end))))
+    let mut i = 0
+    while i < found.groups.len() {
+        let span = found.groups.iter_get(i)
+        let value = if span.start < 0 || span.end < 0 { ScriptValue.undefined() }
+            else { ScriptValue.from_atom(vm.realm.atoms.intern(byte_slice_raw(text, span.start, span.end))) }
+        elements.push(value)
+        i += 1
+    }
+    let index = utf16_len(byte_slice_raw(text, 0, found.start), false)
+    try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("index"), ScriptValue.from_i64(index), PROP_DEFAULT)
+    try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("input"), ScriptValue.from_atom(vm.realm.atoms.intern(text)), PROP_DEFAULT)
+    try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("groups"), ScriptValue.undefined(), PROP_DEFAULT)
+    return Ok(ScriptValue.from_object(aid))
+}
+
+fn match_global_regexp(vm: RegisterVm, recv: ScriptValue, regex: RegExpCell, text: String) -> Result[ScriptValue, ScriptError] {
+    try vm.set_prop_fast_or_slow(recv, vm.realm.atoms.intern("lastIndex"), ScriptValue.from_i64(0), -1)
+    let len = unsafe { keel_str_byte_len(text) }
+    let groups = Vec[CaptureSpan].new()
+    defer groups.destroy()
+    let sticky = contains(regex.flags, "y")
+    let mut result: Option[u32] = None
+    let mut from = 0
+    while from <= len {
+        try vm.realm.consume_fuel(1)
+        let found = (try exec_regexp_match_first(vm, regex.pattern, regex.flags, text, from, sticky, groups)) orelse { break }
+        let aid = result orelse { try vm.realm.alloc_array(4) }
+        result = Some(aid)
+        let elements = vm.realm.objects.iter_get(aid as i64).elements
+        elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(byte_slice_raw(text, found.start, found.end))))
+        from = if found.end > found.start { found.end }
+            else if found.end == len { len + 1 }
+            else { found.end + utf8_next(text, found.end, len).width }
+    }
+    if let Some(aid) = result { return Ok(ScriptValue.from_object(aid)) }
+    return Ok(ScriptValue.null())
 }
 
 fn js_to_index(vm: RegisterVm, value: ScriptValue) -> Result[i64, ScriptError] {

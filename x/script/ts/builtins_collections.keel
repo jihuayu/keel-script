@@ -25,7 +25,6 @@ import std.json.{JsonBuilder}
 import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
 import std.math.{abs_f64, is_inf, is_nan}
 import std.mem.{ArenaMgr}
-import std.regex.{Match, RxRegex}
 
 extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
 
@@ -1527,7 +1526,7 @@ pub fn exec_regexp_escape(vm: RegisterVm, input: String) -> ScriptValue {
 
 // Translate ECMAScript literal escapes to the equivalent std.regex tokens.
 // Preserve metacharacters as literals when they came from hex escapes.
-fn regexp_backend_pattern(pattern: String) -> Result[String, ScriptError] {
+pub fn regexp_backend_pattern(pattern: String) -> Result[String, ScriptError] {
     let buf = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buf) } }
     let len = unsafe { keel_str_byte_len(pattern) }
@@ -1562,43 +1561,4 @@ fn regexp_backend_pattern(pattern: String) -> Result[String, ScriptError] {
         }
     }
     return Ok(unsafe { keel_buf_as_str(buf) } ++ "")
-}
-
-fn compile_regexp_backend(pattern: String) -> Result[RxRegex, ScriptError] {
-    let backend = try regexp_backend_pattern(pattern)
-    return match RxRegex.compile(backend) {
-        Ok(regex) => Ok(regex),
-        Err(_) => Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid or unsupported regular expression")),
-    }
-}
-
-pub fn validate_regexp_pattern(pattern: String) -> Result[void, ScriptError] {
-    if pattern == "" { return Ok(void) }
-    let scratch = ArenaMgr.create(4 * 1024 * 1024)
-    defer scratch.destroy()
-    let compiled = with (mem: scratch) { compile_regexp_backend(pattern) }
-    return match compiled {
-        Ok(regex) => { regex.destroy(); Ok(void) },
-        Err(err) => Err(ScriptError.runtime(err.kind, err.name, "" ++ err.message)),
-    }
-}
-
-fn find_regex_match(pattern: String, text: String, from: i64) -> Result[Option[Match], ScriptError] {
-    let regex = try compile_regexp_backend(pattern)
-    defer regex.destroy()
-    return Ok(regex.find_at(text, from))
-}
-
-pub fn exec_regexp_match_first(pattern: String, text: String, from: i64) -> Result[Option[Match], ScriptError] {
-    if pattern == "" {
-        return Ok(Some(Match { start: from, end: from, text: "" }))
-    }
-    let scratch = ArenaMgr.create(4 * 1024 * 1024)
-    defer scratch.destroy()
-    let result = with (mem: scratch) { find_regex_match(pattern, text, from) }
-    return match result {
-        Ok(None) => Ok(None),
-        Ok(Some(found)) => Ok(Some(Match { start: found.start, end: found.end, text: "" ++ found.text })),
-        Err(err) => Err(ScriptError.runtime(err.kind, err.name, "" ++ err.message)),
-    }
 }

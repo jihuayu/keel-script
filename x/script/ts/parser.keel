@@ -5,6 +5,7 @@ package x.script.ts
 import ast
 import lexer
 import type_stripper
+import regexp
 import x.script.{
     BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_LOOSE, BIN_EQ_STRICT,
     BIN_GE, BIN_GT, BIN_IN, BIN_INSTANCEOF, BIN_LE, BIN_LT, BIN_MOD, BIN_MUL,
@@ -1895,6 +1896,8 @@ impl TsParser {
             return Ok(self.ast.add_expr(ex))
         }
         if t.kind == TK_REGEXP {
+            try validate_regexp_flags(t.aux_text)
+            try validate_regexp_pattern(t.text, t.aux_text)
             let _ = self.cur.advance()
             let mut ex = ExprNode.create(EX_REGEXP, t.offset)
             ex.text = t.text
