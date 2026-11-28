@@ -289,3 +289,15 @@ test("SpanTablePositionMapper selects repeated anchors and validates bounds", ()
     /beyond generatedText/,
   );
 });
+
+test("SpanTablePositionMapper preserves an original offset inside CRLF", () => {
+  const mapper = new SpanTablePositionMapper(
+    [{ generatedStart: 0, generatedEnd: 2, originalStart: 1, originalEnd: 3 }],
+    { generatedText: "xy", originalText: "a\r\nb" },
+  );
+
+  assert.deepEqual(
+    mapper.mapGeneratedOffset(1)?.original,
+    { line: 0, column: 1, offset: 2 },
+  );
+});

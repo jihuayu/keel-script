@@ -90,7 +90,7 @@ export class SpanTablePositionMapper {
     );
     return {
       generated,
-      original,
+      original: { ...original, offset: lookup.originalOffset },
       span: lookup.span,
       spanIndex: lookup.spanIndex,
     };
