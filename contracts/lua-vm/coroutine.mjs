@@ -1,10 +1,18 @@
 const yieldable = new Set(['lua', 'protected', 'metamethod', 'normalClose']);
 const frameFields = [
-    'closure', 'registers', 'varargs', 'openResults', 'upvalues', 'handlers', 'cleanup', 'pending',
+    'closure', 'varargs', 'openResults', 'upvalues', 'handlers', 'cleanup', 'pending',
 ];
 
 function check(condition, code) {
     if (!condition) throw new Error(code);
+}
+
+function copyRegisters(registers) {
+    const snapshot = new Array(registers.length);
+    for (let slot = 0; slot < snapshot.length; slot += 1) {
+        if (Object.hasOwn(registers, slot)) snapshot[slot] = registers[slot];
+    }
+    return snapshot;
 }
 
 export class CoroutineRealm {
@@ -71,6 +79,7 @@ export class CoroutineRealm {
         check(thread.state !== 'dead', 'dead frame owner');
         const snapshots = frames.map(frame => ({
             identity: frame.id ?? frame,
+            registers: copyRegisters(frame.registers ?? []),
             registerBindings: [...(frame.registerBindings ?? [])],
             ...Object.fromEntries(frameFields.map(field => [field, [...(frame[field] ?? [])]])),
         }));
@@ -79,7 +88,7 @@ export class CoroutineRealm {
 
     capture(id, owner, frame, slot) {
         const published = this.#thread(owner).frames[frame];
-        check(Object.hasOwn(published?.registers ?? [], slot), 'invalid capture');
+        check(Number.isInteger(slot) && published && Object.hasOwn(published.registers, slot), 'invalid capture');
         for (const [cell, capture] of this.#captures) {
             if (capture.owner === owner && capture.frame === published && capture.slot === slot) return cell;
         }
@@ -190,6 +199,7 @@ export class CoroutineRealm {
                 if (thread.resumer !== null) enqueue([thread.resumer]);
                 if (thread.frames.length > 0) this.charge(thread.frames.length);
                 for (const frame of thread.frames) {
+                    enqueue(Object.values(frame.registers));
                     for (const field of frameFields) enqueue(frame[field]);
                 }
                 enqueue(thread.failure);

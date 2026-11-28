@@ -139,6 +139,26 @@ test('reusing an initialized slot closes its old lexical capture only', () => {
         new Set(['main', 'new cell', 'other cell', 'thread', 'replacement', 'other']));
 });
 
+test('sparse registers keep their slot indices and publish only initialized roots', () => {
+    const realm = new CoroutineRealm(20);
+    realm.defineValue('live');
+    const registers = new Array(5);
+    registers[2] = 'live';
+    registers[3] = null;
+    Object.setPrototypeOf(registers, Object.assign(Object.create(Array.prototype), { 0: 'inherited' }));
+    realm.setFrames('main', [{ registers }]);
+    registers[1] = 'unpublished';
+    delete registers[2];
+
+    assert.deepEqual(realm.rootsAtSafepoint(), new Set(['main', 'live']));
+    assert.equal(realm.fuel, 15);
+    for (const slot of [0, 1, 4, 'length']) {
+        assert.throws(() => realm.capture('hole', 'main', 0, slot), /invalid capture/);
+    }
+    assert.equal(realm.capture('live cell', 'main', 0, 2), 'live cell');
+    assert.equal(realm.capture('nil cell', 'main', 0, 3), 'nil cell');
+});
+
 test('failed dead stacks and errors are rooted until close and receiver handoff', () => {
     const realm = new CoroutineRealm(90);
     realm.create('thread');
