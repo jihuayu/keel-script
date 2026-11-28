@@ -32,7 +32,7 @@ import x.script.{
     TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED,
     TYPED_FLOAT16, TYPED_UINT8,
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
-    ClosureCell, IterStepResult, IteratorCell, LangSemantics, NativeFnCell, ProxyCell,
+    ClosureCell, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
     format_f64_js, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
@@ -235,11 +235,11 @@ impl LangSemantics for TsSemantics {
         }
         if op == UN_BIT_NOT {
             if operand.is_bigint() {
-                return Ok(ScriptValue.from_bigint(!operand.payload))
+                return Ok(ScriptValue.from_bigint(~operand.payload))
             }
             let d = try js_to_number(vm, operand)
             let i32_v = ScriptValue.from_f64(d).as_i32_bitop()
-            return Ok(ScriptValue.from_i64((!i32_v) as i64))
+            return Ok(ScriptValue.from_i64((~i32_v) as i64))
         }
         return Ok(ScriptValue.undefined())
     }
@@ -334,8 +334,8 @@ impl LangSemantics for TsSemantics {
             if op == BIN_BIT_AND { return Ok(ScriptValue.from_bigint(a & b)) }
             if op == BIN_BIT_OR { return Ok(ScriptValue.from_bigint(a | b)) }
             if op == BIN_BIT_XOR { return Ok(ScriptValue.from_bigint(a ^ b)) }
-            if op == BIN_SHL { return Ok(ScriptValue.from_bigint(a << (b as u64))) }
-            if op == BIN_SAR { return Ok(ScriptValue.from_bigint(a >> (b as u64))) }
+            if op == BIN_SHL { return Ok(ScriptValue.from_bigint(a << b)) }
+            if op == BIN_SAR { return Ok(ScriptValue.from_bigint(a >> b)) }
         }
 
         let ln = try js_to_number(vm, lhs)
@@ -355,14 +355,14 @@ impl LangSemantics for TsSemantics {
 
         let li = ScriptValue.from_f64(ln).as_i32_bitop()
         let ri = ScriptValue.from_f64(rn).as_i32_bitop()
-        let shift = ((ri as u32) & 31)
+        let shift = ri & 31
         if op == BIN_BIT_AND { return Ok(ScriptValue.from_i64((li & ri) as i64)) }
         if op == BIN_BIT_OR { return Ok(ScriptValue.from_i64((li | ri) as i64)) }
         if op == BIN_BIT_XOR { return Ok(ScriptValue.from_i64((li ^ ri) as i64)) }
         if op == BIN_SHL { return Ok(ScriptValue.from_i64((li << shift) as i64)) }
         if op == BIN_SAR { return Ok(ScriptValue.from_i64((li >> shift) as i64)) }
         if op == BIN_SHR {
-            let u = (li as u32) >> shift
+            let u = (li as u32) >> (shift as u32)
             return Ok(ScriptValue.from_i64(u as i64))
         }
         return Ok(ScriptValue.undefined())
@@ -915,7 +915,7 @@ impl LangSemantics for TsSemantics {
             return Ok(ScriptValue.from_bool(!is_nan(d) && !is_inf(d)))
         }
         if builtin_id == BI_QUEUE_MICROTASK {
-            vm.realm.enqueue_microtask(x.script.MicrotaskJob {
+            vm.realm.enqueue_microtask(MicrotaskJob {
                 handler: arg_at(args, 0), arg: ScriptValue.undefined(), is_rejection: false, child_promise: -1, resume_susp_obj: -1,
             })
             return Ok(ScriptValue.undefined())
@@ -1930,7 +1930,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
     let out_arr = if bid == BI_ARR_MAP || bid == BI_ARR_FILTER || bid == BI_ARR_FLAT_MAP {
         try vm.realm.alloc_array(snap.len())
     } else {
-        0
+        0 as u32
     }
 
     let mut i = 0
@@ -3133,9 +3133,9 @@ fn dispatch_reflect_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, args: Ve
     }
     if bid == BI_REFLECT_SET {
         let pk = try sem.to_prop_key(vm, arg_at(args, 1))
-        match vm.set_prop_fast_or_slow(target, pk, arg_at(args, 2), -1) {
-            Ok(_) => return Ok(ScriptValue.from_bool(true)),
-            Err(_) => return Ok(ScriptValue.from_bool(false)),
+        return match vm.set_prop_fast_or_slow(target, pk, arg_at(args, 2), -1) {
+            Ok(_) => Ok(ScriptValue.from_bool(true)),
+            Err(_) => Ok(ScriptValue.from_bool(false)),
         }
     }
     if bid == BI_REFLECT_HAS {
@@ -3145,9 +3145,9 @@ fn dispatch_reflect_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, args: Ve
     }
     if bid == BI_REFLECT_DELETE_PROP {
         let pk = try sem.to_prop_key(vm, arg_at(args, 1))
-        match sem.delete_prop(vm, target, pk) {
-            Ok(ok) => return Ok(ScriptValue.from_bool(ok)),
-            Err(_) => return Ok(ScriptValue.from_bool(false)),
+        return match sem.delete_prop(vm, target, pk) {
+            Ok(ok) => Ok(ScriptValue.from_bool(ok)),
+            Err(_) => Ok(ScriptValue.from_bool(false)),
         }
     }
     if bid == BI_REFLECT_OWN_KEYS {
