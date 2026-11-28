@@ -754,20 +754,8 @@ impl LangSemantics for TsSemantics {
         if obj.exotic_kind == EXOTIC_ITERATOR {
             return step_exotic_iterator(vm, iter_val.obj_id())
         }
-        // User-defined custom iterator protocol `{ next() { return { value, done }; } }`!
-        let next_fn = try vm.get_prop_fast_or_slow(iter_val, ATOM_NEXT, -1)
-        let empty = Vec[ScriptValue].new()
-        let step_obj = try vm.call_value(next_fn, iter_val, empty)
-        empty.destroy()
-        if !step_obj.is_object() {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator result is not an object"))
-        }
-        let done_v = try vm.get_prop_fast_or_slow(step_obj, ATOM_DONE, -1)
-        if self.is_truthy(vm.realm, done_v) {
-            return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
-        }
-        let val_v = try vm.get_prop_fast_or_slow(step_obj, ATOM_VALUE, -1)
-        return Ok(IterStepResult { value: val_v, done: false })
+        let next = try vm.get_prop_fast_or_slow(iter_val, ATOM_NEXT, -1)
+        return step_script_iterator(vm, iter_val, next)
     }
 
     pub fn make_runtime_error_val(self, vm: RegisterVm, err: ScriptError) -> Result[ScriptValue, ScriptError] {
@@ -2852,11 +2840,28 @@ fn dispatch_map_set_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
 
 fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     if bid == BI_ITERATOR_FROM {
-        return sem.get_iterator(vm, arg_at(args, 0), false)
+        return iterator_from_value(vm, arg_at(args, 0))
     }
     if bid == BI_ITERATOR_CONCAT {
-        // ES2026 `Iterator.concat(...items)`
-        let srcs = args.clone()
+        let srcs = Vec[ScriptValue].with_capacity(args.len() * 2)
+        let key = symbol_to_prop_key(SYM_ITERATOR)
+        let mut i = 0
+        while i < args.len() {
+            let src = args.iter_get(i)
+            let method = vm.get_prop_fast_or_slow(src, key, -1) catch |err| {
+                srcs.destroy()
+                return Err(err)
+            }
+            let typed_fallback = src.is_object() && method.is_nullish() &&
+                vm.realm.objects.iter_get(src.obj_id() as i64).exotic_kind == EXOTIC_TYPED_ARRAY
+            if !src.is_object() || (!typed_fallback && !is_callable_obj(vm.realm, method)) {
+                srcs.destroy()
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator.concat requires iterable objects"))
+            }
+            srcs.push(src)
+            srcs.push(method)
+            i += 1
+        }
         return alloc_iterator_obj(vm, IteratorCell {
             kind: ITER_HELPER_CONCAT, done: false, index: 0, step_count: 0, limit: 0,
             target: ScriptValue.undefined(), fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: srcs,
@@ -2877,6 +2882,21 @@ fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_va
         } else if bid == BI_ITER_NEXT {
             try sem.iter_next(vm, this_val)
         } else if bid == BI_ITER_RETURN {
+            if obj.exotic_kind == EXOTIC_ITERATOR {
+                let mut it = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
+                if !it.done {
+                    it.done = true
+                    let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
+                    if it.kind == ITER_HELPER_FLAT_MAP || it.kind == ITER_HELPER_CONCAT {
+                        try close_iterator(vm, it.inner_iter)
+                    }
+                    if it.kind == ITER_HELPER_FLAT_MAP || it.kind == ITER_HELPER_MAP ||
+                        it.kind == ITER_HELPER_FILTER || it.kind == ITER_HELPER_TAKE ||
+                        it.kind == ITER_HELPER_DROP || it.kind == ITER_WRAPPED {
+                        try close_iterator(vm, it.target)
+                    }
+                }
+            }
             IterStepResult { value: arg_at(args, 0), done: true }
         } else {
             return Err(vm.error_from_js_val(arg_at(args, 0)))
@@ -2887,15 +2907,16 @@ fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_va
         return Ok(ScriptValue.from_object(res_oid))
     }
 
-    // ES2025 Lazy Iterator Helper methods on `%Iterator.prototype%`
-    if bid == BI_ITER_MAP || bid == BI_ITER_FILTER {
-        let cb = arg_at(args, 0)
-        if !is_callable_obj(vm.realm, cb) {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator helper requires a callback function"))
-        }
+    let cb = arg_at(args, 0)
+    if bid != BI_ITER_TAKE && bid != BI_ITER_DROP && bid != BI_ITER_TO_ARRAY && !is_callable_obj(vm.realm, cb) {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator helper requires a callback function"))
+    }
+    if bid == BI_ITER_MAP || bid == BI_ITER_FILTER || bid == BI_ITER_FLAT_MAP {
+        let kind = if bid == BI_ITER_MAP { ITER_HELPER_MAP }
+                   else if bid == BI_ITER_FILTER { ITER_HELPER_FILTER }
+                   else { ITER_HELPER_FLAT_MAP }
         return alloc_iterator_obj(vm, IteratorCell {
-            kind: if bid == BI_ITER_MAP { ITER_HELPER_MAP } else { ITER_HELPER_FILTER },
-            done: false, index: 0, step_count: 0, limit: 0,
+            kind: kind, done: false, index: 0, step_count: 0, limit: 0,
             target: this_val, fn_val: cb, inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
         })
     }
@@ -2911,34 +2932,6 @@ fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_va
             target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
         })
     }
-    if bid == BI_ITER_FLAT_MAP {
-        // Materialize lazy flatMap into an iterator over flattened results
-        let cb = arg_at(args, 0)
-        let out_id = try vm.realm.alloc_array(8)
-        let mut idx: i64 = 0
-        while true {
-            let step = try sem.iter_next(vm, this_val)
-            if step.done { break }
-            let cargs = Vec[ScriptValue].with_capacity(2)
-            cargs.push(step.value)
-            cargs.push(ScriptValue.from_i64(idx))
-            let sub = try vm.call_value(cb, ScriptValue.undefined(), cargs)
-            cargs.destroy()
-            let sub_it = try sem.get_iterator(vm, sub, false)
-            while true {
-                let s2 = try sem.iter_next(vm, sub_it)
-                if s2.done { break }
-                let mut o = vm.realm.objects.iter_get(out_id as i64)
-                o.elements.push(s2.value)
-                vm.realm.update_object(out_id, o)
-            }
-            idx += 1
-        }
-        return alloc_iterator_obj(vm, IteratorCell {
-            kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
-            target: ScriptValue.from_object(out_id), fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
-        })
-    }
     if bid == BI_ITER_TO_ARRAY {
         let out_id = try vm.realm.alloc_array(8)
         while true {
@@ -2951,7 +2944,6 @@ fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_va
         return Ok(ScriptValue.from_object(out_id))
     }
     if bid == BI_ITER_REDUCE {
-        let cb = arg_at(args, 0)
         let mut acc = ScriptValue.undefined()
         let mut idx: i64 = 0
         if args.len() >= 2 {
@@ -2967,28 +2959,37 @@ fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_va
         while true {
             let step = try sem.iter_next(vm, this_val)
             if step.done { break }
-            let cargs = Vec[ScriptValue].with_capacity(2)
+            let cargs = Vec[ScriptValue].with_capacity(3)
+            defer cargs.destroy()
             cargs.push(acc)
             cargs.push(step.value)
+            cargs.push(ScriptValue.from_i64(idx))
             acc = try vm.call_value(cb, ScriptValue.undefined(), cargs)
-            cargs.destroy()
             idx += 1
         }
         return Ok(acc)
     }
-    let cb = arg_at(args, 0)
     let mut idx: i64 = 0
     while true {
         let step = try sem.iter_next(vm, this_val)
         if step.done { break }
         let cargs = Vec[ScriptValue].with_capacity(2)
+        defer cargs.destroy()
         cargs.push(step.value)
         cargs.push(ScriptValue.from_i64(idx))
         let r = try vm.call_value(cb, ScriptValue.undefined(), cargs)
-        cargs.destroy()
-        if bid == BI_ITER_SOME && sem.is_truthy(vm.realm, r) { return Ok(ScriptValue.from_bool(true)) }
-        if bid == BI_ITER_EVERY && !sem.is_truthy(vm.realm, r) { return Ok(ScriptValue.from_bool(false)) }
-        if bid == BI_ITER_FIND && sem.is_truthy(vm.realm, r) { return Ok(step.value) }
+        if bid == BI_ITER_SOME && sem.is_truthy(vm.realm, r) {
+            try close_iterator(vm, this_val)
+            return Ok(ScriptValue.from_bool(true))
+        }
+        if bid == BI_ITER_EVERY && !sem.is_truthy(vm.realm, r) {
+            try close_iterator(vm, this_val)
+            return Ok(ScriptValue.from_bool(false))
+        }
+        if bid == BI_ITER_FIND && sem.is_truthy(vm.realm, r) {
+            try close_iterator(vm, this_val)
+            return Ok(step.value)
+        }
         idx += 1
     }
     if bid == BI_ITER_SOME { return Ok(ScriptValue.from_bool(false)) }

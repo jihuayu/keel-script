@@ -4,7 +4,7 @@ package x.script.ts
 
 import builtins_ids
 import x.script.{
-    ATOM_DONE, ATOM_LENGTH, ATOM_NEXT, ATOM_RAW_JSON, ATOM_SOURCE, ATOM_VALUE,
+    ATOM_DONE, ATOM_LENGTH, ATOM_NEXT, ATOM_RAW_JSON, ATOM_RETURN, ATOM_SOURCE, ATOM_VALUE,
     CNT_PROTO_ARRAYBUFFER, CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
     CNT_PROTO_OBJECT, CNT_PROTO_REGEXP, CNT_PROTO_SET, CNT_PROTO_UINT8ARRAY,
     CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
@@ -12,11 +12,11 @@ import x.script.{
     ITER_ARRAY_ENTRIES, ITER_ARRAY_KEYS, ITER_ARRAY_VALUES, ITER_GENERATOR,
     ITER_HELPER_CONCAT, ITER_HELPER_DROP, ITER_HELPER_FILTER, ITER_HELPER_MAP, ITER_HELPER_TAKE,
     ITER_MAP_ENTRIES, ITER_MAP_KEYS, ITER_MAP_VALUES, ITER_SET_VALUES, ITER_STRING_CHARS,
-    PROP_DEFAULT, PROP_ENUMERABLE,
+    PROP_DEFAULT, PROP_ENUMERABLE, SYM_ITERATOR,
     TYPED_FLOAT16, TYPED_UINT8,
     ArrayBufferCell, IterStepResult, IteratorCell, MapPair, OrderedMapCell, RegExpCell,
     RegisterVm, ScriptErrKind, ScriptError, ScriptValue, TypedViewCell,
-    f16_bits_to_f64, f64_to_f16_bits, format_f64_js, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint,
+    f16_bits_to_f64, f64_to_f16_bits, format_f64_js, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
     utf8_next,
 }
 import std.collections.{Vec}
@@ -262,9 +262,70 @@ pub fn exec_set_algebra(vm: RegisterVm, builtin_id: i64, this_val: ScriptValue, 
 
 pub fn alloc_iterator_obj(vm: RegisterVm, cell: IteratorCell) -> Result[ScriptValue, ScriptError] {
     let idx = vm.realm.iterators.len() as u32
-    vm.realm.iterators.push(cell)
+    let sources = cell.sources
+    errdefer sources.destroy()
     let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ITERATOR), EXOTIC_ITERATOR, idx)
+    vm.realm.iterators.push(cell)
     return Ok(ScriptValue.from_object(oid))
+}
+
+pub fn iterator_from_value(vm: RegisterVm, value: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    if !value.is_object() {
+        return vm.lang.get_iterator(vm, value, false)
+    }
+    let obj = vm.realm.objects.iter_get(value.obj_id() as i64)
+    if obj.exotic_kind == EXOTIC_ITERATOR {
+        return Ok(value)
+    }
+    let method = try vm.get_prop_fast_or_slow(value, symbol_to_prop_key(SYM_ITERATOR), -1)
+    let iter = if !method.is_nullish() {
+        let empty = Vec[ScriptValue].new()
+        defer empty.destroy()
+        try vm.call_value(method, value, empty)
+    } else if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
+        try vm.lang.get_iterator(vm, value, false)
+    } else {
+        value
+    }
+    if !iter.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator is not an object"))
+    }
+    if vm.realm.objects.iter_get(iter.obj_id() as i64).exotic_kind == EXOTIC_ITERATOR {
+        return Ok(iter)
+    }
+    let next = try vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)
+    return alloc_iterator_obj(vm, IteratorCell {
+        kind: ITER_WRAPPED, done: false, index: 0, step_count: 0, limit: 0,
+        target: iter, fn_val: next, inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+    })
+}
+
+pub fn step_script_iterator(vm: RegisterVm, iter: ScriptValue, next: ScriptValue) -> Result[IterStepResult, ScriptError] {
+    let empty = Vec[ScriptValue].new()
+    defer empty.destroy()
+    let step = try vm.call_value(next, iter, empty)
+    if !step.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator result is not an object"))
+    }
+    let done = try vm.get_prop_fast_or_slow(step, ATOM_DONE, -1)
+    if vm.lang.is_truthy(vm.realm, done) {
+        return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
+    }
+    let value = try vm.get_prop_fast_or_slow(step, ATOM_VALUE, -1)
+    return Ok(IterStepResult { value: value, done: false })
+}
+
+pub fn close_iterator(vm: RegisterVm, iter: ScriptValue) -> Result[void, ScriptError] {
+    if iter.is_undefined() { return Ok(void) }
+    let method = try vm.get_prop_fast_or_slow(iter, ATOM_RETURN, -1)
+    if method.is_nullish() { return Ok(void) }
+    let empty = Vec[ScriptValue].new()
+    defer empty.destroy()
+    let result = try vm.call_value(method, iter, empty)
+    if !result.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator return result is not an object"))
+    }
+    return Ok(void)
 }
 
 pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepResult, ScriptError] {
@@ -276,6 +337,9 @@ pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepRes
 
     if it.kind == ITER_GENERATOR {
         return vm.step_generator(it.target.obj_id(), ScriptValue.undefined(), 0)
+    }
+    if it.kind == ITER_WRAPPED {
+        return step_script_iterator(vm, it.target, it.fn_val)
     }
 
     if it.kind == ITER_ARRAY_VALUES || it.kind == ITER_ARRAY_KEYS || it.kind == ITER_ARRAY_ENTRIES {
@@ -380,10 +444,10 @@ pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepRes
             upd.step_count = cnt + 1
             let _ = vm.realm.iterators.set(obj.exotic_idx as i64, upd)
             let cargs = Vec[ScriptValue].with_capacity(2)
+            defer cargs.destroy()
             cargs.push(step.value)
             cargs.push(ScriptValue.from_i64(cnt))
             let keep = try vm.call_value(upd.fn_val, ScriptValue.undefined(), cargs)
-            cargs.destroy()
             if vm.lang.is_truthy(vm.realm, keep) {
                 return Ok(IterStepResult { value: step.value, done: false })
             }
@@ -394,11 +458,17 @@ pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepRes
         if it.step_count >= it.limit {
             it.done = true
             let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
+            try close_iterator(vm, it.target)
             return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
         }
         it.step_count += 1
         let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
-        return vm.lang.iter_next(vm, it.target)
+        let step = try vm.lang.iter_next(vm, it.target)
+        if step.done {
+            it.done = true
+            let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
+        }
+        return Ok(step)
     }
 
     if it.kind == ITER_HELPER_DROP {
@@ -414,22 +484,55 @@ pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepRes
                 return Ok(dropped)
             }
         }
-        return vm.lang.iter_next(vm, vm.realm.iterators.iter_get(obj.exotic_idx as i64).target)
+        let step = try vm.lang.iter_next(vm, it.target)
+        if step.done {
+            let mut cur = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
+            cur.done = true
+            let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
+        }
+        return Ok(step)
     }
 
-    if it.kind == ITER_HELPER_CONCAT {
+    if it.kind == ITER_HELPER_FLAT_MAP || it.kind == ITER_HELPER_CONCAT {
         while true {
             let mut cur = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
             if cur.inner_iter.is_undefined() {
-                if cur.index >= cur.sources.len() {
-                    cur.done = true
+                let opened = if cur.kind == ITER_HELPER_FLAT_MAP {
+                    let step = try vm.lang.iter_next(vm, cur.target)
+                    if step.done {
+                        cur.done = true
+                        let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
+                        return Ok(step)
+                    }
+                    let cargs = Vec[ScriptValue].with_capacity(2)
+                    defer cargs.destroy()
+                    cargs.push(step.value)
+                    cargs.push(ScriptValue.from_i64(cur.step_count))
+                    cur.step_count += 1
                     let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
-                    return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
+                    let mapped = try vm.call_value(cur.fn_val, ScriptValue.undefined(), cargs)
+                    if !mapped.is_object() {
+                        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator.flatMap callback must return an iterable or iterator object"))
+                    }
+                    try iterator_from_value(vm, mapped)
+                } else {
+                    if cur.index >= cur.sources.len() {
+                        cur.done = true
+                        let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
+                        return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
+                    }
+                    let src = cur.sources.iter_get(cur.index)
+                    let method = cur.sources.iter_get(cur.index + 1)
+                    cur.index += 2
+                    let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
+                    if method.is_nullish() {
+                        try vm.lang.get_iterator(vm, src, false)
+                    } else {
+                        let empty = Vec[ScriptValue].new()
+                        defer empty.destroy()
+                        try vm.call_value(method, src, empty)
+                    }
                 }
-                let src = cur.sources.iter_get(cur.index)
-                cur.index += 1
-                let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur)
-                let opened = try vm.lang.get_iterator(vm, src, false)
                 let mut cur2 = vm.realm.iterators.iter_get(obj.exotic_idx as i64)
                 cur2.inner_iter = opened
                 let _ = vm.realm.iterators.set(obj.exotic_idx as i64, cur2)
