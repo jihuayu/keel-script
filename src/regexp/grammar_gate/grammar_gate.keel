@@ -2124,7 +2124,9 @@ impl PatternParser {
         }
         if code == 123 {
             let status = brace_quantifier(self.source, self.pos, true)
-            return status.kind != BraceQuantifierKind.None
+            return status.kind == BraceQuantifierKind.Valid ||
+            status.kind == BraceQuantifierKind.InvalidOrder ||
+            (status.kind == BraceQuantifierKind.Incomplete && self.mode.is_unicode())
         }
         return false
     }
@@ -2279,7 +2281,7 @@ impl PatternParser {
                 ))
             }
             self.advance(1)
-            return Ok(void)
+            return self.parse_quantifier()
         }
         if code == 125 || code == 93 {
             if self.mode.is_unicode() {

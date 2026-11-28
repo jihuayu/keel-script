@@ -897,6 +897,25 @@ test "RegExp literals reject empty bodies and all source line terminators" {
     assert_eq(raw_pattern.mode, RegexpMode.Unicode)
 }
 
+test "legacy literal opening braces can be quantified or follow assertions" {
+    for source in ["{*", "^{", "${", "^{2", "^{*", "\\b{", "(?<=a){"] {
+        let _ = parse_pattern(source, "") catch |error| {
+            assert_msg(false, source ++ ": " ++ error.format())
+            return
+        }
+    }
+    expect_pattern_error("{**", "", GateErrorKind.NothingToRepeat, "legacy repeated quantifier")
+    for source in ["^{2}", "${2,1}", "\\b{1}"] {
+        expect_pattern_error(source, "", GateErrorKind.InvalidQuantifier, source)
+    }
+    for flags in ["u", "v"] {
+        expect_pattern_error("{*", flags, GateErrorKind.LoneQuantifier, "bare opening brace")
+        for source in ["^{", "${", "\\b{"] {
+            expect_pattern_error(source, flags, GateErrorKind.InvalidQuantifier, source)
+        }
+    }
+}
+
 test "braced quantifier bounds compare arbitrary-length decimal values" {
     for flags in ["", "u", "v"] {
         for source in [
