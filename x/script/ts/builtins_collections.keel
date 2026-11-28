@@ -16,7 +16,7 @@ import x.script.{
     TYPED_FLOAT16, TYPED_UINT8,
     ArrayBufferCell, IterStepResult, IteratorCell, MapPair, OrderedMapCell, RegExpCell,
     RegisterVm, ScriptErrKind, ScriptError, ScriptValue, TypedViewCell,
-    f16_bits_to_f64, f64_to_f16_bits, format_f64_js, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
+    f16_bits_to_f64, f64_to_bits, format_f64_js, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
     utf8_next,
 }
 import std.collections.{Vec}
@@ -609,93 +609,97 @@ pub fn alloc_array_buffer(vm: RegisterVm, byte_len: i64, max_len: i64, resizable
     if byte_len < 0 || (resizable && max_len < byte_len) {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid ArrayBuffer length"))
     }
+    let bidx = vm.realm.buffers.len() as u32
+    let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)
     let bytes = Vec[u8].with_capacity(byte_len)
     let mut i = 0
     while i < byte_len {
         bytes.push(0)
         i += 1
     }
-    let bidx = vm.realm.buffers.len() as u32
     vm.realm.buffers.push(ArrayBufferCell {
         bytes: bytes,
         max_byte_len: if resizable { max_len } else { byte_len },
         resizable: resizable,
         detached: false,
     })
-    return vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)
+    return Ok(oid)
 }
 
-pub fn alloc_typed_array(vm: RegisterVm, kind: u8, arg0: ScriptValue) -> Result[ScriptValue, ScriptError] {
+pub fn alloc_typed_array_view(vm: RegisterVm, kind: u8, buffer: u32, offset: i64, length: i64) -> Result[ScriptValue, ScriptError] {
     let elem_size: i64 = if kind == TYPED_FLOAT16 { 2 } else { 1 }
-    let proto_slot = if kind == TYPED_FLOAT16 { CNT_PROTO_FLOAT16ARRAY } else { CNT_PROTO_UINT8ARRAY }
-
-    // Case A: wrapping an existing ArrayBuffer
-    if arg0.is_object() {
-        let aobj = vm.realm.objects.iter_get(arg0.obj_id() as i64)
-        if aobj.exotic_kind == EXOTIC_ARRAY_BUFFER {
-            let ab = vm.realm.buffers.iter_get(aobj.exotic_idx as i64)
-            if ab.detached {
-                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot construct TypedArray on detached ArrayBuffer"))
-            }
-            let count = ab.bytes.len() / elem_size
-            let vidx = vm.realm.views.len() as u32
-            vm.realm.views.push(TypedViewCell {
-                kind: kind,
-                buffer_obj: arg0.obj_id(),
-                byte_offset: 0,
-                elem_len: count,
-                auto_len: true,
-            })
-            let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(proto_slot), EXOTIC_TYPED_ARRAY, vidx)
-            return Ok(ScriptValue.from_object(oid))
-        }
-        // Case B: construct from iterable / array-like
-        let vals = Vec[f64].new()
-        defer vals.destroy()
-        let iter_v = try vm.lang.get_iterator(vm, arg0, false)
-        while true {
-            let step = try vm.lang.iter_next(vm, iter_v)
-            if step.done { break }
-            vals.push(step.value.as_f64())
-        }
-        let buf_id = try alloc_array_buffer(vm, vals.len() * elem_size, vals.len() * elem_size, false)
-        let vidx = vm.realm.views.len() as u32
-        vm.realm.views.push(TypedViewCell {
-            kind: kind, buffer_obj: buf_id, byte_offset: 0, elem_len: vals.len(), auto_len: false,
-        })
-        let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(proto_slot), EXOTIC_TYPED_ARRAY, vidx)
-        let mut k = 0
-        while k < vals.len() {
-            try typed_array_write(vm, oid, k, vals.iter_get(k))
-            k += 1
-        }
-        return Ok(ScriptValue.from_object(oid))
+    let bobj = vm.realm.objects.iter_get(buffer as i64)
+    if bobj.exotic_kind != EXOTIC_ARRAY_BUFFER || offset < 0 {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "TypedArray view requires a buffer and a valid offset"))
     }
-
-    let len = if arg0.is_undefined() { 0 } else { arg0.as_f64() as i64 }
-    if len < 0 {
-        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid TypedArray length"))
+    let bytes = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+    if bytes.detached {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot construct TypedArray on detached ArrayBuffer"))
     }
-    let buf_id = try alloc_array_buffer(vm, len * elem_size, len * elem_size, false)
+    let remaining = bytes.bytes.len() - offset
+    let auto_len = length < 0 && bytes.resizable
+    if offset % elem_size != 0 || remaining < 0 || length > remaining / elem_size ||
+        (length < 0 && !auto_len && remaining % elem_size != 0) {
+        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid TypedArray view"))
+    }
     let vidx = vm.realm.views.len() as u32
+    let proto = if kind == TYPED_FLOAT16 { CNT_PROTO_FLOAT16ARRAY } else { CNT_PROTO_UINT8ARRAY }
+    let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(proto), EXOTIC_TYPED_ARRAY, vidx)
     vm.realm.views.push(TypedViewCell {
-        kind: kind, buffer_obj: buf_id, byte_offset: 0, elem_len: len, auto_len: false,
+        kind: kind, buffer_obj: buffer, byte_offset: offset,
+        elem_len: if length < 0 { remaining / elem_size } else { length }, auto_len: auto_len,
     })
-    let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(proto_slot), EXOTIC_TYPED_ARRAY, vidx)
     return Ok(ScriptValue.from_object(oid))
 }
 
-pub fn typed_array_len(vm: RegisterVm, view_oid: u32) -> i64 {
+pub fn alloc_typed_array(vm: RegisterVm, kind: u8, length: i64) -> Result[ScriptValue, ScriptError] {
+    let elem_size: i64 = if kind == TYPED_FLOAT16 { 2 } else { 1 }
+    let bytes = length.checked_mul(elem_size) orelse {
+        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid TypedArray length"))
+    }
+    let buffer = try alloc_array_buffer(vm, bytes, bytes, false)
+    return alloc_typed_array_view(vm, kind, buffer, 0, length)
+}
+
+pub fn typed_array_in_bounds(vm: RegisterVm, view_oid: u32) -> bool {
     let obj = vm.realm.objects.iter_get(view_oid as i64)
     let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
-    if ab.detached { return 0 }
-    if tv.auto_len {
-        let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
-        return (ab.bytes.len() - tv.byte_offset) / esz
+    let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
+    let remaining = ab.bytes.len() - tv.byte_offset
+    return !ab.detached && remaining >= 0 && (tv.auto_len || tv.elem_len <= remaining / esz)
+}
+
+pub fn typed_array_len(vm: RegisterVm, view_oid: u32) -> i64 {
+    if !typed_array_in_bounds(vm, view_oid) { return 0 }
+    let obj = vm.realm.objects.iter_get(view_oid as i64)
+    let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
+    if !tv.auto_len { return tv.elem_len }
+    let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
+    let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+    let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
+    return (ab.bytes.len() - tv.byte_offset) / esz
+}
+
+fn round_to_float16(value: f64) -> u16 {
+    let bits = f64_to_bits(value) as u64
+    let sign = ((bits >> 63) as u16) << 15
+    if is_nan(value) { return 0x7e00 }
+    let exponent = (((bits >> 52) & 0x7ff) as i64) - 1023
+    if exponent > 15 { return sign | 0x7c00 }
+    if exponent < -25 { return sign }
+    let subnormal = exponent < -14
+    let shift: u64 = if subnormal { (28 - exponent) as u64 } else { 42 }
+    let significand = (bits & 0x000fffffffffffff) | (1 as u64) << 52
+    let midpoint = (1 as u64) << (shift - 1)
+    let remainder = significand & ((midpoint << 1) - 1)
+    let mut rounded = significand >> shift
+    if remainder > midpoint || (remainder == midpoint && (rounded & 1) == 1) {
+        rounded += 1
     }
-    return tv.elem_len
+    let base = if subnormal { 0 as u16 } else { ((exponent + 14) as u16) << 10 }
+    return sign | (base + (rounded as u16))
 }
 
 pub fn typed_array_read(vm: RegisterVm, view_oid: u32, index: i64) -> ScriptValue {
@@ -726,11 +730,11 @@ pub fn typed_array_write(vm: RegisterVm, view_oid: u32, index: i64, num: f64) ->
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
     if tv.kind == TYPED_UINT8 {
-        let byte_v = if is_nan(num) || is_inf(num) { 0 as u8 } else { ((num as i64) & 0xff) as u8 }
+        let byte_v = if is_nan(num) || abs_f64(num) >= 9223372036854775808.0 { 0 as u8 } else { ((num as i64) & 0xff) as u8 }
         let _ = ab.bytes.set(tv.byte_offset + index, byte_v)
         return Ok(void)
     }
-    let h16 = f64_to_f16_bits(num)
+    let h16 = round_to_float16(num)
     let off = tv.byte_offset + index * 2
     let _ = ab.bytes.set(off, (h16 & 0xff) as u8)
     let _ = ab.bytes.set(off + 1, ((h16 >> 8) & 0xff) as u8)
@@ -751,8 +755,8 @@ pub fn uint8_from_hex(vm: RegisterVm, hex_str: String) -> Result[ScriptValue, Sc
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Hex string must have an even number of digits"))
     }
     let count = slen / 2
-    let u8_val = try alloc_typed_array(vm, TYPED_UINT8, ScriptValue.from_i64(count))
-    let oid = u8_val.obj_id()
+    let bytes = Vec[u8].with_capacity(count)
+    defer bytes.destroy()
     let mut i = 0
     while i < count {
         let hi = hex_nibble(unsafe { keel_str_byte_at(hex_str, i * 2) })
@@ -760,10 +764,24 @@ pub fn uint8_from_hex(vm: RegisterVm, hex_str: String) -> Result[ScriptValue, Sc
         if hi < 0 || lo < 0 {
             return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid character in hex string"))
         }
-        try typed_array_write(vm, oid, i, ((hi << 4) | lo) as f64)
+        bytes.push(((hi << 4) | lo) as u8)
         i += 1
     }
-    return Ok(u8_val)
+    return bytes_to_uint8(vm, bytes)
+}
+
+fn bytes_to_uint8(vm: RegisterVm, bytes: Vec[u8]) -> Result[ScriptValue, ScriptError] {
+    let array = try alloc_typed_array(vm, TYPED_UINT8, bytes.len())
+    let view_obj = vm.realm.objects.iter_get(array.obj_id() as i64)
+    let view = vm.realm.views.iter_get(view_obj.exotic_idx as i64)
+    let buffer_obj = vm.realm.objects.iter_get(view.buffer_obj as i64)
+    let target = vm.realm.buffers.iter_get(buffer_obj.exotic_idx as i64).bytes
+    let mut i = 0
+    while i < bytes.len() {
+        let _ = target.set(i, bytes.iter_get(i))
+        i += 1
+    }
+    return Ok(array)
 }
 
 pub fn uint8_to_hex(vm: RegisterVm, view_oid: u32) -> Result[ScriptValue, ScriptError] {
@@ -796,7 +814,7 @@ fn b64_decode_char(ch: i64, url_safe: bool) -> i64 {
 }
 
 // ES2026 `Uint8Array.fromBase64(str, options?)` & `u8.toBase64(options?)`
-pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool) -> Result[ScriptValue, ScriptError] {
+pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool, last_chunk: String) -> Result[ScriptValue, ScriptError] {
     let slen = unsafe { keel_str_byte_len(text) }
     let clean = Vec[i64].with_capacity(slen)
     defer clean.destroy()
@@ -805,7 +823,7 @@ pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool) -> Result
     while i < slen {
         let ch = unsafe { keel_str_byte_at(text, i) }
         i += 1
-        if ch == 32 || ch == 9 || ch == 10 || ch == 13 { continue }
+        if ch == 32 || ch == 9 || ch == 10 || ch == 12 || ch == 13 { continue }
         if ch == 61 {
             pad += 1
             continue
@@ -819,9 +837,25 @@ pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool) -> Result
         }
         clean.push(v)
     }
-    let rem = clean.len() % 4
-    if rem == 1 {
+    let mut rem = clean.len() % 4
+    if pad != 0 && (rem < 2 || pad != 4 - rem) {
+        if last_chunk != "stop-before-partial" || rem != 2 || pad != 1 {
+            return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid base64 padding"))
+        }
+        rem = 0
+    }
+    if pad == 0 && last_chunk == "stop-before-partial" {
+        rem = 0
+    }
+    if rem == 1 || (rem != 0 && pad == 0 && last_chunk == "strict") {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid base64 length"))
+    }
+    if rem != 0 && last_chunk == "strict" {
+        let last = clean.iter_get(clean.len() - 1)
+        let mask = if rem == 2 { 15 } else { 3 }
+        if (last & mask) != 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid base64 overflow bits"))
+        }
     }
     let out_bytes = Vec[u8].with_capacity((clean.len() * 3) / 4)
     defer out_bytes.destroy()
@@ -842,14 +876,7 @@ pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool) -> Result
         out_bytes.push(((n >> 8) & 0xff) as u8)
     }
 
-    let u8_val = try alloc_typed_array(vm, TYPED_UINT8, ScriptValue.from_i64(out_bytes.len()))
-    let oid = u8_val.obj_id()
-    i = 0
-    while i < out_bytes.len() {
-        try typed_array_write(vm, oid, i, out_bytes.iter_get(i) as f64)
-        i += 1
-    }
-    return Ok(u8_val)
+    return bytes_to_uint8(vm, out_bytes)
 }
 
 pub fn uint8_to_base64(vm: RegisterVm, view_oid: u32, url_safe: bool, omit_padding: bool) -> Result[ScriptValue, ScriptError] {

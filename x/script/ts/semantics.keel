@@ -429,7 +429,7 @@ impl LangSemantics for TsSemantics {
             let kname = vm.realm.atoms.resolve(key)
             let ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
             if kname == "byteLength" { return Ok(ScriptValue.from_i64(if ab.detached { 0 } else { ab.bytes.len() })) }
-            if kname == "maxByteLength" { return Ok(ScriptValue.from_i64(ab.max_byte_len)) }
+            if kname == "maxByteLength" { return Ok(ScriptValue.from_i64(if ab.detached { 0 } else { ab.max_byte_len })) }
             if kname == "resizable" { return Ok(ScriptValue.from_bool(ab.resizable)) }
             if kname == "detached" { return Ok(ScriptValue.from_bool(ab.detached)) }
         }
@@ -440,6 +440,7 @@ impl LangSemantics for TsSemantics {
             let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
             if kname == "length" { return Ok(ScriptValue.from_i64(tlen)) }
             if kname == "byteLength" { return Ok(ScriptValue.from_i64(tlen * esz)) }
+            if kname == "byteOffset" { return Ok(ScriptValue.from_i64(if typed_array_in_bounds(vm, oid) { tv.byte_offset } else { 0 })) }
             if kname == "BYTES_PER_ELEMENT" { return Ok(ScriptValue.from_i64(esz)) }
             if kname == "buffer" { return Ok(ScriptValue.from_object(tv.buffer_obj)) }
         }
@@ -839,24 +840,21 @@ impl LangSemantics for TsSemantics {
             return Ok(ScriptValue.from_object(pid))
         }
         if builtin_id == BI_ARRAY_BUFFER_CTOR {
-            let blen = (try js_to_number(vm, arg_at(args, 0))) as i64
+            let blen = try js_to_index(vm, arg_at(args, 0))
             let opts = arg_at(args, 1)
             let mut max_len = blen
             let mut resizable = false
             if opts.is_object() {
                 let ml = try vm.get_prop_fast_or_slow(opts, vm.realm.atoms.intern("maxByteLength"), -1)
                 if !ml.is_undefined() {
-                    max_len = (try js_to_number(vm, ml)) as i64
+                    max_len = try js_to_index(vm, ml)
                     resizable = true
                 }
             }
             return Ok(ScriptValue.from_object(try alloc_array_buffer(vm, blen, max_len, resizable)))
         }
-        if builtin_id == BI_UINT8_CTOR {
-            return alloc_typed_array(vm, TYPED_UINT8, arg_at(args, 0))
-        }
-        if builtin_id == BI_FLOAT16_CTOR {
-            return alloc_typed_array(vm, TYPED_FLOAT16, arg_at(args, 0))
+        if builtin_id == BI_UINT8_CTOR || builtin_id == BI_FLOAT16_CTOR {
+            return construct_typed_array(vm, if builtin_id == BI_UINT8_CTOR { TYPED_UINT8 } else { TYPED_FLOAT16 }, args)
         }
         if builtin_id == BI_REGEXP_CTOR {
             let pat = if arg_at(args, 0).is_undefined() { "" } else { try self.to_string_val(vm, arg_at(args, 0)) }
@@ -3151,55 +3149,134 @@ fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_va
     return Ok(ScriptValue.undefined())
 }
 
-fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
-    if bid == BI_UINT8_FROM_HEX {
-        let hs = try sem.to_string_val(vm, arg_at(args, 0))
-        return uint8_from_hex(vm, hs)
+fn js_to_index(vm: RegisterVm, value: ScriptValue) -> Result[i64, ScriptError] {
+    let number = try js_to_number(vm, value)
+    if is_nan(number) || (number > -1.0 && number < 1.0) { return Ok(0) }
+    if number < 0.0 || number > 9007199254740991.0 {
+        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid byte length or offset"))
     }
-    if bid == BI_UINT8_FROM_BASE64 {
-        let bs = try sem.to_string_val(vm, arg_at(args, 0))
-        let opts = arg_at(args, 1)
-        let mut url_safe = false
-        if opts.is_object() {
-            let alpha = try vm.get_prop_fast_or_slow(opts, vm.realm.atoms.intern("alphabet"), -1)
-            if alpha.is_string() && vm.realm.atoms.resolve(alpha.atom_id()) == "base64url" {
-                url_safe = true
+    return Ok(number as i64)
+}
+
+fn construct_typed_array(vm: RegisterVm, kind: u8, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let source = arg_at(args, 0)
+    if !source.is_object() {
+        return alloc_typed_array(vm, kind, try js_to_index(vm, source))
+    }
+    let obj = vm.realm.objects.iter_get(source.obj_id() as i64)
+    if obj.exotic_kind == EXOTIC_ARRAY_BUFFER {
+        let offset = try js_to_index(vm, arg_at(args, 1))
+        let length = if arg_at(args, 2).is_undefined() { -1 } else { try js_to_index(vm, arg_at(args, 2)) }
+        return alloc_typed_array_view(vm, kind, source.obj_id(), offset, length)
+    }
+
+    let numbers = Vec[f64].new()
+    defer numbers.destroy()
+    let method = try vm.get_prop_fast_or_slow(source, symbol_to_prop_key(SYM_ITERATOR), -1)
+    if method.is_nullish() {
+        let length = try js_to_number(vm, try vm.get_prop_fast_or_slow(source, ATOM_LENGTH, -1))
+        let count = if is_nan(length) || length <= 0.0 { 0 } else { try js_to_index(vm, ScriptValue.from_f64(length)) }
+        let mut i = 0
+        while i < count {
+            try vm.realm.consume_fuel(1)
+            let item = try vm.lang.get_elem(vm, source, ScriptValue.from_i64(i))
+            numbers.push(try js_to_number(vm, item))
+            i += 1
+        }
+    } else {
+        let empty = Vec[ScriptValue].new()
+        defer empty.destroy()
+        let iter = try vm.call_value(method, source, empty)
+        let next = try vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)
+        while true {
+            try vm.realm.consume_fuel(1)
+            let step = try step_script_iterator(vm, iter, next)
+            if step.done { break }
+            numbers.push(try js_to_number(vm, step.value))
+        }
+    }
+    let result = try alloc_typed_array(vm, kind, numbers.len())
+    let mut i = 0
+    while i < numbers.len() {
+        try typed_array_write(vm, result.obj_id(), i, numbers.iter_get(i))
+        i += 1
+    }
+    return Ok(result)
+}
+
+fn base64_url_alphabet(vm: RegisterVm, options: ScriptValue) -> Result[bool, ScriptError] {
+    if options.is_undefined() { return Ok(false) }
+    if !options.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Base64 options must be an object"))
+    }
+    let alphabet = try vm.get_prop_fast_or_slow(options, vm.realm.atoms.intern("alphabet"), -1)
+    if alphabet.is_undefined() { return Ok(false) }
+    if alphabet.is_string() {
+        let name = vm.realm.atoms.resolve(alphabet.atom_id())
+        if name == "base64" { return Ok(false) }
+        if name == "base64url" { return Ok(true) }
+    }
+    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid Base64 alphabet"))
+}
+
+fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if bid == BI_UINT8_FROM_HEX || bid == BI_UINT8_FROM_BASE64 {
+        let text = arg_at(args, 0)
+        if !text.is_string() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Uint8Array decoding requires a string"))
+        }
+        let string = vm.realm.atoms.resolve(text.atom_id())
+        if bid == BI_UINT8_FROM_HEX { return uint8_from_hex(vm, string) }
+        let options = arg_at(args, 1)
+        let url_safe = try base64_url_alphabet(vm, options)
+        let mut mode = "loose"
+        if !options.is_undefined() {
+            let last_chunk = try vm.get_prop_fast_or_slow(options, vm.realm.atoms.intern("lastChunkHandling"), -1)
+            if !last_chunk.is_undefined() {
+                if !last_chunk.is_string() {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid Base64 lastChunkHandling"))
+                }
+                mode = vm.realm.atoms.resolve(last_chunk.atom_id())
+                if mode != "loose" && mode != "strict" && mode != "stop-before-partial" {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid Base64 lastChunkHandling"))
+                }
             }
         }
-        return uint8_from_base64(vm, bs, url_safe)
+        return uint8_from_base64(vm, string, url_safe, mode)
     }
     if !this_val.is_object() {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Binary method called on non-object"))
     }
     let oid = this_val.obj_id()
     let obj = vm.realm.objects.iter_get(oid as i64)
-
-    if bid == BI_UINT8_TO_HEX {
-        return uint8_to_hex(vm, oid)
+    let buffer_method = bid >= BI_AB_SLICE && bid <= BI_AB_TRANSFER
+    if buffer_method && obj.exotic_kind != EXOTIC_ARRAY_BUFFER {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "ArrayBuffer method requires an ArrayBuffer"))
     }
-    if bid == BI_UINT8_TO_BASE64 {
+    if !buffer_method && (obj.exotic_kind != EXOTIC_TYPED_ARRAY || !typed_array_in_bounds(vm, oid)) {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires an in-bounds TypedArray"))
+    }
+    if bid == BI_UINT8_TO_HEX || bid == BI_UINT8_TO_BASE64 {
+        if vm.realm.views.iter_get(obj.exotic_idx as i64).kind != TYPED_UINT8 {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Uint8Array"))
+        }
+        if bid == BI_UINT8_TO_HEX { return uint8_to_hex(vm, oid) }
         let opts = arg_at(args, 0)
-        let mut url_safe = false
-        let mut omit_pad = false
-        if opts.is_object() {
-            let alpha = try vm.get_prop_fast_or_slow(opts, vm.realm.atoms.intern("alphabet"), -1)
-            if alpha.is_string() && vm.realm.atoms.resolve(alpha.atom_id()) == "base64url" {
-                url_safe = true
-            }
-            let op = try vm.get_prop_fast_or_slow(opts, vm.realm.atoms.intern("omitPadding"), -1)
-            if sem.is_truthy(vm.realm, op) {
-                omit_pad = true
-            }
+        let url_safe = try base64_url_alphabet(vm, opts)
+        let omit_pad = !opts.is_undefined() &&
+            sem.is_truthy(vm.realm, try vm.get_prop_fast_or_slow(opts, vm.realm.atoms.intern("omitPadding"), -1))
+        if !typed_array_in_bounds(vm, oid) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Uint8Array is out of bounds"))
         }
         return uint8_to_base64(vm, oid, url_safe, omit_pad)
     }
     if bid == BI_AB_RESIZE {
-        let mut ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
+        let new_len = try js_to_index(vm, arg_at(args, 0))
+        let ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
         if !ab.resizable || ab.detached {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "ArrayBuffer is not resizable or is detached"))
         }
-        let new_len = (try js_to_number(vm, arg_at(args, 0))) as i64
-        if new_len < 0 || new_len > ab.max_byte_len {
+        if new_len > ab.max_byte_len {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid ArrayBuffer resize length"))
         }
         while ab.bytes.len() > new_len { let _ = ab.bytes.pop() }
@@ -3209,12 +3286,14 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
     }
     if bid == BI_AB_TRANSFER {
         // ES2024 `ArrayBuffer.prototype.transfer(newByteLength?)`
+        let length = arg_at(args, 0)
+        let requested = if length.is_undefined() { -1 } else { try js_to_index(vm, length) }
         let mut ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
         if ab.detached {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot transfer a detached ArrayBuffer"))
         }
-        let target_len = if arg_at(args, 0).is_undefined() { ab.bytes.len() } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
-        let new_buf_id = try alloc_array_buffer(vm, target_len, if ab.resizable && ab.max_byte_len > target_len { ab.max_byte_len } else { target_len }, ab.resizable)
+        let target_len = if requested < 0 { ab.bytes.len() } else { requested }
+        let new_buf_id = try alloc_array_buffer(vm, target_len, ab.max_byte_len, ab.resizable)
         let nb_obj = vm.realm.objects.iter_get(new_buf_id as i64)
         let dst_ab = vm.realm.buffers.iter_get(nb_obj.exotic_idx as i64)
         let copy_n = if ab.bytes.len() < target_len { ab.bytes.len() } else { target_len }
@@ -3223,13 +3302,18 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
             let _ = dst_ab.bytes.set(i, ab.bytes.iter_get(i))
             i += 1
         }
-        ab.bytes.clear()
+        let previous = ab.bytes
+        ab.bytes = Vec[u8].new()
         ab.detached = true
+        previous.destroy()
         let _ = vm.realm.buffers.set(obj.exotic_idx as i64, ab)
         return Ok(ScriptValue.from_object(new_buf_id))
     }
     if bid == BI_AB_SLICE {
         let ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
+        if ab.detached {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot slice a detached ArrayBuffer"))
+        }
         let blen = ab.bytes.len()
         let mut s = if arg_at(args, 0).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
         let mut e = if arg_at(args, 1).is_undefined() { blen } else { (try js_to_number(vm, arg_at(args, 1))) as i64 }
@@ -3238,10 +3322,14 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         if e > blen { e = blen }
         let cnt = if e > s { e - s } else { 0 }
         let new_id = try alloc_array_buffer(vm, cnt, cnt, false)
+        let src = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
+        if src.detached {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot slice a detached ArrayBuffer"))
+        }
         let dst = vm.realm.buffers.iter_get(vm.realm.objects.iter_get(new_id as i64).exotic_idx as i64)
         let mut i = 0
-        while i < cnt {
-            let _ = dst.bytes.set(i, ab.bytes.iter_get(s + i))
+        while i < cnt && s + i < src.bytes.len() {
+            let _ = dst.bytes.set(i, src.bytes.iter_get(s + i))
             i += 1
         }
         return Ok(ScriptValue.from_object(new_id))
@@ -3268,7 +3356,7 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         if e < 0 { e = if len + e < 0 { 0 } else { len + e } }
         if e > len { e = len }
         let cnt = if e > s { e - s } else { 0 }
-        let out_v = try alloc_typed_array(vm, tv.kind, ScriptValue.from_i64(cnt))
+        let out_v = try alloc_typed_array(vm, tv.kind, cnt)
         let out_oid = out_v.obj_id()
         let mut i = 0
         while i < cnt {
