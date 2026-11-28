@@ -296,6 +296,12 @@ impl RegisterVm {
     }
 
     pub fn call_value(self, callee: ScriptValue, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+        let roots = self.realm.pinned_roots
+        let base = roots.len()
+        roots.push(callee)
+        roots.push(this_val)
+        roots.extend(args)
+        defer { while roots.len() > base { let _ = roots.pop() } }
         if !callee.is_object() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "value is not a function"))
         }
@@ -920,6 +926,11 @@ impl RegisterVm {
             }
             let empty = Vec[ScriptValue].new()
             defer empty.destroy()
+            let roots = self.realm.pinned_roots
+            let root_base = roots.len()
+            if let Some(err) = work.error { roots.push(err.thrown) }
+            if let DisposeAfter.Return(value) = work.after { roots.push(value) }
+            defer { while roots.len() > root_base { let _ = roots.pop() } }
             match self.call_value(entry.method, entry.resource, empty) {
                 Ok(value) => {
                     if entry.is_async {
@@ -1065,6 +1076,13 @@ impl RegisterVm {
             return Err(fuel_err)
         }
         self.set_depth(cur_depth + 1)
+        let root_idx = self.realm.active_frames.len()
+        let mut roots = ActiveFrameRoots {
+            regs: self.reg_stack, base: frame.base_reg, count: frame.reg_count, this_val: frame.this_val,
+            upvals: frame.upvals, dispose_stack: frame.dispose_stack, susp_obj: frame.susp_obj,
+        }
+        self.realm.active_frames.push(roots)
+        defer { let _ = self.realm.active_frames.pop() }
 
         let lm = self.realm.modules.iter_get(frame.mod_idx as i64)
         let func = lm.module.funcs.iter_get(frame.func_idx as i64)
@@ -1318,6 +1336,8 @@ impl RegisterVm {
                 let _ = self.reg_stack.set(ra, frame.this_val)
             } else if op == OP_SET_THIS {
                 frame.this_val = self.reg_stack.iter_get(ra)
+                roots.this_val = frame.this_val
+                let _ = self.realm.active_frames.set(root_idx, roots)
             } else if op == OP_NEW_OBJ {
                 match self.realm.alloc_ordinary() {
                     Ok(oid) => { let _ = self.reg_stack.set(ra, ScriptValue.from_object(oid)) },

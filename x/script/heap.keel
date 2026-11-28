@@ -177,6 +177,16 @@ pub struct DisposeWork {
     pub has_awaited: bool,
 }
 
+pub struct ActiveFrameRoots {
+    pub regs: Vec[ScriptValue],
+    pub base: i64,
+    pub count: i64,
+    pub this_val: ScriptValue,
+    pub upvals: Vec[u32],
+    pub dispose_stack: Vec[DisposeEntry],
+    pub susp_obj: i64,
+}
+
 pub struct SuspendedCell {
     pub status: u8,
     pub mod_idx: u32,
@@ -339,6 +349,7 @@ pub struct Realm {
     pub host_fns: Vec[HostFnEntry],
     pub externals: TaggedSlotMap[ExternalResourceTag, i64],
     pub pinned_roots: Vec[ScriptValue],
+    pub active_frames: Vec[ActiveFrameRoots],
 }
 
 impl Realm {
@@ -381,6 +392,7 @@ impl Realm {
             host_fns: Vec[HostFnEntry].with_capacity(8),
             externals: TaggedSlotMap[ExternalResourceTag, i64].with_capacity(8),
             pinned_roots: Vec[ScriptValue].with_capacity(16),
+            active_frames: Vec[ActiveFrameRoots].with_capacity(16),
         }
     }
 
@@ -681,6 +693,36 @@ impl Realm {
         }
     }
 
+    fn trace_dispose_stack(self, work: Vec[u32], stack: Vec[DisposeEntry]) -> void {
+        let mut i = 0
+        while i < stack.len() {
+            let entry = stack.iter_get(i)
+            self.push_mark_val(work, entry.resource)
+            self.push_mark_val(work, entry.method)
+            i += 1
+        }
+    }
+
+    fn trace_active_frame(self, work: Vec[u32], frame: ActiveFrameRoots) -> void {
+        self.push_mark_val(work, frame.this_val)
+        if frame.susp_obj >= 0 {
+            self.push_mark_val(work, ScriptValue.from_object(frame.susp_obj as u32))
+        }
+        // Open upvalues point into these live register ranges.
+        let mut i = 0
+        while i < frame.count {
+            self.push_mark_val(work, frame.regs.iter_get(frame.base + i))
+            i += 1
+        }
+        i = 0
+        while i < frame.upvals.len() {
+            let uv = self.upvalues.iter_get(frame.upvals.iter_get(i) as i64)
+            if !uv.is_open { self.push_mark_val(work, uv.closed) }
+            i += 1
+        }
+        self.trace_dispose_stack(work, frame.dispose_stack)
+    }
+
     // Exact tri-color bitmap + Ephemeron WeakMap/WeakSet mark-sweep garbage collector.
     pub fn collect_gc(self, extra_roots: Vec[ScriptValue]) -> i64 {
         let work = Vec[u32].with_capacity(64)
@@ -729,6 +771,11 @@ impl Realm {
             if job.resume_susp_obj >= 0 {
                 self.push_mark_val(work, ScriptValue.from_object(job.resume_susp_obj as u32))
             }
+            i += 1
+        }
+        i = 0
+        while i < self.active_frames.len() {
+            self.trace_active_frame(work, self.active_frames.iter_get(i))
             i += 1
         }
         i = 0
@@ -927,13 +974,7 @@ impl Realm {
                 if let Some(err) = disposal.error { self.push_mark_val(work, err.thrown) }
                 if let DisposeAfter.Return(value) = disposal.after { self.push_mark_val(work, value) }
             }
-            ri = 0
-            while ri < sp.dispose_stack.len() {
-                let de = sp.dispose_stack.iter_get(ri)
-                self.push_mark_val(work, de.resource)
-                self.push_mark_val(work, de.method)
-                ri += 1
-            }
+            self.trace_dispose_stack(work, sp.dispose_stack)
         } else if obj.exotic_kind == EXOTIC_MAP {
             let mc = self.maps.iter_get(eidx)
             if !mc.is_weak {
@@ -1003,6 +1044,7 @@ impl Realm {
         let host_fns = self.host_fns
         let externals = self.externals
         let pinned_roots = self.pinned_roots
+        let active_frames = self.active_frames
 
         atoms.destroy()
         shapes.destroy()
@@ -1115,5 +1157,6 @@ impl Realm {
         host_fns.destroy()
         externals.destroy()
         pinned_roots.destroy()
+        active_frames.destroy()
     }
 }

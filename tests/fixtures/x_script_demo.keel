@@ -137,11 +137,23 @@ fn host_resource(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue
     return Ok(ScriptValue.from_i64(word orelse -1))
 }
 
+fn host_collect(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let _ = ctx.realm.collect_gc(args)
+    return Ok(ScriptValue.undefined())
+}
+
 fn realm_features() -> Result[void, ScriptError] {
     let rt = try TsRuntime.create()
     defer rt.destroy()
     let host = try rt.register_fn("hostResource", host_resource)
     assert_msg(host.is_object(), "host registration returns a callable object")
+    let _ = try rt.register_fn("hostCollect", host_collect)
+    assert_msg(try rt.eval_to_string(
+        "function gcOuter() { const captured = { n: 30 }; return function() {\n" ++
+        "  const local = { n: 2 }; function nested() { hostCollect(); return local.n; }\n" ++
+        "  return nested() + captured.n + this.n; }; }\n" ++
+        "gcOuter().call({ n: 10 });"
+    ) == "42", "host GC keeps registers, receivers and active closure captures alive")
     let result = try rt.eval_to_string(
         "const old = hostResource(0, 41); const released = hostResource(2, old);\n" ++
         "const fresh = hostResource(0, 42);\n" ++
