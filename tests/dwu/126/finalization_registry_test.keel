@@ -31,7 +31,7 @@ import builtins.weak_refs.{
     finalization_registry_to_string_tag_descriptor,
     finalization_registry_unregister_descriptor,
 }
-import vm.weak_liveness.{ObjectId, WeakLiveness, same_object}
+import vm.weak_liveness.{CleanupRecord, ObjectId, WeakLiveness, same_object}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
@@ -535,6 +535,49 @@ test "cleanupSome applies a per-invocation callback override" {
     assert_eq(override_calls.len(), 1)
     assert_eq(override_calls.iter_get(0), 3)
     assert_eq(registry.delivered_count(), 1)
+}
+
+test "VM cleanup override delivers and removes the builtin cell" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let registry = registry_ok(
+        heap,
+        FinalizationRegistry.new(
+            heap,
+            Some(|_entry: CleanupEntry| -> void {
+                assert_msg(false, "the override replaces the builtin cleanup callback")
+            }),
+        ),
+        "VM override registry",
+    )
+    defer registry.destroy()
+    let held = heap.new_object()
+    register_ok(registry, WeakValue.object(heap.new_object()), WeakValue.object(held), None,
+        "register builtin cell with a held object",
+    )
+
+    let _ = heap.collect_garbage()
+    assert_eq(registry.queued_count(), 1)
+    let delivered = heap.cleanup_some_with(
+        registry.handle(),
+        -1,
+        Some(|driver: WeakLiveness, record: CleanupRecord| -> void {
+            assert_eq(record.held_object, Some(held))
+            assert_eq(registry.queued_count(), 0)
+            assert_eq(registry.delivered_count(), 1)
+            let _ = driver.collect_garbage()
+            assert_msg(driver.is_alive(held), "held object stays rooted during the override")
+        },
+        ),
+    )
+    assert_eq(delivered, 1)
+    assert_eq(registry.queued_count(), 0)
+    assert_eq(registry.delivered_count(), 1)
+    assert_eq(registry.cell_count(), 0)
+    assert_eq(heap.cleanup_cell_count(), 0)
+    assert_eq(registry.drain(), 0)
+    let _ = heap.collect_garbage()
+    assert_msg(!heap.is_alive(held), "override releases the held object")
 }
 
 test "destruction requested inside cleanup is deferred until unwind" {

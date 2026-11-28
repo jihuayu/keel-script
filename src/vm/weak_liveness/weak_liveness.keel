@@ -89,6 +89,9 @@ pub type CleanupCallback = fn(WeakLiveness, CleanupRecord) -> void
 pub struct CleanupLifecycle {
     pub enter: fn() -> bool,
     pub leave: fn(ObjectId) -> void,
+    /// Synchronize a managed cell around any cleanup callback, including overrides.
+    pub start_delivery: fn(i64) -> void,
+    pub finish_delivery: fn(i64) -> void,
     /// Notify the host of a canceled managed cell ID before VM cells are pruned.
     /// The hook updates host state without calling back into the heap.
     pub cancel: fn(i64) -> void,
@@ -972,7 +975,14 @@ impl WeakLiveness {
             if let Some(held) = cell.held_object {
                 self.callback_roots.push(held)
             }
+            let lifecycle: Option[CleanupLifecycle] = if cell.managed { slot.cleanup_lifecycle } else { None }
+            if let Some(hooks) = lifecycle {
+                hooks.start_delivery(cell.held_value)
+            }
             cleanup(self, record)
+            if let Some(hooks) = lifecycle {
+                hooks.finish_delivery(cell.held_value)
+            }
             if cell.held_object != None {
                 let _ = self.callback_roots.pop()
             }

@@ -127,8 +127,7 @@ impl FinalizationState {
         }
     }
 
-    fn deliver(self, record: CleanupRecord, callback: FinalizationCallback) -> void {
-        let cell_id = record.managed_cell_id() orelse { return }
+    fn start_delivery(self, cell_id: i64) -> void {
         let index = self.find_cell(cell_id)
         if index < 0 {
             return
@@ -138,7 +137,16 @@ impl FinalizationState {
         cell.state = RegistryCellState.Delivered
         let _ = self.cells.set(index, cell)
         self.bump(COUNTER_DELIVERED, 1)
+    }
 
+    fn call_cleanup(self, record: CleanupRecord, callback: FinalizationCallback) -> void {
+        let cell_id = record.managed_cell_id() orelse { return }
+        let index = self.find_cell(cell_id)
+        if index < 0 {
+            return
+        }
+
+        let cell = self.cells.iter_get(index)
         let entry = CleanupEntry {
             held_value: cell.held_value,
             target: WeakValue.object(cell.target),
@@ -146,7 +154,6 @@ impl FinalizationState {
             registry: FinalizationRegistry { object: record.registry, state: self },
         }
         callback(entry)
-        let _ = self.remove_cell(cell.id)
     }
 
     fn finish_destroy(self, object: ObjectId) -> void {
@@ -192,7 +199,7 @@ impl FinalizationRegistry {
         }
         let object = heap.new_managed_finalization_registry(
             |_driver: WeakLiveness, record: CleanupRecord| -> void {
-                state.deliver(record, cleanup)
+                state.call_cleanup(record, cleanup)
             },
             CleanupLifecycle {
                 enter: || -> bool {
@@ -207,6 +214,12 @@ impl FinalizationRegistry {
                     if state.active_calls() == 0 && state.destroy_requested() {
                         state.finish_destroy(registry)
                     }
+                },
+                start_delivery: |cell_id: i64| -> void {
+                    state.start_delivery(cell_id)
+                },
+                finish_delivery: |cell_id: i64| -> void {
+                    let _ = state.remove_cell(cell_id)
                 },
                 cancel: |cell_id: i64| -> void {
                     state.cancel(cell_id)
@@ -374,7 +387,7 @@ impl FinalizationRegistry {
             Some(cleanup) => {
                 let state = self.state
                 Some(|_driver: WeakLiveness, record: CleanupRecord| -> void {
-                    state.deliver(record, cleanup)
+                    state.call_cleanup(record, cleanup)
                 },
                 )
             },
