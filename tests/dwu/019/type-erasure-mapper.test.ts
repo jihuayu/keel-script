@@ -254,6 +254,30 @@ test("TypeErasurePositionMapper returns an explicit null for an unnamed mapped s
   assert.equal(mapped?.original.offset, 1);
 });
 
+test("TypeErasurePositionMapper applies sourceName only to the configured source", () => {
+  const mapper = new TypeErasurePositionMapper({
+    generatedText: "ax",
+    originalText: "Tx",
+    sourceIndex: 1,
+    sourceName: "renamed.ts",
+    sourceMap: {
+      version: 3,
+      sources: ["other.ts", "input.ts"],
+      sourcesContent: ["a", null],
+      mappings: "AAAA,CCAC",
+    },
+  });
+
+  const other = mapper.mapGeneratedOffset(0);
+  const configured = mapper.mapGeneratedOffset(1);
+  assert.equal(other?.via, "source-map");
+  assert.equal(other?.sourceIndex, 0);
+  assert.equal(other?.source, "other.ts");
+  assert.equal(configured?.via, "source-map");
+  assert.equal(configured?.sourceIndex, 1);
+  assert.equal(configured?.source, "renamed.ts");
+});
+
 test("TypeErasurePositionMapper validates inputs and out-of-range queries", () => {
   const original = "abc";
   const mapper = new TypeErasurePositionMapper({

@@ -28,7 +28,10 @@ export interface TypeErasurePositionMapperOptions {
    * to "span-table" because it preserves exact intra-span offsets.
    */
   readonly prefer?: PositionMappingKind;
-  /** Overrides the source name; otherwise uses the mapped source or input.ts. */
+  /**
+   * Overrides the name for the configured source index on either path.
+   * Span mappings default to the corresponding map name or "input.ts".
+   */
   readonly sourceName?: string;
 }
 
@@ -67,6 +70,7 @@ export class TypeErasurePositionMapper {
   readonly defaultBias: PositionBias;
   readonly spanMapper: SpanTablePositionMapper | null;
   readonly sourceMapMapper: SourceMapPositionMapper | null;
+  private readonly sourceName: string | undefined;
 
   constructor(options: TypeErasurePositionMapperOptions) {
     if (options.sourceMap === undefined && options.spans === undefined) {
@@ -80,6 +84,7 @@ export class TypeErasurePositionMapper {
       throw new RangeError("sourceIndex must be a non-negative integer");
     }
     this.sourceIndex = sourceIndex;
+    this.sourceName = options.sourceName;
     this.generatedTextIndex =
       options.generatedText instanceof TextIndex
         ? options.generatedText
@@ -123,7 +128,7 @@ export class TypeErasurePositionMapper {
           });
 
     this.source =
-      options.sourceName ??
+      this.sourceName ??
       mapMapper?.sourceMap.sources[sourceIndex] ??
       "input.ts";
   }
@@ -175,7 +180,10 @@ export class TypeErasurePositionMapper {
         offset: mapped.original.offset,
       },
       sourceIndex: mapped.original.sourceIndex,
-      source: mapped.original.source,
+      source:
+        (mapped.original.sourceIndex === this.sourceIndex
+          ? this.sourceName
+          : undefined) ?? mapped.original.source,
       name: mapped.original.name,
       via: "source-map",
     };
