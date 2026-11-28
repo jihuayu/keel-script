@@ -99,6 +99,33 @@ fn test_expanded_years_and_annotations() -> void {
     }
 }
 
+fn assert_invalid_annotation(annotation: String) -> void {
+    match PlainDate.from_string("2024-02-29" ++ annotation) {
+        Ok(_) => assert_msg(false, "malformed annotation must reject: " ++ annotation),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidAnnotation, err.format()),
+    }
+}
+
+fn test_annotation_grammar() -> void {
+    assert_invalid_annotation("[=]")
+    assert_invalid_annotation("[=value]")
+    assert_invalid_annotation("[x=]")
+    assert_invalid_annotation("[x=two=words]")
+    assert_invalid_annotation("[x=two--words]")
+    assert_invalid_annotation("[x=two-]")
+    assert_invalid_annotation("[x=-words]")
+    assert_invalid_annotation("[x=two words]")
+    assert_invalid_annotation("[1x=value]")
+    assert_invalid_annotation("[x.y=value]")
+    assert_invalid_annotation("[X=value]")
+
+    let valid = PlainDate.from_string("2024-02-29[_x-1=Value-2][u-ca=iso8601]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(valid.to_string(), "2024-02-29")
+}
+
 fn test_calendar_overflow() -> void {
     let january = PlainDate.from_string("2024-01-31") catch |_| {
         assert_msg(false, "January fixture")
@@ -672,6 +699,8 @@ fn main() -> i64 {
     println("instant exactness ok")
     test_expanded_years_and_annotations()
     println("expanded years and annotations ok")
+    test_annotation_grammar()
+    println("annotation grammar ok")
     test_calendar_overflow()
     println("calendar overflow ok")
     test_reverse_calendar_differences()
@@ -704,6 +733,6 @@ fn main() -> i64 {
     println("duration grammar ok")
     test_plain_time_difference_units()
     println("plain-time difference units ok")
-    println("DWU 116: 18 groups passed, 0 skipped")
+    println("DWU 116: 19 groups passed, 0 skipped")
     return 0
 }

@@ -12,7 +12,7 @@ import date_math.{
     add_days, add_years_months, civil_from_days, compare_dates, day_of_year,
     days_between, days_from_civil,
     floor_div_i128, floor_div_i64, floor_mod_i128, floor_mod_i64, format_date,
-    format_frac, format_time, format_year, i128_text, is_digit, iso_weekday,
+    format_frac, format_time, format_year, i128_text, is_ascii_alpha, is_digit, iso_weekday,
     leap_year, max_epoch_nanoseconds, min_epoch_nanoseconds, month_days,
     pad_i64, read_digits, text_byte, text_len,
     text_slice, valid_date, valid_time, weekday_from_date,
@@ -515,21 +515,37 @@ struct AnnotationScan {
     end: i64,
 }
 
-fn annotation_has_prefix(text: String, prefix: String) -> bool {
-    if text_len(text) < text_len(prefix) {
+fn is_annotation_key_start(byte: i64) -> bool {
+    return (byte >= 97 && byte <= 122) || byte == 95
+}
+
+fn valid_annotation(content: String, equals: i64) -> bool {
+    if equals == 0 || !is_annotation_key_start(text_byte(content, 0)) {
         return false
     }
-    let mut index = 0
-    while index < text_len(prefix) {
-        let left = text_byte(text, index)
-        let right = text_byte(prefix, index)
-        let folded_left = if left >= 65 && left <= 90 { left + 32 } else { left }
-        if folded_left != right {
+    let mut index = 1
+    while index < equals {
+        let byte = text_byte(content, index)
+        if !is_annotation_key_start(byte) && !is_digit(byte) && byte != 45 {
             return false
         }
         index += 1
     }
-    return true
+    // Values consist of nonempty alphanumeric components separated by hyphens.
+    index = equals + 1
+    let mut component_start = true
+    while index < text_len(content) {
+        let byte = text_byte(content, index)
+        if is_ascii_alpha(byte) || is_digit(byte) {
+            component_start = false
+        } else if byte == 45 && !component_start {
+            component_start = true
+        } else {
+            return false
+        }
+        index += 1
+    }
+    return !component_start
 }
 
 fn scan_annotations(text: String, start: i64) -> Result[AnnotationScan, TemporalError] {
@@ -556,9 +572,14 @@ fn scan_annotations(text: String, start: i64) -> Result[AnnotationScan, Temporal
         let content = text_slice(text, content_start, close)
         let equals = find_byte_in(content, 61)
         if equals >= 0 {
+            if !valid_annotation(content, equals) {
+                return Err(temporal_error(TemporalErrorKind.InvalidAnnotation,
+                    "invalid annotation key or value: " ++ content,
+                ))
+            }
             let key = text_slice(content, 0, equals)
-            let value = text_slice(content, equals + 1, text_len(content))
-            if annotation_has_prefix(key ++ "=", "u-ca=") {
+            if key == "u-ca" {
+                let value = text_slice(content, equals + 1, text_len(content))
                 calendar = try validate_calendar(value)
             } else if critical {
                 return Err(temporal_error(TemporalErrorKind.InvalidAnnotation,
