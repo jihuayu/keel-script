@@ -4,6 +4,8 @@ package builtins.date
 
 import std.math.{ceil, floor, is_inf, is_nan}
 
+extern "c" fn fmod(value: f64, divisor: f64) -> f64
+
 pub const MS_PER_SECOND: i64 = 1000
 pub const MS_PER_MINUTE: i64 = 60000
 pub const MS_PER_HOUR: i64 = 3600000
@@ -205,7 +207,10 @@ pub fn MakeDay(year: f64, month: f64, day: f64) -> f64 {
     let dt = trunc_number(day)
     let twelve = 12.0
     let ym = y + floor_value(m / twelve)
-    let mn_float = m - floor_value(m / twelve) * twelve
+    let mut mn_float = unsafe { fmod(m, twelve) }
+    if mn_float < 0.0 {
+        mn_float += twelve
+    }
     let mn = mn_float as i64
     return day_from_year_number(ym) + month_offset_number(ym, mn) + dt - 1.0
 }

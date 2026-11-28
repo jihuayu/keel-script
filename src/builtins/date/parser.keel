@@ -185,51 +185,28 @@ pub fn parse_iso(text: String) -> Result[ParsedDateTime, DateError] {
     }
     let year_token = try parse_year(text)
     let mut position = year_token.position
-    if position == size {
-        return Ok(ParsedDateTime {
-            year: year_token.year,
-            month: 1,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            second: 0,
-            millisecond: 0,
-            has_time: false,
-            zone: ParsedZone.Missing,
-        })
-    }
-    if parse_byte(text, position) != 45 || position + 3 > size {
-        return Err(invalid("year must be followed by -MM"))
-    }
-    let month = parse_digits(text, position + 1, 2)
-    if month < 0 {
-        return Err(invalid("month is not numeric"))
-    }
-    position += 3
-    if position == size {
-        if month < 1 || month > 12 {
-            return Err(invalid("month is out of range"))
+    let mut month = 1
+    let mut day = 1
+    if position < size && parse_byte(text, position) == 45 {
+        if position + 3 > size {
+            return Err(invalid("month is incomplete"))
         }
-        return Ok(ParsedDateTime {
-            year: year_token.year,
-            month: month,
-            day: 1,
-            hour: 0,
-            minute: 0,
-            second: 0,
-            millisecond: 0,
-            has_time: false,
-            zone: ParsedZone.Missing,
-        })
+        month = parse_digits(text, position + 1, 2)
+        if month < 0 {
+            return Err(invalid("month is not numeric"))
+        }
+        position += 3
+        if position < size && parse_byte(text, position) == 45 {
+            if position + 3 > size {
+                return Err(invalid("day is incomplete"))
+            }
+            day = parse_digits(text, position + 1, 2)
+            if day < 0 {
+                return Err(invalid("day is not numeric"))
+            }
+            position += 3
+        }
     }
-    if parse_byte(text, position) != 45 || position + 3 > size {
-        return Err(invalid("date time requires a complete YYYY-MM-DD date"))
-    }
-    let day = parse_digits(text, position + 1, 2)
-    if day < 0 {
-        return Err(invalid("day is not numeric"))
-    }
-    position += 3
     if !valid_date(year_token.year, month, day) {
         return Err(invalid("calendar date is out of range"))
     }

@@ -249,6 +249,12 @@ fn test_utc_constructor() -> void {
         utc_milliseconds(2024, 0, 2, 2, 1, 1, 0) as f64,
         "Date.utc time rollover",
     )
+    check_f64(Date.utc(-6004799503158661.0, 72057594037927936.0,
+        1.0, 0.0, 0.0, 0.0, 0.0,
+    ),
+        utc_milliseconds(2000, 4, 1, 0, 0, 0, 0) as f64,
+        "Date.utc exact large month remainder",
+    )
     let year_99 = Date.from_time(Date.utc(99.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0))
     check_f64(year_99.get_utc_full_year(), 1999.0, "Date.utc two-digit year")
     let year_100 = Date.from_time(Date.utc(100.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0))
@@ -265,6 +271,12 @@ fn test_parse_valid() -> void {
     check_f64(parse_date("1970"), 0.0, "parse year only")
     check_f64(parse_date("1970-01"), 0.0, "parse year month")
     check_f64(parse_date("1970-01-01"), 0.0, "parse date only")
+    check_f64(parse_date("2024T00:00:00.000Z"), 1704067200000.0,
+        "parse year with time",
+    )
+    check_f64(parse_date("2024-01T00:00:00.000Z"), 1704067200000.0,
+        "parse year month with time",
+    )
     check_f64(parse_date("1970-01-01T00:00:00.000Z"), 0.0, "parse full UTC")
     check_f64(parse_date("2000-02-29T12:34:56.789Z"),
         951827696789.0, "parse leap day milliseconds",
@@ -340,7 +352,6 @@ fn test_parse_invalid() -> void {
     check_invalid_parse("2024-01-01T00:00:60.000Z", "second 60")
     check_invalid_parse("2024-01-01T00:00:00.12Z", "two millisecond digits")
     check_invalid_parse("2024-01-01T00:00:00.1234Z", "four millisecond digits")
-    check_invalid_parse("2024-01T00:00:00.000Z", "time without day")
     check_invalid_parse("2024-01-01 00:00:00.000Z", "space separator")
     check_invalid_parse("2024-01-01T00:00:00.000+24:00", "offset hour 24")
     check_invalid_parse("2024-01-01T00:00:00.000+05:60", "offset minute 60")
@@ -521,6 +532,10 @@ fn test_local_construction_and_setters() -> void {
     let mut time_setter = Date.from_time(0.0)
     check_f64(time_setter.set_time(1234.9), 1234.0, "setTime clips and truncates")
     check_f64(time_setter.get_time(), 1234.0, "setTime mutation")
+    check_f64(time_setter.set_time(MAX_TIME_VALUE + 1.0), 0.0 / 0.0,
+        "setTime rejects overflow",
+    )
+    check_bool(time_setter.is_valid(), false, "overflowed setTime invalidates Date")
 }
 
 fn test_clock_and_serialization() -> void {
@@ -633,6 +648,34 @@ fn test_clock_and_serialization() -> void {
         ),
         Err(_) => assert_msg(false, "negative year ISO serialization failed"),
     }
+    check_string(negative_year.to_utc_string(),
+        "Fri, 01 Jan -0001 00:00:00 GMT", "negative year UTC display",
+    )
+    check_string(negative_year.to_date_string(), "Fri Jan 01 -0001",
+        "negative year date display",
+    )
+    check_string(negative_year.to_string(),
+        "Fri Jan 01 -0001 00:00:00 GMT+0000 (Coordinated Universal Time)",
+        "negative year local display",
+    )
+    let year_10000 = Date.from_time(Date.utc(
+        10000.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+    ))
+    check_string(year_10000.to_utc_string(),
+        "Sat, 01 Jan 10000 00:00:00 GMT", "expanded positive UTC display",
+    )
+    check_string(year_10000.to_date_string(), "Sat Jan 01 10000",
+        "expanded positive date display",
+    )
+    check_string(year_10000.to_string(),
+        "Sat Jan 01 10000 00:00:00 GMT+0000 (Coordinated Universal Time)",
+        "expanded positive local display",
+    )
+    let overflowed = Date.from_time(MAX_TIME_VALUE + 1.0)
+    check_bool(overflowed.is_valid(), false, "constructor clips overflow")
+    check_f64(overflowed.get_timezone_offset(), 0.0 / 0.0,
+        "overflowed Date offset is NaN",
+    )
 
     let invalid = Date.from_time(0.0 / 0.0)
     check_bool(invalid.is_valid(), false, "invalid Date predicate")

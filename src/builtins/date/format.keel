@@ -31,6 +31,13 @@ fn format_iso_year(year: i64) -> String {
     return sign ++ pad_number(magnitude, 6)
 }
 
+fn format_display_year(year: i64) -> String {
+    if year < 0 {
+        return "-" ++ pad_number(-year, 4)
+    }
+    return pad_number(year, 4)
+}
+
 fn weekday_short(weekday: i64) -> String {
     return match weekday {
         0 => "Sun",
@@ -80,7 +87,7 @@ pub fn format_utc_string(time: f64) -> String {
         Some(fields) => {
             return weekday_short(fields.weekday) ++ ", " ++
             pad_number(fields.day, 2) ++ " " ++ month_short(fields.month) ++
-            " " ++ format_iso_year(fields.year) ++ " " ++
+            " " ++ format_display_year(fields.year) ++ " " ++
             pad_number(fields.hour, 2) ++ ":" ++
             pad_number(fields.minute, 2) ++ ":" ++
             pad_number(fields.second, 2) ++ " GMT"
@@ -94,7 +101,7 @@ pub fn format_date_string(time: f64, zone: TimeZone) -> String {
         Some(fields) => {
             return weekday_short(fields.weekday) ++ " " ++
             month_short(fields.month) ++ " " ++ pad_number(fields.day, 2) ++
-            " " ++ format_iso_year(fields.year)
+            " " ++ format_display_year(fields.year)
         },
         None => "Invalid Date",
     }
