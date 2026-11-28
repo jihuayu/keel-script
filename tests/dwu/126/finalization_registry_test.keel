@@ -675,6 +675,54 @@ test "VM cleanup defers registry destruction across nested drains" {
     assert_msg(!registry.is_alive(), "VM cleanup released the registry host root")
 }
 
+test "destroy releases VM cells and held objects while the registry stays reachable" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let registry = registry_ok(heap, FinalizationRegistry.with_callback(heap, noop),
+        "strongly reachable registry",
+    )
+    let handle = registry.handle()
+    let owner = heap.new_object()
+    assert_msg(heap.pin_root(owner), "keep the registry's owner alive")
+    assert_msg(heap.add_strong_edge(owner, handle), "owner keeps the registry alive")
+    let other = registry_ok(heap, FinalizationRegistry.with_callback(heap, noop), "other registry")
+    defer other.destroy()
+    register_ok(other, WeakValue.object(owner), WeakValue.integer(42), None, "other registry cell")
+
+    let queued_held = heap.new_object()
+    let pending_held = heap.new_object()
+    let raw_held = heap.new_object()
+    register_ok(registry, WeakValue.object(heap.new_object()), WeakValue.object(queued_held), None,
+        "queued builtin cell",
+    )
+    register_ok(registry, WeakValue.object(owner), WeakValue.object(pending_held), None,
+        "pending builtin cell",
+    )
+    assert_msg(heap.register_with_object(handle, heap.new_object(), 7, Some(raw_held), None),
+        "queued raw cell",
+    )
+    let _ = heap.collect_garbage()
+    assert_eq(heap.queued_cleanup_count(), 2)
+    assert_eq(heap.pending_cleanup_count(), 2)
+    assert_msg(heap.is_alive(queued_held), "queued cell keeps its held object alive")
+    assert_msg(heap.is_alive(pending_held), "pending cell keeps its held object alive")
+    assert_msg(heap.is_alive(raw_held), "raw cell keeps its held object alive")
+
+    registry.destroy()
+    assert_eq(heap.cleanup_cell_count(), 1)
+    assert_eq(heap.queued_cleanup_count(), 0)
+    assert_eq(other.pending_count(), 1)
+    assert_msg(!heap.is_rooted(handle), "destroy releases the host root")
+    assert_msg(!heap.register(handle, owner, 0, None), "detached registry rejects VM cells")
+    assert_eq(heap.cleanup_some(handle, -1), 0)
+
+    let _ = heap.collect_garbage()
+    assert_msg(heap.is_alive(handle), "the strong edge still keeps the registry alive")
+    assert_msg(!heap.is_alive(queued_held), "destroy releases the queued held object")
+    assert_msg(!heap.is_alive(pending_held), "destroy releases the pending held object")
+    assert_msg(!heap.is_alive(raw_held), "destroy releases the raw held object")
+}
+
 test "registry create and destroy releases allocations at heap teardown" {
     let bytes_before = unsafe { keel_rt_audit_live_bytes() }
     let handles_before = unsafe { keel_rt_audit_live_handles() }

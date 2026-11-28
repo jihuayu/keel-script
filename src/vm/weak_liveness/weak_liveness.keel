@@ -761,6 +761,7 @@ impl WeakLiveness {
         if slot.kind != ObjectKind.FinalizationRegistry {
             return false
         }
+        let _ = slot.cleanup_callback orelse { return false }
         if managed {
             let _ = slot.cleanup_lifecycle orelse { return false }
         }
@@ -846,6 +847,34 @@ impl WeakLiveness {
         }
     }
 
+    /// Detach a managed registry and discard its remaining cells. The object
+    /// can still be reachable through the VM object graph.
+    pub fn detach_managed_finalization_registry(self, registry: ObjectId) -> void {
+        if !self.is_alive(registry) {
+            return
+        }
+        let mut slot = self.objects.iter_get(registry.index)
+        let _ = slot.cleanup_lifecycle orelse { return }
+
+        let mut canceled = false
+        let mut index = 0
+        while index < self.cleanup_cells.len() {
+            let cell = self.cleanup_cells.iter_get(index)
+            if same_object(cell.registry, registry) &&
+            (cell.state == CleanupState.Pending || cell.state == CleanupState.Queued) {
+                self.cancel_cleanup_cell(index, cell)
+                canceled = true
+            }
+            index += 1
+        }
+        slot.cleanup_callback = None
+        slot.cleanup_lifecycle = None
+        let _ = self.objects.set(registry.index, slot)
+        if canceled {
+            self.prune_terminal_cleanup_cells()
+        }
+    }
+
     /// Cancel every pending or queued cell carrying a live `token`.
     pub fn unregister(self, token: ObjectId) -> i64 {
         return self.unregister_matching(None, token)
@@ -910,7 +939,8 @@ impl WeakLiveness {
         if slot.kind != ObjectKind.FinalizationRegistry {
             return 0
         }
-        let cleanup = callback orelse (slot.cleanup_callback orelse { return 0 })
+        let default_cleanup = slot.cleanup_callback orelse { return 0 }
+        let cleanup = callback orelse default_cleanup
         if let Some(lifecycle) = slot.cleanup_lifecycle {
             if !lifecycle.enter() {
                 return 0
