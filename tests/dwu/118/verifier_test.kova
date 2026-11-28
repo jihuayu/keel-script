@@ -1183,6 +1183,49 @@ fn test_unwind_saved_dispose_depth() -> void {
     println("unwind saved dispose depth ok")
 }
 
+fn test_handler_joins() -> void {
+    let code = Vec[Instr].with_capacity(15)
+    code.push(Instr.make(O_JUMP_IF_FALSE, 0, 0, 0, 4))
+    code.push(Instr.make(O_PUSH_DISPOSE, 0, 0, 0, 0))
+    code.push(Instr.make(O_PUSH_TRY, 0, 9, 11, 0))
+    code.push(Instr.make(O_JUMP, 0, 0, 0, 7))
+    code.push(Instr.make(O_PUSH_DISPOSE, 0, 0, 0, 0))
+    code.push(Instr.make(O_PUSH_TRY, 0, 9, 11, 0))
+    code.push(Instr.make(O_NOP, 0, 0, 0, 0))
+    code.push(Instr.make(O_POP_TRY, 0, 0, 0, 0))
+    code.push(Instr.make(O_RETURN, 0, 0, 0, 0))
+    code.push(Instr.make(O_POP_TRY, 0, 0, 0, 0))
+    code.push(Instr.make(O_RETURN, 0, 0, 0, 0))
+    code.push(Instr.make(O_END_FINALLY, 0, 0, 0, 0))
+    code.push(Instr.make(O_END_FINALLY, 0, 0, 0, 0))
+    code.push(Instr.make(O_POP_TRY, 0, 0, 0, 0))
+    code.push(Instr.make(O_RETURN, 0, 0, 0, 0))
+    let module = one_function_module(code, 2)
+    defer module.destroy()
+    expect_runtime_ok(module, "equivalent handlers reach a shared pop")
+
+    let _ = code.set(5, Instr.make(O_PUSH_TRY, 0, 13, 11, 0))
+    expect_runtime_error(module, "stack_mismatch", "different catch targets at join")
+    let _ = code.set(5, Instr.make(O_PUSH_TRY, 0, 9, 12, 0))
+    expect_runtime_error(module, "stack_mismatch", "different finally targets at join")
+    let _ = code.set(5, Instr.make(O_PUSH_TRY, 1, 9, 11, 0))
+    expect_runtime_error(module, "stack_mismatch", "different catch registers at join")
+
+    let _ = code.set(2, Instr.make(O_PUSH_ITER_CLOSE, 0, 65535, 0, 0))
+    let _ = code.set(5, Instr.make(O_PUSH_ITER_CLOSE, 0, 65535, 0, 0))
+    expect_runtime_ok(module, "equivalent iterator handlers reach a shared pop")
+    let _ = code.set(5, Instr.make(O_PUSH_ITER_CLOSE, 1, 65535, 0, 0))
+    expect_runtime_error(module, "stack_mismatch", "different iterator registers at join")
+    let _ = code.set(5, Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
+    expect_runtime_error(module, "stack_mismatch", "different handler types at join")
+
+    let _ = code.set(2, Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
+    let _ = code.set(4, Instr.make(O_PUSH_TRY, 0, 65535, 65535, 0))
+    let _ = code.set(5, Instr.make(O_PUSH_DISPOSE, 0, 0, 0, 0))
+    expect_runtime_error(module, "stack_mismatch", "different saved dispose depths at join")
+    println("handler joins ok")
+}
+
 fn test_finally_completions() -> void {
     let code = Vec[Instr].with_capacity(3)
     code.push(Instr.make(O_PUSH_TRY, 0, 65535, 2, 0))
@@ -1193,6 +1236,24 @@ fn test_finally_completions() -> void {
     expect_runtime_ok(module, "terminal finally resumes return")
     let _ = code.set(1, Instr.make(O_THROW, 0, 0, 0, 0))
     expect_runtime_ok(module, "terminal finally resumes throw")
+
+    let shared = Vec[Instr].with_capacity(7)
+    shared.push(Instr.make(O_JUMP_IF_FALSE, 0, 0, 0, 3))
+    shared.push(Instr.make(O_PUSH_TRY, 0, 65535, 5, 0))
+    shared.push(Instr.make(O_RETURN, 0, 0, 0, 0))
+    shared.push(Instr.make(O_PUSH_TRY, 0, 65535, 5, 0))
+    shared.push(Instr.make(O_JUMP_UNWIND, 0, 0, 65535, 6))
+    shared.push(Instr.make(O_END_FINALLY, 0, 0, 0, 0))
+    shared.push(Instr.make(O_RETURN, 0, 0, 0, 0))
+    let shared_module = one_function_module(shared, 1)
+    defer shared_module.destroy()
+    expect_runtime_ok(shared_module, "shared finally resumes return and jump from separate pushes")
+    let _ = shared.set(6, Instr.make(O_POP_TRY, 0, 0, 0, 0))
+    expect_runtime_error(
+        shared_module,
+        "invalid_stack_depth",
+        "shared finally checks the jump target",
+    )
 
     // The nested finally must resume a jump through the outer finally. Its
     // target has a different control stack and appears before the outer END.
@@ -1338,6 +1399,7 @@ fn main() -> i64 {
     test_execution_modes_and_empty_initializer()
     test_closure_cleanup_modes()
     test_unwind_saved_dispose_depth()
+    test_handler_joins()
     test_finally_completions()
     test_declared_wire_ceilings()
     test_fuzz_robustness()

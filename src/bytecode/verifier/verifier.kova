@@ -10,7 +10,7 @@
 package bytecode.verifier
 
 import std.bytes.{ByteBuffer}
-import std.collections.{HashSet, Vec}
+import std.collections.{HashKey, HashMap, HashSet, Vec}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len}
 
@@ -1938,12 +1938,42 @@ struct CfgState {
     dispose_depth: i64,
 }
 
-struct CfgHandler {
+pub struct CfgHandlerKey {
     parent: i64,
-    depth: i64,
     dispose_base: i64,
     finally_handler: i64,
-    finally_pc: i64,
+    pending_finally_pc: u16,
+    catch_pc: u16,
+    catch_reg: u16,
+    iterator_reg: i64,
+    iterator_async_reg: u16,
+}
+
+impl HashKey for CfgHandlerKey {
+    pub fn hash(self) -> i64 {
+        let prime: i64 = 1099511628211
+        let mut hash = self.parent
+        hash = hash.wrapping_mul(prime) ^ self.dispose_base
+        hash = hash.wrapping_mul(prime) ^ self.finally_handler
+        hash = hash.wrapping_mul(prime) ^ (self.pending_finally_pc as i64)
+        hash = hash.wrapping_mul(prime) ^ (self.catch_pc as i64)
+        hash = hash.wrapping_mul(prime) ^ (self.catch_reg as i64)
+        hash = hash.wrapping_mul(prime) ^ self.iterator_reg
+        return hash.wrapping_mul(prime) ^ (self.iterator_async_reg as i64)
+    }
+
+    pub fn equal(self, other: CfgHandlerKey) -> bool {
+        return self.parent == other.parent && self.dispose_base == other.dispose_base &&
+        self.finally_handler == other.finally_handler &&
+        self.pending_finally_pc == other.pending_finally_pc &&
+        self.catch_pc == other.catch_pc && self.catch_reg == other.catch_reg &&
+        self.iterator_reg == other.iterator_reg && self.iterator_async_reg == other.iterator_async_reg
+    }
+}
+
+struct CfgHandler {
+    key: CfgHandlerKey,
+    depth: i64,
     end_pc: i64,
     first_completion: i64,
 }
@@ -1963,6 +1993,7 @@ struct Cfg {
     function_index: i64,
     states: Vec[CfgState],
     handlers: Vec[CfgHandler],
+    handler_ids: HashMap[CfgHandlerKey, i64],
     queue: Vec[CfgWork],
     completions: Vec[CfgCompletion],
     seen_completions: HashSet[i64],
@@ -2004,32 +2035,32 @@ impl Cfg {
 
     fn dispose_base(self, handler: i64) -> i64 {
         if handler < 0 { return 0 }
-        return self.handlers.iter_get(handler).dispose_base
+        return self.handlers.iter_get(handler).key.dispose_base
     }
 
-    fn add_handler(
-        self,
-        state: CfgState,
-        depth: i64,
-        finally_handler: i64,
-        finally_pc: i64,
-    ) -> i64 {
+    fn intern_handler(self, key: CfgHandlerKey, depth: i64) -> i64 {
+        // Parent and finally IDs already represent their behavior. Sharing the
+        // ID also shares the pending completions for an equivalent finally.
+        if let Some(id) = self.handler_ids.get(key) { return id }
         let id = self.handlers.len()
         self.handlers.push(CfgHandler {
-            parent: state.handler,
+            key: key,
             depth: depth,
-            dispose_base: state.dispose_depth,
-            finally_handler: finally_handler,
-            finally_pc: finally_pc,
             end_pc: -1,
             first_completion: -1,
         })
+        let _ = self.handler_ids.insert(key, id)
         return id
     }
 
     fn enter_finally(self, id: i64, origin: i64, source: i64) -> Result[void, VerifyError] {
         let mut handler = self.handlers.iter_get(id)
-        try self.queue_state(handler.finally_pc, id, handler.dispose_base, source)
+        try self.queue_state(
+            handler.key.pending_finally_pc as i64,
+            id,
+            handler.key.dispose_base,
+            source,
+        )
 
         // Return uses origin -1. A jump uses its instruction index.
         let key = id * (self.function.code.len() + 1) + origin + 1
@@ -2099,7 +2130,7 @@ impl Cfg {
                 ))
             }
             crossed += 1
-            let handler = self.handlers.iter_get(id)
+            let handler = self.handlers.iter_get(id).key
             if target_dispose > handler.dispose_base {
                 return Err(self.error(
                     VerifyErrorKind.InvalidStackDepth,
@@ -2141,6 +2172,8 @@ fn check_cfg(
     defer states.destroy()
     let handlers = Vec[CfgHandler].new()
     defer handlers.destroy()
+    let handler_ids = HashMap[CfgHandlerKey, i64].new()
+    defer handler_ids.destroy()
     let queue = Vec[CfgWork].with_capacity(code_len)
     defer queue.destroy()
     let completions = Vec[CfgCompletion].new()
@@ -2158,6 +2191,7 @@ fn check_cfg(
         function_index: function_index,
         states: states,
         handlers: handlers,
+        handler_ids: handler_ids,
         queue: queue,
         completions: completions,
         seen_completions: seen_completions,
@@ -2175,8 +2209,8 @@ fn check_cfg(
             CfgWork.Resume(id, origin) => {
                 let handler = handlers.iter_get(id)
                 let state = CfgState {
-                    handler: handler.parent,
-                    dispose_depth: handler.dispose_base,
+                    handler: handler.key.parent,
+                    dispose_depth: handler.key.dispose_base,
                 }
                 unwind_budget -= try cfg.unwind(state, origin, handler.end_pc, unwind_budget)
                 continue
@@ -2228,22 +2262,40 @@ fn check_cfg(
                     pc,
                 ))
             }
-            let mut finally_handler = -1
+            let mut key = CfgHandlerKey {
+                parent: state.handler,
+                dispose_base: state.dispose_depth,
+                finally_handler: -1,
+                pending_finally_pc: NO_REGISTER,
+                catch_pc: NO_REGISTER,
+                catch_reg: NO_REGISTER,
+                iterator_reg: -1,
+                iterator_async_reg: NO_REGISTER,
+            }
+            if opcode == OP_PUSH_ITER_CLOSE {
+                key.iterator_reg = instruction.a as i64
+                key.iterator_async_reg = instruction.b
+            }
             if opcode == OP_PUSH_TRY && instruction.c != NO_REGISTER {
-                finally_handler = cfg.add_handler(state, depth, -1, instruction.c as i64)
+                key.pending_finally_pc = instruction.c
+                let finally_handler = cfg.intern_handler(key, depth)
+                key.pending_finally_pc = NO_REGISTER
+                key.finally_handler = finally_handler
                 // A throw through the finally has no local continuation at
                 // END_FINALLY. An outer handler has its own exceptional edge.
                 try cfg.queue_state(instruction.c as i64, finally_handler, state.dispose_depth, pc)
             }
-            next_handler = cfg.add_handler(state, depth, finally_handler, -1)
             if opcode == OP_PUSH_TRY && instruction.b != NO_REGISTER {
-                let catch_handler = if finally_handler < 0 {
+                let catch_handler = if key.finally_handler < 0 {
                     state.handler
                 } else {
-                    cfg.add_handler(state, depth, finally_handler, -1)
+                    cfg.intern_handler(key, depth)
                 }
+                key.catch_pc = instruction.b
+                key.catch_reg = instruction.a
                 try cfg.queue_state(instruction.b as i64, catch_handler, state.dispose_depth, pc)
             }
+            next_handler = cfg.intern_handler(key, depth)
         }
         if opcode == OP_POP_TRY || opcode == OP_END_FINALLY {
             if state.handler < 0 {
@@ -2254,11 +2306,11 @@ fn check_cfg(
                 ))
             }
             let handler = handlers.iter_get(state.handler)
-            if opcode == OP_END_FINALLY && handler.finally_pc >= 0 {
+            if opcode == OP_END_FINALLY && handler.key.pending_finally_pc != NO_REGISTER {
                 cfg.end_finally(state.handler, pc)
                 continue
             }
-            next_handler = handler.parent
+            next_handler = handler.key.parent
         }
         if opcode == OP_PUSH_DISPOSE {
             next_dispose += 1
