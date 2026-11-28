@@ -231,6 +231,21 @@ test('failed dead stacks and errors are rooted until close and receiver handoff'
     assert.deepEqual(realm.rootsAtSafepoint(), new Set(['main']));
 });
 
+test('capture rejects failed owners even while their registers and open cells are retained', () => {
+    const realm = new CoroutineRealm(100);
+    realm.create('thread');
+    realm.defineValue('saved');
+    realm.setFrames('thread', [{ registers: ['saved', null] }]);
+    realm.resume('thread');
+    assert.equal(realm.capture('cell', 'thread', 0, 0), 'cell');
+
+    realm.fail(null);
+    assert.equal(realm.status('thread'), 'dead');
+    assert.throws(() => realm.capture('alias', 'thread', 0, 0), { message: 'invalid capture' });
+    assert.throws(() => realm.capture('new cell', 'thread', 0, 1), { message: 'invalid capture' });
+    assert.deepEqual(realm.rootsAtSafepoint({ pins: ['cell'] }), new Set(['main', 'cell', 'thread', 'saved']));
+});
+
 test('fuel is shared across resume and yield and aborts before an unpaid transfer', () => {
     const realm = new CoroutineRealm(6);
     realm.create('thread');

@@ -118,8 +118,10 @@ export class CoroutineRealm {
     }
 
     capture(id, owner, frame, slot) {
-        const published = this.#thread(owner).frames[frame];
-        check(published?.registers.has(slot), 'invalid capture');
+        const thread = this.#thread(owner);
+        check(thread.state !== 'dead', 'invalid capture');
+        const published = thread.frames[frame];
+        check(thread.state !== 'dead' && published?.registers.has(slot), 'invalid capture');
         for (const [cell, capture] of this.#captures) {
             if (capture.owner === owner && capture.frame === published && capture.slot === slot) return cell;
         }
