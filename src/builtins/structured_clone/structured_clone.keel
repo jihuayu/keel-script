@@ -1160,7 +1160,7 @@ fn array_property_precedes(left: ArrayPropertyPosition, right: ArrayPropertyPosi
     (left.sort_key == right.sort_key && left.position < right.position)
 }
 
-fn array_property_order(node: CloneNode, remaining_bytes: i64,
+fn array_property_order(node: CloneNode, counters: Vec[i64], max_bytes: i64,
 ) -> Result[Option[Vec[ArrayPropertyPosition]], CloneError] {
     let count = node.properties.len()
     if node.kind != CloneNodeKind.Array || count < 2 {
@@ -1179,13 +1179,21 @@ fn array_property_order(node: CloneNode, remaining_bytes: i64,
     if i == count {
         return Ok(None)
     }
-    if count > remaining_bytes / REFERENCE_OVERHEAD_BYTES {
+    let entry_bytes = sizeof[ArrayPropertyPosition]()
+    let used = counters.iter_get(SERIALIZE_COUNTER_BYTES)
+    if count > (max_bytes - used) / entry_bytes {
         return Err(clone_error(CloneErrorKind.AllocationLimit,
             "structured clone byte budget exceeded",
         ))
     }
 
-    let order = Vec[ArrayPropertyPosition].with_capacity(count)
+    // Owned storage can be freed when the property walk returns, even in an arena.
+    let order = Vec[ArrayPropertyPosition].try_owned_with_capacity(count) orelse {
+        return Err(clone_error(CloneErrorKind.AllocationLimit,
+            "could not allocate structured clone array property order",
+        ))
+    }
+    let _ = counters.set(SERIALIZE_COUNTER_BYTES, used + count * entry_bytes)
     i = 0
     while i < count {
         let key = array_property_sort_key(node.properties.iter_get(i), i)
@@ -1196,12 +1204,21 @@ fn array_property_order(node: CloneNode, remaining_bytes: i64,
     return Ok(Some(order))
 }
 
+fn release_array_property_order(order: Option[Vec[ArrayPropertyPosition]], counters: Vec[i64],
+) -> void {
+    if let Some(positions) = order {
+        let bytes = positions.len() * sizeof[ArrayPropertyPosition]()
+        positions.destroy()
+        let used = counters.iter_get(SERIALIZE_COUNTER_BYTES)
+        let _ = counters.set(SERIALIZE_COUNTER_BYTES, used - bytes)
+    }
+}
+
 fn serialize_properties(source: CloneGraph, node: CloneNode, depth: i64,
     state: SerializeState, out: SerializedGraph, out_id: i64,
 ) -> Result[void, CloneError] {
-    let remaining_bytes = state.limits.max_bytes - state.counters.iter_get(SERIALIZE_COUNTER_BYTES)
-    let order = try array_property_order(node, remaining_bytes)
-    defer { if let Some(positions) = order { positions.destroy() } }
+    let order = try array_property_order(node, state.counters, state.limits.max_bytes)
+    defer release_array_property_order(order, state.counters)
     let mut i = 0
     while i < node.properties.len() {
         let position = match order {
@@ -1592,9 +1609,8 @@ fn deserialize_collection(serialized: SerializedGraph, node: CloneNode, depth: i
 fn deserialize_properties(serialized: SerializedGraph, node: CloneNode, depth: i64,
     state: DeserializeState, out: CloneGraph, out_id: i64,
 ) -> Result[void, CloneError] {
-    let remaining_bytes = state.limits.max_bytes - state.counters.iter_get(SERIALIZE_COUNTER_BYTES)
-    let order = try array_property_order(node, remaining_bytes)
-    defer { if let Some(positions) = order { positions.destroy() } }
+    let order = try array_property_order(node, state.counters, state.limits.max_bytes)
+    defer release_array_property_order(order, state.counters)
     let mut i = 0
     while i < node.properties.len() {
         let position = match order {
