@@ -1,0 +1,257 @@
+//! ES2025 Float16Array view semantics over a shared ArrayBuffer.
+
+package builtins.float16
+
+import std.collections.{Vec}
+
+import array_buffer.{ArrayBuffer}
+import binary16.{
+    F16_BYTES_PER_ELEMENT, f16_bits_to_f64, f64_to_f16_bits,
+}
+import descriptors.{
+    FLOAT16_ARRAY_CONSTRUCTOR_LENGTH, FLOAT16_ARRAY_NAME, FLOAT16_ARRAY_TO_STRING_TAG,
+}
+import errors.{Float16Error}
+
+pub struct Float16Array {
+    buffer: ArrayBuffer,
+    byte_offset: i64,
+    requested_length: i64,
+    tracking_length: bool,
+}
+
+impl Float16Array {
+    pub fn new(length: i64) -> Result[Float16Array, Float16Error] {
+        if length < 0 {
+            return Err(Float16Error.range_error("Invalid typed array length"))
+        }
+        let byte_length = length.checked_mul(F16_BYTES_PER_ELEMENT) orelse {
+            return Err(Float16Error.range_error("Invalid typed array length"))
+        }
+        let buffer = try ArrayBuffer.new(byte_length)
+        return Ok(Float16Array {
+            buffer: buffer,
+            byte_offset: 0,
+            requested_length: length,
+            tracking_length: false,
+        })
+    }
+
+    pub fn from_values(values: []f64) -> Result[Float16Array, Float16Error] {
+        let output = try Float16Array.new(values.len)
+        let mut index = 0
+        while index < values.len {
+            let _ = output.set_element(index, values[index])
+            index += 1
+        }
+        return Ok(output)
+    }
+
+    pub fn from_buffer(buffer: ArrayBuffer, byte_offset: i64,
+        length: i64,
+    ) -> Result[Float16Array, Float16Error] {
+        if buffer.is_detached() {
+            return Err(Float16Error.type_error(
+                "Cannot construct Float16Array on a detached ArrayBuffer",
+            ))
+        }
+        if byte_offset < 0 || length < 0 {
+            return Err(Float16Error.range_error("Invalid Float16Array view"))
+        }
+        if byte_offset > buffer.byte_length() {
+            return Err(Float16Error.range_error("Float16Array byteOffset is out of bounds"))
+        }
+        if byte_offset % F16_BYTES_PER_ELEMENT != 0 {
+            return Err(Float16Error.range_error(
+                "Float16Array byteOffset must be 2-byte aligned",
+            ))
+        }
+        let view_bytes = length.checked_mul(F16_BYTES_PER_ELEMENT) orelse {
+            return Err(Float16Error.range_error("Invalid Float16Array length"))
+        }
+        if view_bytes > buffer.byte_length() - byte_offset {
+            return Err(Float16Error.range_error("Float16Array view exceeds its ArrayBuffer"))
+        }
+        return Ok(Float16Array {
+            buffer: buffer,
+            byte_offset: byte_offset,
+            requested_length: length,
+            tracking_length: false,
+        })
+    }
+
+    pub fn from_buffer_auto(buffer: ArrayBuffer,
+        byte_offset: i64,
+    ) -> Result[Float16Array, Float16Error] {
+        if buffer.is_detached() {
+            return Err(Float16Error.type_error(
+                "Cannot construct Float16Array on a detached ArrayBuffer",
+            ))
+        }
+        if byte_offset < 0 || byte_offset > buffer.byte_length() {
+            return Err(Float16Error.range_error("Float16Array byteOffset is out of bounds"))
+        }
+        if byte_offset % F16_BYTES_PER_ELEMENT != 0 {
+            return Err(Float16Error.range_error(
+                "Float16Array byteOffset must be 2-byte aligned",
+            ))
+        }
+        let remaining = buffer.byte_length() - byte_offset
+        if !buffer.is_resizable() && remaining % F16_BYTES_PER_ELEMENT != 0 {
+            return Err(Float16Error.range_error(
+                "Float16Array view must contain whole elements",
+            ))
+        }
+        return Ok(Float16Array {
+            buffer: buffer,
+            byte_offset: byte_offset,
+            requested_length: if buffer.is_resizable() {
+                0
+            } else {
+                remaining / F16_BYTES_PER_ELEMENT
+            },
+            tracking_length: buffer.is_resizable(),
+        })
+    }
+
+    pub fn from_whole_buffer(buffer: ArrayBuffer) -> Result[Float16Array, Float16Error] {
+        return Float16Array.from_buffer_auto(buffer, 0)
+    }
+
+    pub fn view(buffer: ArrayBuffer, byte_offset: i64,
+        length: i64,
+    ) -> Result[Float16Array, Float16Error] {
+        return Float16Array.from_buffer(buffer, byte_offset, length)
+    }
+
+    pub fn bytes_per_element(self) -> i64 {
+        return F16_BYTES_PER_ELEMENT
+    }
+
+    pub fn name(self) -> String {
+        return FLOAT16_ARRAY_NAME
+    }
+
+    pub fn constructor_length(self) -> i64 {
+        return FLOAT16_ARRAY_CONSTRUCTOR_LENGTH
+    }
+
+    pub fn to_string_tag(self) -> String {
+        return FLOAT16_ARRAY_TO_STRING_TAG
+    }
+
+    pub fn buffer(self) -> ArrayBuffer {
+        return self.buffer
+    }
+
+    pub fn byte_offset(self) -> i64 {
+        return self.byte_offset
+    }
+
+    pub fn is_detached(self) -> bool {
+        return self.buffer.is_detached()
+    }
+
+    pub fn in_bounds(self) -> bool {
+        if self.buffer.is_detached() || self.byte_offset < 0 ||
+        self.byte_offset > self.buffer.byte_length() {
+            return false
+        }
+        if self.tracking_length {
+            return true
+        }
+        let requested_bytes = self.requested_length * F16_BYTES_PER_ELEMENT
+        return requested_bytes <= self.buffer.byte_length() - self.byte_offset
+    }
+
+    pub fn byte_length(self) -> i64 {
+        if !self.in_bounds() {
+            return 0
+        }
+        let available = self.buffer.byte_length() - self.byte_offset
+        if self.tracking_length {
+            return (available / F16_BYTES_PER_ELEMENT) * F16_BYTES_PER_ELEMENT
+        }
+        return self.requested_length * F16_BYTES_PER_ELEMENT
+    }
+
+    pub fn length(self) -> i64 {
+        return self.byte_length() / F16_BYTES_PER_ELEMENT
+    }
+
+    pub fn get_bits(self, index: i64) -> Option[u16] {
+        if index < 0 || index >= self.length() {
+            return None
+        }
+        let offset = self.byte_offset + index * F16_BYTES_PER_ELEMENT
+        let low = self.buffer.byte_at(offset) orelse { return None }
+        let high = self.buffer.byte_at(offset + 1) orelse { return None }
+        return Some((low as u16) | ((high as u16) << 8))
+    }
+
+    pub fn set_bits(self, index: i64, bits: u16) -> bool {
+        if index < 0 || index >= self.length() {
+            return false
+        }
+        let offset = self.byte_offset + index * F16_BYTES_PER_ELEMENT
+        if !self.buffer.set_byte(offset, (bits & 0xff) as u8) {
+            return false
+        }
+        return self.buffer.set_byte(offset + 1, ((bits >> 8) & 0xff) as u8)
+    }
+
+    pub fn get_element(self, index: i64) -> Option[f64] {
+        let bits = self.get_bits(index) orelse { return None }
+        return Some(f16_bits_to_f64(bits))
+    }
+
+    pub fn set_element(self, index: i64, value: f64) -> bool {
+        return self.set_bits(index, f64_to_f16_bits(value))
+    }
+
+    pub fn slice(self, start: i64, end: i64) -> Result[Float16Array, Float16Error] {
+        let count = self.length()
+        let relative_start = if start < 0 { count + start } else { start }
+        let relative_end = if end < 0 { count + end } else { end }
+        let first = if relative_start < 0 {
+            0
+        } else if relative_start > count {
+            count
+        } else {
+            relative_start
+        }
+        let last = if relative_end < 0 {
+            0
+        } else if relative_end > count {
+            count
+        } else {
+            relative_end
+        }
+        let output_length = if last > first { last - first } else { 0 }
+        let output = try Float16Array.new(output_length)
+        let mut index = 0
+        while index < output_length {
+            let bits = self.get_bits(first + index) orelse {
+                return Err(Float16Error.type_error("Float16Array became detached"))
+            }
+            let _ = output.set_bits(index, bits)
+            index += 1
+        }
+        return Ok(output)
+    }
+
+    pub fn to_values(self) -> Vec[f64] {
+        let output = Vec[f64].with_capacity(self.length())
+        let mut index = 0
+        while index < self.length() {
+            let value = self.get_element(index) orelse { 0.0 / 0.0 }
+            output.push(value)
+            index += 1
+        }
+        return output
+    }
+
+    pub fn destroy(self) -> void {
+        self.buffer.destroy()
+    }
+}

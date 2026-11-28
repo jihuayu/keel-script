@@ -1,0 +1,13 @@
+//! ECMAScript Math.f16round surface.
+
+package builtins.float16
+
+import binary16.{f16_bits_to_f64, f64_to_f16_bits}
+
+pub struct Math {}
+
+impl Math {
+    pub fn f16round(value: f64) -> f64 {
+        return f16_bits_to_f64(f64_to_f16_bits(value))
+    }
+}

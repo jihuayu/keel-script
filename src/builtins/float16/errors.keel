@@ -1,0 +1,40 @@
+//! Error values shared by the binary16 builtin model.
+
+package builtins.float16
+
+pub enum Float16ErrorKind {
+    TypeError,
+    RangeError,
+}
+
+pub struct Float16Error {
+    pub kind: Float16ErrorKind,
+    pub name: String,
+    pub message: String,
+}
+
+impl Float16Error {
+    pub fn type_error(message: String) -> Float16Error {
+        return Float16Error {
+            kind: Float16ErrorKind.TypeError,
+            name: "TypeError",
+            message: message,
+        }
+    }
+
+    pub fn range_error(message: String) -> Float16Error {
+        return Float16Error {
+            kind: Float16ErrorKind.RangeError,
+            name: "RangeError",
+            message: message,
+        }
+    }
+
+    pub fn format(self) -> String {
+        return self.name ++ ": " ++ self.message
+    }
+
+    pub fn code(self) -> String {
+        return self.name
+    }
+}

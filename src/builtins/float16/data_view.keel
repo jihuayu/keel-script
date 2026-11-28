@@ -1,0 +1,198 @@
+//! DataView binary16 access over a shared ArrayBuffer.
+
+package builtins.float16
+
+import array_buffer.{ArrayBuffer}
+import binary16.{
+    F16_BYTES_PER_ELEMENT, f16_bits_to_f64, f64_to_f16_bits,
+}
+import descriptors.{
+    DATA_VIEW_GET_FLOAT16_LENGTH, DATA_VIEW_GET_FLOAT16_NAME, DATA_VIEW_SET_FLOAT16_LENGTH,
+    DATA_VIEW_SET_FLOAT16_NAME,
+}
+import errors.{Float16Error}
+
+pub struct DataView {
+    buffer: ArrayBuffer,
+    byte_offset: i64,
+    requested_byte_length: i64,
+    tracking_length: bool,
+}
+
+impl DataView {
+    pub fn new(buffer: ArrayBuffer) -> Result[DataView, Float16Error] {
+        if buffer.is_detached() {
+            return Err(Float16Error.type_error("Cannot construct DataView on a detached ArrayBuffer"))
+        }
+        return Ok(DataView {
+            buffer: buffer,
+            byte_offset: 0,
+            requested_byte_length: buffer.byte_length(),
+            tracking_length: buffer.is_resizable(),
+        })
+    }
+
+    pub fn with_range(buffer: ArrayBuffer, byte_offset: i64,
+        byte_length: i64,
+    ) -> Result[DataView, Float16Error] {
+        if buffer.is_detached() {
+            return Err(Float16Error.type_error("Cannot construct DataView on a detached ArrayBuffer"))
+        }
+        if byte_offset < 0 || byte_length < 0 {
+            return Err(Float16Error.range_error("Invalid DataView range"))
+        }
+        if byte_offset > buffer.byte_length() ||
+        byte_length > buffer.byte_length() - byte_offset {
+            return Err(Float16Error.range_error("DataView range exceeds its ArrayBuffer"))
+        }
+        return Ok(DataView {
+            buffer: buffer,
+            byte_offset: byte_offset,
+            requested_byte_length: byte_length,
+            tracking_length: false,
+        })
+    }
+
+    pub fn with_offset(buffer: ArrayBuffer,
+        byte_offset: i64,
+    ) -> Result[DataView, Float16Error] {
+        if buffer.is_detached() {
+            return Err(Float16Error.type_error("Cannot construct DataView on a detached ArrayBuffer"))
+        }
+        if byte_offset < 0 || byte_offset > buffer.byte_length() {
+            return Err(Float16Error.range_error("DataView byteOffset is out of bounds"))
+        }
+        return Ok(DataView {
+            buffer: buffer,
+            byte_offset: byte_offset,
+            requested_byte_length: buffer.byte_length() - byte_offset,
+            tracking_length: buffer.is_resizable(),
+        })
+    }
+
+    pub fn buffer(self) -> ArrayBuffer {
+        return self.buffer
+    }
+
+    pub fn byte_offset(self) -> i64 {
+        return self.byte_offset
+    }
+
+    pub fn is_detached(self) -> bool {
+        return self.buffer.is_detached()
+    }
+
+    pub fn byte_length(self) -> i64 {
+        if self.buffer.is_detached() || self.byte_offset < 0 ||
+        self.byte_offset > self.buffer.byte_length() {
+            return 0
+        }
+        if self.tracking_length {
+            return self.buffer.byte_length() - self.byte_offset
+        }
+        if self.requested_byte_length > self.buffer.byte_length() - self.byte_offset {
+            return 0
+        }
+        return self.requested_byte_length
+    }
+
+    pub fn get_float16_name(self) -> String {
+        return DATA_VIEW_GET_FLOAT16_NAME
+    }
+
+    pub fn set_float16_name(self) -> String {
+        return DATA_VIEW_SET_FLOAT16_NAME
+    }
+
+    pub fn get_float16_length(self) -> i64 {
+        return DATA_VIEW_GET_FLOAT16_LENGTH
+    }
+
+    pub fn set_float16_length(self) -> i64 {
+        return DATA_VIEW_SET_FLOAT16_LENGTH
+    }
+
+    fn check_access(self, byte_offset: i64, size: i64) -> Result[void, Float16Error] {
+        if self.buffer.is_detached() {
+            return Err(Float16Error.type_error("DataView buffer is detached"))
+        }
+        let available = self.byte_length()
+        if byte_offset < 0 || size < 0 || byte_offset > available || size > available - byte_offset {
+            return Err(Float16Error.range_error("DataView access is out of bounds"))
+        }
+        return Ok(void)
+    }
+
+    pub fn get_f16_bits(self, byte_offset: i64,
+        little_endian: bool,
+    ) -> Result[u16, Float16Error] {
+        try self.check_access(byte_offset, F16_BYTES_PER_ELEMENT)
+        let physical = self.byte_offset + byte_offset
+        if little_endian {
+            return self.buffer.read_u16_le(physical)
+        }
+        return self.buffer.read_u16_be(physical)
+    }
+
+    pub fn get_float16(self, byte_offset: i64) -> Result[f64, Float16Error] {
+        return self.get_float16_order(byte_offset, false)
+    }
+
+    pub fn get_float16_be(self, byte_offset: i64) -> Result[f64, Float16Error] {
+        return self.get_float16_order(byte_offset, false)
+    }
+
+    pub fn get_float16_le(self, byte_offset: i64) -> Result[f64, Float16Error] {
+        return self.get_float16_order(byte_offset, true)
+    }
+
+    pub fn get_float16_order(self, byte_offset: i64,
+        little_endian: bool,
+    ) -> Result[f64, Float16Error] {
+        let bits = try self.get_f16_bits(byte_offset, little_endian)
+        return Ok(f16_bits_to_f64(bits))
+    }
+
+    pub fn set_f16_bits(self, byte_offset: i64, bits: u16,
+        little_endian: bool,
+    ) -> Result[void, Float16Error] {
+        try self.check_access(byte_offset, F16_BYTES_PER_ELEMENT)
+        let physical = self.byte_offset + byte_offset
+        if little_endian {
+            return self.buffer.write_u16_le(physical, bits)
+        }
+        return self.buffer.write_u16_be(physical, bits)
+    }
+
+    pub fn set_float16(self, byte_offset: i64, value: f64) -> Result[void, Float16Error] {
+        return self.set_float16_order(byte_offset, value, false)
+    }
+
+    pub fn set_float16_be(self, byte_offset: i64,
+        value: f64,
+    ) -> Result[void, Float16Error] {
+        return self.set_float16_order(byte_offset, value, false)
+    }
+
+    pub fn set_float16_le(self, byte_offset: i64,
+        value: f64,
+    ) -> Result[void, Float16Error] {
+        return self.set_float16_order(byte_offset, value, true)
+    }
+
+    pub fn set_float16_order(self, byte_offset: i64, value: f64,
+        little_endian: bool,
+    ) -> Result[void, Float16Error] {
+        return self.set_f16_bits(byte_offset, f64_to_f16_bits(value), little_endian)
+    }
+
+    pub fn get_uint8(self, byte_offset: i64) -> Result[u8, Float16Error] {
+        try self.check_access(byte_offset, 1)
+        return self.buffer.read_byte(self.byte_offset + byte_offset)
+    }
+
+    pub fn set_uint8(self, byte_offset: i64, value: u8) -> Result[void, Float16Error] {
+        try self.check_access(byte_offset, 1)
+        return self.buffer.write_byte(self.byte_offset + byte_offset, value)
+    }
+}

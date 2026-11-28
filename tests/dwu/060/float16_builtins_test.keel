@@ -1,0 +1,452 @@
+//! ES2025 binary16 builtin behavior for Float16Array, Math, and DataView.
+
+package dwu.float16_builtins_test
+
+import std.math.{is_inf, is_nan}
+
+import builtins.float16.{
+    ArrayBuffer, DataView, F16_CANONICAL_NAN_BITS, F16_MAX_FINITE_BITS,
+    F16_MAX_SUBNORMAL_BITS, F16_MIN_NORMAL_BITS, F16_MIN_SUBNORMAL_BITS,
+    F16_NEGATIVE_INFINITY_BITS, F16_NEGATIVE_ZERO_BITS, F16_ONE_BITS,
+    F16_POSITIVE_INFINITY_BITS, F16_POSITIVE_ZERO_BITS, FLOAT16_ARRAY_CONSTRUCTOR_LENGTH,
+    FLOAT16_ARRAY_NAME, FLOAT16_ARRAY_TO_STRING_TAG, Float16Array, Float16Error,
+    Float16ErrorKind, MATH_F16ROUND_NAME, Math, PropertyDescriptor,
+    data_view_get_float16_descriptor, data_view_set_float16_descriptor,
+    float16_array_bytes_per_element_descriptor, float16_array_length_descriptor,
+    float16_array_name_descriptor, float16_array_prototype_bytes_per_element_descriptor,
+    float16_array_prototype_descriptor, float16_array_to_string_tag_descriptor,
+    f64_bits, f64_from_bits, math_f16round_descriptor,
+}
+
+fn array_ok(length: i64) -> Float16Array {
+    return Float16Array.new(length) catch |error| {
+        assert_msg(false, "Float16Array allocation failed: " ++ error.format())
+        return array_ok(0)
+    }
+}
+
+fn buffer_ok(length: i64) -> ArrayBuffer {
+    return ArrayBuffer.new(length) catch |error| {
+        assert_msg(false, "ArrayBuffer allocation failed: " ++ error.format())
+        return buffer_ok(0)
+    }
+}
+
+fn view_ok(buffer: ArrayBuffer, byte_offset: i64, length: i64) -> Float16Array {
+    return Float16Array.from_buffer(buffer, byte_offset, length) catch |error| {
+        assert_msg(false, "Float16Array view failed: " ++ error.format())
+        return array_ok(0)
+    }
+}
+
+fn data_view_ok(buffer: ArrayBuffer) -> DataView {
+    return DataView.new(buffer) catch |error| {
+        assert_msg(false, "DataView construction failed: " ++ error.format())
+        return data_view_ok(buffer_ok(0))
+    }
+}
+
+fn data_view_range(buffer: ArrayBuffer, byte_offset: i64, byte_length: i64) -> DataView {
+    return DataView.with_range(buffer, byte_offset, byte_length) catch |error| {
+        assert_msg(false, "DataView range failed: " ++ error.format())
+        return data_view_ok(buffer_ok(0))
+    }
+}
+
+fn expect_array_error(result: Result[Float16Array, Float16Error], kind: Float16ErrorKind,
+    name: String, label: String,
+) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected " ++ name),
+        Err(error) => {
+            assert_msg(error.kind == kind, label ++ ": wrong error kind")
+            assert_msg(error.name == name, label ++ ": wrong error name")
+        },
+    }
+}
+
+fn expect_dataview_error(result: Result[DataView, Float16Error], kind: Float16ErrorKind,
+    name: String, label: String,
+) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected " ++ name),
+        Err(error) => {
+            assert_msg(error.kind == kind, label ++ ": wrong error kind")
+            assert_msg(error.name == name, label ++ ": wrong error name")
+        },
+    }
+}
+
+fn expect_f64_error(result: Result[f64, Float16Error], kind: Float16ErrorKind,
+    name: String, label: String,
+) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected " ++ name),
+        Err(error) => {
+            assert_msg(error.kind == kind, label ++ ": wrong error kind")
+            assert_msg(error.name == name, label ++ ": wrong error name")
+        },
+    }
+}
+
+fn expect_void_error(result: Result[void, Float16Error], kind: Float16ErrorKind,
+    name: String, label: String,
+) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected " ++ name),
+        Err(error) => {
+            assert_msg(error.kind == kind, label ++ ": wrong error kind")
+            assert_msg(error.name == name, label ++ ": wrong error name")
+        },
+    }
+}
+
+fn expect_readonly_property(descriptor: PropertyDescriptor, expected_configurable: bool,
+    label: String,
+) -> void {
+    assert_msg(!descriptor.writable, label ++ ": must not be writable")
+    assert_msg(!descriptor.enumerable, label ++ ": must not be enumerable")
+    assert_msg(descriptor.configurable == expected_configurable,
+        label ++ ": configurable mismatch",
+    )
+}
+
+fn expect_method_property(descriptor: PropertyDescriptor, label: String) -> void {
+    assert_msg(descriptor.writable, label ++ ": method must be writable")
+    assert_msg(!descriptor.enumerable, label ++ ": method must not be enumerable")
+    assert_msg(descriptor.configurable, label ++ ": method must be configurable")
+}
+
+fn expect_bits(actual: u16, expected: u16, label: String) -> void {
+    assert_msg(actual == expected, label ++ ": f16 bits mismatch")
+}
+
+test "Float16Array metadata and property descriptors" {
+    println("[float16_builtins_test] metadata")
+    let array = array_ok(1)
+    defer array.destroy()
+
+    assert_eq(array.bytes_per_element(), 2)
+    assert_eq(array.name(), FLOAT16_ARRAY_NAME)
+    assert_eq(array.name(), "Float16Array")
+    assert_eq(array.constructor_length(), FLOAT16_ARRAY_CONSTRUCTOR_LENGTH)
+    assert_eq(array.constructor_length(), 3)
+    assert_eq(array.to_string_tag(), FLOAT16_ARRAY_TO_STRING_TAG)
+
+    expect_readonly_property(float16_array_bytes_per_element_descriptor(), false,
+        "Float16Array.BYTES_PER_ELEMENT",
+    )
+    expect_readonly_property(float16_array_prototype_bytes_per_element_descriptor(), false,
+        "Float16Array.prototype.BYTES_PER_ELEMENT",
+    )
+    expect_readonly_property(float16_array_prototype_descriptor(), false,
+        "Float16Array.prototype",
+    )
+    expect_readonly_property(float16_array_to_string_tag_descriptor(), true,
+        "Float16Array.prototype[Symbol.toStringTag]",
+    )
+    expect_readonly_property(float16_array_name_descriptor(), true, "Float16Array.name")
+    expect_readonly_property(float16_array_length_descriptor(), true, "Float16Array.length")
+    expect_method_property(math_f16round_descriptor(), "Math.f16round")
+    expect_method_property(data_view_get_float16_descriptor(), "DataView.prototype.getFloat16")
+    expect_method_property(data_view_set_float16_descriptor(), "DataView.prototype.setFloat16")
+    assert_eq(MATH_F16ROUND_NAME, "f16round")
+}
+
+test "Float16Array stores every canonical binary16 pattern" {
+    println("[float16_builtins_test] canonical patterns")
+    let array = array_ok(9)
+    defer array.destroy()
+
+    let patterns: [9]u16 = [
+        F16_POSITIVE_ZERO_BITS,
+        F16_NEGATIVE_ZERO_BITS,
+        F16_MIN_SUBNORMAL_BITS,
+        F16_MAX_SUBNORMAL_BITS,
+        F16_MIN_NORMAL_BITS,
+        F16_ONE_BITS,
+        F16_MAX_FINITE_BITS,
+        F16_POSITIVE_INFINITY_BITS,
+        F16_CANONICAL_NAN_BITS,
+    ]
+    let mut index = 0
+    while index < patterns.len {
+        assert_msg(array.set_bits(index, patterns[index]), "write canonical pattern")
+        let actual = array.get_bits(index) orelse {
+            assert_msg(false, "read canonical pattern")
+            return
+        }
+        expect_bits(actual, patterns[index], "canonical pattern")
+        index += 1
+    }
+
+    assert_eq(f64_bits(array.get_element(0) orelse { 1.0 }), f64_bits(0.0))
+    assert_eq(f64_bits(array.get_element(1) orelse { 1.0 }), f64_bits(-0.0))
+    assert_eq(array.get_element(2) orelse { -1.0 }, 5.960464477539063e-8)
+    assert_eq(array.get_element(3) orelse { -1.0 }, 6.097555160522461e-5)
+    assert_eq(array.get_element(4) orelse { -1.0 }, 6.103515625e-5)
+    assert_eq(array.get_element(5) orelse { -1.0 }, 1.0)
+    assert_eq(array.get_element(6) orelse { -1.0 }, 65504.0)
+    assert_msg(is_inf(array.get_element(7) orelse { 0.0 }), "+Infinity")
+    assert_msg(is_nan(array.get_element(8) orelse { 0.0 }), "NaN")
+}
+
+test "Float16Array writes use RNE and canonical NaN bits" {
+    println("[float16_builtins_test] write rounding")
+    let array = array_ok(7)
+    defer array.destroy()
+
+    assert_msg(array.set_element(0, 65519.99999999999), "max finite write")
+    expect_bits(array.get_bits(0) orelse { 0 }, F16_MAX_FINITE_BITS, "max finite")
+    assert_msg(array.set_element(1, 65520.0), "overflow tie write")
+    expect_bits(array.get_bits(1) orelse { 0 }, F16_POSITIVE_INFINITY_BITS, "overflow tie")
+    assert_msg(array.set_element(2, -65520.0), "negative overflow write")
+    expect_bits(array.get_bits(2) orelse { 0 }, F16_NEGATIVE_INFINITY_BITS, "negative overflow")
+    assert_msg(array.set_element(3, 2.9802322387695312e-8), "underflow tie write")
+    expect_bits(array.get_bits(3) orelse { 0 }, F16_POSITIVE_ZERO_BITS, "underflow tie")
+    assert_msg(array.set_element(4, -2.9802322387695312e-8), "negative underflow tie write")
+    expect_bits(array.get_bits(4) orelse { 0 }, F16_NEGATIVE_ZERO_BITS,
+        "negative underflow tie",
+    )
+    assert_msg(array.set_element(5, 1.0006), "normal rounding write")
+    expect_bits(array.get_bits(5) orelse { 0 }, 0x3c01, "normal rounding")
+    assert_msg(array.set_element(6, 0.0 / 0.0), "NaN write")
+    expect_bits(array.get_bits(6) orelse { 0 }, F16_CANONICAL_NAN_BITS, "canonical NaN")
+
+    let signaling_nan: u64 = 0x7ff0000000000001
+    assert_msg(array.set_element(0, f64_from_bits(signaling_nan)), "signaling NaN write")
+    expect_bits(array.get_bits(0) orelse { 0 }, F16_CANONICAL_NAN_BITS,
+        "signaling NaN canonicalizes quiet",
+    )
+}
+
+test "Float16Array constructors validate offset alignment and bounds" {
+    println("[float16_builtins_test] constructor checks")
+    let buffer = buffer_ok(8)
+    defer buffer.destroy()
+
+    let whole = match Float16Array.from_whole_buffer(buffer) {
+        Ok(view) => view,
+        Err(error) => {
+            assert_msg(false, "whole-buffer view: " ++ error.format())
+            array_ok(0)
+        },
+    }
+    assert_eq(whole.length(), 4)
+
+    expect_array_error(Float16Array.from_buffer(buffer, 1, 1),
+        Float16ErrorKind.RangeError, "RangeError", "misaligned byteOffset",
+    )
+    expect_array_error(Float16Array.from_buffer(buffer, 0, 5),
+        Float16ErrorKind.RangeError, "RangeError", "length exceeds buffer",
+    )
+    expect_array_error(Float16Array.from_buffer(buffer, 10, 0),
+        Float16ErrorKind.RangeError, "RangeError", "offset exceeds buffer",
+    )
+    expect_array_error(Float16Array.from_buffer(buffer, -2, 1),
+        Float16ErrorKind.RangeError, "RangeError", "negative offset",
+    )
+    expect_array_error(Float16Array.from_buffer(buffer, 0, -1),
+        Float16ErrorKind.RangeError, "RangeError", "negative length",
+    )
+
+    let odd = buffer_ok(3)
+    defer odd.destroy()
+    expect_array_error(Float16Array.from_buffer_auto(odd, 0),
+        Float16ErrorKind.RangeError, "RangeError", "partial trailing element",
+    )
+}
+
+test "shared buffer views observe writes and detachment" {
+    println("[float16_builtins_test] shared views")
+    let buffer = buffer_ok(8)
+    defer buffer.destroy()
+    let first = view_ok(buffer, 0, 2)
+    let second = view_ok(buffer, 2, 2)
+    let data = data_view_ok(buffer)
+
+    assert_msg(first.set_bits(1, F16_ONE_BITS), "write through first view")
+    assert_eq(second.get_bits(0) orelse { 0 }, F16_ONE_BITS)
+    assert_eq(data.get_f16_bits(2, true) catch |_| { 0 }, F16_ONE_BITS)
+    let through_second = second.get_element(0) orelse { -1.0 }
+    assert_eq(through_second, 1.0)
+
+    buffer.detach()
+    assert_eq(first.length(), 0)
+    assert_eq(second.length(), 0)
+    assert_msg(first.get_bits(0) == None, "detached view has no elements")
+    assert_msg(!second.set_bits(0, F16_ONE_BITS), "detached write is ignored")
+    expect_f64_error(data.get_float16(0),
+        Float16ErrorKind.TypeError, "TypeError", "detached DataView read",
+    )
+    expect_array_error(Float16Array.from_buffer(buffer, 0, 1),
+        Float16ErrorKind.TypeError, "TypeError", "detached view constructor",
+    )
+}
+
+test "resizable ArrayBuffer views track length and validate bounds" {
+    println("[float16_builtins_test] resizable views")
+    let buffer = match ArrayBuffer.resizable(4, 8) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "resizable buffer: " ++ error.format())
+            buffer_ok(4)
+        },
+    }
+    defer buffer.destroy()
+    let tracking = match Float16Array.from_buffer_auto(buffer, 0) {
+        Ok(value) => value,
+        Err(error) => {
+            assert_msg(false, "tracking view: " ++ error.format())
+            array_ok(0)
+        },
+    }
+    assert_eq(tracking.length(), 2)
+    buffer.resize(8) catch |error| {
+        assert_msg(false, "resize to 8 failed: " ++ error.format())
+    }
+    assert_eq(tracking.length(), 4)
+    buffer.resize(2) catch |error| {
+        assert_msg(false, "resize to 2 failed: " ++ error.format())
+    }
+    assert_eq(tracking.length(), 1)
+    expect_void_error(buffer.resize(9), Float16ErrorKind.RangeError, "RangeError",
+        "resize beyond maxByteLength",
+    )
+}
+
+test "Float16Array out-of-bounds access is inert" {
+    println("[float16_builtins_test] out-of-bounds")
+    let array = array_ok(2)
+    defer array.destroy()
+    assert_msg(array.get_bits(-1) == None, "negative get")
+    assert_msg(array.get_bits(2) == None, "past-end get")
+    match array.get_element(99) {
+        Some(_) => assert_msg(false, "far past-end get"),
+        None => {},
+    }
+    assert_msg(!array.set_bits(-1, F16_ONE_BITS), "negative set")
+    assert_msg(!array.set_bits(2, F16_ONE_BITS), "past-end set")
+    assert_msg(!array.set_element(99, 1.0), "far past-end set")
+}
+
+test "DataView honors big-endian default and explicit little-endian order" {
+    println("[float16_builtins_test] endianness")
+    let buffer = buffer_ok(4)
+    defer buffer.destroy()
+    let view = data_view_ok(buffer)
+
+    view.set_float16(0, 42.0) catch |error| {
+        assert_msg(false, "big-endian set failed: " ++ error.format())
+    }
+    assert_eq(view.get_uint8(0) catch |_| { 0 }, 0x51)
+    assert_eq(view.get_uint8(1) catch |_| { 0 }, 0x40)
+    assert_eq(view.get_float16(0) catch |_| { -1.0 }, 42.0)
+
+    view.set_float16_le(2, 42.0) catch |error| {
+        assert_msg(false, "little-endian set failed: " ++ error.format())
+    }
+    assert_eq(view.get_uint8(2) catch |_| { 0 }, 0x40)
+    assert_eq(view.get_uint8(3) catch |_| { 0 }, 0x51)
+    assert_eq(view.get_float16(2) catch |_| { -1.0 }, 2.158203125)
+    assert_eq(view.get_float16_le(2) catch |_| { -1.0 }, 42.0)
+    assert_eq(view.get_f16_bits(2, false) catch |_| { 0 }, 0x4051)
+    assert_eq(view.get_f16_bits(2, true) catch |_| { 0 }, 0x5140)
+}
+
+test "DataView view offsets and binary16 bit patterns" {
+    println("[float16_builtins_test] DataView patterns")
+    let buffer = buffer_ok(8)
+    defer buffer.destroy()
+    let view = data_view_range(buffer, 2, 6)
+    assert_eq(view.byte_offset(), 2)
+    assert_eq(view.byte_length(), 6)
+
+    let patterns: [9]u16 = [
+        F16_POSITIVE_ZERO_BITS,
+        F16_NEGATIVE_ZERO_BITS,
+        F16_MIN_SUBNORMAL_BITS,
+        F16_MAX_SUBNORMAL_BITS,
+        F16_MIN_NORMAL_BITS,
+        F16_ONE_BITS,
+        F16_MAX_FINITE_BITS,
+        F16_POSITIVE_INFINITY_BITS,
+        F16_CANONICAL_NAN_BITS,
+    ]
+    let mut index = 0
+    while index < 3 {
+        view.set_f16_bits(index * 2, patterns[index], false) catch |error| {
+            assert_msg(false, "pattern set failed: " ++ error.format())
+            return
+        }
+        assert_eq(view.get_f16_bits(index * 2, false) catch |_| { 0 }, patterns[index])
+        index += 1
+    }
+    assert_eq(view.get_float16(0) catch |_| { -1.0 }, 0.0)
+    let minus_zero = view.get_float16(2) catch |_| { 1.0 }
+    assert_eq(f64_bits(minus_zero), f64_bits(-0.0))
+
+    view.set_f16_bits(0, F16_MIN_SUBNORMAL_BITS, true) catch |error| {
+        assert_msg(false, "minimum subnormal write failed: " ++ error.format())
+    }
+    assert_eq(view.get_f16_bits(0, true) catch |_| { 0 }, F16_MIN_SUBNORMAL_BITS)
+    assert_eq(view.get_float16_le(0) catch |_| { -1.0 }, 5.960464477539063e-8)
+    view.set_f16_bits(2, F16_POSITIVE_INFINITY_BITS, false) catch |error| {
+        assert_msg(false, "infinity write failed: " ++ error.format())
+    }
+    assert_msg(is_inf(view.get_float16(2) catch |_| { 0.0 }), "+Infinity")
+    view.set_f16_bits(4, F16_CANONICAL_NAN_BITS, false) catch |error| {
+        assert_msg(false, "NaN write failed: " ++ error.format())
+    }
+    assert_msg(is_nan(view.get_float16(4) catch |_| { 0.0 }), "NaN")
+}
+
+test "DataView bounds and detached-buffer checks" {
+    println("[float16_builtins_test] DataView bounds")
+    let buffer = buffer_ok(4)
+    defer buffer.destroy()
+    let view = data_view_ok(buffer)
+
+    expect_f64_error(view.get_float16(-1), Float16ErrorKind.RangeError, "RangeError",
+        "negative get offset",
+    )
+    expect_f64_error(view.get_float16(3), Float16ErrorKind.RangeError, "RangeError",
+        "partial get at end",
+    )
+    expect_void_error(view.set_float16(3, 1.0), Float16ErrorKind.RangeError, "RangeError",
+        "partial set at end",
+    )
+    expect_void_error(view.set_float16(-1, 1.0), Float16ErrorKind.RangeError, "RangeError",
+        "negative set offset",
+    )
+    expect_dataview_error(DataView.with_range(buffer, 3, 2),
+        Float16ErrorKind.RangeError, "RangeError", "constructor range",
+    )
+    expect_dataview_error(DataView.with_range(buffer, -1, 1),
+        Float16ErrorKind.RangeError, "RangeError", "constructor negative offset",
+    )
+
+    buffer.detach()
+    expect_f64_error(view.get_float16(0), Float16ErrorKind.TypeError, "TypeError",
+        "detached get",
+    )
+    expect_void_error(view.set_float16(0, 1.0), Float16ErrorKind.TypeError, "TypeError",
+        "detached set",
+    )
+    expect_dataview_error(DataView.new(buffer), Float16ErrorKind.TypeError, "TypeError",
+        "detached constructor",
+    )
+}
+
+test "Math.f16round converts through binary16 exactly once" {
+    println("[float16_builtins_test] Math.f16round")
+    assert_eq(Math.f16round(1.0006), 1.0009765625)
+    assert_eq(Math.f16round(-1.0006), -1.0009765625)
+    assert_eq(Math.f16round(65519.99999999999), 65504.0)
+    assert_msg(is_inf(Math.f16round(65520.0)), "overflow")
+    assert_msg(is_nan(Math.f16round(0.0 / 0.0)), "NaN")
+    assert_eq(f64_bits(Math.f16round(0.0)), f64_bits(0.0))
+    assert_eq(f64_bits(Math.f16round(-0.0)), f64_bits(-0.0))
+    assert_eq(Math.f16round(1.0 / 0.0), 1.0 / 0.0)
+    assert_eq(Math.f16round(-1.0 / 0.0), -1.0 / 0.0)
+}

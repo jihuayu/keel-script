@@ -27,8 +27,6 @@ pub const F16_NEGATIVE_INFINITY_BITS: u16 = 0xfc00
 pub const F16_CANONICAL_NAN_BITS: u16 = 0x7e00
 
 const F64_FRACTION_MASK: u64 = 0x000fffffffffffff
-const F64_SIGN_MASK: u64 = 0x8000000000000000
-const F64_EXPONENT_MASK: u64 = 0x7ff0000000000000
 const F64_INFINITY_BITS: u64 = 0x7ff0000000000000
 
 fn f64_to_bits(value: f64) -> u64 {
@@ -65,11 +63,15 @@ pub fn f16_is_infinite_bits(bits: u16) -> bool {
     return (bits & 0x7fff) == 0x7c00
 }
 
+pub fn canonical_quiet_f16_nan_bits(bits: u16) -> u16 {
+    return (bits & F16_SIGN_MASK) | F16_CANONICAL_NAN_BITS
+}
+
 pub fn copy_f16_sign(value: u16, source: u16) -> u16 {
     return (value & 0x7fff) | (source & 0x8000)
 }
 
-pub fn f64_bits_to_f16_bits(bits: u64) -> u16 {
+pub fn f64_bits_to_f16_bits_exact(bits: u64) -> u16 {
     let sign = (((bits >> 63) & 1) as u16) << 15
     let exponent = ((bits >> 52) & 0x7ff) as i64
     let fraction = bits & F64_FRACTION_MASK
@@ -131,8 +133,20 @@ pub fn f64_bits_to_f16_bits(bits: u64) -> u16 {
     return sign | (rounded as u16)
 }
 
+pub fn f64_bits_to_f16_bits(bits: u64) -> u16 {
+    let converted = f64_bits_to_f16_bits_exact(bits)
+    if f16_is_nan_bits(converted) {
+        return canonical_quiet_f16_nan_bits(converted)
+    }
+    return converted
+}
+
 pub fn f64_to_f16_bits(value: f64) -> u16 {
     return f64_bits_to_f16_bits(f64_to_bits(value))
+}
+
+pub fn f64_to_f16_bits_exact(value: f64) -> u16 {
+    return f64_bits_to_f16_bits_exact(f64_to_bits(value))
 }
 
 pub fn f16_bits_to_f64_bits(bits: u16) -> u64 {

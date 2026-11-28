@@ -1,0 +1,89 @@
+//! ECMAScript property attributes for the binary16 builtins.
+
+package builtins.float16
+
+pub const FLOAT16_ARRAY_NAME: String = "Float16Array"
+pub const FLOAT16_ARRAY_CONSTRUCTOR_LENGTH: i64 = 3
+pub const FLOAT16_ARRAY_BYTES_PER_ELEMENT: i64 = 2
+pub const FLOAT16_ARRAY_PROTOTYPE_BYTES_PER_ELEMENT: i64 = 2
+pub const FLOAT16_ARRAY_TO_STRING_TAG: String = "Float16Array"
+pub const MATH_F16ROUND_NAME: String = "f16round"
+pub const MATH_F16ROUND_LENGTH: i64 = 1
+pub const DATA_VIEW_GET_FLOAT16_NAME: String = "getFloat16"
+pub const DATA_VIEW_SET_FLOAT16_NAME: String = "setFloat16"
+pub const DATA_VIEW_GET_FLOAT16_LENGTH: i64 = 1
+pub const DATA_VIEW_SET_FLOAT16_LENGTH: i64 = 2
+
+pub struct PropertyDescriptor {
+    pub writable: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+
+fn immutable_metadata() -> PropertyDescriptor {
+    return PropertyDescriptor {
+        writable: false,
+        enumerable: false,
+        configurable: false,
+    }
+}
+
+fn builtin_method() -> PropertyDescriptor {
+    return PropertyDescriptor {
+        writable: true,
+        enumerable: false,
+        configurable: true,
+    }
+}
+
+fn builtin_function_metadata() -> PropertyDescriptor {
+    return PropertyDescriptor {
+        writable: false,
+        enumerable: false,
+        configurable: true,
+    }
+}
+
+pub fn float16_array_bytes_per_element_descriptor() -> PropertyDescriptor {
+    return immutable_metadata()
+}
+
+pub fn float16_array_prototype_bytes_per_element_descriptor() -> PropertyDescriptor {
+    return immutable_metadata()
+}
+
+pub fn float16_array_prototype_descriptor() -> PropertyDescriptor {
+    return immutable_metadata()
+}
+
+pub fn float16_array_to_string_tag_descriptor() -> PropertyDescriptor {
+    return builtin_function_metadata()
+}
+
+pub fn float16_array_name_descriptor() -> PropertyDescriptor {
+    return builtin_function_metadata()
+}
+
+pub fn float16_array_length_descriptor() -> PropertyDescriptor {
+    return builtin_function_metadata()
+}
+
+pub fn math_f16round_descriptor() -> PropertyDescriptor {
+    return builtin_method()
+}
+
+pub fn data_view_get_float16_descriptor() -> PropertyDescriptor {
+    return builtin_method()
+}
+
+pub fn data_view_set_float16_descriptor() -> PropertyDescriptor {
+    return builtin_method()
+}
+
+pub fn data_view_prototype_get_float16_descriptor() -> PropertyDescriptor {
+    return builtin_method()
+}
+
+pub fn data_view_prototype_set_float16_descriptor() -> PropertyDescriptor {
+    return builtin_method()
+}
