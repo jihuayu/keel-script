@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Zero-dependency comparison harness for keel-script, Node.js, Bun, and QuickJS.
+// Zero-dependency comparison harness for kovar-script, Node.js, Bun, and QuickJS.
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -11,7 +11,7 @@ import * as vmModule from "node:vm";
 
 const __filename = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(__filename), "..");
-const NATIVE_BENCH = path.join(ROOT, "benchmarks", "keel_script_bench.keel");
+const NATIVE_BENCH = path.join(ROOT, "benchmarks", "kovar_script_bench.kova");
 const IS_BUN = typeof Bun !== "undefined";
 const IS_WORKER = process.argv.includes("--js-worker");
 
@@ -33,7 +33,7 @@ const WORKLOAD_SPECS = {
   ts_type_strip_eval: { warmup: 1, iterations: 10, timeoutMs: 10000 },
 };
 
-// Keep these workload bodies aligned with benchmarks/keel_script_bench.keel.
+// Keep these workload bodies aligned with benchmarks/kovar_script_bench.kova.
 const JS_WORKLOADS = {
   arith_loop: `(() => {
     let total = 0;
@@ -272,15 +272,15 @@ function detectCommand(name, versionArgs = ["--version"]) {
   };
 }
 
-function runNativeBenchmark(keelc, tempDir, keelcVersion) {
-  const binary = path.join(tempDir, "keel_script_bench");
+function runNativeBenchmark(kovar, tempDir, kovarVersion) {
+  const binary = path.join(tempDir, "kovar_script_bench");
   const build = spawnSync(
-    keelc,
+    kovar,
     ["build", "-O2", NATIVE_BENCH, "-o", binary],
     { cwd: ROOT, encoding: "utf8", timeout: 300000, maxBuffer: 32 * 1024 * 1024 },
   );
   if (build.error || build.status !== 0) {
-    throw new Error(`keel-script benchmark build failed:\n${build.stderr || build.stdout || build.error}`);
+    throw new Error(`kovar-script benchmark build failed:\n${build.stderr || build.stdout || build.error}`);
   }
   const run = spawnSync(binary, [], {
     cwd: ROOT,
@@ -289,13 +289,13 @@ function runNativeBenchmark(keelc, tempDir, keelcVersion) {
     maxBuffer: 32 * 1024 * 1024,
   });
   if (run.error || run.status !== 0) {
-    throw new Error(`keel-script benchmark failed:\n${run.stderr || run.stdout || run.error}`);
+    throw new Error(`kovar-script benchmark failed:\n${run.stderr || run.stdout || run.error}`);
   }
   const parsed = JSON.parse(run.stdout);
   return {
-    engine: "keel-script",
+    engine: "kovar-script",
     status: "ok",
-    runtime: { name: "keel-script", version: keelcVersion || "keelc version unavailable" },
+    runtime: { name: "kovar-script", version: kovarVersion || "kovar version unavailable" },
     benchmarks: parsed.benchmarks.map((result) => ({ ...result, status: "ok" })),
   };
 }
@@ -307,7 +307,7 @@ function runBunWorker(bun) {
     encoding: "utf8",
     timeout: 300000,
     maxBuffer: 32 * 1024 * 1024,
-    env: { ...process.env, KEEL_BENCH_BUN: "1" },
+    env: { ...process.env, KOVAR_BENCH_BUN: "1" },
   });
   if (result.error || result.status !== 0) {
     return {
@@ -450,7 +450,7 @@ function runQuickJs(qjs) {
   };
 }
 
-function collectEnvironment(keelcVersion, bun, qjs) {
+function collectEnvironment(kovarVersion, bun, qjs) {
   const cpu = os.cpus();
   return {
     generated_at: new Date().toISOString(),
@@ -462,7 +462,7 @@ function collectEnvironment(keelcVersion, bun, qjs) {
     cpu: cpu.length > 0 ? cpu[0].model.trim() : "unknown",
     cores: cpu.length,
     memory_gib: roundUs(os.totalmem() / (1024 ** 3)),
-    keelc: keelcVersion || "version unavailable",
+    kovar: kovarVersion || "version unavailable",
     node: `${process.version} (V8 ${process.versions.v8})`,
     bun: bun ? bun.version : "not installed",
     quickjs: qjs ? qjs.version : "not installed",
@@ -504,7 +504,7 @@ function analysis(native, node, bun, qjs) {
   const coldNode = nodeMap.get("sandbox_cold_eval");
   if (coldNative?.status === "ok" && coldNode?.status === "ok") {
     bullets.push(
-      `Cold sandbox creation plus \`1 + 2\`: keel-script ${formatUs(coldNative.median_us)} µs versus Node.js ${formatUs(coldNode.median_us)} µs median.`,
+      `Cold sandbox creation plus \`1 + 2\`: kovar-script ${formatUs(coldNative.median_us)} µs versus Node.js ${formatUs(coldNode.median_us)} µs median.`,
     );
   }
   for (const name of ["arith_loop", "shape_ic_props", "json_transform", "ts_type_strip_eval"]) {
@@ -512,7 +512,7 @@ function analysis(native, node, bun, qjs) {
     const theirs = nodeMap.get(name);
     if (ours?.status === "ok" && theirs?.status === "ok") {
       bullets.push(
-        `\`${name}\`: keel-script is ${ratioText(ours.median_us, theirs.median_us)} than Node.js on this host (${formatUs(ours.median_us)} µs versus ${formatUs(theirs.median_us)} µs median).`,
+        `\`${name}\`: kovar-script is ${ratioText(ours.median_us, theirs.median_us)} than Node.js on this host (${formatUs(ours.median_us)} µs versus ${formatUs(theirs.median_us)} µs median).`,
       );
     }
   }
@@ -524,7 +524,7 @@ function analysis(native, node, bun, qjs) {
       ? `Bun completed at ${formatUs(regexBun.median_us)} µs median.`
       : "Bun did not produce a completed sample.";
     bullets.push(
-      `The nested-quantifier RegExp was linear in keel-script (${formatUs(regexNative.median_us)} µs median), while Node.js exceeded the ${regexNode.timeout_ms} ms per-sample guard. ${bunText} This isolates an algorithmic Regex engine difference; it is not a general JavaScript throughput ratio.`,
+      `The nested-quantifier RegExp was linear in kovar-script (${formatUs(regexNative.median_us)} µs median), while Node.js exceeded the ${regexNode.timeout_ms} ms per-sample guard. ${bunText} This isolates an algorithmic Regex engine difference; it is not a general JavaScript throughput ratio.`,
     );
   }
   if (qjs.status === "not_installed") {
@@ -549,7 +549,7 @@ function renderMarkdown(environment, native, node, bun, qjs) {
     qjs: qjs.status ?? "ok",
   };
   const table = [
-    "| Workload | keel-script (µs) | Node.js (µs) | Bun (µs) | QuickJS (µs) |",
+    "| Workload | kovar-script (µs) | Node.js (µs) | Bun (µs) | QuickJS (µs) |",
     "| --- | ---: | ---: | ---: | ---: |",
     ...WORKLOAD_ORDER.map((name) => {
       return `| \`${name}\` | ${cell(maps.native.get(name), engineStatuses.native)} | ${cell(maps.node.get(name), engineStatuses.node)} | ${cell(maps.bun.get(name), engineStatuses.bun)} | ${cell(maps.qjs.get(name), engineStatuses.qjs)} |`;
@@ -568,7 +568,7 @@ function renderMarkdown(environment, native, node, bun, qjs) {
     : qjs.status === "ok"
       ? `\`ok\` — auto-detected (${qjs.runtime?.version ?? "version unavailable"})`
       : `\`${qjs.status ?? "error"}\` — detected but failed`;
-  return `# keel-script Benchmarks
+  return `# kovar-script Benchmarks
 
 Generated by \`benchmarks/bench_vs_engines.mjs\` at ${environment.generated_at}.
 
@@ -578,7 +578,7 @@ Generated by \`benchmarks/bench_vs_engines.mjs\` at ${environment.generated_at}.
 - OS: ${environment.platform}${environment.os_version ? ` — ${environment.os_version.replaceAll("\n", "; ")}` : ""}
 - CPU: ${environment.cpu} (${environment.cores} logical cores)
 - Memory: ${environment.memory_gib} GiB
-- keelc: \`${environment.keelc}\`
+- kovar: \`${environment.kovar}\`
 - Node.js: \`${environment.node}\`
 - Bun: ${bunStatus}
 - QuickJS: ${qjsStatus}
@@ -589,7 +589,7 @@ ${environment.uname}
 
 | Engine | Status | Version |
 | --- | --- | --- |
-| keel-script | \`${native.status ?? "ok"}\` | ${native.runtime?.version ?? "unknown"} |
+| kovar-script | \`${native.status ?? "ok"}\` | ${native.runtime?.version ?? "unknown"} |
 | Node.js | \`${node.status ?? "ok"}\` | ${node.runtime?.version ?? process.version} |
 | Bun | \`${bun.status ?? "ok"}\` | ${bun.runtime?.version ?? "not installed"} |
 | QuickJS | \`${qjs.status ?? "ok"}\` | ${qjs.runtime?.version ?? "not installed"} |
@@ -597,10 +597,10 @@ ${environment.uname}
 ## Methodology
 
 - Each cell is **median / nearest-rank P95 latency in microseconds** over the recorded sample count. Lower is better.
-- The native Keel binary is built with \`keelc build -O2\`; its benchmark process emits the JSON consumed by this report.
+- The native Kovar binary is built with \`kovar build -O2\`; its benchmark process emits the JSON consumed by this report.
 - Non-TypeScript workloads precompile the fixed workload before sampling. Cold evaluation creates a fresh sandbox for every sample and measures create + eval + teardown.
 - Node.js uses \`vm.createContext\` with script execution timeouts. Bun uses the same \`node:vm\` path when available. Neither runtime exposes an explicit vm-context destructor, so Node/Bun cold samples do not include an explicit destruction call.
-- The \`ts_type_strip_eval\` source uses an interface, generics, \`satisfies\`, and \`as\`. Node.js uses \`module.stripTypeScriptTypes\`; Bun uses \`Bun.Transpiler\`; keel-script uses its built-in TypeScript frontend. Each sample includes type stripping, compilation, and evaluation.
+- The \`ts_type_strip_eval\` source uses an interface, generics, \`satisfies\`, and \`as\`. Node.js uses \`module.stripTypeScriptTypes\`; Bun uses \`Bun.Transpiler\`; kovar-script uses its built-in TypeScript frontend. Each sample includes type stripping, compilation, and evaluation.
 - QuickJS measurements, when available, use one QuickJS realm and \`eval\` (the CLI has no vm-context API). Its TypeScript row, when available, is the equivalent pre-stripped JavaScript and is labeled accordingly.
 - \`redos_linear\` runs one match per sample with a ${WORKLOAD_SPECS.redos_linear.timeoutMs} ms Node/Bun execution guard. A timeout means no completed timing was observed; no number is fabricated.
 - Bun was ${bunStatus}. QuickJS was ${qjsStatus}.
@@ -615,7 +615,7 @@ ${table}
 
 ${bullets || "- No cross-engine comparison was available from this run."}
 
-These are single-host measurements from one run. They are useful for spotting order-of-magnitude and algorithmic differences, not for claiming universal performance. Node.js, Bun, and QuickJS benefit from mature JITs and native RegExp engines; keel-script trades those for a pure-Keel portable substrate with explicit fuel/object limits and a linear-time tagged-NFA RegExp path.
+These are single-host measurements from one run. They are useful for spotting order-of-magnitude and algorithmic differences, not for claiming universal performance. Node.js, Bun, and QuickJS benefit from mature JITs and native RegExp engines; kovar-script trades those for a pure-Kovar portable substrate with explicit fuel/object limits and a linear-time tagged-NFA RegExp path.
 `;
 }
 
@@ -644,15 +644,15 @@ function main() {
   }
 
   const markdownOut = parseMarkdownOut();
-  const keelc = process.env.KEELC || "keelc";
-  const keelcVersion = readCommand(keelc, ["--version"]);
+  const kovar = process.env.KOVAR_BIN || "kovar";
+  const kovarVersion = readCommand(kovar, ["--version"]);
   const bun = detectCommand("bun", ["--version"]);
   const qjs = detectCommand("qjs", ["--version"]) || detectCommand("quickjs", ["--version"]);
-  tempBenchDir = fs.mkdtempSync(path.join(os.tmpdir(), "keel-script-bench-"));
+  tempBenchDir = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-script-bench-"));
 
   try {
-    const credentials = collectEnvironment(keelcVersion, bun, qjs);
-    const native = runNativeBenchmark(keelc, tempBenchDir, keelcVersion);
+    const credentials = collectEnvironment(kovarVersion, bun, qjs);
+    const native = runNativeBenchmark(kovar, tempBenchDir, kovarVersion);
     const node = runJsWorker();
     const bunResults = runBunWorker(bun);
     const quickjsResults = runQuickJs(qjs);
@@ -660,7 +660,7 @@ function main() {
     fs.mkdirSync(path.dirname(markdownOut), { recursive: true });
     fs.writeFileSync(markdownOut, markdown, "utf8");
     console.log(`Wrote ${path.relative(ROOT, markdownOut)}`);
-    console.log(`keel-script: ${native.benchmarks.map((entry) => `${entry.name}=${entry.median_us}us`).join(", ")}`);
+    console.log(`kovar-script: ${native.benchmarks.map((entry) => `${entry.name}=${entry.median_us}us`).join(", ")}`);
     const describe = (entry) => `${entry.name}=${entry.status === "ok" ? `${entry.median_us}us` : entry.status}`;
     console.log(`node: ${node.benchmarks.map(describe).join(", ")}`);
     if (bunResults.status === "ok") {

@@ -10,13 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Keel toolchain
+      - name: Install Kovar toolchain
         run: |
-          if command -v keelc >/dev/null 2>&1; then
-            keelc --version
+          if command -v kovar >/dev/null 2>&1; then
+            kovar --version
           else
-            curl -fsSL https://raw.githubusercontent.com/jihuayu/keel/main/scripts/install.sh | sh
-            echo "$HOME/.keel/bin" >> "$GITHUB_PATH"
+            curl -fsSL https://raw.githubusercontent.com/jihuayu/kovar/main/scripts/install.sh | sh
+            echo "$HOME/.kovar/bin" >> "$GITHUB_PATH"
           fi
       - name: Run x.script acceptance suite
         run: ./scripts/test.sh

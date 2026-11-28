@@ -11,7 +11,7 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(SCRIPT_DIR, "..");
 const DEFAULT_CASES_DIR = path.join(ROOT_DIR, "tests", "test262", "cases");
 const DEFAULT_HARNESS_DIR = path.join(ROOT_DIR, "tests", "test262", "harness");
-const EVALUATOR_SOURCE = path.join(ROOT_DIR, "tools", "keel_script_eval.keel");
+const EVALUATOR_SOURCE = path.join(ROOT_DIR, "tools", "kovar_script_eval.kova");
 const EDITION_ORDER = ["ES2023", "ES2024", "ES2025", "ES2026", "Core+TS7", "External"];
 
 function usage() {
@@ -290,9 +290,9 @@ function loadCases(casesDir, harnessDir, filter) {
 }
 
 function buildEvaluator(keepBin) {
-  const compiler = process.env.KEELC || "keelc";
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "keel-test262-"));
-  const binary = path.join(tempDir, "keel-script-eval");
+  const compiler = process.env.KOVAR_BIN || "kovar";
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-test262-"));
+  const binary = path.join(tempDir, "kovar-script-eval");
   const result = spawnSync(
     compiler,
     ["build", "-O2", EVALUATOR_SOURCE, "-o", binary],
@@ -305,7 +305,7 @@ function buildEvaluator(keepBin) {
   );
   if (result.error) {
     if (!keepBin) fs.rmSync(tempDir, { recursive: true, force: true });
-    throw new Error(`failed to start Keel compiler '${compiler}': ${result.error.message}`);
+    throw new Error(`failed to start Kovar compiler '${compiler}': ${result.error.message}`);
   }
   if (result.status !== 0) {
     if (result.stdout) process.stderr.write(result.stdout);
@@ -668,7 +668,7 @@ function makeMarkdown({ results, editionSummaries, featureSummaries, totals, com
   lines.push(`- Generated: \`${timestamp}\``);
   lines.push(`- Command: \`${command}\``);
   lines.push(`- Evaluator: \`${path.relative(ROOT_DIR, EVALUATOR_SOURCE)}\``);
-  lines.push(`- Builder: \`${process.env.KEELC || "keelc"}\``);
+  lines.push(`- Builder: \`${process.env.KOVAR_BIN || "kovar"}\``);
   lines.push(`- Runtime: Node ${process.version} on ${process.platform}/${process.arch}`);
   lines.push(`- Wall time: ${(durationMs / 1000).toFixed(2)}s`);
   lines.push("");

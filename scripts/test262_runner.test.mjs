@@ -32,7 +32,7 @@ flags: [raw, onlyStrict]
 });
 
 test("fixture names are excluded recursively from standalone discovery", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "keel-test262-discovery-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-test262-discovery-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
   fs.mkdirSync(path.join(root, "nested"), { recursive: true });
@@ -141,7 +141,7 @@ test("metadata and harness failures are not converted to expected gaps", async (
     parseError: null,
     flags: [],
     includes: ["missing-harness.js"],
-    harnessDir: path.join(os.tmpdir(), "keel-test262-missing-harness"),
+    harnessDir: path.join(os.tmpdir(), "kovar-test262-missing-harness"),
   }, 1000);
   assert.equal(missingHarness.outcome, "fail");
 });
