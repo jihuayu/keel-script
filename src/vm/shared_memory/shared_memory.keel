@@ -472,20 +472,6 @@ impl SharedCore {
         return remaining
     }
 
-    fn retire_waiter(self, agent: i64, consumed: Vec[i64]) -> void {
-        self.gate.lock()
-        if consumed.index_get(0) != 0 {
-            self.gate.unlock()
-            return
-        }
-        let _ = consumed.set(0, 1)
-        let remaining = self.release_ref_locked(agent)
-        self.gate.unlock()
-        if remaining == 0 {
-            self.destroy_resources()
-        }
-    }
-
     fn grow(self, agent: i64, new_length: i64) -> Result[void, SharedMemoryError] {
         self.gate.lock()
         defer self.gate.unlock()
@@ -931,16 +917,14 @@ impl SharedCore {
         return true
     }
 
-    fn expire_waiter(self, agent: i64, id: i64, offset: i64, now_ns: i64) -> bool {
-        self.gate.lock()
-        defer self.gate.unlock()
+    fn expire_waiter_locked(self, agent: i64, id: i64, offset: i64, now_ns: i64) -> void {
         let index = self.find_waiter(id)
         if index < 0 {
-            return false
+            return
         }
         let record = self.waiters.index_get(index)
         if record.deadline_ns <= 0 || now_ns < record.deadline_ns {
-            return false
+            return
         }
         let _ = record.state.set(0, WAIT_TIMED_OUT)
         self.log(
@@ -953,7 +937,6 @@ impl SharedCore {
         )
         record.completion.complete()
         let _ = self.waiters.remove(index)
-        return true
     }
 }
 
@@ -1401,8 +1384,8 @@ impl SharedBuffer {
             return Ok(AsyncWait.NotEqual)
         }
 
-        let consumed = Vec[i64].with_capacity(1)
-        consumed.push(0)
+        let lifetime = Vec[WaiterLifetime].with_capacity(1)
+        lifetime.push(WaiterLifetime { active: 0, retired: false })
         return Ok(AsyncWait.Pending(SharedWaiter {
             core: self.block.core,
             id: state.index_get(1),
@@ -1412,7 +1395,8 @@ impl SharedBuffer {
             deadline_ns: deadline_ns,
             state: state,
             completion: completion,
-            consumed: consumed,
+            lifetime_gate: CoMutex.create(),
+            lifetime: lifetime,
         }))
     }
 
@@ -1446,6 +1430,11 @@ pub enum AsyncWait {
     Closed,
 }
 
+struct WaiterLifetime {
+    active: i64,
+    retired: bool,
+}
+
 pub struct SharedWaiter {
     core: SharedCore,
     id: i64,
@@ -1455,7 +1444,8 @@ pub struct SharedWaiter {
     deadline_ns: i64,
     state: Vec[i64],
     completion: Completion,
-    consumed: Vec[i64],
+    lifetime_gate: CoMutex,
+    lifetime: Vec[WaiterLifetime],
 }
 
 impl SharedWaiter {
@@ -1471,33 +1461,53 @@ impl SharedWaiter {
         return self.deadline_ns
     }
 
-    fn is_consumed(self) -> bool {
-        return self.consumed.index_get(0) != 0
+    // Each active operation pins the waiter's backing reference until it exits.
+    fn begin_operation(self) -> bool {
+        self.lifetime_gate.lock()
+        defer self.lifetime_gate.unlock()
+        let lifetime = self.lifetime.index_get(0)
+        if lifetime.retired {
+            return false
+        }
+        let next = WaiterLifetime {
+            active: lifetime.active + 1,
+            retired: false,
+        }
+        let _ = self.lifetime.set(0, next)
+        return true
     }
 
-    fn retire(self) -> void {
-        self.core.retire_waiter(self.agent, self.consumed)
+    fn end_operation(self, retire: bool) -> void {
+        self.lifetime_gate.lock()
+        let lifetime = self.lifetime.index_get(0)
+        let active = lifetime.active - 1
+        let retired = lifetime.retired || retire
+        let _ = self.lifetime.set(0, WaiterLifetime { active: active, retired: retired })
+        self.lifetime_gate.unlock()
+        if retired && active == 0 {
+            let _ = self.core.release_ref(self.agent)
+        }
     }
 
     pub fn poll(self) -> WaitOutcome {
-        if self.is_consumed() {
+        if !self.begin_operation() {
             return wait_outcome_from_word(self.state.index_get(0))
         }
-        let _ = self.core.expire_waiter(
+        self.core.gate.lock()
+        self.core.expire_waiter_locked(
             self.agent,
             self.id,
             self.offset,
             monotonic_now_ns(),
         )
         let word = self.state.index_get(0)
-        if word != WAIT_PENDING {
-            self.retire()
-        }
+        self.core.gate.unlock()
+        self.end_operation(word != WAIT_PENDING)
         return wait_outcome_from_word(word)
     }
 
     pub fn wait(self) -> WaitOutcome {
-        if self.is_consumed() {
+        if !self.begin_operation() {
             return wait_outcome_from_word(self.state.index_get(0))
         }
         let mut signal = WAIT_SIGNAL_TIMEOUT
@@ -1523,34 +1533,29 @@ impl SharedWaiter {
             self.offset,
         )
         self.core.gate.unlock()
-        self.retire()
+        self.end_operation(true)
         return outcome
     }
 
     pub fn cancel(self) -> bool {
-        if self.is_consumed() {
+        if !self.begin_operation() {
             return false
         }
         let canceled = self.core.cancel_waiter(self.agent, self.id, self.offset)
-        self.retire()
+        self.end_operation(true)
         return canceled
     }
 
     pub fn destroy(self) -> void {
-        let phase = self.consumed.index_get(0)
-        if phase == 2 {
-            return
-        }
-        if phase == 0 {
-            let _ = self.cancel()
-        }
-        let _ = self.consumed.set(0, 2)
+        let _ = self.cancel()
         let completion = self.completion
         let state = self.state
-        let consumed = self.consumed
+        let lifetime = self.lifetime
+        let lifetime_gate = self.lifetime_gate
         completion.destroy()
         state.destroy()
-        consumed.destroy()
+        lifetime.destroy()
+        lifetime_gate.destroy()
     }
 }
 

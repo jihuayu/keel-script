@@ -519,7 +519,8 @@ fn test_concurrent_waiter_retirement() -> Result[void, SharedMemoryError] {
     try view.store(0, 0, 4)
 
     let waiter_count: i64 = 64
-    let waiters = Vec[SharedWaiter].with_capacity(waiter_count)
+    let last_ref_count: i64 = 64
+    let waiters = Vec[SharedWaiter].with_capacity(waiter_count + last_ref_count)
     let mut registered = 0
     while registered < waiter_count {
         let waiter = match try view.wait_async(0, 0, -1) {
@@ -546,6 +547,25 @@ fn test_concurrent_waiter_retirement() -> Result[void, SharedMemoryError] {
         "owner and every waiter each hold one reference",
     )
 
+    // Race each set of pollers for a waiter that holds its block's last reference.
+    while registered < waiter_count + last_ref_count {
+        let backing = try SharedBlock.create_exact(4)
+        let buffer = backing.buffer(63)
+        let waiter = match try buffer.wait_async(0, 0, -1) {
+            AsyncWait.Pending(pending) => pending,
+            _ => {
+                return Err(SharedMemoryError {
+                    kind: SharedMemoryErrorKind.InvalidState,
+                    message: "last-reference waiter did not become pending",
+                })
+            },
+        }
+        assert_msg(buffer.notify(0, 1) == Ok(1), "notify the last-reference waiter")
+        assert_msg(backing.release(63) == 1, "only the waiter owns this block")
+        waiters.push(waiter)
+        registered += 1
+    }
+
     let agents: i64 = 8
     let manager = TaskMgr.isolated(agents, 64)
     defer manager.destroy()
@@ -564,6 +584,12 @@ fn test_concurrent_waiter_retirement() -> Result[void, SharedMemoryError] {
             while ready.get() < agents && monotonic_now_ns() < start {}
             let mut index = 0
             while index < waiters.len() {
+                if index >= waiter_count {
+                    let _ = ready.update(|value| { return value + 1 })
+                    let target = agents * (index - waiter_count + 2)
+                    while ready.get() < target && monotonic_now_ns() < start {}
+                    assert_msg(ready.get() >= target, "pollers reached the same waiter")
+                }
                 let pending = waiters.index_get(index)
                 if pending.poll() != WaitOutcome.Notified {
                     let _ = failures.update(|value| { return value + 1 })
