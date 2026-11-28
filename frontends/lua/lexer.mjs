@@ -202,7 +202,7 @@ function parseDecimalFloat(raw) {
 
 function parseNumeral(raw, hexadecimal) {
     if (hexadecimal) {
-        const valid = /^(?:[0-9a-f]+(?:\.[0-9a-f]*)?|\.[0-9a-f]+)(?:[pP][+-]?[0-9]+)?$/;
+        const valid = /^(?:[0-9a-fA-F]+(?:\.[0-9a-fA-F]*)?|\.[0-9a-fA-F]+)(?:[pP][+-]?[0-9]+)?$/;
         if (!valid.test(raw.slice(2))) throw new Error('malformed number');
         const isFloat = raw.includes('.') || /[pP]/.test(raw);
         if (isFloat) {
