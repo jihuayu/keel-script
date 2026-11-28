@@ -139,6 +139,59 @@ test('reusing an initialized slot closes its old lexical capture only', () => {
         new Set(['main', 'new cell', 'other cell', 'thread', 'replacement', 'other']));
 });
 
+test('register binding snapshots use slot indices even with a custom iterator', () => {
+    const realm = new CoroutineRealm(100);
+    realm.create('thread');
+    realm.defineValue('old');
+    realm.defineValue('new');
+    realm.setFrames('thread', [{ id: 'frame', registers: ['old'], registerBindings: ['old binding'] }]);
+    realm.capture('old cell', 'thread', 0, 0);
+
+    const bindings = ['new binding'];
+    bindings[Symbol.iterator] = function* () { yield 'old binding'; };
+    realm.setFrames('thread', [{ id: 'frame', registers: ['new'], registerBindings: bindings }]);
+
+    assert.equal(realm.capture('new cell', 'thread', 0, 0), 'new cell');
+    assert.deepEqual(realm.rootsAtSafepoint({ pins: ['old cell'] }), new Set(['main', 'old cell', 'old']));
+});
+
+test('frame publication rejects register binding accessors and proxies without invoking them', () => {
+    const realm = new CoroutineRealm(100);
+    realm.create('thread');
+    const closeOwner = () => { realm.close('thread'); return ['binding']; };
+    const bindingAccessor = { get registerBindings() { return closeOwner(); } };
+    const slotAccessor = Object.defineProperty([], 0, { get: closeOwner });
+    const bindingProxy = new Proxy(['binding'], { get: closeOwner, getOwnPropertyDescriptor: closeOwner });
+    for (const frame of [bindingAccessor, { registerBindings: slotAccessor }, { registerBindings: bindingProxy }]) {
+        assert.throws(() => realm.setFrames('thread', [frame]), { message: 'invalid register bindings' });
+        assert.equal(realm.status('thread'), 'suspended');
+    }
+    const frameProxy = new Proxy({}, { get: closeOwner, getOwnPropertyDescriptor: closeOwner });
+    assert.throws(() => realm.setFrames('thread', [frameProxy]), { message: 'invalid frame' });
+    assert.equal(realm.status('thread'), 'suspended');
+    assert.equal(realm.fuel, 99);
+});
+
+test('frame publication rechecks owner liveness after snapshotting', () => {
+    const realm = new CoroutineRealm(100);
+    realm.create('thread');
+    realm.defineValue('old');
+    realm.defineValue('new');
+    realm.setFrames('thread', [{ registers: ['old'] }]);
+    realm.capture('cell', 'thread', 0, 0);
+
+    const frame = {
+        get registers() {
+            realm.close('thread');
+            return ['new'];
+        },
+    };
+    assert.throws(() => realm.setFrames('thread', [frame]), { message: 'dead frame owner' });
+    assert.equal(realm.status('thread'), 'dead');
+    assert.throws(() => realm.capture('new cell', 'thread', 0, 0), { message: 'invalid capture' });
+    assert.deepEqual(realm.rootsAtSafepoint({ pins: ['thread', 'cell'] }), new Set(['main', 'thread', 'cell', 'old']));
+});
+
 test('sparse registers keep their slot indices and publish only initialized roots', () => {
     const realm = new CoroutineRealm(20);
     realm.defineValue('live');

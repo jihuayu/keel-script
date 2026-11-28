@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+
 const yieldable = new Set(['lua', 'protected', 'metamethod', 'normalClose']);
 const frameFields = [
     'closure', 'varargs', 'openResults', 'upvalues', 'handlers', 'cleanup', 'pending',
@@ -11,6 +13,25 @@ function copyRegisters(registers) {
     const snapshot = new Array(registers.length);
     for (let slot = 0; slot < snapshot.length; slot += 1) {
         if (Object.hasOwn(registers, slot)) snapshot[slot] = registers[slot];
+    }
+    return snapshot;
+}
+
+function ownBinding(source, key) {
+    const property = Object.getOwnPropertyDescriptor(source, key);
+    if (!property) return undefined;
+    check(Object.hasOwn(property, 'value'), 'invalid register bindings');
+    return property.value;
+}
+
+function copyRegisterBindings(frame) {
+    const snapshot = Object.create(null);
+    const bindings = ownBinding(frame, 'registerBindings');
+    if (bindings == null) return snapshot;
+    check(!types.isProxy(bindings) && Array.isArray(bindings), 'invalid register bindings');
+    for (let slot = 0; slot < bindings.length; slot += 1) {
+        const binding = ownBinding(bindings, slot);
+        if (binding !== undefined) snapshot[slot] = binding;
     }
     return snapshot;
 }
@@ -77,12 +98,20 @@ export class CoroutineRealm {
     setFrames(id, frames) {
         const thread = this.#thread(id);
         check(thread.state !== 'dead', 'dead frame owner');
-        const snapshots = frames.map(frame => ({
-            identity: frame.id ?? frame,
-            registers: copyRegisters(frame.registers ?? []),
-            registerBindings: [...(frame.registerBindings ?? [])],
-            ...Object.fromEntries(frameFields.map(field => [field, [...(frame[field] ?? [])]])),
-        }));
+        check(!types.isProxy(frames) && Array.isArray(frames), 'invalid frames');
+        const snapshots = [];
+        const { length } = frames;
+        for (let index = 0; index < length; index += 1) {
+            const frame = frames[index];
+            check(frame != null && !types.isProxy(frame), 'invalid frame');
+            snapshots.push({
+                identity: frame.id ?? frame,
+                registers: copyRegisters(frame.registers ?? []),
+                registerBindings: copyRegisterBindings(frame),
+                ...Object.fromEntries(frameFields.map(field => [field, [...(frame[field] ?? [])]])),
+            });
+        }
+        check(thread.state !== 'dead', 'dead frame owner');
         this.#replaceFrames(id, snapshots);
     }
 
