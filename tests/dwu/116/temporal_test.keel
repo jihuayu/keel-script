@@ -247,10 +247,27 @@ fn test_plain_ranges() -> void {
         Ok(_) => assert_msg(false, "midnight on the first plain date must reject"),
         Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
     }
+    let midnight = PlainTime.new(0, 0, 0, 0, 0, 0) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    match first_date.to_plain_date_time(midnight) {
+        Ok(_) => assert_msg(false, "converting the first plain date at midnight must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
+    }
     let first = PlainDateTime.from_string("-271821-04-19T00:00:00.000000001") catch |err| {
         assert_msg(false, "minimum plain date-time: " ++ err.format())
         return
     }
+    let after_midnight = PlainTime.new(0, 0, 0, 0, 0, 1) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let converted = first_date.to_plain_date_time(after_midnight) catch |err| {
+        assert_msg(false, "convert the first plain date after midnight: " ++ err.format())
+        return
+    }
+    assert_msg(converted.equals(first), "conversion preserves the minimum plain date-time")
     let same = first.add(Duration.zero()) catch |err| {
         assert_msg(false, "minimum plain date-time plus zero: " ++ err.format())
         return

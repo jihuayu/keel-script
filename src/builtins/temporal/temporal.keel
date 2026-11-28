@@ -1795,13 +1795,13 @@ impl PlainDate {
         return date_until_duration(other, self, largest)
     }
 
-    pub fn to_plain_date_time(self, time: PlainTime) -> PlainDateTime {
-        return PlainDateTime {
+    pub fn to_plain_date_time(self, time: PlainTime) -> Result[PlainDateTime, TemporalError] {
+        return checked_plain_date_time(PlainDateTime {
             year: self.year, month: self.month, day: self.day,
             hour: time.hour, minute: time.minute, second: time.second,
             millisecond: time.millisecond, microsecond: time.microsecond,
             nanosecond: time.nanosecond, calendar: self.calendar,
-        }
+        })
     }
 
     pub fn to_string(self) -> String {
@@ -2100,12 +2100,7 @@ fn date_time_from_fields(year: i64, month: i64, day: i64,
     let time = try PlainTime.from_fields(hour, minute, second,
         millisecond, microsecond, nanosecond, date.calendar,
     )
-    return checked_plain_date_time(PlainDateTime {
-        year: date.year, month: date.month, day: date.day,
-        hour: time.hour, minute: time.minute, second: time.second,
-        millisecond: time.millisecond, microsecond: time.microsecond,
-        nanosecond: time.nanosecond, calendar: date.calendar,
-    })
+    return date.to_plain_date_time(time)
 }
 
 fn date_time_local_nanoseconds(value: PlainDateTime) -> i128 {
@@ -3295,6 +3290,7 @@ impl ZonedDateTime {
     }
 
     pub fn to_plain_date_time(self) -> PlainDateTime {
+        // The instant is in range and its offset is strictly less than one day in magnitude.
         return PlainDateTime {
             year: self.year, month: self.month, day: self.day,
             hour: self.hour, minute: self.minute, second: self.second,
