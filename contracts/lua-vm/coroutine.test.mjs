@@ -249,6 +249,18 @@ test('fuel is shared across resume and yield and aborts before an unpaid transfe
     assert.throws(() => new CoroutineRealm(1).rootsAtSafepoint(), /fuel exhausted/);
 });
 
+test('safepoints charge per initialized register without materializing all values', ({ mock }) => {
+    const realm = new CoroutineRealm(4);
+    realm.setFrames('main', [{ registers: Array(10_000).fill(null) }]);
+    const charge = mock.method(realm, 'charge');
+    mock.method(Object, 'values', () => assert.fail('safepoint materialized all register values'));
+
+    assert.throws(() => realm.rootsAtSafepoint(), { message: 'fuel exhausted' });
+    assert.deepEqual(charge.mock.calls.map(call => call.arguments[0] ?? 1), [2, 1, 1, 1]);
+    assert.equal(realm.fuel, 0);
+    assert.equal(realm.status('main'), 'dead');
+});
+
 test('collection denies missing root publication, outstanding borrows, and dangling roots', () => {
     for (const snapshot of [{ published: false }, { borrowed: true }]) {
         const realm = new CoroutineRealm(20);

@@ -10,9 +10,11 @@ function check(condition, code) {
 }
 
 function copyRegisters(registers) {
-    const snapshot = new Array(registers.length);
-    for (let slot = 0; slot < snapshot.length; slot += 1) {
-        if (Object.hasOwn(registers, slot)) snapshot[slot] = registers[slot];
+    const { length } = registers;
+    check(Number.isInteger(length) && length >= 0 && length <= 0xffff_ffff, 'invalid registers');
+    const snapshot = new Map();
+    for (let slot = 0; slot < length; slot += 1) {
+        if (Object.hasOwn(registers, slot)) snapshot.set(slot, registers[slot]);
     }
     return snapshot;
 }
@@ -117,7 +119,7 @@ export class CoroutineRealm {
 
     capture(id, owner, frame, slot) {
         const published = this.#thread(owner).frames[frame];
-        check(Number.isInteger(slot) && published && Object.hasOwn(published.registers, slot), 'invalid capture');
+        check(published?.registers.has(slot), 'invalid capture');
         for (const [cell, capture] of this.#captures) {
             if (capture.owner === owner && capture.frame === published && capture.slot === slot) return cell;
         }
@@ -133,12 +135,12 @@ export class CoroutineRealm {
             if (capture.owner !== id) continue;
             const { frame, slot } = capture;
             const next = nextFrames.get(frame.identity);
-            if (next && Object.hasOwn(next.registers, slot)
+            if (next?.registers.has(slot)
                 && Object.is(next.registerBindings[slot], frame.registerBindings[slot])) {
                 capture.frame = next;
                 continue;
             }
-            const value = frame.registers[slot];
+            const value = frame.registers.get(slot);
             this.#captures.delete(cell);
             this.#heap.set(cell, [value]);
         }
@@ -228,7 +230,10 @@ export class CoroutineRealm {
                 if (thread.resumer !== null) enqueue([thread.resumer]);
                 if (thread.frames.length > 0) this.charge(thread.frames.length);
                 for (const frame of thread.frames) {
-                    enqueue(Object.values(frame.registers));
+                    for (const slot of frame.registers.keys()) {
+                        this.charge();
+                        work.push(frame.registers.get(slot));
+                    }
                     for (const field of frameFields) enqueue(frame[field]);
                 }
                 enqueue(thread.failure);
