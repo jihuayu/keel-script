@@ -552,6 +552,25 @@ fn modules() -> Result[void, ScriptError] {
         "export const answer = duringCycle;")
     rt.add_module("./cycle-b.ts", "import * as a from './cycle-a.ts'; export const duringCycle = a.hoisted();")
     assert_msg(try rt.eval_to_string("import { answer } from './cycle-a.ts'; answer;") == "42", "cyclic imports can call hoisted functions before the exporting body runs")
+
+    let _ = try rt.eval("const moduleLog = []; const gate = Promise.withResolvers(); const badGate = Promise.withResolvers();")
+    rt.add_module("./pending.ts", "moduleLog.push('start'); await gate.promise; moduleLog.push('dependency');")
+    rt.add_module("./waiting.ts", "import './pending.ts'; moduleLog.push('importer');")
+    let _ = try rt.eval("import './waiting.ts'; moduleLog.push('root');")
+    let _ = try rt.eval("import './pending.ts'; moduleLog.push('second importer');")
+    assert_msg(try rt.eval_to_string("moduleLog.join(',');") == "start", "pending top-level await blocks direct and transitive importers")
+    let _ = try rt.eval("gate.resolve();")
+    assert_msg(try rt.eval_to_string("moduleLog.join(',');") == "start,dependency,importer,second importer,root", "fulfillment releases pending importers in dependency order")
+
+    rt.add_module("./pending-reject.ts", "await badGate.promise;")
+    rt.add_module("./blocked.ts", "import './pending-reject.ts'; moduleLog.push('must not run');")
+    let _ = try rt.eval("import './blocked.ts'; moduleLog.push('must not run either');")
+    let _ = try rt.eval("badGate.reject(new Error('dependency rejected'));")
+    match rt.eval("import './blocked.ts'; moduleLog.push('must still not run');") {
+        Err(err) => assert_msg(err.message == "dependency rejected", "async dependency rejection reaches subsequent importers"),
+        Ok(_) => assert_msg(false, "a rejected dependency must reject its importer"),
+    }
+    assert_msg(try rt.eval_to_string("moduleLog.join(',');") == "start,dependency,importer,second importer,root", "dependency rejection prevents importer bodies from running")
     return Ok(void)
 }
 

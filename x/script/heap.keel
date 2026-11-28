@@ -141,6 +141,7 @@ pub struct PromiseReaction {
     pub on_rejected: ScriptValue,
     pub child_promise: i64,
     pub resume_susp_obj: i64,
+    pub resume_module: i64,
 }
 
 pub struct PromiseCell {
@@ -284,6 +285,7 @@ pub struct MicrotaskJob {
     pub is_rejection: bool,
     pub child_promise: i64,
     pub resume_susp_obj: i64,
+    pub resume_module: i64,
 }
 
 pub struct ModuleBinding {
@@ -301,6 +303,8 @@ pub struct LoadedModule {
     pub linked: bool,
     pub instantiated: bool,
     pub evaluated: bool,
+    pub evaluation_promise: i64,
+    pub pending_dependencies: i64,
     pub failure: Option[ScriptError],
     pub bindings: HashMap[i64, ScriptValue],
     pub const_bindings: HashMap[i64, u8],
@@ -632,6 +636,8 @@ impl Realm {
             linked: false,
             instantiated: false,
             evaluated: false,
+            evaluation_promise: -1,
+            pending_dependencies: 0,
             failure: None,
             bindings: HashMap[i64, ScriptValue].new(),
             const_bindings: HashMap[i64, u8].new(),
@@ -785,6 +791,9 @@ impl Realm {
         while i < self.modules.len() {
             let lm = self.modules.iter_get(i)
             self.push_mark_val(work, ScriptValue.from_object(lm.exports_obj))
+            if lm.evaluation_promise >= 0 {
+                self.push_mark_val(work, ScriptValue.from_object(lm.evaluation_promise as u32))
+            }
             if let Some(err) = lm.failure {
                 self.push_mark_val(work, err.thrown)
             }

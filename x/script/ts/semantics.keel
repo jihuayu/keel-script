@@ -917,7 +917,7 @@ impl LangSemantics for TsSemantics {
             }
             let handler = try make_aux_native_fn(vm, BI_RUN_MICROTASK, 0, callback)
             vm.realm.enqueue_microtask(MicrotaskJob {
-                handler: handler, arg: ScriptValue.undefined(), is_rejection: false, child_promise: -1, resume_susp_obj: -1,
+                handler: handler, arg: ScriptValue.undefined(), is_rejection: false, child_promise: -1, resume_susp_obj: -1, resume_module: -1,
             })
             return Ok(ScriptValue.undefined())
         }
@@ -2655,7 +2655,7 @@ fn resolve_ts_promise(vm: RegisterVm, promise: u32, value: ScriptValue) -> Resul
             try vm.realm.define_own_prop(state, ATOM_PROMISE, ScriptValue.from_object(promise), PROP_DEFAULT)
             let job = try make_aux_native_fn(vm, BI_PROMISE_THENABLE_JOB, 0, ScriptValue.from_object(state))
             vm.realm.enqueue_microtask(MicrotaskJob {
-                handler: job, arg: ScriptValue.undefined(), is_rejection: false, child_promise: -1, resume_susp_obj: -1,
+                handler: job, arg: ScriptValue.undefined(), is_rejection: false, child_promise: -1, resume_susp_obj: -1, resume_module: -1,
             })
             return Ok(void)
         }

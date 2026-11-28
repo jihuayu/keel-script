@@ -233,13 +233,28 @@ impl RegisterVm {
     pub fn eval_module(self, mod_idx: u32) -> Result[ScriptValue, ScriptError] {
         try self.link_module(mod_idx)
         try self.instantiate_linked_module(mod_idx)
-        return self.evaluate_linked_module(mod_idx)
+        let result = try self.evaluate_linked_module(mod_idx)
+        let roots = self.realm.pinned_roots
+        roots.push(result)
+        defer { let _ = roots.pop() }
+        try self.drain_microtasks()
+        let lm = self.realm.modules.iter_get(mod_idx as i64)
+        if let Some(err) = lm.failure { return Err(err) }
+        if lm.evaluation_promise >= 0 {
+            let promise = self.promise_cell(lm.evaluation_promise as u32)
+            if promise.state == PROMISE_REJECTED { return Err(self.error_from_js_val(promise.result)) }
+            if promise.state == PROMISE_FULFILLED { return Ok(promise.result) }
+        }
+        return Ok(result)
     }
 
     fn evaluate_linked_module(self, mod_idx: u32) -> Result[ScriptValue, ScriptError] {
         let mut lm = self.realm.modules.iter_get(mod_idx as i64)
         if let Some(err) = lm.failure { return Err(err) }
-        if lm.evaluated { return Ok(ScriptValue.from_object(lm.exports_obj)) }
+        if lm.evaluated {
+            if lm.evaluation_promise >= 0 { return Ok(ScriptValue.from_object(lm.evaluation_promise as u32)) }
+            return Ok(ScriptValue.from_object(lm.exports_obj))
+        }
         lm.evaluated = true
         let _ = self.realm.modules.set(mod_idx as i64, lm)
         let result = self.execute_module(mod_idx, lm)
@@ -297,41 +312,85 @@ impl RegisterVm {
         return Ok(void)
     }
 
-    fn execute_module(self, mod_idx: u32, lm: LoadedModule) -> Result[ScriptValue, ScriptError] {
+    fn promise_cell(self, id: u32) -> PromiseCell {
+        let obj = self.realm.objects.iter_get(id as i64)
+        return self.realm.promises.iter_get(obj.exotic_idx as i64)
+    }
+
+    fn execute_module(self, mod_idx: u32, mut lm: LoadedModule) -> Result[ScriptValue, ScriptError] {
+        let pending = Vec[u32].new()
+        defer pending.destroy()
         let mut i = 0
         while i < lm.dependencies.len() {
-            let _ = try self.evaluate_linked_module(lm.dependencies.iter_get(i))
+            let dep_idx = lm.dependencies.iter_get(i)
+            let _ = try self.evaluate_linked_module(dep_idx)
+            let dep = self.realm.modules.iter_get(dep_idx as i64)
+            if dep.evaluation_promise >= 0 {
+                let id = dep.evaluation_promise as u32
+                let promise = self.promise_cell(id)
+                if promise.state == PROMISE_REJECTED { return Err(self.error_from_js_val(promise.result)) }
+                if promise.state == PROMISE_PENDING { pending.push(id) }
+            }
             i += 1
         }
-
-        if !lm.isolated { try self.run_module_initializer(mod_idx, lm.module) }
-        let empty_upvals = Vec[u32].new()
-        let empty_args = Vec[ScriptValue].new()
-        defer empty_args.destroy()
-        let entry_func = lm.module.entry_func
-        let func_meta = lm.module.funcs.iter_get(entry_func as i64)
-        let res = if func_meta.is_async {
-            self.start_async_call(mod_idx, entry_func, ScriptValue.undefined(), empty_args, empty_upvals)
-        } else {
-            let out = self.run_sync_frame(mod_idx, entry_func, ScriptValue.undefined(), empty_args, empty_upvals)
-            empty_upvals.destroy()
-            out
-        }
-        let val = try res
-        try self.drain_microtasks()
-        if func_meta.is_async && val.is_object() {
-            let obj = self.realm.objects.iter_get(val.obj_id() as i64)
-            if obj.exotic_kind == EXOTIC_PROMISE {
-                let pr = self.realm.promises.iter_get(obj.exotic_idx as i64)
-                if pr.state == PROMISE_REJECTED {
-                    return Err(self.error_from_js_val(pr.result))
-                }
-                if pr.state == PROMISE_FULFILLED {
-                    return Ok(pr.result)
-                }
+        if pending.len() > 0 {
+            let id = try self.alloc_promise_object()
+            lm.evaluation_promise = id as i64
+            lm.pending_dependencies = pending.len()
+            let _ = self.realm.modules.set(mod_idx as i64, lm)
+            i = 0
+            while i < pending.len() {
+                self.add_promise_reaction(pending.iter_get(i), PromiseReaction {
+                    on_fulfilled: ScriptValue.undefined(), on_rejected: ScriptValue.undefined(),
+                    child_promise: -1, resume_susp_obj: -1, resume_module: mod_idx as i64,
+                })
+                i += 1
             }
+            return Ok(ScriptValue.from_object(id))
         }
-        return Ok(val)
+
+        let result = try self.run_module_body(mod_idx, lm)
+        if lm.module.funcs.iter_get(lm.module.entry_func as i64).is_async {
+            lm.evaluation_promise = result.obj_id() as i64
+            let _ = self.realm.modules.set(mod_idx as i64, lm)
+        }
+        return Ok(result)
+    }
+
+    fn run_module_body(self, mod_idx: u32, lm: LoadedModule) -> Result[ScriptValue, ScriptError] {
+        if !lm.isolated { try self.run_module_initializer(mod_idx, lm.module) }
+        let upvals = Vec[u32].new()
+        let args = Vec[ScriptValue].new()
+        defer args.destroy()
+        let entry = lm.module.entry_func
+        if lm.module.funcs.iter_get(entry as i64).is_async {
+            return self.start_async_call(mod_idx, entry, ScriptValue.undefined(), args, upvals)
+        }
+        defer upvals.destroy()
+        return self.run_sync_frame(mod_idx, entry, ScriptValue.undefined(), args, upvals)
+    }
+
+    fn resume_module_evaluation(self, mod_idx: u32, value: ScriptValue, rejected: bool) -> Result[void, ScriptError] {
+        let mut lm = self.realm.modules.iter_get(mod_idx as i64)
+        if lm.pending_dependencies == 0 { return Ok(void) }
+        lm.pending_dependencies = if rejected { 0 } else { lm.pending_dependencies - 1 }
+        let _ = self.realm.modules.set(mod_idx as i64, lm)
+        let id = lm.evaluation_promise as u32
+        if rejected {
+            self.fail_module(mod_idx, self.error_from_js_val(value))
+            return self.settle_promise(id, false, value)
+        }
+        if lm.pending_dependencies > 0 { return Ok(void) }
+        match self.run_module_body(mod_idx, lm) {
+            Ok(result) => { return self.settle_promise(id, true, result) },
+            Err(err) => {
+                self.fail_module(mod_idx, err)
+                if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                    return Err(err)
+                }
+                return self.settle_promise(id, false, try self.error_to_js_val(err))
+            },
+        }
     }
 
     pub fn call_value(self, callee: ScriptValue, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
@@ -506,6 +565,7 @@ impl RegisterVm {
                     on_rejected: ScriptValue.undefined(),
                     child_promise: promise_obj_id as i64,
                     resume_susp_obj: -1,
+                    resume_module: -1,
                 })
                 let _ = self.realm.promises.set(vobj.exotic_idx as i64, inner)
                 return Ok(void)
@@ -520,47 +580,43 @@ impl RegisterVm {
 
         let mut i = 0
         while i < reactions.len() {
-            let rx = reactions.iter_get(i)
-            let handler = if fulfill { rx.on_fulfilled } else { rx.on_rejected }
-            self.realm.enqueue_microtask(MicrotaskJob {
-                handler: handler,
-                arg: value,
-                is_rejection: !fulfill,
-                child_promise: rx.child_promise,
-                resume_susp_obj: rx.resume_susp_obj,
-            })
+            self.queue_promise_reaction(reactions.iter_get(i), value, !fulfill)
             i += 1
         }
         return Ok(void)
     }
 
-    pub fn attach_promise_reaction(self, promise_obj_id: u32, on_fulfilled: ScriptValue, on_rejected: ScriptValue, child_promise: i64, resume_susp_obj: i64) -> void {
-        let obj = self.realm.objects.iter_get(promise_obj_id as i64)
-        let mut cell = self.realm.promises.iter_get(obj.exotic_idx as i64)
+    fn queue_promise_reaction(self, reaction: PromiseReaction, value: ScriptValue, rejected: bool) -> void {
+        self.realm.enqueue_microtask(MicrotaskJob {
+            handler: if rejected { reaction.on_rejected } else { reaction.on_fulfilled },
+            arg: value, is_rejection: rejected, child_promise: reaction.child_promise,
+            resume_susp_obj: reaction.resume_susp_obj, resume_module: reaction.resume_module,
+        })
+    }
+
+    fn add_promise_reaction(self, promise_obj_id: u32, reaction: PromiseReaction) -> void {
+        let cell = self.promise_cell(promise_obj_id)
         if cell.state == PROMISE_PENDING {
-            cell.reactions.push(PromiseReaction {
-                on_fulfilled: on_fulfilled,
-                on_rejected: on_rejected,
-                child_promise: child_promise,
-                resume_susp_obj: resume_susp_obj,
-            })
-            let _ = self.realm.promises.set(obj.exotic_idx as i64, cell)
+            cell.reactions.push(reaction)
         } else {
-            let is_rej = cell.state == PROMISE_REJECTED
-            let handler = if is_rej { on_rejected } else { on_fulfilled }
-            self.realm.enqueue_microtask(MicrotaskJob {
-                handler: handler,
-                arg: cell.result,
-                is_rejection: is_rej,
-                child_promise: child_promise,
-                resume_susp_obj: resume_susp_obj,
-            })
+            self.queue_promise_reaction(reaction, cell.result, cell.state == PROMISE_REJECTED)
         }
+    }
+
+    pub fn attach_promise_reaction(self, promise_obj_id: u32, on_fulfilled: ScriptValue, on_rejected: ScriptValue, child_promise: i64, resume_susp_obj: i64) -> void {
+        self.add_promise_reaction(promise_obj_id, PromiseReaction {
+            on_fulfilled: on_fulfilled, on_rejected: on_rejected, child_promise: child_promise,
+            resume_susp_obj: resume_susp_obj, resume_module: -1,
+        })
     }
 
     pub fn drain_microtasks(self) -> Result[void, ScriptError] {
         while let Some(job) = self.realm.pop_microtask() {
             try self.realm.consume_fuel(1)
+            if job.resume_module >= 0 {
+                try self.resume_module_evaluation(job.resume_module as u32, job.arg, job.is_rejection)
+                continue
+            }
             if job.resume_susp_obj >= 0 {
                 try self.resume_async_frame(job.resume_susp_obj as u32, job.arg, job.is_rejection)
                 continue
