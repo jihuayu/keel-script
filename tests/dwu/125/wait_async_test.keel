@@ -3,8 +3,8 @@
 package dwu.atomics_test
 
 import std.collections.{Vec}
-import std.sync.{Completion, Mutex}
-import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.sync.{Completion, Mutex, SyncErr}
+import std.task.{TaskMgr, TaskScope, cancel_current, is_canceled, monotonic_now_ns}
 
 import builtins.atomics.{
     Atomics,
@@ -330,12 +330,12 @@ test "waitAsync timeout settles asynchronously and removes its waiter" {
     defer queue.destroy()
     store(view, 0, 0)
 
+    let started = monotonic_now_ns()
     let promise = must_promise(
         wait_async(view, 0, AtomicsValue.integer(0), AtomicsValue.number(2.0), queue),
         "timed waitAsync",
     )
     defer promise.destroy()
-    let started = monotonic_now_ns()
     expect_fulfilled(
         promise.await_result(),
         WaitAsyncValue.TimedOut,
@@ -536,4 +536,170 @@ test "canceled waitAsync consumer leaves an abandoned promise and no waiter" {
     assert_msg(block.ref_count() == 1, "canceled waiter releases its block reference")
     promise.destroy()
     assert_msg(block.release(73) == 0, "canceled consumer block release")
+}
+
+test "destroying a pending waitAsync promise wakes suspended observers safely" {
+    let block = must_block(4)
+    defer { let _ = block.release(1) }
+    let view = view_on_buffer(block.buffer(1), 1)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    defer queue.destroy()
+    let promise = must_promise(
+        wait_async(view, 0, AtomicsValue.integer(0), AtomicsValue.undefined(), queue),
+        "destroyed promise",
+    )
+    let manager = TaskMgr.isolated(1, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+    let entered = Completion.create()
+    defer entered.destroy()
+    let parked = Completion.create()
+    defer parked.destroy()
+
+    match scope.spawn(move || {
+        entered.complete()
+        assert_msg(promise.await_result() == WaitAsyncStatus.Abandoned, "suspended observer wakes")
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "observer spawn"),
+    }
+    let deadline = monotonic_now_ns() + 5000000000
+    assert_msg(entered.wait_until(deadline) == Ok(void), "observer entered")
+    // This task can run on the single worker only once the observer suspends.
+    match scope.spawn(move || { parked.complete() }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "marker spawn"),
+    }
+    assert_msg(parked.wait_until(deadline) == Ok(void), "observer is suspended")
+
+    promise.destroy()
+    assert_msg(manager.join(deadline), "observer exits after destroy")
+    assert_eq(block.waiter_count(), 0)
+    assert_eq(block.ref_count(), 1)
+    assert_eq(queue.len(), 0)
+}
+
+test "waitAsync handles sticky task cancellation and keeps it set" {
+    let block = must_block(4)
+    defer { let _ = block.release(1) }
+    let view = view_on_buffer(block.buffer(1), 1)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    defer queue.destroy()
+    let promise = must_promise(
+        wait_async(view, 0, AtomicsValue.integer(0), AtomicsValue.undefined(), queue),
+        "sticky cancellation promise",
+    )
+    defer promise.destroy()
+    let manager = TaskMgr.isolated(1, 8)
+    defer manager.destroy()
+    let finished = Completion.create()
+    defer finished.destroy()
+
+    match manager.spawn(move || {
+        cancel_current()
+        assert_msg(
+            promise.await_result() == WaitAsyncStatus.Abandoned,
+            "sticky cancellation abandons",
+        )
+        assert_msg(is_canceled(), "observer's cancellation stays set")
+        finished.complete()
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "observer spawn"),
+    }
+    let deadline = monotonic_now_ns() + 5000000000
+    assert_msg(finished.wait_until(deadline) == Ok(void), "canceled observer exited")
+    assert_msg(manager.join(deadline), "canceled observer joined")
+    assert_msg(promise.status() == WaitAsyncStatus.Abandoned, "promise was abandoned")
+    assert_eq(block.waiter_count(), 0)
+    assert_eq(block.ref_count(), 1)
+    assert_eq(queue.len(), 0)
+}
+
+test "abandon preserves a winning notification or deadline" {
+    let block = must_block(4)
+    defer { let _ = block.release(1) }
+    let buffer = block.buffer(1)
+    let view = view_on_buffer(buffer, 1)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    defer queue.destroy()
+    let zero = AtomicsValue.integer(0)
+    let notified = must_promise(
+        wait_async(view, 0, zero, AtomicsValue.undefined(), queue), "notify wins",
+    )
+    defer notified.destroy()
+    match buffer.notify(0, 1) {
+        Ok(woken) => assert_eq(woken, 1),
+        Err(error) => assert_msg(false, error.format()),
+    }
+    assert_msg(!notified.abandon(), "notification wins abandonment")
+    expect_fulfilled(notified.status(), WaitAsyncValue.Ok, "winning notification")
+
+    let expired = must_promise(
+        wait_async(view, 0, zero, AtomicsValue.number(2.0), queue), "deadline wins",
+    )
+    defer expired.destroy()
+    let deadline = expired.deadline_ns()
+    while monotonic_now_ns() < deadline {}
+    assert_msg(!expired.abandon(), "deadline wins abandonment")
+    expect_fulfilled(expired.status(), WaitAsyncValue.TimedOut, "winning deadline")
+
+    let jobs = queue.drain()
+    defer jobs.destroy()
+    assert_eq(jobs.len(), 2)
+    assert_eq(jobs.iter_get(0).promise_id, notified.id())
+    assert_eq(jobs.iter_get(1).promise_id, expired.id())
+    assert_eq(block.ref_count(), 1)
+}
+
+test "host jobs and queue drains settle waitAsync without a promise observer" {
+    let block = must_block(4)
+    defer { let _ = block.release(1) }
+    let buffer = block.buffer(1)
+    let view = view_on_buffer(buffer, 1)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    defer queue.destroy()
+    let zero = AtomicsValue.integer(0)
+    let notified = must_promise(
+        wait_async(view, 0, zero, AtomicsValue.undefined(), queue), "observer-free notify",
+    )
+    defer notified.destroy()
+    match buffer.notify(0, 1) {
+        Ok(woken) => assert_eq(woken, 1),
+        Err(error) => assert_msg(false, error.format()),
+    }
+    let notification = queue.drain()
+    defer notification.destroy()
+    assert_eq(notification.len(), 1)
+    assert_eq(notification.iter_get(0).promise_id, notified.id())
+    assert_eq(notification.iter_get(0).value, WaitAsyncValue.Ok)
+    expect_fulfilled(notified.status(), WaitAsyncValue.Ok, "observer-free notify status")
+    assert_eq(block.ref_count(), 1)
+
+    let expired = must_promise(
+        wait_async(view, 0, zero, AtomicsValue.number(2.0), queue), "observer-free timeout",
+    )
+    defer expired.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let pause = Completion.create()
+    defer pause.destroy()
+    while queue.len() == 0 && monotonic_now_ns() < deadline {
+        match pause.wait_until(monotonic_now_ns() + 10000000) {
+            Err(SyncErr.TimedOut) => {},
+            _ => assert_msg(false, "test pause did not time out"),
+        }
+    }
+    assert_eq(queue.len(), 1)
+    assert_eq(block.waiter_count(), 0)
+    assert_eq(block.ref_count(), 1)
+    let timeout = queue.drain()
+    defer timeout.destroy()
+    assert_eq(timeout.len(), 1)
+    assert_eq(timeout.iter_get(0).promise_id, expired.id())
+    assert_eq(timeout.iter_get(0).value, WaitAsyncValue.TimedOut)
+    expect_fulfilled(expired.status(), WaitAsyncValue.TimedOut, "observer-free timeout status")
+    let empty = queue.drain()
+    defer empty.destroy()
+    assert_eq(empty.len(), 0)
 }

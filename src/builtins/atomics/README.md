@@ -49,15 +49,15 @@ non-shared backing after converting the index and count.
 
 `Atomics.wait_async` returns `WaitAsyncResult.Synchronous` for the zero-timeout
 and expected-value-mismatch paths, or `WaitAsyncResult.Asynchronous` with a
-`WaitAsyncPromise`. The promise starts pending and is settled by `poll()` or
-`await_result()`:
+`WaitAsyncPromise`. A host job observes the waiter signal or deadline even
+when no task calls `poll()` or `await_result()`. Draining the queue also settles
+any ready waiters whose host jobs are still awaiting execution:
 
 - notify produces a fulfilled `Ok` value;
 - an elapsed deadline produces a fulfilled `TimedOut` value;
-- host cancellation or `abandon()` leaves an explicitly `Abandoned` promise
-  rather than fabricating a JavaScript rejection.
+- cancellation produces an `Abandoned` status when it wins the waiter race.
 
-Each fulfilled promise schedules exactly one `WaitAsyncCompletion` on the
-caller-provided `WaitAsyncMicrotaskQueue`. Settlement and microtask scheduling
-are serialized by the promise gate, so concurrent notify and timeout observers
-cannot settle or enqueue twice.
+Each fulfilled promise schedules one `WaitAsyncCompletion` with an ID unique
+to its queue. Destroying a pending promise attempts cancellation and wakes
+suspended observers with the winning outcome. The queue retains the state
+until the host job and suspended observers exit.

@@ -1502,6 +1502,12 @@ impl SharedWaiter {
         return wait_outcome_from_word(word)
     }
 
+    // Wait for a notification or deadline without claiming the outcome or
+    // pinning the backing block. The caller must keep the waiter alive.
+    pub fn wait_for_signal(self) -> Result[void, SyncErr] {
+        return self.completion.wait_until(self.deadline_ns)
+    }
+
     pub fn wait(self) -> WaitOutcome {
         if !self.begin_operation() {
             return wait_outcome_from_word(self.state.index_get(0))

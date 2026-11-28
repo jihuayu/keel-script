@@ -3,7 +3,8 @@
 package builtins.atomics
 
 import std.collections.{Vec}
-import std.sync.{CoMutex, Mutex}
+import std.sync.{CoMutex, Completion, SyncErr}
+import std.task.{TaskMgr, with_cancel_shield}
 
 import errors.{AtomicsError}
 import ops.{
@@ -48,50 +49,249 @@ pub struct WaitAsyncCompletion {
     pub value: WaitAsyncValue,
 }
 
-/// A deterministic microtask queue for fulfilled waitAsync promises. Draining
-/// returns the settled records in settlement order and empties the queue.
+// Keep the registry protected by one gate. Promise handles use an
+// ID to look up their state, so operations can contend with destroy safely.
+struct WaitAsyncState {
+    id: i64,
+    status: WaitAsyncStatus,
+    waiter: Option[SharedWaiter], // Held until the host job returns.
+    completion: Completion,
+    observers: i64,
+    owned: bool,
+}
+
+struct WaitAsyncQueueState {
+    next_id: i64,
+    closing: bool,
+    jobs: Vec[WaitAsyncCompletion],
+}
+
+const CANCEL_SHIELD_MS: i64 = 9223372036854775807
+
+/// Host jobs track waiter signals and deadlines. A drain also checks ready
+/// waiters so it can deliver completions before their host jobs are scheduled.
 pub struct WaitAsyncMicrotaskQueue {
-    jobs: Mutex[Vec[WaitAsyncCompletion]],
-    next_id: Mutex[i64],
+    gate: CoMutex,
+    host: TaskMgr,
+    idle: Completion,
+    state: Vec[WaitAsyncQueueState],
+    promises: Vec[WaitAsyncState],
 }
 
 impl WaitAsyncMicrotaskQueue {
     pub fn create() -> WaitAsyncMicrotaskQueue {
+        let state = Vec[WaitAsyncQueueState].with_capacity(1)
+        state.push(WaitAsyncQueueState {
+            next_id: 1,
+            closing: false,
+            jobs: Vec[WaitAsyncCompletion].new(),
+        })
         return WaitAsyncMicrotaskQueue {
-            jobs: Mutex[Vec[WaitAsyncCompletion]].create(Vec[WaitAsyncCompletion].new()),
-            next_id: Mutex[i64].create(1),
+            gate: CoMutex.create(),
+            host: TaskMgr.isolated(1, 0),
+            idle: Completion.create(),
+            state: state,
+            promises: Vec[WaitAsyncState].new(),
         }
     }
 
-    fn allocate_id(self) -> i64 {
-        return self.next_id.update(|next: i64| -> i64 { return next + 1 }) - 1
-    }
-
     pub fn enqueue(self, completion: WaitAsyncCompletion) -> void {
-        let _ = self.jobs.update(|jobs: Vec[WaitAsyncCompletion]| -> Vec[WaitAsyncCompletion] {
-            let mut next = jobs
-            next.push(completion)
-            return next
-        })
+        with_cancel_shield(CANCEL_SHIELD_MS, || {
+            self.gate.lock()
+            defer self.gate.unlock()
+            self.state.index_get(0).jobs.push(completion)
+        },
+        )
     }
 
     pub fn len(self) -> i64 {
-        return self.jobs.with_lock(|jobs: Vec[WaitAsyncCompletion]| -> i64 {
-            return jobs.len()
-        })
+        return with_cancel_shield(CANCEL_SHIELD_MS, || -> i64 {
+            self.gate.lock()
+            defer self.gate.unlock()
+            return self.state.index_get(0).jobs.len()
+        },
+        )
     }
 
     pub fn drain(self) -> Vec[WaitAsyncCompletion] {
-        return self.jobs.replace(Vec[WaitAsyncCompletion].new())
+        return with_cancel_shield(CANCEL_SHIELD_MS, || -> Vec[WaitAsyncCompletion] {
+            self.gate.lock()
+            defer self.gate.unlock()
+            for index in 0..self.promises.len() {
+                let _ = self.resolve_locked(index)
+            }
+            let mut state = self.state.index_get(0)
+            let jobs = state.jobs
+            state.jobs = Vec[WaitAsyncCompletion].new()
+            let _ = self.state.set(0, state)
+            return jobs
+        },
+        )
     }
 
     pub fn destroy(self) -> void {
-        let jobs = self.jobs.replace(Vec[WaitAsyncCompletion].new())
-        jobs.destroy()
-        let jobs_gate = self.jobs
-        let next_id = self.next_id
-        jobs_gate.destroy()
-        next_id.destroy()
+        with_cancel_shield(CANCEL_SHIELD_MS, || {
+            self.gate.lock()
+            let mut state = self.state.index_get(0)
+            state.closing = true
+            let _ = self.state.set(0, state)
+            let mut index = 0
+            while index < self.promises.len() {
+                let _ = self.abandon_locked(index)
+                let mut promise = self.promises.index_get(index)
+                promise.owned = false
+                let _ = self.promises.set(index, promise)
+                if !self.reap_locked(index) {
+                    index += 1
+                }
+            }
+            let has_work = !self.promises.is_empty()
+            self.gate.unlock()
+
+            if has_work {
+                assert_msg(self.idle.wait_until(0) == Ok(void), "waitAsync queue did not shut down")
+            }
+            let host = self.host
+            let idle = self.idle
+            let gate = self.gate
+            let promises = self.promises
+            let state_cell = self.state
+            host.destroy()
+            // A final observer signals idle before releasing the gate.
+            gate.lock()
+            gate.unlock()
+            gate.destroy()
+            idle.destroy()
+            promises.destroy()
+            state.jobs.destroy()
+            state_cell.destroy()
+        },
+        )
+    }
+
+    fn register(self, waiter: SharedWaiter) -> Result[WaitAsyncPromise, AtomicsError] {
+        return with_cancel_shield(CANCEL_SHIELD_MS, || -> Result[WaitAsyncPromise, AtomicsError] {
+            self.gate.lock()
+            defer self.gate.unlock()
+            let mut state = self.state.index_get(0)
+            if state.closing {
+                waiter.destroy()
+                return Err(AtomicsError.operation_error("Atomics.waitAsync queue is closing"))
+            }
+
+            let id = state.next_id
+            state.next_id += 1
+            let _ = self.state.set(0, state)
+            let completion = Completion.create()
+            self.promises.push(WaitAsyncState {
+                id: id,
+                status: WaitAsyncStatus.Pending,
+                waiter: Some(waiter),
+                completion: completion,
+                observers: 0,
+                owned: true,
+            })
+            let queue = self
+            match self.host.spawn(move || {
+                let interrupted = match waiter.wait_for_signal() {
+                    Ok(_) | Err(SyncErr.TimedOut) => false,
+                    Err(_) => true,
+                }
+                queue.finish_host_job(id, waiter, interrupted)
+            }) {
+                Ok(_) => { return Ok(WaitAsyncPromise {
+                    id: id,
+                    deadline: waiter.deadline_ns(),
+                    queue: self,
+                }) },
+                Err(_) => {
+                    let _ = self.promises.pop()
+                    completion.destroy()
+                    waiter.destroy()
+                    return Err(AtomicsError.operation_error("Could not start Atomics.waitAsync host job"))
+                },
+            }
+        },
+        )
+    }
+
+    fn find_locked(self, id: i64) -> i64 {
+        for index in 0..self.promises.len() {
+            if self.promises.index_get(index).id == id {
+                return index
+            }
+        }
+        return -1
+    }
+
+    fn resolve_locked(self, index: i64) -> WaitAsyncStatus {
+        let mut promise = self.promises.index_get(index)
+        if promise.status != WaitAsyncStatus.Pending {
+            return promise.status
+        }
+        let waiter = promise.waiter orelse {
+            assert_msg(false, "pending promise requires a waiter")
+            return WaitAsyncStatus.Abandoned
+        }
+        let status = match waiter.poll() {
+            WaitOutcome.Pending => { return WaitAsyncStatus.Pending },
+            WaitOutcome.Notified => WaitAsyncStatus.Fulfilled(WaitAsyncValue.Ok),
+            WaitOutcome.TimedOut => WaitAsyncStatus.Fulfilled(WaitAsyncValue.TimedOut),
+            WaitOutcome.NotEqual => WaitAsyncStatus.Fulfilled(WaitAsyncValue.NotEqual),
+            WaitOutcome.Canceled | WaitOutcome.Closed => WaitAsyncStatus.Abandoned,
+        }
+        promise.status = status
+        let _ = self.promises.set(index, promise)
+        match status {
+            WaitAsyncStatus.Fulfilled(value) => {
+                self.state.index_get(0).jobs.push(WaitAsyncCompletion {
+                    promise_id: promise.id,
+                    value: value,
+                })
+            },
+            _ => {},
+        }
+        promise.completion.complete()
+        return status
+    }
+
+    fn abandon_locked(self, index: i64) -> bool {
+        let promise = self.promises.index_get(index)
+        if promise.status != WaitAsyncStatus.Pending { return false }
+        let waiter = promise.waiter orelse { return false }
+        let canceled = waiter.cancel()
+        let _ = self.resolve_locked(index)
+        return canceled
+    }
+
+    fn finish_host_job(self, id: i64, waiter: SharedWaiter, interrupted: bool) -> void {
+        with_cancel_shield(CANCEL_SHIELD_MS, || {
+            self.gate.lock()
+            defer self.gate.unlock()
+            let index = self.find_locked(id)
+            if interrupted || self.resolve_locked(index) == WaitAsyncStatus.Pending {
+                let _ = self.abandon_locked(index)
+            }
+            let mut promise = self.promises.index_get(index)
+            promise.waiter = None
+            let _ = self.promises.set(index, promise)
+            waiter.destroy()
+            let _ = self.reap_locked(index)
+        },
+        )
+    }
+
+    fn reap_locked(self, index: i64) -> bool {
+        let promise = self.promises.index_get(index)
+        if promise.owned || promise.observers != 0 || promise.waiter.is_some() {
+            return false
+        }
+        let _ = self.promises.remove(index)
+        promise.completion.destroy()
+        if self.promises.is_empty() && self.state.index_get(0).closing {
+            self.idle.complete()
+        }
+        return true
     }
 }
 
@@ -123,61 +323,31 @@ impl WaitAsyncResult {
     }
 }
 
-const PROMISE_PENDING: i64 = 0
-const PROMISE_OK: i64 = 1
-const PROMISE_TIMED_OUT: i64 = 2
-const PROMISE_ABANDONED: i64 = 3
-const PROMISE_NOT_EQUAL: i64 = 4
-
 pub struct WaitAsyncPromise {
     id: i64,
-    gate: CoMutex,
-    status: Vec[i64],
-    scheduled: Vec[i64],
-    waiter: Vec[SharedWaiter],
-    has_waiter: Vec[i64],
+    deadline: i64,
     queue: WaitAsyncMicrotaskQueue,
 }
 
 impl WaitAsyncPromise {
-    fn create(waiter: SharedWaiter, queue: WaitAsyncMicrotaskQueue) -> WaitAsyncPromise {
-        let id = queue.allocate_id()
-        let status = Vec[i64].with_capacity(1)
-        status.push(PROMISE_PENDING)
-        let scheduled = Vec[i64].with_capacity(1)
-        scheduled.push(0)
-        let waiter_slot = Vec[SharedWaiter].with_capacity(1)
-        waiter_slot.push(waiter)
-        let has_waiter = Vec[i64].with_capacity(1)
-        has_waiter.push(1)
-        return WaitAsyncPromise {
-            id: id,
-            gate: CoMutex.create(),
-            status: status,
-            scheduled: scheduled,
-            waiter: waiter_slot,
-            has_waiter: has_waiter,
-            queue: queue,
-        }
-    }
-
     pub fn id(self) -> i64 {
         return self.id
     }
 
     pub fn deadline_ns(self) -> i64 {
-        self.gate.lock()
-        defer self.gate.unlock()
-        if self.has_waiter.index_get(0) == 0 {
-            return 0
-        }
-        return self.waiter.index_get(0).deadline_ns()
+        return self.deadline
     }
 
     pub fn status(self) -> WaitAsyncStatus {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return self.status_locked()
+        let queue = self.queue
+        return with_cancel_shield(CANCEL_SHIELD_MS, || -> WaitAsyncStatus {
+            queue.gate.lock()
+            defer queue.gate.unlock()
+            let index = queue.find_locked(self.id)
+            if index < 0 { return WaitAsyncStatus.Abandoned }
+            return queue.promises.index_get(index).status
+        },
+        )
     }
 
     pub fn is_pending(self) -> bool {
@@ -198,148 +368,89 @@ impl WaitAsyncPromise {
         }
     }
 
-    /// Poll the backing waiter. This detects both notification and an elapsed
-    /// timeout deadline and schedules at most one microtask completion.
     pub fn poll(self) -> WaitAsyncStatus {
-        self.gate.lock()
-        let initial = self.status_locked()
-        if initial != WaitAsyncStatus.Pending || self.has_waiter.index_get(0) == 0 {
-            self.gate.unlock()
-            return initial
-        }
-        let waiter = self.waiter.index_get(0)
-        self.gate.unlock()
-
-        let outcome = waiter.poll()
-
-        self.gate.lock()
-        if self.status.index_get(0) == PROMISE_PENDING {
-            self.settle_outcome_locked(outcome)
-        }
-        let current = self.status_locked()
-        self.gate.unlock()
-        return current
+        let queue = self.queue
+        return with_cancel_shield(CANCEL_SHIELD_MS, || -> WaitAsyncStatus {
+            queue.gate.lock()
+            defer queue.gate.unlock()
+            let index = queue.find_locked(self.id)
+            if index < 0 { return WaitAsyncStatus.Abandoned }
+            return queue.resolve_locked(index)
+        },
+        )
     }
 
-    /// Block the observing job until notify or timeout wins. Terminal
-    /// settlement still becomes visible through the microtask queue.
+    fn begin_await(self) -> (WaitAsyncStatus, Option[Completion]) {
+        let queue = self.queue
+        return with_cancel_shield(CANCEL_SHIELD_MS, || -> (WaitAsyncStatus, Option[Completion]) {
+            queue.gate.lock()
+            defer queue.gate.unlock()
+            let index = queue.find_locked(self.id)
+            if index < 0 { return (WaitAsyncStatus.Abandoned, None) }
+            let mut promise = queue.promises.index_get(index)
+            if promise.status != WaitAsyncStatus.Pending { return (promise.status, None) }
+            promise.observers += 1
+            let _ = queue.promises.set(index, promise)
+            return (promise.status, Some(promise.completion))
+        },
+        )
+    }
+
+    /// The completion remains live until every suspended observer returns.
     pub fn await_result(self) -> WaitAsyncStatus {
-        self.gate.lock()
-        let initial = self.status_locked()
-        if initial != WaitAsyncStatus.Pending || self.has_waiter.index_get(0) == 0 {
-            self.gate.unlock()
-            return initial
+        let queue = self.queue
+        let (initial, completion) = self.begin_await()
+        let signal = completion orelse { return initial }
+        let interrupted = match signal.wait_until(0) {
+            Ok(_) => false,
+            Err(_) => true,
         }
-        let waiter = self.waiter.index_get(0)
-        self.gate.unlock()
-
-        let outcome = waiter.wait()
-
-        self.gate.lock()
-        if self.status.index_get(0) == PROMISE_PENDING {
-            self.settle_outcome_locked(outcome)
-        }
-        let current = self.status_locked()
-        self.gate.unlock()
-        return current
+        return with_cancel_shield(CANCEL_SHIELD_MS, || -> WaitAsyncStatus {
+            queue.gate.lock()
+            defer queue.gate.unlock()
+            let index = queue.find_locked(self.id)
+            if interrupted {
+                let _ = queue.abandon_locked(index)
+            }
+            let mut promise = queue.promises.index_get(index)
+            promise.observers -= 1
+            let _ = queue.promises.set(index, promise)
+            let _ = queue.reap_locked(index)
+            return promise.status
+        },
+        )
     }
 
     pub fn abandon(self) -> bool {
-        self.gate.lock()
-        if self.status.index_get(0) != PROMISE_PENDING {
-            self.gate.unlock()
-            return false
-        }
-        let _ = self.status.set(0, PROMISE_ABANDONED)
-        let waiter = if self.has_waiter.index_get(0) != 0 {
-            self.waiter.index_get(0)
-        } else {
-            self.gate.unlock()
-            return true
-        }
-        self.gate.unlock()
-        let _ = waiter.cancel()
-        return true
+        let queue = self.queue
+        return with_cancel_shield(CANCEL_SHIELD_MS, || -> bool {
+            queue.gate.lock()
+            defer queue.gate.unlock()
+            let index = queue.find_locked(self.id)
+            if index < 0 {
+                return false
+            }
+            return queue.abandon_locked(index)
+        },
+        )
     }
 
-    /// Release the waiter's backing reference. A still-pending promise is
-    /// abandoned rather than falsely fulfilled.
+    /// Release the owner's reference. A pending waiter is canceled unless
+    /// notification or deadline expiry won first.
     pub fn destroy(self) -> void {
-        self.gate.lock()
-        if self.status.index_get(0) == PROMISE_PENDING {
-            let _ = self.status.set(0, PROMISE_ABANDONED)
-        }
-        let has_waiter = self.has_waiter.index_get(0) != 0
-        if has_waiter {
-            let _ = self.has_waiter.set(0, 0)
-        }
-        let waiter = if has_waiter {
-            self.waiter.index_get(0)
-        } else {
-            self.gate.unlock()
-            return
-        }
-        self.gate.unlock()
-
-        waiter.destroy()
-        let gate = self.gate
-        let status = self.status
-        let scheduled = self.scheduled
-        let waiters = self.waiter
-        let has_waiters = self.has_waiter
-        gate.destroy()
-        status.destroy()
-        scheduled.destroy()
-        waiters.destroy()
-        has_waiters.destroy()
-    }
-
-    fn status_locked(self) -> WaitAsyncStatus {
-        let code = self.status.index_get(0)
-        if code == PROMISE_OK {
-            return WaitAsyncStatus.Fulfilled(WaitAsyncValue.Ok)
-        }
-        if code == PROMISE_TIMED_OUT {
-            return WaitAsyncStatus.Fulfilled(WaitAsyncValue.TimedOut)
-        }
-        if code == PROMISE_ABANDONED {
-            return WaitAsyncStatus.Abandoned
-        }
-        if code == PROMISE_NOT_EQUAL {
-            return WaitAsyncStatus.Fulfilled(WaitAsyncValue.NotEqual)
-        }
-        return WaitAsyncStatus.Pending
-    }
-
-    fn settle_outcome_locked(self, outcome: WaitOutcome) -> void {
-        match outcome {
-            WaitOutcome.Notified => self.settle_value_locked(WaitAsyncValue.Ok),
-            WaitOutcome.TimedOut => self.settle_value_locked(WaitAsyncValue.TimedOut),
-            WaitOutcome.NotEqual => self.settle_value_locked(WaitAsyncValue.NotEqual),
-            WaitOutcome.Canceled => {
-                let _ = self.status.set(0, PROMISE_ABANDONED)
-            },
-            WaitOutcome.Closed => {
-                let _ = self.status.set(0, PROMISE_ABANDONED)
-            },
-            WaitOutcome.Pending => {},
-        }
-    }
-
-    fn settle_value_locked(self, value: WaitAsyncValue) -> void {
-        let code = match value {
-            WaitAsyncValue.Ok => PROMISE_OK,
-            WaitAsyncValue.TimedOut => PROMISE_TIMED_OUT,
-            WaitAsyncValue.NotEqual => PROMISE_NOT_EQUAL,
-        }
-        let _ = self.status.set(0, code)
-        if self.scheduled.index_get(0) == 0 {
-            let _ = self.scheduled.set(0, 1)
-            self.queue.enqueue(WaitAsyncCompletion {
-                promise_id: self.id,
-                value: value,
-            })
-        }
+        let queue = self.queue
+        with_cancel_shield(CANCEL_SHIELD_MS, || {
+            queue.gate.lock()
+            defer queue.gate.unlock()
+            let index = queue.find_locked(self.id)
+            if index < 0 { return }
+            let _ = queue.abandon_locked(index)
+            let mut promise = queue.promises.index_get(index)
+            promise.owned = false
+            let _ = queue.promises.set(index, promise)
+            let _ = queue.reap_locked(index)
+        },
+        )
     }
 }
 
@@ -383,7 +494,7 @@ impl Atomics {
         }
         return match async_wait {
             AsyncWait.Pending(waiter) => {
-                Ok(WaitAsyncResult.Asynchronous(WaitAsyncPromise.create(waiter, queue)))
+                Ok(WaitAsyncResult.Asynchronous(try queue.register(waiter)))
             },
             AsyncWait.NotEqual => {
                 Ok(WaitAsyncResult.Synchronous(WaitAsyncValue.NotEqual))
