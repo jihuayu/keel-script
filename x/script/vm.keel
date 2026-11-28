@@ -1160,34 +1160,71 @@ impl RegisterVm {
         return Ok(IterStepResult { value: value, done: false })
     }
 
-    pub fn close_iterator(self, iter: ScriptValue) -> Result[void, ScriptError] {
-        if iter.is_undefined() { return Ok(void) }
+    fn call_iterator_return(self, iter: ScriptValue) -> Result[Option[ScriptValue], ScriptError] {
+        if iter.is_undefined() { return Ok(None) }
         let method = try self.get_prop_fast_or_slow(iter, ATOM_RETURN, -1)
-        if method.is_nullish() { return Ok(void) }
+        if method.is_nullish() { return Ok(None) }
         let empty = Vec[ScriptValue].new()
         defer empty.destroy()
-        let result = try self.call_value(method, iter, empty)
-        if !result.is_object() {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator return result is not an object"))
+        return Ok(Some(try self.call_value(method, iter, empty)))
+    }
+
+    fn check_iterator_close(self, result: Result[Option[ScriptValue], ScriptError], preserve_throw: bool) -> Result[void, ScriptError] {
+        match result {
+            Err(err) => {
+                if !preserve_throw || err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                    return Err(err)
+                }
+            },
+            Ok(closed) => {
+                if !preserve_throw {
+                    if let Some(value) = closed {
+                        if !value.is_object() {
+                            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator return result is not an object"))
+                        }
+                    }
+                }
+            },
         }
         return Ok(void)
     }
 
-    fn close_iterator_on_unwind(self, frame: ExecFrame, reg: u16, completion: FrameCompletion) -> Result[void, ScriptError] {
+    pub fn close_iterator(self, iter: ScriptValue) -> Result[void, ScriptError] {
+        return self.check_iterator_close(self.call_iterator_return(iter), false)
+    }
+
+    fn close_iterator_on_unwind(self, frame: ExecFrame, handler: TryEntry, completion: FrameCompletion) -> Result[Option[ScriptValue], ScriptError] {
         let roots = self.realm.pinned_roots
+        let mut preserve_throw = false
         match completion {
             FrameCompletion.Return(value) => { roots.push(value) },
-            FrameCompletion.Throw(err) => { roots.push(err.thrown) },
+            FrameCompletion.Throw(err) => { roots.push(err.thrown); preserve_throw = true },
             FrameCompletion.Jump(_) => { roots.push(ScriptValue.undefined()) },
         }
         defer { let _ = roots.pop() }
-        return self.close_iterator(self.reg_stack.iter_get(frame.base_reg + (reg as i64)))
+        let iterator = self.reg_stack.iter_get(frame.base_reg + (handler.iterator_reg as i64))
+        match self.call_iterator_return(iterator) {
+            Ok(closed) => {
+                if handler.iterator_is_async { return Ok(closed) }
+                try self.check_iterator_close(Ok(closed), preserve_throw)
+            },
+            Err(err) => { try self.check_iterator_close(Err(err), preserve_throw) },
+        }
+        return Ok(None)
+    }
+
+    fn suspend_iterator_close(self, frame: ExecFrame, depth: i64, completion: FrameCompletion, awaited: ScriptValue) -> StepSignal {
+        let work = DisposeWork {
+            target: frame.dispose_stack.len(), after: DisposeAfter.CloseIterator(completion),
+            error: None, has_awaited: true,
+        }
+        return self.suspend_frame(frame, depth, SUSP_AWAIT, awaited, Some(work))
     }
 
     fn enter_finally(self, stack: Vec[TryEntry], handler: TryEntry, completion: FrameCompletion) -> i64 {
         stack.push(TryEntry {
-            catch_pc: -1, finally_pc: -1, catch_reg: 0, iterator_reg: 65535, dispose_base: handler.dispose_base,
-            pending: Some(completion),
+            catch_pc: -1, finally_pc: -1, catch_reg: 0, iterator_reg: 65535,
+            iterator_is_async: false, dispose_base: handler.dispose_base, pending: Some(completion),
         })
         return handler.finally_pc
     }
@@ -1294,6 +1331,21 @@ impl RegisterVm {
         return self.realm.globals.get(atom as i64)
     }
 
+    fn resume_disposal_work(self, mut work: DisposeWork, value: ScriptValue, rejected: bool) -> Result[DisposeWork, ScriptError] {
+        if let DisposeAfter.CloseIterator(completion) = work.after {
+            let preserve_throw = match completion { FrameCompletion.Throw(_) => true, _ => false }
+            let checked = if rejected {
+                self.check_iterator_close(Err(self.error_from_js_val(value)), preserve_throw)
+            } else {
+                self.check_iterator_close(Ok(Some(value)), preserve_throw)
+            }
+            if let Err(err) = checked { work.error = Some(err) }
+        } else if rejected {
+            work.error = Some(try self.combine_disposal_error(self.error_from_js_val(value), work.error))
+        }
+        return Ok(work)
+    }
+
     fn exec_loop(self, mut frame: ExecFrame, resume_mode: u8, resume_val: ScriptValue, resumed_disposal: Option[DisposeWork]) -> Result[StepSignal, ScriptError] {
         let cur_depth = self.depth()
         if cur_depth >= self.realm.counter(CNT_MAX_DEPTH) {
@@ -1322,12 +1374,9 @@ impl RegisterVm {
         let mut pending_err: Option[ScriptError] = None
         let mut disposal = resumed_disposal
         if let Some(work) = resumed_disposal {
-            if resume_mode == 2 {
-                let mut updated = work
-                match self.combine_disposal_error(self.error_from_js_val(resume_val), work.error) {
-                    Ok(err) => { updated.error = Some(err); disposal = Some(updated) },
-                    Err(fatal) => { pending_err = Some(fatal); disposal = None },
-                }
+            match self.resume_disposal_work(work, resume_val, resume_mode == 2) {
+                Ok(updated) => { disposal = Some(updated) },
+                Err(fatal) => { pending_err = Some(fatal); disposal = None },
             }
         } else if resume_mode == 2 {
             pending_err = Some(self.error_from_js_val(resume_val))
@@ -1339,18 +1388,20 @@ impl RegisterVm {
             if let Some(saved_work) = disposal {
                 let mut work = saved_work
                 disposal = None
-                match self.dispose_to(frame.dispose_stack, work) {
-                    Ok(progress) => {
-                        work = progress.work
-                        if let Some(awaited) = progress.awaited {
-                            return Ok(self.suspend_frame(frame, cur_depth, SUSP_AWAIT, awaited, Some(work)))
-                        }
-                    },
-                    Err(fatal) => {
-                        self.set_depth(cur_depth)
-                        self.cleanup_frame_stack(base, frame)
-                        return Err(fatal)
-                    },
+                if frame.dispose_stack.len() > work.target {
+                    match self.dispose_to(frame.dispose_stack, work) {
+                        Ok(progress) => {
+                            work = progress.work
+                            if let Some(awaited) = progress.awaited {
+                                return Ok(self.suspend_frame(frame, cur_depth, SUSP_AWAIT, awaited, Some(work)))
+                            }
+                        },
+                        Err(fatal) => {
+                            self.set_depth(cur_depth)
+                            self.cleanup_frame_stack(base, frame)
+                            return Err(fatal)
+                        },
+                    }
                 }
                 match work.after {
                     DisposeAfter.Continue => { pending_err = work.error },
@@ -1363,9 +1414,12 @@ impl RegisterVm {
                                 let handler = frame.try_stack.iter_get(frame.try_stack.len() - 1)
                                 let _ = frame.try_stack.pop()
                                 if handler.iterator_reg != 65535 {
-                                    if let Err(err) = self.close_iterator_on_unwind(frame, handler.iterator_reg, completion) {
-                                        pending_err = Some(err)
-                                        continue
+                                    match self.close_iterator_on_unwind(frame, handler, completion) {
+                                        Ok(Some(awaited)) => {
+                                            return Ok(self.suspend_iterator_close(frame, cur_depth, completion, awaited))
+                                        },
+                                        Ok(None) => {},
+                                        Err(err) => { pending_err = Some(err); continue },
                                     }
                                 }
                                 if handler.finally_pc >= 0 {
@@ -1389,11 +1443,13 @@ impl RegisterVm {
                     DisposeAfter.Handle(handler) => {
                         if let Some(err) = work.error {
                             if handler.iterator_reg != 65535 {
-                                if let Err(close_err) = self.close_iterator_on_unwind(frame, handler.iterator_reg, FrameCompletion.Throw(err)) {
-                                    if close_err.kind == ScriptErrKind.FuelExhausted || close_err.kind == ScriptErrKind.MemoryQuotaExceeded {
-                                        pending_err = Some(close_err)
-                                        continue
-                                    }
+                                let completion = FrameCompletion.Throw(err)
+                                match self.close_iterator_on_unwind(frame, handler, completion) {
+                                    Ok(Some(awaited)) => {
+                                        return Ok(self.suspend_iterator_close(frame, cur_depth, completion, awaited))
+                                    },
+                                    Ok(None) => {},
+                                    Err(close_err) => { pending_err = Some(close_err); continue },
                                 }
                             }
                             if handler.catch_pc >= 0 {
@@ -1411,6 +1467,7 @@ impl RegisterVm {
                                         finally_pc: handler.finally_pc,
                                         catch_reg: 0,
                                         iterator_reg: 65535,
+                                        iterator_is_async: false,
                                         dispose_base: handler.dispose_base,
                                         pending: None,
                                     })
@@ -1422,6 +1479,16 @@ impl RegisterVm {
                             } else {
                                 pending_err = Some(err)
                             }
+                        }
+                    },
+                    DisposeAfter.CloseIterator(completion) => {
+                        if let Some(err) = work.error {
+                            pending_err = Some(err)
+                        } else if let FrameCompletion.Throw(err) = completion {
+                            pending_err = Some(err)
+                        } else {
+                            disposal = Some(self.dispose_before_completion(frame, completion))
+                            continue
                         }
                     },
                     DisposeAfter.Propagate => {
@@ -2040,6 +2107,7 @@ impl RegisterVm {
             } else if op == OP_PUSH_ITER_CLOSE {
                 frame.try_stack.push(TryEntry {
                     catch_pc: -1, finally_pc: -1, catch_reg: 0, iterator_reg: ins.a,
+                    iterator_is_async: ins.b != 65535 && self.reg_stack.iter_get(rb).payload != 0,
                     dispose_base: frame.dispose_stack.len(), pending: None,
                 })
             } else if op == OP_PUSH_TRY {
@@ -2050,6 +2118,7 @@ impl RegisterVm {
                     finally_pc: finally_pc,
                     catch_reg: ins.a,
                     iterator_reg: 65535,
+                    iterator_is_async: false,
                     dispose_base: frame.dispose_stack.len(),
                     pending: None,
                 })

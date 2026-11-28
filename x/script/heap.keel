@@ -177,6 +177,7 @@ pub struct TryEntry {
     pub finally_pc: i64,
     pub catch_reg: u16,
     pub iterator_reg: u16,
+    pub iterator_is_async: bool,
     pub dispose_base: i64,
     pub pending: Option[FrameCompletion],
 }
@@ -191,6 +192,7 @@ pub struct DisposeEntry {
 pub enum DisposeAfter {
     Continue,
     Complete(FrameCompletion),
+    CloseIterator(FrameCompletion),
     Handle(TryEntry),
     Propagate,
 }
@@ -1080,7 +1082,11 @@ impl Realm {
             }
             if let Some(disposal) = sp.dispose_work {
                 if let Some(err) = disposal.error { self.push_mark_val(work, err.thrown) }
-                if let DisposeAfter.Complete(completion) = disposal.after { self.trace_completion(work, completion) }
+                match disposal.after {
+                    DisposeAfter.Complete(completion) => { self.trace_completion(work, completion) },
+                    DisposeAfter.CloseIterator(completion) => { self.trace_completion(work, completion) },
+                    _ => {},
+                }
             }
             self.trace_try_stack(work, sp.try_stack)
             self.trace_dispose_stack(work, sp.dispose_stack)

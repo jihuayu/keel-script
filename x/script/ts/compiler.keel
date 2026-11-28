@@ -982,7 +982,8 @@ impl ModuleCompiler {
 
             let outer_try_depth = self.active_frames.iter_get(self.top_idx()).try_depth
             if closes_iterator {
-                let _ = self.emit(OP_PUSH_ITER_CLOSE, iter_reg, 0, 0, 0, st.offset)
+                let async_flag: u16 = if st.is_for_await { async_reg } else { 65535 }
+                let _ = self.emit(OP_PUSH_ITER_CLOSE, iter_reg, async_flag, 0, 0, st.offset)
                 self.set_try_depth(outer_try_depth + 1)
             }
 
