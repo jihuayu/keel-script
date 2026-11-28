@@ -53,12 +53,18 @@ impl Atomics {
         view: TypedArrayView,
         index: AtomicsValue,
         value: AtomicsValue,
-    ) -> Result[i64, AtomicsError] {
+    ) -> Result[AtomicsValue, AtomicsError] {
         let access = try atomic_access(view, index, false)
-        let converted = try coerce_operand(view.kind, value)
+        let (converted, raw) = if view.kind.is_bigint() {
+            let integer = try coerce_operand(view.kind, value)
+            (AtomicsValue.bigint(integer), integer)
+        } else {
+            let number = try value.to_integer_or_infinity()
+            (AtomicsValue.number(number), number_to_unsigned(number, access.width * 8))
+        }
         match view.backing {
             AtomicBacking.Shared(buffer) => {
-                match buffer.store(access.offset, converted, access.width) {
+                match buffer.store(access.offset, raw, access.width) {
                     Ok(_) => {},
                     Err(error) => {
                         return Err(shared_memory_error(error))
@@ -66,7 +72,7 @@ impl Atomics {
                 }
             },
             AtomicBacking.Exclusive(exclusive) => {
-                exclusive.write_word(access.offset, access.width, converted)
+                exclusive.write_word(access.offset, access.width, raw)
             },
             AtomicBacking.Empty => {
                 return Err(AtomicsError.type_error("Atomics backing store is unavailable"))
@@ -237,22 +243,8 @@ pub fn coerce_operand(kind: TypedArrayKind, value: AtomicsValue) -> Result[i64, 
             )),
         }
     }
-    if value.is_bigint() {
-        return Err(AtomicsError.type_error(
-            "Cannot mix BigInt and other types in Atomics",
-        ))
-    }
     let integer = try value.to_integer_or_infinity()
-    if is_nan(integer) {
-        return Ok(0)
-    }
-    if is_inf(integer) {
-        return Ok(0)
-    }
-    if integer >= -9223372036854775808.0 && integer <= 9223372036854775807.0 {
-        return Ok(integer as i64)
-    }
-    return Ok(number_to_unsigned(integer, 64))
+    return Ok(number_to_unsigned(integer, kind.bytes_per_element() * 8))
 }
 
 fn fetch_rmw(

@@ -7,6 +7,7 @@ import std.math.{abs_f64, is_inf, is_nan}
 import errors.{AtomicsError}
 
 extern "c" fn strtod(text: String, endptr: usize) -> f64
+extern "c" fn trunc(value: f64) -> f64
 extern "c" fn fmod(numerator: f64, denominator: f64) -> f64
 
 pub const JS_MAX_SAFE_INTEGER: f64 = 9007199254740991.0
@@ -175,14 +176,18 @@ pub fn number_to_unsigned(value: f64, width: i64) -> i64 {
         return 0
     }
     let modulus = pow2_float(width)
-    let mut remainder = unsafe { fmod(value, modulus) }
-    if remainder < 0.0 {
-        remainder += modulus
+    let remainder = unsafe { trunc(fmod(value, modulus)) }
+    if width == 64 {
+        if remainder >= 9223372036854775808.0 {
+            return (remainder - modulus) as i64
+        }
+        if remainder < -9223372036854775808.0 {
+            return (remainder + modulus) as i64
+        }
+        return remainder as i64
     }
-    if width == 64 && remainder >= 9223372036854775808.0 {
-        return (remainder - 18446744073709551616.0) as i64
-    }
-    return remainder as i64
+    let integer = remainder as i64
+    return if integer < 0 { integer + modulus as i64 } else { integer }
 }
 
 fn pow2_float(width: i64) -> f64 {
