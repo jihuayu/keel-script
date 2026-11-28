@@ -238,14 +238,17 @@ impl ClassParser {
             let mut digits = 0
             while self.peek() != 125 {
                 let digit = hex_value(self.peek())
-                if digit < 0 || digits >= 6 {
+                if digit < 0 {
                     return Err(self.fail(ParseErrorKind.InvalidEscape))
                 }
                 value = (value << 4) | digit
+                if value > 0x10ffff {
+                    return Err(self.fail(ParseErrorKind.InvalidEscape))
+                }
                 digits += 1
                 self.advance(1)
             }
-            if digits == 0 || value > 0x10ffff {
+            if digits == 0 {
                 return Err(self.fail(ParseErrorKind.InvalidEscape))
             }
             self.advance(1)

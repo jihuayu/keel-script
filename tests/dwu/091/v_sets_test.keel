@@ -395,6 +395,10 @@ test "character escapes and ranges" {
     require_code(astral, 0x1f600, true, "astral range first")
     require_code(astral, 0x1f64f, true, "astral range last")
 
+    let zero_padded = must_parse("[\\u{0000041}]", "v")
+    defer zero_padded.destroy()
+    require_code(zero_padded, 0x41, true, "zero-padded Unicode escape")
+
     let surrogate_pair = must_parse("[\\uD83D\\uDE00]", "v")
     defer surrogate_pair.destroy()
     require_code(surrogate_pair, 0x1f600, true, "surrogate pair escape")
@@ -448,6 +452,8 @@ test "code point Unicode properties" {
     require_code(not_ascii, 0x41, false, "ASCII complement member")
     require_code(not_ascii, 0x80, true, "ASCII complement nonmember")
 
+    expect_error("[\\p{ascii}]", "v", ParseErrorKind.InvalidProperty, "lowercase binary property")
+
     let upper = must_parse("[\\p{gc=Lu}]", "v")
     defer upper.destroy()
     require_code(upper, 0x41, true, "Lu member")
@@ -479,6 +485,23 @@ test "code point Unicode properties" {
     let todhri = must_parse("[\\p{sc=Todhri}]", "v")
     defer todhri.destroy()
     require_code(todhri, 0x105c0, true, "Unicode 16 Todhri script")
+
+    let latin = must_parse("[\\p{Script=Latn}]", "v")
+    defer latin.destroy()
+    require_code(latin, 0x41, true, "script alias")
+    expect_error(
+        "[\\p{Script=latn}]",
+        "v",
+        ParseErrorKind.InvalidProperty,
+        "lowercase script value",
+    )
+    expect_error("[\\p{gc=lu}]", "v", ParseErrorKind.InvalidProperty, "lowercase GC value")
+    expect_error(
+        "[\\p{Grapheme_Cluster_Break=Alphabetic}]",
+        "v",
+        ParseErrorKind.InvalidProperty,
+        "non-ECMAScript enumerated property",
+    )
 
     let not_upper = must_parse("[\\P{gc=Lu}]", "v")
     defer not_upper.destroy()
@@ -622,6 +645,13 @@ test "iv canonicalization and closure" {
     if !string_fold.contains_string_caseless("ẞx") {
         assert_msg(false, "string query canonicalization")
     }
+
+    let string_closure = must_parse("[\\q{Ab}]", "iv").case_fold_closure()
+    defer string_closure.destroy()
+    require_string(string_closure, "ab", true, "string closure canonical")
+    require_string(string_closure, "Ab", true, "string closure first preimage")
+    require_string(string_closure, "aB", true, "string closure second preimage")
+    require_string(string_closure, "AB", true, "string closure combined preimages")
 }
 
 test "iv set operations and property folding" {

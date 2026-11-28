@@ -10,7 +10,7 @@ package regexp.v_sets
 import std.collections.{Vec}
 
 import casefold.{FOLD_RUN_COUNT, fold_run_at, simple_fold, simple_fold_string}
-import codepoints.{compare_text, count, scalar_at, text_less}
+import codepoints.{byte_len, compare_text, count, from_code_points, scalar_at, text_less}
 
 pub const CODE_POINT_MAX: i64 = 0x10ffff
 
@@ -542,6 +542,60 @@ impl ClassSet {
         }
     }
 
+    fn append_preimage_code_points(output: Vec[i64], target: i64) -> void {
+        output.push(target)
+        let mut index = 0
+        while index < FOLD_RUN_COUNT {
+            let run = fold_run_at(index)
+            let mapped_first = run.first + run.delta
+            let mapped_last = run.last + run.delta
+            if target >= mapped_first && target <= mapped_last {
+                let preimage = target - run.delta
+                if preimage != target {
+                    output.push(preimage)
+                }
+            }
+            index += 1
+        }
+    }
+
+    fn append_closure_strings(output: Vec[String], canonical: String) -> void {
+        let mut variants = Vec[String].with_capacity(4)
+        variants.push("")
+        let mut position = 0
+        while position < byte_len(canonical) {
+            let scalar = scalar_at(canonical, position)
+            if scalar.width <= 0 {
+                break
+            }
+            let preimages = Vec[i64].with_capacity(4)
+            ClassSet.append_preimage_code_points(preimages, scalar.code)
+            let next = Vec[String].with_capacity(variants.len() * preimages.len())
+            let mut variant_index = 0
+            while variant_index < variants.len() {
+                let prefix = variants.iter_get(variant_index)
+                let mut preimage_index = 0
+                while preimage_index < preimages.len() {
+                    let codes = Vec[i64].with_capacity(1)
+                    codes.push(preimages.iter_get(preimage_index))
+                    next.push(prefix ++ from_code_points(codes))
+                    preimage_index += 1
+                }
+                variant_index += 1
+            }
+            variants.destroy()
+            preimages.destroy()
+            variants = next
+            position += scalar.width
+        }
+        let mut index = 0
+        while index < variants.len() {
+            output.push("" ++ variants.iter_get(index))
+            index += 1
+        }
+        variants.destroy()
+    }
+
     pub fn case_fold_closure(self) -> ClassSet {
         let canonical = self.case_fold()
         let ranges = Vec[SetRange].with_capacity(
@@ -564,10 +618,10 @@ impl ClassSet {
             )
             index += 1
         }
-        let strings = Vec[String].with_capacity(canonical.strings.len())
+        let strings = Vec[String].with_capacity(canonical.strings.len() * 4)
         index = 0
         while index < canonical.strings.len() {
-            strings.push("" ++ canonical.strings.iter_get(index))
+            ClassSet.append_closure_strings(strings, canonical.strings.iter_get(index))
             index += 1
         }
         canonical.destroy()

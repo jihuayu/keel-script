@@ -4,11 +4,14 @@ package regexp.v_sets
 
 import std.collections.{Vec}
 import std.unicode.properties.{
-    PropertyKind, canonical_value, property, property_kind, ranges, string_sequence,
-    string_sequence_count,
+    ranges, string_sequence, string_sequence_count,
 }
 
 import codepoints.{byte_len, find_byte, slice}
+import property_aliases.{
+    canonical_explicit_property, is_binary_property_name, is_general_category_value,
+    is_script_value, is_string_property_name,
+}
 import sets.{ClassSet, SetRange, from_parts}
 
 pub enum PropertyError {
@@ -60,10 +63,7 @@ fn strings_for(property_name: String) -> Option[ClassSet] {
 }
 
 pub fn is_property_of_strings(name: String) -> bool {
-    let kind = property_kind(name) orelse {
-        return false
-    }
-    return kind == PropertyKind.String
+    return is_string_property_name(name)
 }
 
 pub fn lone_property(
@@ -71,7 +71,7 @@ pub fn lone_property(
     negated: bool,
     ignore_case: bool,
 ) -> Result[ClassSet, PropertyError] {
-    if canonical_value("General_Category", name) != None {
+    if is_general_category_value(name) {
         let set = ranges_for("General_Category", name) orelse {
             return Err(PropertyError.InvalidValue)
         }
@@ -79,11 +79,7 @@ pub fn lone_property(
         return Ok(folded)
     }
 
-    let resolved = property(name) orelse {
-        return Err(PropertyError.Unknown)
-    }
-    let kind = resolved.kind()
-    if kind == PropertyKind.String {
+    if is_string_property_name(name) {
         if negated {
             return Err(PropertyError.StringPropertyComplement)
         }
@@ -93,7 +89,8 @@ pub fn lone_property(
         let folded = if ignore_case { set.case_fold() } else { set }
         return Ok(folded)
     }
-    if kind == PropertyKind.Binary {
+
+    if is_binary_property_name(name) {
         let set = ranges_for(name, "Yes") orelse {
             return Err(PropertyError.InvalidValue)
         }
@@ -109,13 +106,17 @@ pub fn explicit_property(
     negated: bool,
     ignore_case: bool,
 ) -> Result[ClassSet, PropertyError] {
-    let kind = property_kind(name) orelse {
-        return Err(PropertyError.Unknown)
-    }
-    if kind != PropertyKind.Enumerated && kind != PropertyKind.ScriptExtensions {
+    let canonical_name = canonical_explicit_property(name) orelse {
         return Err(PropertyError.InvalidExplicitProperty)
     }
-    let set = ranges_for(name, value) orelse {
+    if canonical_name == "General_Category" {
+        if !is_general_category_value(value) {
+            return Err(PropertyError.InvalidValue)
+        }
+    } else if !is_script_value(value) {
+        return Err(PropertyError.InvalidValue)
+    }
+    let set = ranges_for(canonical_name, value) orelse {
         return Err(PropertyError.InvalidValue)
     }
     let folded = if ignore_case { set.case_fold() } else { set }
