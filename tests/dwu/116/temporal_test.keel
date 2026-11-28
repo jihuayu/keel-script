@@ -209,7 +209,39 @@ fn test_reverse_calendar_differences() -> void {
         assert_msg(false, err.format())
         return
     }
-    assert_eq(date_since_forward.to_string(), "-P1M")
+    assert_eq(date_since_forward.to_string(), "-P29D")
+    let date_until_forward = date_end.until_with_largest(
+        date_start,
+        DurationUnit.Month,
+    ) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(date_until_forward.to_string(), "P29D")
+
+    let january = PlainDate.from_string("2024-01-15") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let march = PlainDate.from_string("2024-03-14") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let since_march = january.since_with_largest(march, DurationUnit.Month) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(since_march.to_string(), "-P1M28D")
+
+    let next_year = PlainDate.from_string("2025-02-28") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let since_next_year = date_start.since_with_largest(next_year, DurationUnit.Year) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(since_next_year.to_string(), "-P11M30D")
 
     let start = PlainDateTime.from_string("2024-02-29T10:00") catch |err| {
         assert_msg(false, err.format())
@@ -244,6 +276,11 @@ fn test_reverse_calendar_differences() -> void {
         return
     }
     assert_eq(same_clock_since.to_string(), "P29D")
+    let month_end_since = same_clock.since_with_largest(start, DurationUnit.Month) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(month_end_since.to_string(), "-P29D")
 }
 
 fn test_plain_ranges() -> void {

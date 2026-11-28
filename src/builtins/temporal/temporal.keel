@@ -1595,24 +1595,17 @@ fn date_until_duration(start: PlainDate, end: PlainDate,
     )
     if largest_code == 0 || largest_code == 1 {
         let mut total_months = (end.year - start.year) * 12 + end.month - start.month
-        let mut candidate = add_years_months(start.year, start.month, start.day,
+        // The tentative month lands in the end's year and month. Compare the
+        // original day before constraining it for the day remainder.
+        if (start.day - end.day) * direction > 0 {
+            total_months -= direction
+        }
+        let candidate = add_years_months(start.year, start.month, start.day,
             0, total_months, true,
         ) orelse {
             return Err(temporal_error(TemporalErrorKind.OutOfRange,
                 "date difference is outside the supported range",
             ))
-        }
-        while compare_dates(candidate.year, candidate.month, candidate.day,
-            end.year, end.month, end.day,
-        ) * direction > 0 {
-            total_months -= direction
-            candidate = add_years_months(start.year, start.month, start.day,
-                0, total_months, true,
-            ) orelse {
-                return Err(temporal_error(TemporalErrorKind.OutOfRange,
-                    "date difference is outside the supported range",
-                ))
-            }
         }
         let days = days_between(candidate.year, candidate.month, candidate.day,
             end.year, end.month, end.day,
@@ -3037,15 +3030,36 @@ fn zoned_whole_calendar_units(start: ZonedDateTime, end: ZonedDateTime,
     unit: DurationUnit,
 ) -> Result[i64, TemporalError] {
     let difference = try start.until_with_largest(end, unit)
-    return match unit {
-        DurationUnit.Year => Ok(difference.years),
-        DurationUnit.Month => Ok(difference.years * 12 + difference.months),
-        DurationUnit.Week => Ok(difference.weeks),
-        DurationUnit.Day => Ok(difference.days),
-        _ => Err(temporal_error(TemporalErrorKind.InvalidUnit,
-            "a calendar unit is required",
-        )),
+    let whole = match unit {
+        DurationUnit.Year => difference.years,
+        DurationUnit.Month => difference.years * 12 + difference.months,
+        DurationUnit.Week => {
+            return Ok(difference.weeks)
+        },
+        DurationUnit.Day => {
+            return Ok(difference.days)
+        },
+        _ => {
+            return Err(temporal_error(TemporalErrorKind.InvalidUnit,
+                "a calendar unit is required",
+            ))
+        },
     }
+    if difference.days > 0 {
+        // A constrained boundary can be reached even when the unclamped date
+        // used for the difference surpasses the target.
+        let next = shift_zoned_calendar_units(start, unit, whole + 1) catch |err| {
+            if err.kind == TemporalErrorKind.OutOfRange ||
+            err.kind == TemporalErrorKind.ZoneRuleOutOfRange {
+                return Ok(whole)
+            }
+            return Err(err)
+        }
+        if next.epoch_nanoseconds <= end.epoch_nanoseconds {
+            return Ok(whole + 1)
+        }
+    }
+    return Ok(whole)
 }
 
 struct ZonedCalendarRemainder {

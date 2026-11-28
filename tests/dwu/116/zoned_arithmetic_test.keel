@@ -505,6 +505,11 @@ fn test_reverse_zoned_calendar_difference() -> void {
         return
     }
     assert_eq(same_clock_since.to_string(), "P29D")
+    let month_end_since = same_clock.since_with_largest(start, DurationUnit.Month) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(month_end_since.to_string(), "-P29D")
 }
 
 fn test_zoned_day_totals() -> void {
@@ -580,6 +585,31 @@ fn test_negative_zoned_calendar_fraction() -> void {
         return
     }
     assert_eq(whole, 0)
+
+    let january = ZonedDateTime.from_string("2024-01-31T00:00[UTC]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let leap_month = days.negated()
+    let month_total = leap_month.total_with_zoned("month", january) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(month_total == 1.0, "exact total at the constrained month boundary")
+    let whole_months = leap_month.total_whole_with_zoned("month", january) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(whole_months, 1)
+    let rounded_month = leap_month.round_with_zoned(
+        "month",
+        RoundingMode.Trunc,
+        january,
+    ) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(rounded_month.to_string(), "P1M")
 }
 
 fn test_exact_zoned_calendar_at_pin_end() -> void {
