@@ -290,7 +290,10 @@ function loadCases(casesDir, harnessDir, filter) {
 }
 
 function buildEvaluator(keepBin) {
-  const compiler = process.env.KOVAR_BIN || "kovar";
+  const command = process.env.KOVAR_BIN || "kovar";
+  const compiler = path.isAbsolute(command) || path.basename(command) === command
+    ? command
+    : path.resolve(command);
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-test262-"));
   const binary = path.join(tempDir, "kovar-script-eval");
   const result = spawnSync(

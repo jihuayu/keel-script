@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KOVAR_BIN="${KOVAR_BIN:-kovar}"
+if [[ "$KOVAR_BIN" == */* && "$KOVAR_BIN" != /* ]]; then
+  KOVAR_BIN="$PWD/$KOVAR_BIN"
+fi
 
 if ! command -v "$KOVAR_BIN" >/dev/null 2>&1 && [[ ! -x "$KOVAR_BIN" ]]; then
   echo "error: kovar binary not found (set KOVAR_BIN=/path/to/kovar or add kovar to PATH)" >&2
   exit 1
 fi
 
+export KOVAR_BIN
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 RUN_FILES=(

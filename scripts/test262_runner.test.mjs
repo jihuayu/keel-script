@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import {
   classifyExecution,
@@ -144,4 +146,38 @@ test("metadata and harness failures are not converted to expected gaps", async (
     harnessDir: path.join(os.tmpdir(), "kovar-test262-missing-harness"),
   }, 1000);
   assert.equal(missingHarness.outcome, "fail");
+});
+
+test("the CLI resolves a relative KOVAR_BIN from the caller's directory", {
+  skip: process.platform === "win32",
+}, (t) => {
+  const caller = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "kovar-test262-caller-"));
+  t.after(() => fs.rmSync(caller, { recursive: true, force: true }));
+
+  const compiler = path.join(caller, "bin", "kovar stub");
+  fs.mkdirSync(path.dirname(compiler));
+  fs.writeFileSync(compiler, `#!/bin/sh
+set -eu
+[ "$1" = build ] && [ "$4" = -o ] && [ -f kovar.mod ] || exit 1
+printf '#!/bin/sh\\nexit 0\\n' > "$5"
+chmod +x "$5"
+`, { mode: 0o755 });
+
+  const runner = fileURLToPath(new URL("./test262_runner.mjs", import.meta.url));
+  const resultsFile = path.join(caller, "results.json");
+  const result = spawnSync(process.execPath, [
+    runner, "--strict", "--filter", "flags/only-strict-harness-body-directive.js",
+    "--json-out", resultsFile,
+  ], {
+    cwd: caller,
+    env: { ...process.env, KOVAR_BIN: "./bin/kovar stub" },
+    encoding: "utf8",
+    timeout: 10000,
+  });
+
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(fs.readFileSync(resultsFile, "utf8"));
+  assert.equal(report.evaluator.compiler, compiler);
+  assert.equal(report.totals.passed, 1);
 });

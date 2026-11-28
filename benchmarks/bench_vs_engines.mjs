@@ -644,7 +644,10 @@ function main() {
   }
 
   const markdownOut = parseMarkdownOut();
-  const kovar = process.env.KOVAR_BIN || "kovar";
+  const command = process.env.KOVAR_BIN || "kovar";
+  const kovar = path.isAbsolute(command) || path.basename(command) === command
+    ? command
+    : path.resolve(command);
   const kovarVersion = readCommand(kovar, ["--version"]);
   const bun = detectCommand("bun", ["--version"]);
   const qjs = detectCommand("qjs", ["--version"]) || detectCommand("quickjs", ["--version"]);
