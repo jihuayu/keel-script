@@ -14,6 +14,7 @@ package builtins.structured_clone
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
 import std.math.{is_nan}
+import std.text.{byte_at}
 
 pub const DEFAULT_MAX_DEPTH: i64 = 128
 pub const DEFAULT_MAX_NODES: i64 = 65536
@@ -22,6 +23,8 @@ pub const MAX_ALLOWED_DEPTH: i64 = 512
 
 const NODE_OVERHEAD_BYTES: i64 = 64
 const REFERENCE_OVERHEAD_BYTES: i64 = 16
+const MAX_ARRAY_INDEX: i64 = 4294967294
+const MAX_DENSE_ARRAY_ELEMENTS: i64 = DEFAULT_MAX_BYTES / REFERENCE_OVERHEAD_BYTES
 
 const SERIALIZE_COUNTER_NODES: i64 = 0
 const SERIALIZE_COUNTER_BYTES: i64 = 1
@@ -234,6 +237,41 @@ pub struct CloneProperty {
     pub value: i64,
 }
 
+fn parse_array_index(key: String) -> i64 {
+    if key.len == 0 || key.len > 10 || (key.len > 1 && byte_at(key, 0) == 48) {
+        return -1
+    }
+    let mut index = 0
+    let mut i = 0
+    while i < key.len {
+        let digit = byte_at(key, i) - 48
+        if digit < 0 || digit > 9 {
+            return -1
+        }
+        index = index * 10 + digit
+        i += 1
+    }
+    return if index <= MAX_ARRAY_INDEX { index } else { -1 }
+}
+
+fn write_property(properties: Vec[CloneProperty], key: String, value: Option[i64]) -> void {
+    let mut i = 0
+    while i < properties.len() {
+        if properties.iter_get(i).key == key {
+            if let Some(id) = value {
+                let _ = properties.set(i, CloneProperty { key: key, value: id })
+            } else {
+                let _ = properties.remove(i)
+            }
+            return
+        }
+        i += 1
+    }
+    if let Some(id) = value {
+        properties.push(CloneProperty { key: key, value: id })
+    }
+}
+
 pub struct CloneNode {
     pub kind: CloneNodeKind,
     pub bool_value: bool,
@@ -244,6 +282,7 @@ pub struct CloneNode {
     pub text_value: String,
     pub text_value2: String,
     pub children: Vec[i64],
+    /// High array indices are stored here as sparse entries.
     pub properties: Vec[CloneProperty],
     pub bytes: Vec[u8],
 }
@@ -434,30 +473,34 @@ impl CloneGraph {
         node.kind != CloneNodeKind.Error {
             return
         }
-        let mut i = 0
-        while i < node.properties.len() {
-            let property = node.properties.iter_get(i)
-            if property.key == key {
-                let _ = node.properties.set(i, CloneProperty { key: key, value: value })
+        if node.kind == CloneNodeKind.Array {
+            let index = parse_array_index(key)
+            if index >= 0 {
+                self.array_set(object, index, value)
                 return
             }
-            i += 1
         }
-        node.properties.push(CloneProperty { key: key, value: value })
+        write_property(node.properties, key, Some(value))
     }
 
     pub fn array_set(self, array: i64, index: i64, value: i64) -> void {
-        if array < 0 || array >= self.nodes.len() || index < 0 {
+        if array < 0 || array >= self.nodes.len() || index < 0 || index > MAX_ARRAY_INDEX {
             return
         }
         let mut node = self.nodes.iter_get(array)
         if node.kind != CloneNodeKind.Array {
             return
         }
-        while node.children.len() <= index {
-            node.children.push(-1)
+        if index >= MAX_DENSE_ARRAY_ELEMENTS && index >= node.children.len() {
+            // Keep high indices sparse so one write does not allocate every intervening hole.
+            let entry: Option[i64] = if value == -1 { None } else { Some(value) }
+            write_property(node.properties, fmt_i64(index), entry)
+        } else {
+            while node.children.len() <= index {
+                node.children.push(-1)
+            }
+            let _ = node.children.set(index, value)
         }
-        let _ = node.children.set(index, value)
         if node.flags <= index {
             node.flags = index + 1
         }
