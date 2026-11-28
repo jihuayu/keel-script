@@ -17,6 +17,8 @@ Coverage includes:
 - deterministic encode/decode/re-encode round trips;
 - SHA-256 plus URI source identity;
 - every possible truncation length of the golden fixture;
+- post-allocation truncation cleanup, allocation-failure recovery, encoded-size
+  and hexadecimal preflight checks, and large constant round trips;
 - bad magic, version, header, directory, alignment, overlap, padding,
   trailing-data, UTF-8, URI, constant, float, function, and code corruption;
 - declared stack/locals/constants/instructions/recursion/memory limits; and
