@@ -97,15 +97,18 @@ export class TypeErasurePositionMapper {
     let mapMapper: SourceMapPositionMapper | null = null;
     if (options.sourceMap !== undefined) {
       const decoded = decodeSourceMap(options.sourceMap);
-      if (sourceIndex >= decoded.sources.length) {
-        throw new RangeError("sourceIndex is outside the source map sources");
+      const sourceCount = decoded.sources.length;
+      if (sourceCount > 0) {
+        if (sourceIndex >= sourceCount) {
+          throw new RangeError("sourceIndex is outside the source map sources");
+        }
+        const sourceTexts = new Array<string | undefined>(sourceCount);
+        sourceTexts[sourceIndex] = this.originalTextIndex.text;
+        mapMapper = new SourceMapPositionMapper(decoded, {
+          generatedText: this.generatedTextIndex,
+          sourceTexts,
+        });
       }
-      const sourceTexts = new Array<string | undefined>(decoded.sources.length);
-      sourceTexts[sourceIndex] = this.originalTextIndex.text;
-      mapMapper = new SourceMapPositionMapper(decoded, {
-        generatedText: this.generatedTextIndex,
-        sourceTexts,
-      });
     }
     this.sourceMapMapper = mapMapper;
 

@@ -221,6 +221,26 @@ test("TypeErasurePositionMapper supports span-only and map-only modes", () => {
   assert.equal(mapOnly.mapGeneratedPosition(0, 8)?.via, "source-map");
 });
 
+test("TypeErasurePositionMapper falls back to spans for a source map with no sources", () => {
+  const options = {
+    generatedText: "x",
+    originalText: "Tx",
+    sourceMap: { version: 3, sources: [], mappings: "A" },
+    prefer: "source-map" as const,
+    sourceIndex: 2,
+  };
+  const spanFallback = new TypeErasurePositionMapper({
+    ...options,
+    spans: [{ generatedStart: 0, generatedEnd: 1, originalStart: 1, originalEnd: 2 }],
+  });
+
+  const mapped = spanFallback.mapGeneratedOffset(0);
+  assert.equal(mapped?.via, "span-table");
+  assert.equal(mapped?.sourceIndex, 2);
+  assert.equal(mapped?.original.offset, 1);
+  assert.equal(new TypeErasurePositionMapper(options).mapGeneratedOffset(0), null);
+});
+
 test("TypeErasurePositionMapper validates inputs and out-of-range queries", () => {
   const original = "abc";
   const mapper = new TypeErasurePositionMapper({
