@@ -782,6 +782,58 @@ test "dense array growth preserves sparse entries in its path" {
     assert_eq(property_value(source, root, "label"), first)
 }
 
+test "sparse array indices clone in numeric order under a depth limit" {
+    let mut source = CloneGraph.new()
+    defer source.destroy()
+    let root = source.add_array(0)
+    source.set_root(root)
+    let shared = source.add_object()
+    let nested = source.add_object()
+    source.object_set(nested, "shared", shared)
+    source.object_set(root, "66", nested)
+    source.object_set(root, "label", nested)
+    source.array_set(root, 65, shared)
+    source.object_set(root, "100", shared)
+    source.object_set(root, "01", shared)
+    assert_eq(source.nodes.iter_get(root).children.len(), 0)
+
+    let limits = CloneLimits { max_depth: 1, max_nodes: 100, max_bytes: 1024 }
+    let options = CloneOptions.with_transfer(Vec[i64].new(), limits)
+    defer options.destroy()
+    let clone = must_clone(source, options, "sparse array under a depth limit")
+    defer clone.destroy()
+    let properties = clone.nodes.iter_get(clone.root).properties
+    assert_eq(properties.iter_get(0).key, "65")
+    assert_eq(properties.iter_get(1).key, "66")
+    assert_eq(properties.iter_get(2).key, "100")
+    assert_eq(properties.iter_get(3).key, "label")
+    assert_eq(properties.iter_get(4).key, "01")
+    let cloned_shared = property_value(clone, properties.iter_get(1).value, "shared")
+    assert_eq(cloned_shared, properties.iter_get(0).value)
+    assert_eq(source.nodes.iter_get(root).properties.iter_get(0).key, "66")
+
+    let serialized = structured_serialize(source, options) catch |err| {
+        assert_msg(false, "sparse array serialization: " ++ err.format())
+        return
+    }
+    defer serialized.destroy()
+    let entries = serialized.nodes.iter_get(serialized.root).value.properties
+    let first = entries.iter_get(0)
+    assert_eq(first.key, "65")
+    // Simulate a serialized graph that stores sparse entries in insertion order.
+    let _ = entries.set(0, entries.iter_get(1))
+    let _ = entries.set(1, first)
+    let restored = structured_deserialize(serialized) catch |err| {
+        assert_msg(false, "sparse array deserialization: " ++ err.format())
+        return
+    }
+    defer restored.destroy()
+    let restored_nested = property_value(restored, restored.root, "66")
+    let restored_shared = property_value(restored, restored.root, "65")
+    assert_eq(property_value(restored, restored_nested, "shared"), restored_shared)
+    assert_eq(entries.iter_get(0).key, "66")
+}
+
 test "two-phase serialization detaches before deserialization" {
     let mut source = CloneGraph.new()
     defer source.destroy()

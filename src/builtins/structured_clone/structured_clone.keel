@@ -1144,12 +1144,71 @@ fn serialize_value(source: CloneGraph, source_id: i64, depth: i64,
     return Ok(out_id)
 }
 
+struct ArrayPropertyPosition {
+    sort_key: i64,
+    position: i64,
+}
+
+fn array_property_sort_key(property: CloneProperty, position: i64) -> i64 {
+    let index = parse_array_index(property.key)
+    // Named properties follow the indices in their original order.
+    return if index >= 0 { index } else { MAX_ARRAY_INDEX + 1 + position }
+}
+
+fn array_property_precedes(left: ArrayPropertyPosition, right: ArrayPropertyPosition) -> bool {
+    return left.sort_key < right.sort_key ||
+    (left.sort_key == right.sort_key && left.position < right.position)
+}
+
+fn array_property_order(node: CloneNode, remaining_bytes: i64,
+) -> Result[Option[Vec[ArrayPropertyPosition]], CloneError] {
+    let count = node.properties.len()
+    if node.kind != CloneNodeKind.Array || count < 2 {
+        return Ok(None)
+    }
+    let mut previous = -1
+    let mut i = 0
+    while i < count {
+        let key = array_property_sort_key(node.properties.iter_get(i), i)
+        if key < previous {
+            break
+        }
+        previous = key
+        i += 1
+    }
+    if i == count {
+        return Ok(None)
+    }
+    if count > remaining_bytes / REFERENCE_OVERHEAD_BYTES {
+        return Err(clone_error(CloneErrorKind.AllocationLimit,
+            "structured clone byte budget exceeded",
+        ))
+    }
+
+    let order = Vec[ArrayPropertyPosition].with_capacity(count)
+    i = 0
+    while i < count {
+        let key = array_property_sort_key(node.properties.iter_get(i), i)
+        order.push(ArrayPropertyPosition { sort_key: key, position: i })
+        i += 1
+    }
+    order.sort_by(array_property_precedes)
+    return Ok(Some(order))
+}
+
 fn serialize_properties(source: CloneGraph, node: CloneNode, depth: i64,
     state: SerializeState, out: SerializedGraph, out_id: i64,
 ) -> Result[void, CloneError] {
+    let remaining_bytes = state.limits.max_bytes - state.counters.iter_get(SERIALIZE_COUNTER_BYTES)
+    let order = try array_property_order(node, remaining_bytes)
+    defer { if let Some(positions) = order { positions.destroy() } }
     let mut i = 0
     while i < node.properties.len() {
-        let property = node.properties.iter_get(i)
+        let position = match order {
+            Some(positions) => positions.iter_get(i).position,
+            None => i,
+        }
+        let property = node.properties.iter_get(position)
         try state.account_bytes(REFERENCE_OVERHEAD_BYTES + property.key.len)
         let mapped = try serialize_value(source, property.value, depth + 1, state, out)
         out.nodes.iter_get(out_id).value.properties.push(CloneProperty {
@@ -1533,9 +1592,16 @@ fn deserialize_collection(serialized: SerializedGraph, node: CloneNode, depth: i
 fn deserialize_properties(serialized: SerializedGraph, node: CloneNode, depth: i64,
     state: DeserializeState, out: CloneGraph, out_id: i64,
 ) -> Result[void, CloneError] {
+    let remaining_bytes = state.limits.max_bytes - state.counters.iter_get(SERIALIZE_COUNTER_BYTES)
+    let order = try array_property_order(node, remaining_bytes)
+    defer { if let Some(positions) = order { positions.destroy() } }
     let mut i = 0
     while i < node.properties.len() {
-        let property = node.properties.iter_get(i)
+        let position = match order {
+            Some(positions) => positions.iter_get(i).position,
+            None => i,
+        }
+        let property = node.properties.iter_get(position)
         try state.account_bytes(REFERENCE_OVERHEAD_BYTES + property.key.len)
         let mapped = try deserialize_value(serialized, property.value, depth + 1, state, out)
         out.nodes.iter_get(out_id).properties.push(CloneProperty {
