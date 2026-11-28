@@ -561,6 +561,9 @@ impl WeakLiveness {
         if !self.is_alive(map) {
             return false
         }
+        if self.objects.iter_get(map.index).kind != ObjectKind.WeakMap {
+            return false
+        }
         let mut index = 0
         while index < self.weak_entries.len() {
             let entry = self.weak_entries.iter_get(index)
@@ -616,6 +619,9 @@ impl WeakLiveness {
 
     pub fn weak_set_delete(self, set: ObjectId, key: ObjectId) -> bool {
         if !self.is_alive(set) {
+            return false
+        }
+        if self.objects.iter_get(set.index).kind != ObjectKind.WeakSet {
             return false
         }
         let mut index = 0

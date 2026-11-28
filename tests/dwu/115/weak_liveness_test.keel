@@ -172,6 +172,30 @@ test "weak sets do not retain keys" {
     assert_msg(!heap.weak_set_has(set, key), "stale membership is removed")
 }
 
+test "weak collection deletes require the matching receiver kind" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+
+    let map = heap.new_weak_map()
+    let set = heap.new_weak_set()
+    let key = heap.new_object()
+    let value = heap.new_object()
+    assert_msg(heap.weak_map_set(map, key, value), "insert map entry")
+    assert_msg(heap.weak_set_add(set, key), "insert set entry")
+
+    assert_msg(!heap.weak_map_delete(set, key), "reject set as map receiver")
+    assert_msg(!heap.weak_set_delete(map, key), "reject map as set receiver")
+    assert_msg(heap.weak_set_has(set, key), "set entry survives wrong-kind delete")
+    assert_msg(
+        same_object(unwrap_id(heap.weak_map_get(map, key)), value),
+        "map entry survives wrong-kind delete",
+    )
+
+    assert_msg(heap.weak_map_delete(map, key), "delete map entry")
+    assert_msg(heap.weak_set_delete(set, key), "delete set entry")
+    assert_eq(heap.weak_entry_count(), 0)
+}
+
 test "dead edge and weak entry records are reclaimed" {
     let heap = WeakLiveness.new()
     defer heap.destroy()
