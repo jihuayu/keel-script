@@ -36,6 +36,7 @@ Serialization copies every reachable value and every transfer-list item into a
 happens before graph traversal, and source buffers are detached only after the
 entire graph and all transfer-only buffers have serialized successfully.
 
+`structured_clone` detaches source buffers after both phases succeed.
 `structured_clone_default` is a convenience wrapper with the standard limits
 and an empty transfer list.
 

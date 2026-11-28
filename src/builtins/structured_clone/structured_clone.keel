@@ -1,13 +1,9 @@
 //! HTML structured clone serialization/deserialization with transfer lists.
 //!
 //! Values are represented as a graph so aliases and cycles are explicit. The
-//! public clone entry point performs two phases:
-//!
-//! 1. `structured_serialize` validates the transfer list, copies every
-//!    reachable value into a serialized graph, and only then detaches the
-//!    source buffers listed for transfer.
-//! 2. `structured_deserialize` reconstructs an independent graph while
-//!    memoizing serialized node IDs, preserving shared buffers and views.
+//! clone entry point serializes and reconstructs the graph before detaching
+//! source buffers. The standalone `structured_serialize` entry point detaches
+//! transfers when serialization succeeds.
 
 package builtins.structured_clone
 
@@ -1118,14 +1114,19 @@ fn serialize_properties(source: CloneGraph, node: CloneNode, depth: i64,
     return Ok(void)
 }
 
-fn detach_transfer(source: CloneGraph, id: i64) -> void {
-    let mut node = source.nodes.iter_get(id)
-    node.bool_value = true
-    node.bytes.clear()
-    let _ = source.nodes.set(id, node)
+fn detach_transfers(source: CloneGraph, transfer: Vec[i64]) -> void {
+    let mut i = 0
+    while i < transfer.len() {
+        let id = transfer.iter_get(i)
+        let mut node = source.nodes.iter_get(id)
+        node.bool_value = true
+        node.bytes.clear()
+        let _ = source.nodes.set(id, node)
+        i += 1
+    }
 }
 
-pub fn structured_serialize(
+fn serialize_graph(
     source: CloneGraph,
     options: CloneOptions,
 ) -> Result[SerializedGraph, CloneError] {
@@ -1148,17 +1149,18 @@ pub fn structured_serialize(
         i += 1
     }
 
-    // Sync-point: every value and every transferable has been copied and all
-    // limits have passed. Only now is it safe to detach the source buffers.
-    i = 0
-    while i < options.transfer.len() {
-        detach_transfer(source, options.transfer.iter_get(i))
-        i += 1
-    }
-
     let mut result = out
     result.root = root
     return Ok(result)
+}
+
+pub fn structured_serialize(
+    source: CloneGraph,
+    options: CloneOptions,
+) -> Result[SerializedGraph, CloneError] {
+    let serialized = try serialize_graph(source, options)
+    detach_transfers(source, options.transfer)
+    return Ok(serialized)
 }
 
 struct DeserializeState {
@@ -1519,9 +1521,11 @@ pub fn structured_clone(
     source: CloneGraph,
     options: CloneOptions,
 ) -> Result[CloneGraph, CloneError] {
-    let serialized = try structured_serialize(source, options)
+    let serialized = try serialize_graph(source, options)
     defer serialized.destroy()
-    return structured_deserialize(serialized)
+    let clone = try structured_deserialize(serialized)
+    detach_transfers(source, options.transfer)
+    return Ok(clone)
 }
 
 pub fn structured_clone_default(source: CloneGraph) -> Result[CloneGraph, CloneError] {

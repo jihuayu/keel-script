@@ -201,6 +201,37 @@ test "partial serialization failure leaves transfer buffers detached never" {
     assert_eq(source.nodes.iter_get(second).bytes.iter_get(1), 42)
 }
 
+test "duplicate Set members leave transfer buffers attached" {
+    let mut source = CloneGraph.new()
+    defer source.destroy()
+    let root = source.add_set()
+    source.set_root(root)
+    let reachable = source.add_array_buffer(1, false, 1)
+    source.buffer_set(reachable, 0, 7)
+    let transfer_only = source.add_array_buffer(1, false, 1)
+    source.buffer_set(transfer_only, 0, 42)
+    source.set_add(root, reachable)
+    let members = source.nodes.iter_get(root).children
+    members.push(reachable)
+
+    let transfer = Vec[i64].with_capacity(2)
+    transfer.push(reachable)
+    transfer.push(transfer_only)
+    let options = CloneOptions.with_transfer(transfer, CloneLimits.standard())
+    defer options.destroy()
+
+    expect_data_clone_error(source, options, CloneErrorKind.InvalidGraph, "duplicate Set member")
+    assert_msg(!source.nodes.iter_get(reachable).bool_value, "reachable transfer stayed attached")
+    assert_msg(
+        !source.nodes.iter_get(transfer_only).bool_value,
+        "transfer-only buffer stayed attached",
+    )
+    assert_eq(source.nodes.iter_get(reachable).bytes.len(), 1)
+    assert_eq(source.nodes.iter_get(transfer_only).bytes.len(), 1)
+    assert_eq(source.nodes.iter_get(reachable).bytes.iter_get(0), 7)
+    assert_eq(source.nodes.iter_get(transfer_only).bytes.iter_get(0), 42)
+}
+
 test "Map and Set preserve cycles and aliases" {
     let mut source = CloneGraph.new()
     defer source.destroy()
