@@ -14,7 +14,7 @@ import x.script.{
     BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_LOOSE, BIN_EQ_STRICT,
     BIN_GE, BIN_GT, BIN_IN, BIN_INSTANCEOF, BIN_LE, BIN_LT, BIN_MOD, BIN_MUL,
     BIN_NE_LOOSE, BIN_NE_STRICT, BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
-    CNT_PROTO_ARRAY, CNT_PROTO_ARRAYBUFFER, CNT_PROTO_BOOLEAN, CNT_PROTO_ERROR,
+    CNT_INTRINSIC_PROMISE_RESOLVE, CNT_PROTO_ARRAY, CNT_PROTO_ARRAYBUFFER, CNT_PROTO_BOOLEAN, CNT_PROTO_ERROR,
     CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_FUNCTION, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
     CNT_PROTO_NUMBER, CNT_PROTO_OBJECT, CNT_PROTO_PROMISE, CNT_PROTO_REGEXP,
     CNT_PROTO_SET, CNT_PROTO_STRING, CNT_PROTO_UINT8ARRAY, CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
@@ -3871,7 +3871,9 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, prom_proto, "finally", BI_PROMISE_FINALLY)
     let prom_ctor = try realm.alloc_native_fn("Promise", BI_PROMISE_CTOR, -1)
     try realm.define_own_prop(prom_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(prom_proto), 0)
-    try put_method(realm, prom_ctor, "resolve", BI_PROMISE_RESOLVE)
+    let resolve = try realm.alloc_native_fn("resolve", BI_PROMISE_RESOLVE, -1)
+    try realm.define_own_prop(prom_ctor, ATOM_RESOLVE, ScriptValue.from_object(resolve), PROP_METHOD)
+    realm.set_counter(CNT_INTRINSIC_PROMISE_RESOLVE, resolve as i64)
     try put_method(realm, prom_ctor, "reject", BI_PROMISE_REJECT)
     try put_method(realm, prom_ctor, "all", BI_PROMISE_ALL)
     try put_method(realm, prom_ctor, "race", BI_PROMISE_RACE)

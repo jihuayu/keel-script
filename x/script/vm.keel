@@ -678,6 +678,14 @@ impl RegisterVm {
                 return Ok(val.obj_id())
             }
         }
+        let resolve = self.realm.counter(CNT_INTRINSIC_PROMISE_RESOLVE)
+        if resolve >= 0 {
+            let args = Vec[ScriptValue].with_capacity(1)
+            defer args.destroy()
+            args.push(val)
+            let promise = try self.call_value(ScriptValue.from_object(resolve as u32), ScriptValue.undefined(), args)
+            return Ok(promise.obj_id())
+        }
         let pid = try self.alloc_promise_object()
         try self.settle_promise(pid, true, val)
         return Ok(pid)

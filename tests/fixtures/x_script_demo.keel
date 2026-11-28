@@ -422,6 +422,17 @@ fn modern_syntax() -> Result[void, ScriptError] {
         "    caught = err.name === 'SuppressedError' && err.error === disposeErr && err.suppressed === bodyErr;\n" ++
         "}\n" ++
         "check(caught && cleanupOrder.at(-1) === 'reject', 'exception unwind awaits cleanup and records async suppression');\n" ++
+        "const thenableOrder = [];\n" ++
+        "{\n" ++
+        "    await using fallback = { [Symbol.dispose]() {\n" ++
+        "        thenableOrder.push('fallback');\n" ++
+        "        return { then() { thenableOrder.push('unexpected fallback result'); } };\n" ++
+        "    }};\n" ++
+        "    await using resource = { [Symbol.asyncDispose]() {\n" ++
+        "        return { then(resolve) { thenableOrder.push('thenable'); resolve(); } };\n" ++
+        "    }};\n" ++
+        "}\n" ++
+        "check(thenableOrder.join(',') === 'thenable,fallback', 'async cleanup adopts thenables and fallback ignores its result');\n" ++
         "async function earlyReturn() {\n" ++
         "    await using resource = { async [Symbol.asyncDispose]() {\n" ++
         "        await Promise.resolve(); cleanupOrder.push('before return');\n" ++
