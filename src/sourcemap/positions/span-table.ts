@@ -28,6 +28,8 @@ export interface SpanLookupOptions {
    * The default is "last".
    */
   readonly bias?: PositionBias;
+  /** Whether a copied range may include its endpoint at table EOF. Defaults to true. */
+  readonly includeEnd?: boolean;
 }
 
 export interface SpanLookup {
@@ -336,6 +338,7 @@ export class SpanTable {
 
     if (
       candidates.length === 0 &&
+      (options.includeEnd ?? true) &&
       generatedOffset === this.generatedLength &&
       generatedOffset > 0
     ) {

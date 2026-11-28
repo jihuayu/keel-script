@@ -286,8 +286,27 @@ test("SpanTablePositionMapper selects repeated anchors and validates bounds", ()
         ],
         { generatedText: "x", originalText: "xy" },
       ),
-    /beyond generatedText/,
+    SourceMapFormatError,
   );
+});
+
+test("SpanTablePositionMapper only includes copied endpoints at text EOF", () => {
+  const spans = [
+    { generatedStart: 0, generatedEnd: 2, originalStart: 1, originalEnd: 3 },
+  ];
+  const options = { generatedText: "xyz", originalText: "wxyz" };
+  const raw = new SpanTablePositionMapper(spans, options);
+  const prebuilt = new SpanTablePositionMapper(new SpanTable(spans), options);
+  const atEof = new SpanTablePositionMapper(spans, { ...options, generatedText: "xy" });
+
+  assert.equal(raw.table.generatedLength, 3);
+  assert.equal(raw.table.originalLength, 4);
+  for (const mapper of [raw, prebuilt]) {
+    assert.equal(mapper.mapGeneratedOffset(1)?.original.offset, 2);
+    assert.equal(mapper.mapGeneratedOffset(2), null);
+    assert.equal(mapper.mapGeneratedOffset(3), null);
+  }
+  assert.equal(atEof.mapGeneratedOffset(2)?.original.offset, 3);
 });
 
 test("SpanTablePositionMapper preserves an original offset inside CRLF", () => {

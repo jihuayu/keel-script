@@ -42,7 +42,6 @@ export class SpanTablePositionMapper {
     table: SpanTable | readonly SpanMapping[],
     options: SpanTablePositionMapperOptions,
   ) {
-    this.table = table instanceof SpanTable ? table : new SpanTable(table);
     this.generatedTextIndex =
       options.generatedText instanceof TextIndex
         ? options.generatedText
@@ -51,6 +50,13 @@ export class SpanTablePositionMapper {
       options.originalText instanceof TextIndex
         ? options.originalText
         : new TextIndex(options.originalText);
+    this.table =
+      table instanceof SpanTable
+        ? table
+        : new SpanTable(table, {
+            generatedLength: this.generatedTextIndex.text.length,
+            originalLength: this.originalTextIndex.text.length,
+          });
     this.defaultBias = options.bias ?? "last";
 
     if (this.table.generatedLength > this.generatedTextIndex.text.length) {
@@ -81,6 +87,7 @@ export class SpanTablePositionMapper {
     const generated = this.generatedTextIndex.positionAt(generatedOffset);
     const lookup = this.table.lookup(generated.offset, {
       bias: options.bias ?? this.defaultBias,
+      includeEnd: generatedOffset === this.generatedTextIndex.text.length,
     });
     if (lookup === null) {
       return null;

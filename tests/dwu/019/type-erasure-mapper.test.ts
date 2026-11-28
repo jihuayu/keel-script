@@ -156,17 +156,14 @@ test("TypeErasurePositionMapper falls back when spans have a gap", () => {
   const gapMapper = new TypeErasurePositionMapper({
     generatedText: "abcg",
     originalText: original,
-    spans: new SpanTable(
-      [
-        {
-          generatedStart: 0,
-          generatedEnd: 3,
-          originalStart: 0,
-          originalEnd: 3,
-        },
-      ],
-      { generatedLength: 4 },
-    ),
+    spans: [
+      {
+        generatedStart: 0,
+        generatedEnd: 3,
+        originalStart: 0,
+        originalEnd: 3,
+      },
+    ],
     sourceMap: sourceMap(
       [
         {
