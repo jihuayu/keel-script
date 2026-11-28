@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { sha256 } from "../../../tools/test262_corpus/lib/digest.mjs";
 import { filterCases } from "../../../tools/test262_corpus/lib/filter.mjs";
 import {
   DEFAULT_MANIFEST_PATH,
@@ -272,4 +273,22 @@ test("the corpus loader enforces manifest flag groups", (t) => {
     code: "ERR_TEST262_FRONTMATTER",
     message: /'generated', 'module' are mutually exclusive/,
   });
+});
+
+test("case hashes cover original bytes and malformed UTF-8 fails before parsing", (t) => {
+  const corpusDir = fs.mkdtempSync(path.join(os.tmpdir(), "kovar-test262-encoding-"));
+  t.after(() => fs.rmSync(corpusDir, { recursive: true, force: true }));
+
+  const casePath = path.join(corpusDir, "case.js");
+  const header = "\uFEFF/*---\r\n---*/\r\n// ";
+  const valid = Buffer.from(`${header}\uFFFD\r\n`);
+  fs.writeFileSync(casePath, valid);
+  const report = buildCorpus({ corpusDir });
+  assert.equal(report.cases[0].sourceSha256, sha256(valid));
+  assert.equal(report.cases[0].source, valid.toString("utf8"));
+
+  const invalid = Buffer.concat([Buffer.from(header), Buffer.from([0xff]), Buffer.from("\r\n")]);
+  assert.equal(invalid.toString("utf8"), valid.toString("utf8"));
+  fs.writeFileSync(casePath, invalid);
+  assert.throws(() => buildCorpus({ corpusDir }), errorCode("ERR_TEST262_CASE_ENCODING"));
 });

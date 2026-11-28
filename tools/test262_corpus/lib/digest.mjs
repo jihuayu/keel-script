@@ -115,7 +115,7 @@ export function createCaseDescriptor(testCase) {
   return {
     schema: "kovar.test262.case.v1",
     path: descriptorPath,
-    sourceSha256: sourceSha256 ?? providedSha256,
+    sourceSha256: providedSha256 ?? sourceSha256,
     description: testCase.description ?? "",
     esid: testCase.esid ?? "",
     features: sortedMetadataList(features),

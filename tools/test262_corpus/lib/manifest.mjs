@@ -26,6 +26,8 @@ const SHA256_HEX = /^[0-9a-f]{64}$/;
 const COMMIT_SHA = /^[0-9a-f]{40}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const STANDARD_FLAGS = new Set(TEST262_FLAGS);
+// Preserve a leading BOM so re-encoding the decoded source yields the original bytes.
+const CASE_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function compareText(left, right) {
   return left < right ? -1 : left > right ? 1 : 0;
@@ -664,12 +666,21 @@ export function buildCorpus({
   const files = discoverTest262Files(corpusRoot, manifest);
   const cases = sortedCasePaths(files.map((filePath) => {
     const relativePath = path.relative(corpusRoot, filePath).split(path.sep).join("/");
-    let source;
+    let bytes;
     try {
-      source = fs.readFileSync(filePath, "utf8");
+      bytes = fs.readFileSync(filePath);
     } catch (error) {
       throw new Test262CorpusError(`cannot read case '${relativePath}': ${error.message}`, {
         code: "ERR_TEST262_CASE_READ",
+        source: filePath,
+      });
+    }
+    let source;
+    try {
+      source = CASE_DECODER.decode(bytes);
+    } catch {
+      throw new Test262CorpusError(`case '${relativePath}' is not valid UTF-8`, {
+        code: "ERR_TEST262_CASE_ENCODING",
         source: filePath,
       });
     }
@@ -684,7 +695,7 @@ export function buildCorpus({
     return {
       ...testCase,
       absolutePath: filePath,
-      sourceSha256: sha256(source),
+      sourceSha256: sha256(bytes),
     };
   }));
 
