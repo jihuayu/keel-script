@@ -2,12 +2,12 @@
 
 Generated directly from executed Test262-format cases. No compatibility counts are hardcoded.
 
-- Generated: `2026-11-28T05:55:53.979Z`
-- Command: `/Users/jihuayu/.local/share/mise/installs/node/26.4.0/bin/node /private/tmp/keel-script-wt-conformance/scripts/test262_runner.mjs --markdown-out docs/es2023-2026-compatibility-matrix.md`
+- Generated: `2026-11-28T06:17:36.103Z`
+- Command: `/Users/jihuayu/.local/share/mise/installs/node/26.4.0/bin/node /private/tmp/keel-script-wt-conformance/scripts/test262_runner.mjs --strict --markdown-out docs/es2023-2026-compatibility-matrix.md`
 - Evaluator: `tools/keel_script_eval.keel`
 - Builder: `/tmp/keel-script-toolchain/keelc`
 - Runtime: Node v26.4.0 on darwin/arm64
-- Wall time: 0.34s
+- Wall time: 0.30s
 
 `GAP` means a case intentionally records a real, reproducible failure in the current runtime. Gaps are not counted as passes.
 
@@ -15,7 +15,7 @@ Generated directly from executed Test262-format cases. No compatibility counts a
 
 | Cases | Pass | Fail | Expected gaps | Unexpected gap passes | Observed pass rate |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 96 | 91 | 0 | 5 | 0 | 94.8% |
+| 101 | 96 | 0 | 5 | 0 | 95.0% |
 
 ## Editions
 
@@ -24,8 +24,8 @@ Generated directly from executed Test262-format cases. No compatibility counts a
 | ES2023 | 15 | 15 | 0 | 0 | 0 | 100.0% |
 | ES2024 | 19 | 17 | 0 | 2 | 0 | 89.5% |
 | ES2025 | 24 | 23 | 0 | 1 | 0 | 95.8% |
-| ES2026 | 20 | 18 | 0 | 2 | 0 | 90.0% |
-| Core+TS7 | 18 | 18 | 0 | 0 | 0 | 100.0% |
+| ES2026 | 21 | 19 | 0 | 2 | 0 | 90.5% |
+| Core+TS7 | 22 | 22 | 0 | 0 | 0 | 100.0% |
 
 ## Features
 
@@ -92,6 +92,8 @@ Generated directly from executed Test262-format cases. No compatibility counts a
 | ES2026 | `Map.prototype.getOrInsert` | 1 | 1 | 0 | 0 |
 | ES2026 | `Map.prototype.getOrInsertComputed` | 1 | 1 | 0 | 0 |
 | ES2026 | `Math.sumPrecise` | 3 | 3 | 0 | 0 |
+| ES2026 | `modules` | 1 | 1 | 0 | 0 |
+| ES2026 | `relative-imports` | 1 | 1 | 0 | 0 |
 | ES2026 | `SuppressedError` | 1 | 1 | 0 | 0 |
 | ES2026 | `Symbol.asyncDispose` | 2 | 2 | 0 | 0 |
 | ES2026 | `Symbol.dispose` | 3 | 3 | 0 | 0 |
@@ -115,7 +117,7 @@ Generated directly from executed Test262-format cases. No compatibility counts a
 | Core+TS7 | `JSON.parse` | 1 | 1 | 0 | 0 |
 | Core+TS7 | `let` | 2 | 2 | 0 | 0 |
 | Core+TS7 | `live-bindings` | 1 | 1 | 0 | 0 |
-| Core+TS7 | `modules` | 2 | 2 | 0 | 0 |
+| Core+TS7 | `modules` | 3 | 3 | 0 | 0 |
 | Core+TS7 | `optional-chaining` | 1 | 1 | 0 | 0 |
 | Core+TS7 | `overloads` | 1 | 1 | 0 | 0 |
 | Core+TS7 | `private-fields` | 2 | 2 | 0 | 0 |
@@ -124,6 +126,7 @@ Generated directly from executed Test262-format cases. No compatibility counts a
 | Core+TS7 | `super` | 1 | 1 | 0 | 0 |
 | Core+TS7 | `syntax` | 2 | 2 | 0 | 0 |
 | Core+TS7 | `temporal-dead-zone` | 2 | 2 | 0 | 0 |
+| Core+TS7 | `test262-flags` | 3 | 3 | 0 | 0 |
 | Core+TS7 | `this-parameter` | 1 | 1 | 0 | 0 |
 | Core+TS7 | `top-level-await` | 1 | 1 | 0 | 0 |
 | Core+TS7 | `try-finally` | 1 | 1 | 0 | 0 |
@@ -202,6 +205,7 @@ Generated directly from executed Test262-format cases. No compatibility counts a
 | PASS | ES2026 | `es2026/math/sum-precise-cancellation.js` | Math.sumPrecise recovers a small term from catastrophic cancellation | Math.sumPrecise |
 | PASS | ES2026 | `es2026/math/sum-precise-nan-infinity.js` | Math.sumPrecise propagates NaN and handles infinities | Math.sumPrecise |
 | PASS | ES2026 | `es2026/math/sum-precise-negative-zero.js` | Math.sumPrecise preserves negative zero only for all negative-zero inputs | Math.sumPrecise |
+| PASS | ES2026 | `es2026/modules/nested-relative.js` | Relative imports resolve against each importing module's directory | modules, relative-imports |
 | GAP | ES2026 | `es2026/temporal/temporal-now-gap.js` | Temporal is available as an ES2026 global | Temporal |
 | PASS | ES2026 | `es2026/uint8/base64.js` | Uint8Array converts to and from standard padded base64 | Uint8Array.fromBase64, Uint8Array.prototype.toBase64 |
 | PASS | ES2026 | `es2026/uint8/base64url.js` | Uint8Array supports base64url and omitted padding | Uint8Array.fromBase64, Uint8Array.prototype.toBase64 |
@@ -217,12 +221,16 @@ Generated directly from executed Test262-format cases. No compatibility counts a
 | PASS | Core+TS7 | `core-ts7/class-extends-private.js` | Derived classes compose super, private fields, brands, and static blocks | class, super, private-fields, static-blocks |
 | PASS | Core+TS7 | `core-ts7/esm/cyclic-imports.js` | Cyclic modules can call hoisted functions with TDZ-aware exports | modules, cyclic-imports |
 | PASS | Core+TS7 | `core-ts7/esm/live-bindings.js` | ESM imports observe live updates to exported bindings | modules, live-bindings |
+| PASS | Core+TS7 | `core-ts7/flags/no-strict.js` | noStrict tests execute without strict-mode setup | test262-flags |
+| PASS | Core+TS7 | `core-ts7/flags/only-strict.js` | onlyStrict tests execute with strict-mode setup | test262-flags |
+| PASS | Core+TS7 | `core-ts7/flags/raw-no-harness.js` | Raw tests run without standard or requested harness files | test262-flags |
 | PASS | Core+TS7 | `core-ts7/for-let-closures.js` | for-let creates a fresh binding for each loop iteration | let, closures |
 | PASS | Core+TS7 | `core-ts7/generator-yield.js` | Generator functions yield values and expose a return value | generators |
 | PASS | Core+TS7 | `core-ts7/negative/const-assignment.js` | Assigning to a const binding throws TypeError | const |
 | PASS | Core+TS7 | `core-ts7/negative/json-parse-syntax-runtime.js` | JSON.parse reports malformed input as a runtime SyntaxError | JSON.parse, syntax |
 | PASS | Core+TS7 | `core-ts7/negative/parse-syntax.js` | Invalid variable initializer syntax is rejected during compilation | syntax |
 | PASS | Core+TS7 | `core-ts7/negative/private-brand.js` | Reading a private field from an unrelated receiver throws TypeError | private-fields |
+| PASS | Core+TS7 | `core-ts7/negative/resolution-missing-export.js` | Missing module exports are reported during resolution | modules |
 | PASS | Core+TS7 | `core-ts7/optional-chaining.js` | Optional chains short-circuit and preserve method receivers | optional-chaining |
 | PASS | Core+TS7 | `core-ts7/tdz-let-const.js` | let and const bindings remain in the temporal dead zone until initialization | let, const, temporal-dead-zone |
 | PASS | Core+TS7 | `core-ts7/tdz-typeof-negative.js` | typeof still throws ReferenceError for a lexical binding in its TDZ | temporal-dead-zone, typeof |
