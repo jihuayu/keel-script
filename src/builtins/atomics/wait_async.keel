@@ -118,6 +118,7 @@ const PROMISE_PENDING: i64 = 0
 const PROMISE_OK: i64 = 1
 const PROMISE_TIMED_OUT: i64 = 2
 const PROMISE_ABANDONED: i64 = 3
+const PROMISE_NOT_EQUAL: i64 = 4
 
 pub struct WaitAsyncPromise {
     id: i64,
@@ -178,6 +179,13 @@ impl WaitAsyncPromise {
         return match self.status() {
             WaitAsyncStatus.Fulfilled(_) => true,
             _ => false,
+        }
+    }
+
+    pub fn value(self) -> Option[WaitAsyncValue] {
+        return match self.status() {
+            WaitAsyncStatus.Fulfilled(value) => Some(value),
+            _ => None,
         }
     }
 
@@ -288,6 +296,9 @@ impl WaitAsyncPromise {
         if code == PROMISE_ABANDONED {
             return WaitAsyncStatus.Abandoned
         }
+        if code == PROMISE_NOT_EQUAL {
+            return WaitAsyncStatus.Fulfilled(WaitAsyncValue.NotEqual)
+        }
         return WaitAsyncStatus.Pending
     }
 
@@ -310,7 +321,7 @@ impl WaitAsyncPromise {
         let code = match value {
             WaitAsyncValue.Ok => PROMISE_OK,
             WaitAsyncValue.TimedOut => PROMISE_TIMED_OUT,
-            WaitAsyncValue.NotEqual => PROMISE_TIMED_OUT,
+            WaitAsyncValue.NotEqual => PROMISE_NOT_EQUAL,
         }
         let _ = self.status.set(0, code)
         if self.scheduled.index_get(0) == 0 {
