@@ -24,6 +24,7 @@ pub const MAX_ALLOWED_DEPTH: i64 = 512
 const NODE_OVERHEAD_BYTES: i64 = 64
 const REFERENCE_OVERHEAD_BYTES: i64 = 16
 const MAX_ARRAY_INDEX: i64 = 4294967294
+const MAX_ARRAY_INDEX_KEY_BYTES: i64 = 10
 const MAX_DENSE_ARRAY_GAP: i64 = 64
 
 const SERIALIZE_COUNTER_NODES: i64 = 0
@@ -238,7 +239,8 @@ pub struct CloneProperty {
 }
 
 fn parse_array_index(key: String) -> i64 {
-    if key.len == 0 || key.len > 10 || (key.len > 1 && byte_at(key, 0) == 48) {
+    if key.len == 0 || key.len > MAX_ARRAY_INDEX_KEY_BYTES ||
+    (key.len > 1 && byte_at(key, 0) == 48) {
         return -1
     }
     let mut index = 0
@@ -330,6 +332,30 @@ fn extend_dense_array(node: CloneNode, index: i64) -> void {
         } else {
             i += 1
         }
+    }
+}
+
+fn promote_sparse_array(node: CloneNode, index: i64) -> void {
+    let first_new_index = node.children.len()
+    let dense_bytes = (index - first_new_index + 1) * REFERENCE_OVERHEAD_BYTES
+    let max_sparse_entry_bytes = REFERENCE_OVERHEAD_BYTES + MAX_ARRAY_INDEX_KEY_BYTES
+    if node.properties.len() * max_sparse_entry_bytes < dense_bytes {
+        return
+    }
+
+    // Grow across a larger gap once eliminating sparse keys pays for the holes.
+    let mut sparse_bytes = 0
+    let mut i = 0
+    while i < node.properties.len() {
+        let property = node.properties.iter_get(i)
+        let sparse_index = parse_array_index(property.key)
+        if sparse_index >= first_new_index && sparse_index <= index {
+            sparse_bytes += REFERENCE_OVERHEAD_BYTES + property.key.len
+        }
+        i += 1
+    }
+    if sparse_bytes >= dense_bytes {
+        extend_dense_array(node, index)
     }
 }
 
@@ -518,6 +544,9 @@ impl CloneGraph {
         if index - node.children.len() > MAX_DENSE_ARRAY_GAP {
             let entry: Option[i64] = if value == -1 { None } else { Some(value) }
             write_property(node.properties, fmt_i64(index), entry)
+            if value != -1 {
+                promote_sparse_array(node, index)
+            }
         } else {
             if index >= node.children.len() {
                 extend_dense_array(node, index)

@@ -3,6 +3,7 @@
 package dwu.structured_clone_test
 
 import std.collections.{Vec}
+import std.fmt.{fmt_i64}
 import std.math.{total_cmp_f64}
 
 import builtins.structured_clone.{
@@ -726,6 +727,37 @@ test "a sparse array write fits the default clone budget" {
     assert_eq(source.nodes.iter_get(root).properties.len(), 0)
     assert_eq(source.nodes.iter_get(root).children.len(), 0)
     assert_eq(source.nodes.iter_get(root).flags, 4194304)
+}
+
+test "contiguous array index property writes fit the default clone budget" {
+    let mut source = CloneGraph.new()
+    defer source.destroy()
+    let root = source.add_array(0)
+    source.set_root(root)
+    let byte_len = 64 * 1024 * 1024 - 16 * 1024
+    let buffer = source.add_array_buffer(byte_len, false, byte_len)
+    let mut i = 65
+    while i < 1000 {
+        source.object_set(root, fmt_i64(i), buffer)
+        i += 1
+    }
+
+    let options = CloneOptions.standard()
+    defer options.destroy()
+    let clone = must_clone(source, options, "contiguous array under default limits")
+    defer clone.destroy()
+    let node = clone.nodes.iter_get(clone.root)
+    assert_eq(node.flags, 1000)
+    assert_eq(node.children.len(), 1000)
+    assert_eq(node.children.iter_get(64), -1)
+    assert_eq(node.properties.len(), 0)
+    let out_buffer = node.children.iter_get(65)
+    assert_eq(clone.nodes.iter_get(out_buffer).bytes.len(), byte_len)
+    i = 66
+    while i < 1000 {
+        assert_eq(node.children.iter_get(i), out_buffer)
+        i += 1
+    }
 }
 
 test "dense array growth preserves sparse entries in its path" {
