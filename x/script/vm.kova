@@ -2340,6 +2340,10 @@ impl RegisterVm {
         let sup_obj = self.realm.objects.iter_get(sup_id)
         if sup_obj.exotic_kind == EXOTIC_CLOSURE {
             let scl = self.realm.closures.iter_get(sup_obj.exotic_idx as i64)
+            let lm = self.realm.modules.iter_get(scl.mod_idx as i64)
+            if lm.module.funcs.iter_get(scl.func_idx as i64).is_async {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "function is not a constructor"))
+            }
             let ret = try self.run_sync_frame(scl.mod_idx, scl.func_idx, cur_this, args, scl.upvals)
             if ret.is_object() { return Ok(ret) }
             return Ok(cur_this)

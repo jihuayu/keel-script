@@ -402,6 +402,11 @@ fn modern_syntax() -> Result[void, ScriptError] {
         "instance.value = 7;\n" ++
         "check(instance.value === 17 && instance.adjust(instance) && !instance.adjust({ x: 7, '#x': 7 }),\n" ++
         "      'computed methods, setter, private field, private method and brand checks');\n" ++
+        "let asyncBaseCalled = false;\n" ++
+        "async function AsyncBase() { asyncBaseCalled = true; }\n" ++
+        "let asyncBaseError;\n" ++
+        "try { class InvalidDerived extends AsyncBase {} new InvalidDerived(); } catch (e) { asyncBaseError = e.name; }\n" ++
+        "check(asyncBaseError === 'TypeError' && !asyncBaseCalled, 'super rejects an async function before entering its body');\n" ++
         "\n" ++
         "const phases = [];\n" ++
         "{\n" ++
