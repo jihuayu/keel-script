@@ -13,5 +13,5 @@ and byte-level diagnostics.
 - Functions: `main` followed by `helper`
 
 The fixture contains seven zero padding bytes after the source section and
-ends with code-section padding, so it also exercises the canonical zero-fill
-rules.
+ends exactly at the aligned code-section end, so it exercises both canonical
+zero-fill and final file-size checks.

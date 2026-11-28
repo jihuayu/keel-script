@@ -14,13 +14,7 @@ struct SectionEntry {
 }
 
 struct WireLayout {
-    file_size: i64,
     sections: Vec[SectionEntry],
-}
-
-struct EncodedFunctions {
-    descriptors: ByteBuffer,
-    code: ByteBuffer,
 }
 
 struct WireReader {
@@ -852,7 +846,7 @@ fn read_layout(input: ByteBuffer, policy: DecodePolicy) -> Result[WireLayout, Wi
         sections.destroy()
         return Err(error)
     }
-    return Ok(WireLayout { file_size: file_size, sections: sections })
+    return Ok(WireLayout { sections: sections })
 }
 
 fn decode_source(input: ByteBuffer, entry: SectionEntry) -> Result[SourceIdentity, WireError] {
@@ -917,8 +911,6 @@ fn decode_limits(input: ByteBuffer, entry: SectionEntry) -> Result[ResourceLimit
     }
     return Ok(complete)
 }
-
-const LIMITS_WIRE_SIZE: i64 = 32
 
 fn decode_constants(
     input: ByteBuffer,
