@@ -297,9 +297,14 @@ function ownData(source, key, error) {
     return property.value;
 }
 
-function copyRecord(source, keys, error) {
+function copyRecord(source, keys, error, strictRecords) {
     requireRule(source !== null && typeof source === 'object' && !types.isProxy(source)
         && !Array.isArray(source), error);
+    if (strictRecords) {
+        for (const key of Reflect.ownKeys(source)) {
+            requireRule(keys.includes(key) || !Object.prototype.propertyIsEnumerable.call(source, key), error);
+        }
+    }
     return Object.fromEntries(keys.map(key => [key, ownData(source, key, error)]));
 }
 
@@ -320,9 +325,8 @@ function copyTuple(source, limit, error) {
     });
 }
 
-export function copyVerifiedModule(input) {
-    // Read only own data fields so unknown properties and accessors stay outside the snapshot.
-    const module = copyRecord(input, moduleFields, 'module schema');
+function copyModule(input, strictRecords) {
+    const module = copyRecord(input, moduleFields, 'module schema', strictRecords);
     requireRule(module.format === 'lua-vm/0.5.0', 'module schema');
     const constants = boundedLength(module.constants, MAX_ITEMS, 'module lists');
     const functions = boundedLength(module.functions, MAX_ITEMS, 'module lists');
@@ -332,7 +336,7 @@ export function copyVerifiedModule(input) {
 
     let remaining = MAX_ANALYSIS_SIZE;
     module.functions = copyList(module.functions, functions, 'module lists', source => {
-        const fn = copyRecord(source, prototypeFields, 'prototype schema');
+        const fn = copyRecord(source, prototypeFields, 'prototype schema', strictRecords);
         verifyFrameWidth(fn);
         const instructions = boundedLength(fn.code, MAX_ITEMS, 'prototype lists');
         const locals = boundedLength(fn.locals, MAX_ITEMS, 'prototype lists');
@@ -344,7 +348,7 @@ export function copyVerifiedModule(input) {
         fn.code = copyList(fn.code, instructions, 'prototype lists', value =>
             copyTuple(value, MAX_INSTRUCTION_ITEMS, 'instruction schema'));
         fn.locals = copyList(fn.locals, locals, 'prototype lists', value =>
-            copyRecord(value, localFields, 'local schema'));
+            copyRecord(value, localFields, 'local schema', strictRecords));
         fn.upvalues = copyList(fn.upvalues, upvalues, 'prototype lists', value =>
             copyTuple(value, 2, 'capture schema'));
         return fn;
@@ -354,8 +358,12 @@ export function copyVerifiedModule(input) {
     return module;
 }
 
+export function copyVerifiedModule(input) {
+    return copyModule(input, false);
+}
+
 export function verifyModule(module) {
-    copyVerifiedModule(module);
+    copyModule(module, true);
 }
 
 export function receiveResults(values, count) {

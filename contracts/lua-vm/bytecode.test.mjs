@@ -57,6 +57,26 @@ test('the public verifier validates indexed constants without calling input meth
     assert.throws(() => verifyModule(module), { message: 'constant' });
 });
 
+test('the public verifier rejects unexpected enumerable keys on schema records', () => {
+    const module = sample();
+    const prototype = module.functions[0];
+    for (const [record, message] of [
+        [module, 'module schema'], [prototype, 'prototype schema'], [prototype.locals[0], 'local schema'],
+    ]) {
+        for (const key of ['extra', Symbol('extra')]) {
+            Object.defineProperty(record, key, {
+                configurable: true,
+                enumerable: true,
+                get() { assert.fail('the verifier read an unexpected property'); },
+            });
+            assert.throws(() => verifyModule(module), { message });
+            delete record[key];
+        }
+        Object.defineProperty(record, 'hidden', { value: true });
+    }
+    assert.doesNotThrow(() => verifyModule(module));
+});
+
 test('a write on scope exit can initialize the next local in the same register', () => {
     const module = sample();
     const fn = module.functions[0];
