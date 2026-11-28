@@ -95,7 +95,7 @@ impl Atomics {
     }
 }
 
-fn timeout_to_nanoseconds(timeout: AtomicsValue) -> Result[i64, AtomicsError] {
+pub fn timeout_to_nanoseconds(timeout: AtomicsValue) -> Result[i64, AtomicsError] {
     let milliseconds = match timeout {
         AtomicsValue.Undefined => {
             return Ok(-1)

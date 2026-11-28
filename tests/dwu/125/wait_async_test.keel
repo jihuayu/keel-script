@@ -1,0 +1,417 @@
+//! Test262-style Atomics.waitAsync sync/async, race, and cleanup cases.
+
+package dwu.atomics_test
+
+import std.collections.{Vec}
+import std.sync.{Mutex}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+import builtins.atomics.{
+    Atomics,
+    AtomicsError,
+    AtomicsErrorKind,
+    AtomicsValue,
+    TypedArrayKind,
+    TypedArrayView,
+    WaitAsyncMicrotaskQueue,
+    WaitAsyncPromise,
+    WaitAsyncResult,
+    WaitAsyncStatus,
+    WaitAsyncValue,
+}
+import vm.shared_memory.{SharedBlock, SharedBuffer}
+
+fn must_block(byte_length: i64) -> SharedBlock {
+    return match SharedBlock.create(byte_length, byte_length) {
+        Ok(block) => block,
+        Err(error) => {
+            assert_msg(false, "create shared block: " ++ error.format())
+            return must_block(0)
+        },
+    }
+}
+
+fn view_on_buffer(buffer: SharedBuffer, length: i64) -> TypedArrayView {
+    return match TypedArrayView.shared(buffer, TypedArrayKind.Int32, 0, length) {
+        Ok(view) => view,
+        Err(error) => {
+            assert_msg(false, "create waitAsync view: " ++ error.format())
+            return TypedArrayView.detached(TypedArrayKind.Int32, 0)
+        },
+    }
+}
+
+fn store(view: TypedArrayView, index: i64, value: i64) -> void {
+    match Atomics.store(view, AtomicsValue.integer(index), AtomicsValue.integer(value)) {
+        Ok(_) => {},
+        Err(error) => assert_msg(false, "store: " ++ error.format()),
+    }
+}
+
+fn wait_async(
+    view: TypedArrayView,
+    index: i64,
+    expected: AtomicsValue,
+    timeout: AtomicsValue,
+    queue: WaitAsyncMicrotaskQueue,
+) -> Result[WaitAsyncResult, AtomicsError] {
+    return Atomics.wait_async(
+        view,
+        AtomicsValue.integer(index),
+        expected,
+        timeout,
+        queue,
+    )
+}
+
+fn must_promise(
+    result: Result[WaitAsyncResult, AtomicsError],
+    label: String,
+) -> WaitAsyncPromise {
+    return match result {
+        Ok(WaitAsyncResult.Asynchronous(promise)) => promise,
+        Ok(_) => {
+            assert_msg(false, label ++ ": expected an asynchronous result")
+            return abandoned_promise()
+        },
+        Err(error) => {
+            assert_msg(false, label ++ ": " ++ error.format())
+            return abandoned_promise()
+        },
+    }
+}
+
+fn abandoned_promise() -> WaitAsyncPromise {
+    let block = must_block(4)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    let view = view_on_buffer(block.buffer(90), 1)
+    store(view, 0, 0)
+    let promise = must_promise(
+        wait_async(view, 0, AtomicsValue.integer(0), AtomicsValue.undefined(), queue),
+        "fallback promise",
+    )
+    let _ = block.release(91)
+    return promise
+}
+
+fn expect_sync(
+    result: Result[WaitAsyncResult, AtomicsError],
+    expected: WaitAsyncValue,
+    label: String,
+) -> void {
+    match result {
+        Ok(WaitAsyncResult.Synchronous(value)) => {
+            assert_msg(value == expected, label ++ ": synchronous value mismatch")
+        },
+        Ok(_) => assert_msg(false, label ++ ": expected a synchronous result"),
+        Err(error) => assert_msg(false, label ++ ": " ++ error.format()),
+    }
+}
+
+fn expect_type_error(result: Result[WaitAsyncResult, AtomicsError], label: String) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected TypeError"),
+        Err(error) => {
+            assert_msg(error.kind == AtomicsErrorKind.TypeError, label ++ ": wrong error kind")
+        },
+    }
+}
+
+fn expect_range_error(result: Result[WaitAsyncResult, AtomicsError], label: String) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected RangeError"),
+        Err(error) => {
+            assert_msg(error.kind == AtomicsErrorKind.RangeError, label ++ ": wrong error kind")
+        },
+    }
+}
+
+fn expect_fulfilled(
+    status: WaitAsyncStatus,
+    value: WaitAsyncValue,
+    label: String,
+) -> void {
+    match status {
+        WaitAsyncStatus.Fulfilled(actual) => {
+            assert_msg(actual == value, label ++ ": promise value mismatch")
+        },
+        _ => assert_msg(false, label ++ ": promise did not settle"),
+    }
+}
+
+test "waitAsync synchronous not-equal and timed-out paths" {
+    let block = must_block(16)
+    defer {
+        let _ = block.release(1)
+    }
+    let view = view_on_buffer(block.buffer(1), 4)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    defer queue.destroy()
+    store(view, 0, 5)
+
+    expect_sync(
+        wait_async(view, 0, AtomicsValue.integer(4), AtomicsValue.undefined(), queue),
+        WaitAsyncValue.NotEqual,
+        "value mismatch",
+    )
+    assert_msg(block.waiter_count() == 0, "mismatch must not enqueue a waiter")
+    expect_sync(
+        wait_async(view, 0, AtomicsValue.integer(5), AtomicsValue.integer(0), queue),
+        WaitAsyncValue.TimedOut,
+        "zero timeout",
+    )
+    assert_msg(block.waiter_count() == 0, "zero timeout must not enqueue a waiter")
+    assert_msg(queue.len() == 0, "synchronous paths must not schedule microtasks")
+
+    expect_range_error(
+        wait_async(view, 4, AtomicsValue.bigint(1), AtomicsValue.object(1), queue),
+        "index before value coercion",
+    )
+    expect_type_error(
+        wait_async(view, 0, AtomicsValue.bigint(5), AtomicsValue.object(1), queue),
+        "BigInt expected value",
+    )
+    expect_type_error(
+        wait_async(view, 0, AtomicsValue.integer(5), AtomicsValue.bigint(1), queue),
+        "BigInt timeout",
+    )
+    expect_type_error(
+        wait_async(
+            view.as_detached(),
+            0,
+            AtomicsValue.bigint(5),
+            AtomicsValue.object(1),
+            queue,
+        ),
+        "detached before coercion",
+    )
+
+    let unshared = match TypedArrayView.exclusive(TypedArrayKind.Int32, 4) {
+        Ok(unshared) => unshared,
+        Err(error) => {
+            assert_msg(false, error.format())
+            TypedArrayView.detached(TypedArrayKind.Int32, 0)
+        },
+    }
+    defer unshared.destroy()
+    expect_type_error(
+        wait_async(unshared, 0, AtomicsValue.integer(0), AtomicsValue.undefined(), queue),
+        "unshared waitAsync",
+    )
+}
+
+test "waitAsync resolves from a real notifying agent and schedules one microtask" {
+    let block = must_block(16)
+    let manager = TaskMgr.isolated(2, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let queue = WaitAsyncMicrotaskQueue.create()
+    defer queue.destroy()
+    let notify_count = Mutex[i64].create(-1)
+    defer notify_count.destroy()
+
+    let view = view_on_buffer(block.buffer(1), 4)
+    store(view, 0, 0)
+    let promise = must_promise(
+        wait_async(view, 0, AtomicsValue.integer(0), AtomicsValue.undefined(), queue),
+        "pending waitAsync",
+    )
+    assert_msg(promise.status() == WaitAsyncStatus.Pending, "promise starts pending")
+    assert_msg(block.waiter_count() == 1, "pending waitAsync must enqueue one waiter")
+    assert_msg(queue.len() == 0, "pending waitAsync must not settle immediately")
+
+    let share = block.retain(2)
+    let notifier = view_on_buffer(share.buffer(2), 4)
+    let observed = notify_count
+    match scope.spawn(move || {
+        store(notifier, 0, 1)
+        let woken = match Atomics.notify(
+            notifier,
+            AtomicsValue.integer(0),
+            AtomicsValue.integer(1),
+        ) {
+            Ok(value) => value,
+            Err(_) => -1,
+        }
+        let _ = observed.update(|_| { return woken })
+        let _ = share.release(2)
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "notifier spawn"),
+    }
+
+    expect_fulfilled(promise.await_result(), WaitAsyncValue.Ok, "notified")
+    assert_msg(scope.join() == 0, "notifier scope join")
+    assert_msg(notify_count.get() == 1, "notifier must wake exactly one waiter")
+    assert_msg(block.waiter_count() == 0, "notify must drain the waiter")
+    assert_msg(queue.len() == 1, "notify must schedule one microtask")
+    let jobs = queue.drain()
+    defer jobs.destroy()
+    assert_msg(jobs.len() == 1, "notify must drain one completion record")
+    assert_msg(jobs.iter_get(0).promise_id == promise.id(),
+        "completion record must identify its promise",
+    )
+    assert_msg(jobs.iter_get(0).value == WaitAsyncValue.Ok,
+        "completion record must carry ok",
+    )
+    promise.destroy()
+    assert_msg(block.release(99) == 0, "notify test block release")
+}
+
+test "waitAsync timeout settles asynchronously and removes its waiter" {
+    let block = must_block(16)
+    defer {
+        let _ = block.release(1)
+    }
+    let view = view_on_buffer(block.buffer(1), 4)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    defer queue.destroy()
+    store(view, 0, 0)
+
+    let promise = must_promise(
+        wait_async(view, 0, AtomicsValue.integer(0), AtomicsValue.number(2.0), queue),
+        "timed waitAsync",
+    )
+    defer promise.destroy()
+    let started = monotonic_now_ns()
+    expect_fulfilled(
+        promise.await_result(),
+        WaitAsyncValue.TimedOut,
+        "timed out",
+    )
+    assert_msg(monotonic_now_ns() - started >= 1000000,
+        "waitAsync does not settle before its deadline",
+    )
+    assert_msg(block.waiter_count() == 0, "timeout must drain the waiter")
+    let late_notify = match Atomics.notify(
+        view,
+        AtomicsValue.integer(0),
+        AtomicsValue.integer(1),
+    ) {
+        Ok(woken) => woken,
+        Err(error) => {
+            assert_msg(false, error.format())
+            - 1
+        },
+    }
+    assert_msg(late_notify == 0, "late notify must not resurrect a timeout")
+    assert_msg(queue.len() == 1, "timeout must schedule one microtask")
+    let jobs = queue.drain()
+    defer jobs.destroy()
+    assert_msg(jobs.len() == 1, "timeout must drain one completion record")
+    assert_msg(jobs.iter_get(0).value == WaitAsyncValue.TimedOut,
+        "timeout completion must carry timed-out",
+    )
+}
+
+test "waitAsync notify and timeout races settle exactly once" {
+    let block = must_block(16)
+    let manager = TaskMgr.isolated(2, 16)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let failures = Mutex[i64].create(0)
+    defer failures.destroy()
+    let view = view_on_buffer(block.buffer(30), 4)
+
+    let mut iteration = 0
+    while iteration < 8 {
+        let queue = WaitAsyncMicrotaskQueue.create()
+        store(view, 0, 0)
+        let timeout_first = iteration >= 4
+        let timeout_ms = if timeout_first { 2.0 } else { 50.0 }
+        let promise = must_promise(
+            wait_async(
+                view,
+                0,
+                AtomicsValue.integer(0),
+                AtomicsValue.number(timeout_ms),
+                queue,
+            ),
+            "race promise",
+        )
+        let share = block.retain(40 + iteration)
+        let notifier = view_on_buffer(share.buffer(40 + iteration), 4)
+        let agent = 40 + iteration
+        let local_failures = failures
+        let deadline = promise.deadline_ns()
+        let done = Mutex[i64].create(0)
+        let local_done = done
+        match scope.spawn(move || {
+            if timeout_first {
+                while monotonic_now_ns() < deadline + 50000000 {}
+            }
+            store(notifier, 0, 1)
+            match Atomics.notify(
+                notifier,
+                AtomicsValue.integer(0),
+                AtomicsValue.integer(1),
+            ) {
+                Ok(_) => {},
+                Err(_) => {
+                    let _ = local_failures.update(|value| { return value + 1 })
+                },
+            }
+            let _ = share.release(agent)
+            let _ = local_done.update(|_| { return 1 })
+        }) {
+            Ok(_) => {},
+            Err(_) => {
+                let _ = failures.update(|value| { return value + 100 })
+            },
+        }
+
+        let status = promise.await_result()
+        let wait_deadline = monotonic_now_ns() + 2000000000
+        while done.get() == 0 && monotonic_now_ns() < wait_deadline {}
+        assert_msg(done.get() == 1, "race notifier did not finish")
+        done.destroy()
+        let jobs = queue.drain()
+        assert_msg(jobs.len() == 1, "race must schedule exactly one microtask")
+        match status {
+            WaitAsyncStatus.Fulfilled(WaitAsyncValue.Ok) => {
+                assert_msg(!timeout_first, "notify won a timeout-first race")
+                assert_msg(jobs.iter_get(0).value == WaitAsyncValue.Ok,
+                    "race microtask must carry ok",
+                )
+            },
+            WaitAsyncStatus.Fulfilled(WaitAsyncValue.TimedOut) => {
+                assert_msg(timeout_first, "timeout won a notify-first race")
+                assert_msg(jobs.iter_get(0).value == WaitAsyncValue.TimedOut,
+                    "race microtask must carry timed-out",
+                )
+            },
+            _ => assert_msg(false, "race promise must settle"),
+        }
+        jobs.destroy()
+        promise.destroy()
+        queue.destroy()
+        assert_msg(block.waiter_count() == 0, "race must drain its waiter")
+        iteration += 1
+    }
+    assert_msg(scope.join() == 0, "race notifier scope join")
+    assert_msg(failures.get() == 0, "race notifier failures")
+    assert_msg(block.release(99) == 0, "race block release")
+}
+
+test "pending waitAsync cleanup cancels the waiter and releases its block reference" {
+    let block = must_block(4)
+    let view = view_on_buffer(block.buffer(70), 1)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    defer queue.destroy()
+    store(view, 0, 0)
+    let promise = must_promise(
+        wait_async(view, 0, AtomicsValue.integer(0), AtomicsValue.undefined(), queue),
+        "cleanup promise",
+    )
+    assert_msg(block.ref_count() == 2, "waiter must retain the shared block")
+    assert_msg(block.waiter_count() == 1, "cleanup promise must be registered")
+    assert_msg(promise.abandon(), "abandon a pending waitAsync promise")
+    assert_msg(promise.status() == WaitAsyncStatus.Abandoned, "abandoned promise status")
+    assert_msg(block.waiter_count() == 0, "abandon must cancel the waiter")
+    assert_msg(queue.len() == 0, "abandon must not schedule a microtask")
+    promise.destroy()
+    assert_msg(block.ref_count() == 1, "destroy must release the waiter reference")
+    assert_msg(block.release(71) == 0, "cleanup test block release")
+}
