@@ -340,8 +340,23 @@ function quickJsHarness(strippedTs) {
   return `const order = ${JSON.stringify(WORKLOAD_ORDER)};
 const specs = ${JSON.stringify(WORKLOAD_SPECS)};
 const sources = ${JSON.stringify(sources)};
-const name = scriptArgs[0];
+const args = typeof scriptArgs === "undefined" ? [] : scriptArgs;
+const name = args.length > 1 ? args[1] : args[0];
+const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+function fail(message) {
+  print(JSON.stringify({ name: String(name), status: "error", message }));
+  if (typeof std !== "undefined" && typeof std.exit === "function") std.exit(1);
+  throw new Error(message);
+}
+if (typeof name !== "string" || !hasOwn(specs, name)) fail(\`unknown workload: \${String(name)}\`);
 const spec = specs[name];
+if (!spec || typeof spec !== "object" ||
+    !Number.isInteger(spec.warmup) || spec.warmup < 0 ||
+    !Number.isInteger(spec.iterations) || spec.iterations <= 0) {
+  fail(\`invalid workload spec: \${name}\`);
+}
+const source = sources[name];
+if (typeof source !== "string" || source.length === 0) fail(\`missing workload source: \${name}\`);
 function nowUs() {
   if (typeof performance !== "undefined" && performance && typeof performance.now === "function") {
     return performance.now() * 1000;
@@ -369,7 +384,7 @@ function summarize(samples) {
         : undefined
   };
 }
-const run = () => eval(sources[name]);
+const run = () => eval(source);
 for (let i = 0; i < spec.warmup; i++) run();
 const samples = [];
 for (let i = 0; i < spec.iterations; i++) {
