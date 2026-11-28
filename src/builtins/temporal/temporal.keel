@@ -1090,31 +1090,21 @@ fn checked_duration_field(value: i128) -> Result[i64, TemporalError] {
 
 fn combine_durations(left: Duration, right: Duration, right_sign: i128,
 ) -> Result[Duration, TemporalError] {
-    let years = try checked_duration_field(left.years as i128 + right.years as i128 * right_sign)
-    let months = try checked_duration_field(left.months as i128 + right.months as i128 * right_sign)
-    let weeks = try checked_duration_field(left.weeks as i128 + right.weeks as i128 * right_sign)
-    let days = try checked_duration_field(left.days as i128 + right.days as i128 * right_sign)
-    let time = (try duration_time_nanoseconds(left)) +
-    (try duration_time_nanoseconds(right)) * right_sign
-    let has_negative = years < 0 || months < 0 || weeks < 0 || days < 0 || time < 0
-    let has_positive = years > 0 || months > 0 || weeks > 0 || days > 0 || time > 0
-    if has_negative && has_positive {
+    let left_unit = largest_time_unit(left)
+    let right_unit = largest_time_unit(right)
+    if left.years != 0 || left.months != 0 || left.weeks != 0 ||
+    right.years != 0 || right.months != 0 || right.weeks != 0 {
         return Err(temporal_error(TemporalErrorKind.InvalidDuration,
-            "mixed-sign duration fields require a relative date",
+            "years, months and weeks require a relative date",
         ))
     }
-    let left_unit = largest_subday_unit(left)
-    let right_unit = largest_subday_unit(right)
+    let time = (try left.total_nanoseconds()) + (try right.total_nanoseconds()) * right_sign
     let largest = if duration_unit_code(left_unit) <= duration_unit_code(right_unit) {
         left_unit
     } else {
         right_unit
     }
-    let balanced = try duration_from_nanoseconds(time, largest)
-    return Ok(Duration.new(years, months, weeks, days,
-        balanced.hours, balanced.minutes, balanced.seconds, balanced.milliseconds,
-        balanced.microseconds, balanced.nanoseconds,
-    ))
+    return duration_from_nanoseconds(time, largest)
 }
 
 fn duration_from_nanoseconds(value: i128,

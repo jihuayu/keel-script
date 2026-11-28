@@ -545,14 +545,33 @@ fn test_duration_arithmetic() -> void {
     }
     assert_eq(negative.to_string(), "-PT30M")
 
-    let month = Duration.new(0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
-    let mixed = month.subtract(hour) catch |err| {
-        assert_msg(err.kind == TemporalErrorKind.InvalidDuration,
-            "mixed calendar and time arithmetic requires a relative date",
-        )
+    let day = Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+    let shorter_day = day.subtract(hour) catch |err| {
+        assert_msg(false, "subtract an hour from a day: " ++ err.format())
         return
     }
-    assert_msg(false, "mixed-sign duration: " ++ mixed.to_string())
+    assert_eq(shorter_day.to_string(), "PT23H")
+    let longer_day = day.add(Duration.new(0, 0, 0, 0, 25, 0, 0, 0, 0, 0)) catch |err| {
+        assert_msg(false, "balance hours into days: " ++ err.format())
+        return
+    }
+    assert_eq(longer_day.to_string(), "P2DT1H")
+
+    let month = Duration.new(0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+    match month.add(hour) {
+        Ok(_) => assert_msg(false, "adding a month requires a relative date"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidDuration, err.format()),
+    }
+    let week = Duration.new(0, 0, 1, 0, 0, 0, 0, 0, 0, 0)
+    match hour.subtract(week) {
+        Ok(_) => assert_msg(false, "subtracting a week requires a relative date"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidDuration, err.format()),
+    }
+    let year = Duration.new(1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    match year.subtract(year) {
+        Ok(_) => assert_msg(false, "subtracting equal years requires a relative date"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidDuration, err.format()),
+    }
 }
 
 fn test_duration_second_carry() -> void {
