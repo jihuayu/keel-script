@@ -42,6 +42,20 @@ kovar run tests/fixtures/x_script_demo.kova
 kovar run --sanitize=mem tests/fixtures/x_script_demo.kova
 ```
 
+### CI toolchain
+
+CI uses `kovar` from `PATH` when available and otherwise downloads the `v0.3.0`
+Linux x86-64 release from `jihuayu/kovar`. Before cutover, set the Actions
+variable `KOVAR_INSTALL_REPO` to the repository hosting the prebuilt Kovar
+release. Set `KOVAR_INSTALL_VERSION` if the release uses a different `v`-prefixed
+tag. The release needs `kovar-<tag>-linux-x86_64.tar.gz` and `SHA256SUMS.txt`.
+The archive contains `bin/kovar` and its companion toolchain files under the
+`kovar-<tag>-linux-x86_64/` directory.
+
+For a private release repository, set the `KOVAR_INSTALL_TOKEN` Actions secret
+to a token with read access to its contents. Fork PRs require a public release
+mirror because GitHub withholds repository secrets from those runs.
+
 ## Example
 
 ```kovar

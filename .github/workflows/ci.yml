@@ -11,12 +11,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Kovar toolchain
+        shell: bash
+        env:
+          KOVAR_INSTALL_REPO: ${{ vars.KOVAR_INSTALL_REPO || 'jihuayu/kovar' }}
+          KOVAR_INSTALL_VERSION: ${{ vars.KOVAR_INSTALL_VERSION || 'v0.3.0' }}
+          GH_TOKEN: ${{ secrets.KOVAR_INSTALL_TOKEN }}
         run: |
-          if command -v kovar >/dev/null 2>&1; then
-            kovar --version
-          else
-            curl -fsSL https://raw.githubusercontent.com/jihuayu/kovar/main/scripts/install.sh | sh
-            echo "$HOME/.kovar/bin" >> "$GITHUB_PATH"
+          if ! compiler=$(type -P kovar); then
+            package="kovar-${KOVAR_INSTALL_VERSION}-linux-x86_64"
+            archive="$package.tar.gz"
+            install_dir=$(mktemp -d "$RUNNER_TEMP/kovar.XXXXXX")
+
+            download_release() {
+              if [[ -n "$GH_TOKEN" ]]; then
+                gh release download "$KOVAR_INSTALL_VERSION" --repo "$KOVAR_INSTALL_REPO" \
+                  --dir "$install_dir" --pattern "$archive" --pattern SHA256SUMS.txt
+              else
+                local url="https://github.com/$KOVAR_INSTALL_REPO/releases/download/$KOVAR_INSTALL_VERSION"
+                curl -fsSL "$url/$archive" -o "$install_dir/$archive" &&
+                  curl -fsSL "$url/SHA256SUMS.txt" -o "$install_dir/SHA256SUMS.txt"
+              fi
+            }
+
+            if ! download_release; then
+              echo "::error::Could not download Kovar $KOVAR_INSTALL_VERSION from $KOVAR_INSTALL_REPO. Configure KOVAR_INSTALL_REPO and KOVAR_INSTALL_VERSION for an accessible release, and KOVAR_INSTALL_TOKEN for a private repository."
+              exit 1
+            fi
+
+            (
+              cd "$install_dir"
+              awk -v archive="$archive" '$2 == archive' SHA256SUMS.txt | sha256sum --check --strict
+              tar -xzf "$archive"
+            )
+            compiler="$install_dir/$package/bin/kovar"
           fi
+          if [[ "$compiler" != /* ]]; then
+            compiler="$PWD/$compiler"
+          fi
+          "$compiler" --version
+          printf 'KOVAR_BIN=%s\n' "$compiler" >> "$GITHUB_ENV"
       - name: Run x.script acceptance suite
         run: ./scripts/test.sh
