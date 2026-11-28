@@ -1,0 +1,50 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  isFixtureEntry,
+  parseFrontmatter,
+  walkJavaScriptFiles,
+} from "./test262_runner.mjs";
+
+test("parseFrontmatter accepts license and copyright comments before metadata", () => {
+  const parsed = parseFrontmatter(`// Copyright 2026 Example Authors
+/* SPDX-License-Identifier: BSD-3-Clause */
+
+/*---
+description: Leading comments are allowed
+features:
+  - modules
+flags: [raw, onlyStrict]
+---*/
+`);
+
+  assert.equal(parsed.error, null);
+  assert.equal(parsed.data.description, "Leading comments are allowed");
+  assert.deepEqual(parsed.data.features, ["modules"]);
+  assert.deepEqual(parsed.data.flags, ["raw", "onlyStrict"]);
+});
+
+test("fixture names are excluded recursively from standalone discovery", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "keel-test262-discovery-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  fs.mkdirSync(path.join(root, "nested"), { recursive: true });
+  fs.mkdirSync(path.join(root, "group_FIXTURE"), { recursive: true });
+  fs.writeFileSync(path.join(root, "case.js"), "");
+  fs.writeFileSync(path.join(root, "template_FIXTURE.js"), "");
+  fs.writeFileSync(path.join(root, "_FIXTURE.js"), "");
+  fs.writeFileSync(path.join(root, "_helper.js"), "");
+  fs.writeFileSync(path.join(root, "nested", "case.js"), "");
+  fs.writeFileSync(path.join(root, "group_FIXTURE", "case.js"), "");
+
+  const discovered = walkJavaScriptFiles(root)
+    .map((file) => path.relative(root, file))
+    .sort();
+  assert.deepEqual(discovered, ["case.js", "nested/case.js"]);
+  assert.equal(isFixtureEntry("shared_FIXTURE.js"), true);
+  assert.equal(isFixtureEntry("_FIXTURE"), true);
+});

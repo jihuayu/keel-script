@@ -121,7 +121,7 @@ function walkJavaScriptFiles(directory) {
   const files = [];
   const entries = fs.readdirSync(directory, { withFileTypes: true });
   for (const entry of entries) {
-    if (entry.name.startsWith(".") || entry.name.startsWith("_") || entry.name === "node_modules") {
+    if (isFixtureEntry(entry.name) || entry.name.startsWith(".") || entry.name === "node_modules") {
       continue;
     }
     const fullPath = path.join(directory, entry.name);
@@ -132,6 +132,10 @@ function walkJavaScriptFiles(directory) {
     }
   }
   return files;
+}
+
+function isFixtureEntry(name) {
+  return name.startsWith("_") || /(?:^|_)FIXTURE(?:\.|$)/.test(name);
 }
 
 function stripQuotes(value) {
@@ -162,7 +166,30 @@ function parseInlineMap(value) {
 }
 
 function parseFrontmatter(source) {
-  const match = source.match(/^(?:\uFEFF)?\s*\/\*---\r?\n([\s\S]*?)\r?\n---\*\//);
+  let index = source.startsWith("\uFEFF") ? 1 : 0;
+  while (index < source.length) {
+    if (/\s/.test(source[index])) {
+      index += 1;
+      continue;
+    }
+    if (source.startsWith("/*---\r\n", index) || source.startsWith("/*---\n", index)) {
+      break;
+    }
+    if (source.startsWith("//", index)) {
+      const newline = source.indexOf("\n", index + 2);
+      index = newline < 0 ? source.length : newline + 1;
+      continue;
+    }
+    if (source.startsWith("/*", index)) {
+      const commentEnd = source.indexOf("*/", index + 2);
+      if (commentEnd < 0) break;
+      index = commentEnd + 2;
+      continue;
+    }
+    break;
+  }
+
+  const match = source.slice(index).match(/^\/\*---\r?\n([\s\S]*?)\r?\n---\*\//);
   if (!match) {
     return { data: {}, error: "missing Test262 YAML frontmatter" };
   }
@@ -858,7 +885,16 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(`error: ${error.stack || error.message}`);
-  process.exitCode = 2;
-});
+const IS_MAIN = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (IS_MAIN) {
+  main().catch((error) => {
+    console.error(`error: ${error.stack || error.message}`);
+    process.exitCode = 2;
+  });
+}
+
+export {
+  isFixtureEntry,
+  parseFrontmatter,
+  walkJavaScriptFiles,
+};
