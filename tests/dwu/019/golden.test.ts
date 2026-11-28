@@ -219,10 +219,18 @@ for (const fixtureFile of fixtureFiles) {
         if (query.sourceMap === null) {
           assert.equal(actual ?? null, null, query.name);
         } else {
+          const position =
+            actual !== undefined &&
+            actual !== null &&
+            actual.offset !== null
+              ? {
+                  line: actual.line,
+                  column: actual.column,
+                  offset: actual.offset,
+                }
+              : null;
           assert.deepEqual(
-            expectedPosition(
-              actual === undefined || actual?.offset === null ? null : actual,
-            ),
+            expectedPosition(position),
             query.sourceMap,
             query.name,
           );

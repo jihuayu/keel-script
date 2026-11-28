@@ -328,7 +328,8 @@ function assertSegmentForEncoding(
   }
   if (
     presentFields > 0 &&
-    (!Number.isSafeInteger(segment.sourceIndex) ||
+    (!isMappedMappingSegment(segment) ||
+      !Number.isSafeInteger(segment.sourceIndex) ||
       segment.sourceIndex < 0 ||
       !Number.isSafeInteger(segment.originalLine) ||
       segment.originalLine < 0 ||
