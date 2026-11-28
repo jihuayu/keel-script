@@ -37,7 +37,7 @@ import x.script.{
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
     is_symbol_prop_key, parse_f64_str, push_utf8_codepoint,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
-    utf16_slice, utf16_to_well_formed, utf8_next,
+    utf16_slice, utf16_to_well_formed,
 }
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
@@ -3243,18 +3243,6 @@ fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_va
     return Ok(ScriptValue.undefined())
 }
 
-fn regexp_byte_offset(text: String, target: i64) -> i64 {
-    let len = unsafe { keel_str_byte_len(text) }
-    let mut bytes: i64 = 0
-    let mut units: i64 = 0
-    while bytes < len && units < target {
-        let scalar = utf8_next(text, bytes, len)
-        units += if scalar.code >= 0x10000 { 2 } else { 1 }
-        bytes += scalar.width
-    }
-    return if units == target { bytes } else { -1 }
-}
-
 fn exec_regexp_builtin(sem: TsSemantics, vm: RegisterVm, builtin: i64, recv: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     if !recv.is_object() {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "RegExp method requires a RegExp receiver"))
@@ -3277,14 +3265,14 @@ fn exec_regexp_value(vm: RegisterVm, builtin: i64, recv: ScriptValue, regex: Reg
         let number = try js_to_number(vm, try vm.get_prop_fast_or_slow(recv, last_index, -1))
         if is_nan(number) || number <= 0.0 { 0 }
         else if number > 9007199254740991.0 { -1 }
-        else { regexp_byte_offset(text, number as i64) }
+        else { regexp_input_offset(text, number as i64, regexp_is_unicode(regex.flags)) }
     } else { 0 }
     let groups = Vec[CaptureSpan].new()
     defer groups.destroy()
     if from >= 0 {
         if let Some(m) = try exec_regexp_match_first(vm, regex.pattern, regex.flags, text, from, sticky, groups) {
             if stateful {
-                let end = utf16_len(byte_slice_raw(text, 0, m.end), false)
+                let end = regexp_index(text, m.end)
                 try vm.set_prop_fast_or_slow(recv, last_index, ScriptValue.from_i64(end), -1)
             }
             if builtin == BI_REGEXP_TEST { return Ok(ScriptValue.from_bool(true)) }
@@ -3298,16 +3286,16 @@ fn exec_regexp_value(vm: RegisterVm, builtin: i64, recv: ScriptValue, regex: Reg
 fn regexp_result_array(vm: RegisterVm, found: RegExpMatch, text: String) -> Result[ScriptValue, ScriptError] {
     let aid = try vm.realm.alloc_array(1 + found.groups.len())
     let elements = vm.realm.objects.iter_get(aid as i64).elements
-    elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(byte_slice_raw(text, found.start, found.end))))
+    elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(regexp_match_text(text, found.start, found.end))))
     let mut i = 0
     while i < found.groups.len() {
         let span = found.groups.iter_get(i)
         let value = if span.start < 0 || span.end < 0 { ScriptValue.undefined() }
-            else { ScriptValue.from_atom(vm.realm.atoms.intern(byte_slice_raw(text, span.start, span.end))) }
+            else { ScriptValue.from_atom(vm.realm.atoms.intern(regexp_match_text(text, span.start, span.end))) }
         elements.push(value)
         i += 1
     }
-    let index = utf16_len(byte_slice_raw(text, 0, found.start), false)
+    let index = regexp_index(text, found.start)
     try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("index"), ScriptValue.from_i64(index), PROP_DEFAULT)
     try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("input"), ScriptValue.from_atom(vm.realm.atoms.intern(text)), PROP_DEFAULT)
     try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("groups"), ScriptValue.undefined(), PROP_DEFAULT)
@@ -3316,22 +3304,22 @@ fn regexp_result_array(vm: RegisterVm, found: RegExpMatch, text: String) -> Resu
 
 fn match_global_regexp(vm: RegisterVm, recv: ScriptValue, regex: RegExpCell, text: String) -> Result[ScriptValue, ScriptError] {
     try vm.set_prop_fast_or_slow(recv, vm.realm.atoms.intern("lastIndex"), ScriptValue.from_i64(0), -1)
-    let len = unsafe { keel_str_byte_len(text) }
+    let end_offset = (unsafe { keel_str_byte_len(text) }) << 1
+    let unicode = regexp_is_unicode(regex.flags)
     let groups = Vec[CaptureSpan].new()
     defer groups.destroy()
     let sticky = contains(regex.flags, "y")
     let mut result: Option[u32] = None
     let mut from = 0
-    while from <= len {
+    while from <= end_offset {
         try vm.realm.consume_fuel(1)
         let found = (try exec_regexp_match_first(vm, regex.pattern, regex.flags, text, from, sticky, groups)) orelse { break }
         let aid = result orelse { try vm.realm.alloc_array(4) }
         result = Some(aid)
         let elements = vm.realm.objects.iter_get(aid as i64).elements
-        elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(byte_slice_raw(text, found.start, found.end))))
+        elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(regexp_match_text(text, found.start, found.end))))
         from = if found.end > found.start { found.end }
-            else if found.end == len { len + 1 }
-            else { found.end + utf8_next(text, found.end, len).width }
+            else { advance_regexp_offset(text, found.end, unicode) }
     }
     if let Some(aid) = result { return Ok(ScriptValue.from_object(aid)) }
     return Ok(ScriptValue.null())

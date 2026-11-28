@@ -803,7 +803,13 @@ fn numeric_json_regexp() -> Result[void, ScriptError] {
         "check(/^[a-z]$/iu.test('K') && !/^[a-z]$/i.test('K') && /\\w/iu.test('ſ'), 'Unicode ignoreCase uses simple folding distinct from legacy uppercase');\n" ++
         "const lastCapture = /(a|(b))+/i.exec('Ba');\n" ++
         "check(lastCapture[0] === 'Ba' && lastCapture[1] === 'a' && lastCapture[2] === undefined, 'repetition resets captures not reached in the final iteration');\n" ++
-        "check('aA'.match(/(a)/ig).join(',') === 'a,A', 'global String.match returns full matches');\n"
+        "check('aA'.match(/(a)/ig).join(',') === 'a,A', 'global String.match returns full matches');\n" ++
+        "check(!/^.$/.test('😀') && /^..$/.test('😀') && /^.$/u.test('😀') && /^.$/v.test('😀'), 'legacy dots consume UTF-16 units and Unicode dots consume code points');\n" ++
+        "const halves = /^(.)(.)$/.exec('😀');\n" ++
+        "check(halves[0] === '😀' && halves[1].charCodeAt(0) === 55357 && halves[2].charCodeAt(0) === 56832, 'capture boundaries can split a surrogate pair');\n" ++
+        "const stickyUnit = /./y; stickyUnit.lastIndex = 1; const lastHalf = stickyUnit.exec('😀');\n" ++
+        "check(lastHalf.index === 1 && lastHalf[0].charCodeAt(0) === 56832 && stickyUnit.lastIndex === 2, 'sticky matches start at a UTF-16 offset inside a pair');\n" ++
+        "check('😀'.match(/./g).length === 2 && '😀'.match(/./gu).length === 1 && !/^[😀]$/.test('😀') && /^[😀]$/u.test('😀'), 'global matches and character classes use the selected unit');\n"
     )
     return Ok(void)
 }

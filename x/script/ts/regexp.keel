@@ -4,9 +4,9 @@ package x.script.ts
 
 import builtins_collections
 import regexp_case
-import x.script.{RegisterVm, ScriptErrKind, ScriptError, utf8_next}
+import x.script.{RegisterVm, ScriptErrKind, ScriptError, Utf8Step, byte_slice_raw, check_is_ascii, push_utf8_codepoint, utf16_len, utf8_next}
 import std.collections.{Vec}
-import std.internal.rt.{keel_str_byte_at, keel_str_byte_len}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_str_byte_at, keel_str_byte_len}
 import std.mem.{ArenaMgr}
 import std.regex.{RegexErr, RxRegex}
 import std.text.{contains}
@@ -56,6 +56,7 @@ struct RepeatBounds {
 struct TaggedCompiler {
     pattern: String,
     length: i64,
+    unicode: bool,
     cursor: Vec[i64],
     code: Vec[i64],
 }
@@ -133,7 +134,7 @@ impl TaggedCompiler {
 
     fn read_code(self) -> Result[i64, RegexErr] {
         if self.peek() != 92 {
-            let scalar = utf8_next(self.pattern, self.pos(), self.length)
+            let scalar = regexp_code_point(self.pattern, self.pos(), self.length, self.unicode)
             self.advance(scalar.width)
             return Ok(scalar.code)
         }
@@ -440,16 +441,57 @@ fn regex_syntax_error() -> ScriptError {
     return ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid or unsupported regular expression")
 }
 
-fn compile_tagged(pattern: String, flags: String) -> Result[TaggedRegex, RegexErr] {
+fn regexp_code_point(text: String, byte: i64, length: i64, unicode: bool) -> Utf8Step {
+    let first = utf8_next(text, byte, length)
+    let next = byte + first.width
+    if unicode && first.code >= 0xd800 && first.code <= 0xdbff && next < length {
+        let second = utf8_next(text, next, length)
+        if second.code >= 0xdc00 && second.code <= 0xdfff {
+            let combined = 0x10000 + ((first.code - 0xd800) << 10) + (second.code - 0xdc00)
+            return Utf8Step { code: combined, width: first.width + second.width }
+        }
+    }
+    return first
+}
+
+fn high_surrogate(code: i64) -> i64 { return 0xd800 + ((code - 0x10000) >> 10) }
+fn low_surrogate(code: i64) -> i64 { return 0xdc00 + ((code - 0x10000) & 0x3ff) }
+
+fn legacy_pattern(pattern: String) -> String {
+    if check_is_ascii(pattern) { return pattern }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
     let length = unsafe { keel_str_byte_len(pattern) }
-    if length > RX_MAX_PATTERN_BYTES { return Err(RegexErr.PatternTooComplex) }
+    let mut byte = 0
+    while byte < length {
+        let scalar = utf8_next(pattern, byte, length)
+        if scalar.code > 0xffff {
+            push_utf8_codepoint(buffer, high_surrogate(scalar.code))
+            push_utf8_codepoint(buffer, low_surrogate(scalar.code))
+        } else {
+            push_utf8_codepoint(buffer, scalar.code)
+        }
+        byte += scalar.width
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+pub fn regexp_is_unicode(flags: String) -> bool {
+    return contains(flags, "u") || contains(flags, "v")
+}
+
+fn compile_tagged(source: String, flags: String) -> Result[TaggedRegex, RegexErr] {
+    if unsafe { keel_str_byte_len(source) } > RX_MAX_PATTERN_BYTES { return Err(RegexErr.PatternTooComplex) }
+    let unicode = regexp_is_unicode(flags)
+    let pattern = if unicode { source } else { legacy_pattern(source) }
+    let length = unsafe { keel_str_byte_len(pattern) }
     let cursor = Vec[i64].with_capacity(2)
     defer cursor.destroy()
     cursor.push(0)
     cursor.push(0)
     let code = Vec[i64].with_capacity(length * 6 + 16)
     errdefer code.destroy()
-    let compiler = TaggedCompiler { pattern: pattern, length: length, cursor: cursor, code: code }
+    let compiler = TaggedCompiler { pattern: pattern, length: length, unicode: unicode, cursor: cursor, code: code }
     let parsed = try compiler.alternation(0)
     if compiler.pos() != length { return Err(RegexErr.UnmatchedParen) }
     let accept = compiler.emit(RX_OP_MATCH, 0, 0)
@@ -458,16 +500,16 @@ fn compile_tagged(pattern: String, flags: String) -> Result[TaggedRegex, RegexEr
     return Ok(TaggedRegex {
         code: code, entry: parsed.entry, groups: compiler.group_count(),
         ignore_case: contains(flags, "i"), multiline: contains(flags, "m"), dot_all: contains(flags, "s"),
-        unicode: contains(flags, "u") || contains(flags, "v"),
+        unicode: unicode,
     })
 }
 
-fn prepare_regexp(pattern: String, flags: String) -> Result[PreparedRegex, ScriptError] {
+fn prepare_regexp(pattern: String, flags: String, ascii_input: bool) -> Result[PreparedRegex, ScriptError] {
     let backend = try regexp_backend_pattern(pattern)
     // Use std.regex directly when ECMAScript's additional predicates and
     // capture bookkeeping do not change its result. Repeated global
     // searches need the tagged matcher's per-state fuel accounting.
-    if backend != "" && !contains(flags, "g") && !contains(flags, "i") && !contains(flags, "m") && !contains(flags, "s") &&
+    if ascii_input && backend != "" && check_is_ascii(backend) && !contains(flags, "g") && !contains(flags, "i") && !contains(flags, "m") && !contains(flags, "s") &&
         !contains(backend, "(") && !contains(backend, ".") && !contains(backend, "\\s") && !contains(backend, "\\S") &&
         !contains(backend, "?") && !contains(backend, "[]") {
         if let Ok(regex) = RxRegex.compile(backend) { return Ok(PreparedRegex.Standard(regex)) }
@@ -481,7 +523,7 @@ fn prepare_regexp(pattern: String, flags: String) -> Result[PreparedRegex, Scrip
 pub fn validate_regexp_pattern(pattern: String, flags: String) -> Result[void, ScriptError] {
     let scratch = ArenaMgr.create(2 * 1024 * 1024)
     defer scratch.destroy()
-    let checked = with (mem: scratch) { prepare_regexp(pattern, flags) }
+    let checked = with (mem: scratch) { prepare_regexp(pattern, flags, true) }
     return match checked {
         Ok(_) => Ok(void),
         Err(err) => Err(ScriptError.runtime(err.kind, err.name, "" ++ err.message)),
@@ -537,24 +579,93 @@ impl TaggedRegex {
     }
 }
 
+// Offsets encode a byte boundary in the upper bits. The low bit represents
+// the position between the two UTF-16 units of a supplementary scalar.
+struct MatchCharacter {
+    code: i64,
+    next_offset: i64,
+}
+
+fn match_character(text: String, offset: i64, length: i64, unicode: bool) -> MatchCharacter {
+    let byte = offset >> 1
+    if byte >= length { return MatchCharacter { code: -1, next_offset: offset + 2 } }
+    let scalar = regexp_code_point(text, byte, length, unicode)
+    let next = (byte + scalar.width) << 1
+    if (offset & 1) != 0 { return MatchCharacter { code: low_surrogate(scalar.code), next_offset: next } }
+    if !unicode && scalar.code > 0xffff {
+        return MatchCharacter { code: high_surrogate(scalar.code), next_offset: offset + 1 }
+    }
+    return MatchCharacter { code: scalar.code, next_offset: next }
+}
+
+pub fn regexp_input_offset(text: String, index: i64, unicode: bool) -> i64 {
+    let length = unsafe { keel_str_byte_len(text) }
+    let mut byte = 0
+    let mut units = 0
+    while byte < length && units < index {
+        let scalar = regexp_code_point(text, byte, length, unicode)
+        if scalar.code > 0xffff {
+            if units + 1 == index { return (byte << 1) + (if unicode { 0 } else { 1 }) }
+            units += 2
+        } else {
+            units += 1
+        }
+        byte += scalar.width
+    }
+    return if units == index { byte << 1 } else { -1 }
+}
+
+pub fn regexp_index(text: String, offset: i64) -> i64 {
+    return utf16_len(byte_slice_raw(text, 0, offset >> 1), false) + (offset & 1)
+}
+
+pub fn advance_regexp_offset(text: String, offset: i64, unicode: bool) -> i64 {
+    return match_character(text, offset, unsafe { keel_str_byte_len(text) }, unicode).next_offset
+}
+
+pub fn regexp_match_text(text: String, start: i64, end: i64) -> String {
+    if start == end { return "" }
+    let start_byte = start >> 1
+    let end_byte = end >> 1
+    if ((start | end) & 1) == 0 { return byte_slice_raw(text, start_byte, end_byte) }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let length = unsafe { keel_str_byte_len(text) }
+    let mut byte = start_byte
+    if (start & 1) != 0 {
+        let scalar = utf8_next(text, byte, length)
+        push_utf8_codepoint(buffer, low_surrogate(scalar.code))
+        byte += scalar.width
+    }
+    while byte < end_byte {
+        let scalar = utf8_next(text, byte, length)
+        push_utf8_codepoint(buffer, scalar.code)
+        byte += scalar.width
+    }
+    if (end & 1) != 0 {
+        push_utf8_codepoint(buffer, high_surrogate(utf8_next(text, end_byte, length).code))
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
 struct MatchPosition {
-    byte: i64,
+    offset: i64,
     can_begin: bool,
     can_end: bool,
 }
 
-fn position_at(text: String, pos: i64, length: i64, multiline: bool) -> MatchPosition {
-    let mut can_begin = pos == 0
-    let mut can_end = pos == length
+fn position_at(text: String, offset: i64, length: i64, multiline: bool, code: i64) -> MatchPosition {
+    let mut can_begin = offset == 0
+    let mut can_end = code < 0
     if multiline {
-        if !can_begin {
-            let mut prev = pos - 1
+        if !can_begin && (offset & 1) == 0 {
+            let mut prev = (offset >> 1) - 1
             while prev > 0 && (unsafe { keel_str_byte_at(text, prev) } & 192) == 128 { prev -= 1 }
             can_begin = line_terminator(utf8_next(text, prev, length).code)
         }
-        if !can_end { can_end = line_terminator(utf8_next(text, pos, length).code) }
+        if !can_end { can_end = line_terminator(code) }
     }
-    return MatchPosition { byte: pos, can_begin: can_begin, can_end: can_end }
+    return MatchPosition { offset: offset, can_begin: can_begin, can_end: can_end }
 }
 
 struct RegexThread {
@@ -610,8 +721,8 @@ impl TaggedStates {
         self.schedule(entry, -1)
         while let Some(thread) = self.stack.pop() {
             let state = thread.state
-            if self.seen.iter_get(state) == pos.byte { continue }
-            let _ = self.seen.set(state, pos.byte)
+            if self.seen.iter_get(state) == pos.offset { continue }
+            let _ = self.seen.set(state, pos.offset)
             visited += 1
             let row = state * self.width
             let mut i = 0
@@ -630,7 +741,7 @@ impl TaggedStates {
                 self.schedule(target, state)
                 self.schedule(a, state)
             } else if op == RX_OP_SAVE {
-                let _ = self.tags.set(row + a, pos.byte)
+                let _ = self.tags.set(row + a, pos.offset)
                 self.schedule(target, state)
             } else if op == RX_OP_CLEAR {
                 i = (a >> 8) * 2
@@ -663,18 +774,20 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
     let length = unsafe { keel_str_byte_len(text) }
     let mut begin = -1
     let mut end = -1
-    let mut pos = position_at(text, from, length, regex.multiline)
-    while pos.byte <= length {
+    let mut character = match_character(text, from, length, regex.unicode)
+    let mut pos = position_at(text, from, length, regex.multiline, character.code)
+    while (pos.offset >> 1) <= length {
         let mut cost = 1
-        if begin < 0 && (!sticky || pos.byte == from) {
-            cost += current.add(regex.code, regex.entry, pos.byte, pos, current.tags, -1)
+        if begin < 0 && (!sticky || pos.offset == from) {
+            cost += current.add(regex.code, regex.entry, pos.offset, pos, current.tags, -1)
         }
         cost += current.active.len()
-        let scalar = if pos.byte < length { utf8_next(text, pos.byte, length).code } else { -1 }
-        let step = if scalar < 0 { 0 } else { utf8_next(text, pos.byte, length).width }
+        let scalar = character.code
         let cases = if regex.ignore_case && scalar >= 0 { regex_case_equivalents(scalar, regex.unicode) }
             else { RegexCase { first: scalar, second: scalar, third: scalar } }
-        let advance = position_at(text, pos.byte + step, length, regex.multiline)
+        let next_offset = character.next_offset
+        character = match_character(text, next_offset, length, regex.unicode)
+        let advance = if scalar < 0 { pos } else { position_at(text, next_offset, length, regex.multiline, character.code) }
         next.active.clear()
         next.origins.clear()
         let mut i = 0
@@ -683,7 +796,7 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
             let origin = current.origins.iter_get(i)
             if regex.code.iter_get(state * 3) == RX_OP_MATCH {
                 begin = origin
-                end = pos.byte
+                end = pos.offset
                 groups.clear()
                 let mut slot = 0
                 while slot < width {
@@ -703,7 +816,7 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
             i += 1
         }
         try vm.realm.consume_fuel(cost)
-        if pos.byte == length || (next.active.len() == 0 && (begin >= 0 || sticky)) { break }
+        if scalar < 0 || (next.active.len() == 0 && (begin >= 0 || sticky)) { break }
         let tmp = current
         current = next
         next = tmp
@@ -715,12 +828,13 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
 
 fn find_prepared_regexp(vm: RegisterVm, pattern: String, flags: String, text: String,
     from: i64, sticky: bool, groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
-    match try prepare_regexp(pattern, flags) {
+    let ascii_input = !contains(flags, "g") && check_is_ascii(text)
+    match try prepare_regexp(pattern, flags, ascii_input) {
         PreparedRegex.Standard(regex) => {
             defer regex.destroy()
-            if let Some(found) = regex.find_at(text, from) {
-                if !sticky || found.start == from {
-                    return Ok(Some(RegExpMatch { start: found.start, end: found.end, groups: groups }))
+            if let Some(found) = regex.find_at(text, from >> 1) {
+                if !sticky || (found.start << 1) == from {
+                    return Ok(Some(RegExpMatch { start: found.start << 1, end: found.end << 1, groups: groups }))
                 }
             }
             return Ok(None)
