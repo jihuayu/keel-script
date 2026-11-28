@@ -1,0 +1,29 @@
+//! Injected millisecond clock for deterministic Date.now() behavior.
+
+package builtins.date
+
+pub struct Clock {
+    current_ms: i64,
+}
+
+impl Clock {
+    pub fn fixed(milliseconds: i64) -> Clock {
+        return Clock { current_ms: milliseconds }
+    }
+
+    pub fn from_millis(milliseconds: i64) -> Clock {
+        return Clock.fixed(milliseconds)
+    }
+
+    pub fn now_ms(self) -> i64 {
+        return self.current_ms
+    }
+
+    pub fn set(mut self, milliseconds: i64) -> void {
+        self.current_ms = milliseconds
+    }
+
+    pub fn advance(mut self, milliseconds: i64) -> void {
+        self.current_ms += milliseconds
+    }
+}

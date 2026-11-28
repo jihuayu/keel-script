@@ -1,0 +1,318 @@
+//! Strict ECMA-262 Date Time String Format parser.
+
+package builtins.date
+
+import arithmetic
+import errors
+import timezone
+
+pub enum ParsedZone {
+    Missing,
+    Utc,
+    Offset(i64),
+}
+
+pub struct ParsedDateTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub millisecond: i64,
+    pub has_time: bool,
+    pub zone: ParsedZone,
+}
+
+struct YearToken {
+    year: i64,
+    position: i64,
+}
+
+fn parse_byte(text: String, position: i64) -> i64 {
+    return unsafe { keel_str_byte_at(text, position) }
+}
+
+fn parse_digits(text: String, position: i64, count: i64) -> i64 {
+    let size = unsafe { keel_str_byte_len(text) }
+    if position < 0 || count < 0 || position + count > size {
+        return -1
+    }
+    let mut value = 0
+    let mut index = position
+    while index < position + count {
+        let byte = parse_byte(text, index)
+        if byte < 48 || byte > 57 {
+            return -1
+        }
+        value = value * 10 + byte - 48
+        index += 1
+    }
+    return value
+}
+
+fn invalid(message: String) -> DateError {
+    return DateError.syntax(message)
+}
+
+fn parse_year(text: String) -> Result[YearToken, DateError] {
+    let size = unsafe { keel_str_byte_len(text) }
+    if size < 4 {
+        return Err(invalid("date string is too short"))
+    }
+    let first = parse_byte(text, 0)
+    if first == 43 || first == 45 {
+        if size < 7 {
+            return Err(invalid("expanded year requires six digits"))
+        }
+        let magnitude = parse_digits(text, 1, 6)
+        if magnitude < 0 {
+            return Err(invalid("expanded year is not numeric"))
+        }
+        if first == 45 && magnitude == 0 {
+            return Err(invalid("negative zero year is invalid"))
+        }
+        return Ok(YearToken {
+            year: if first == 45 { -magnitude } else { magnitude },
+            position: 7,
+        })
+    }
+    let year = parse_digits(text, 0, 4)
+    if year < 0 {
+        return Err(invalid("four-digit year is not numeric"))
+    }
+    return Ok(YearToken { year: year, position: 4 })
+}
+
+fn parse_offset(text: String, position: i64) -> Result[ParsedZone, DateError] {
+    let size = unsafe { keel_str_byte_len(text) }
+    if position + 6 != size {
+        return Err(invalid("timezone offset must be exactly HH:MM"))
+    }
+    let sign = parse_byte(text, position)
+    if sign != 43 && sign != 45 {
+        return Err(invalid("invalid timezone offset sign"))
+    }
+    if parse_byte(text, position + 3) != 58 {
+        return Err(invalid("timezone offset is missing a colon"))
+    }
+    let hour = parse_digits(text, position + 1, 2)
+    let minute = parse_digits(text, position + 4, 2)
+    if hour < 0 || minute < 0 || hour > 23 || minute > 59 {
+        return Err(invalid("timezone offset is out of range"))
+    }
+    let total = hour * 60 + minute
+    return Ok(ParsedZone.Offset(if sign == 45 { -total } else { total }))
+}
+
+fn valid_date(year: i64, month: i64, day: i64) -> bool {
+    return month >= 1 && month <= 12 && day >= 1 &&
+    day <= days_in_month(year, month)
+}
+
+fn parse_time(text: String, start: i64) -> Result[ParsedDateTime, DateError] {
+    let size = unsafe { keel_str_byte_len(text) }
+    let mut position = start
+    if position + 5 > size || parse_byte(text, position + 2) != 58 {
+        return Err(invalid("time must start with HH:mm"))
+    }
+    let hour = parse_digits(text, position, 2)
+    let minute = parse_digits(text, position + 3, 2)
+    if hour < 0 || minute < 0 {
+        return Err(invalid("time is not numeric"))
+    }
+    position += 5
+    let mut second = 0
+    let mut millisecond = 0
+    if position < size && parse_byte(text, position) == 58 {
+        if position + 3 > size {
+            return Err(invalid("seconds are incomplete"))
+        }
+        second = parse_digits(text, position + 1, 2)
+        if second < 0 {
+            return Err(invalid("seconds are not numeric"))
+        }
+        position += 3
+        if position < size && parse_byte(text, position) == 46 {
+            if position + 4 > size {
+                return Err(invalid("milliseconds must contain three digits"))
+            }
+            millisecond = parse_digits(text, position + 1, 3)
+            if millisecond < 0 {
+                return Err(invalid("milliseconds are not numeric"))
+            }
+            position += 4
+        }
+    }
+    if hour == 24 && (minute != 0 || second != 0 || millisecond != 0) {
+        return Err(invalid("hour 24 is only valid at exactly midnight"))
+    }
+    if hour > 24 || minute > 59 || second > 59 {
+        return Err(invalid("time fields are out of range"))
+    }
+    let zone = if position == size {
+        ParsedZone.Missing
+    } else {
+        let marker = parse_byte(text, position)
+        if marker == 90 || marker == 122 {
+            if position + 1 != size {
+                return Err(invalid("unexpected data after Z"))
+            }
+            ParsedZone.Utc
+        } else if marker == 43 || marker == 45 {
+            try parse_offset(text, position)
+        } else {
+            return Err(invalid("invalid character after time"))
+        }
+    }
+    return Ok(ParsedDateTime {
+        year: 1970,
+        month: 1,
+        day: 1,
+        hour: hour,
+        minute: minute,
+        second: second,
+        millisecond: millisecond,
+        has_time: true,
+        zone: zone,
+    })
+}
+
+pub fn parse_iso(text: String) -> Result[ParsedDateTime, DateError] {
+    let size = unsafe { keel_str_byte_len(text) }
+    if size == 0 {
+        return Err(invalid("date string is empty"))
+    }
+    let year_token = try parse_year(text)
+    let mut position = year_token.position
+    if position == size {
+        return Ok(ParsedDateTime {
+            year: year_token.year,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            millisecond: 0,
+            has_time: false,
+            zone: ParsedZone.Missing,
+        })
+    }
+    if parse_byte(text, position) != 45 || position + 3 > size {
+        return Err(invalid("year must be followed by -MM"))
+    }
+    let month = parse_digits(text, position + 1, 2)
+    if month < 0 {
+        return Err(invalid("month is not numeric"))
+    }
+    position += 3
+    if position == size {
+        if month < 1 || month > 12 {
+            return Err(invalid("month is out of range"))
+        }
+        return Ok(ParsedDateTime {
+            year: year_token.year,
+            month: month,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            millisecond: 0,
+            has_time: false,
+            zone: ParsedZone.Missing,
+        })
+    }
+    if parse_byte(text, position) != 45 || position + 3 > size {
+        return Err(invalid("date time requires a complete YYYY-MM-DD date"))
+    }
+    let day = parse_digits(text, position + 1, 2)
+    if day < 0 {
+        return Err(invalid("day is not numeric"))
+    }
+    position += 3
+    if !valid_date(year_token.year, month, day) {
+        return Err(invalid("calendar date is out of range"))
+    }
+    if position == size {
+        return Ok(ParsedDateTime {
+            year: year_token.year,
+            month: month,
+            day: day,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            millisecond: 0,
+            has_time: false,
+            zone: ParsedZone.Missing,
+        })
+    }
+    let separator = parse_byte(text, position)
+    if separator != 84 && separator != 116 {
+        return Err(invalid("date and time must be separated by T"))
+    }
+    let mut parsed = try parse_time(text, position + 1)
+    parsed.year = year_token.year
+    parsed.month = month
+    parsed.day = day
+    return Ok(parsed)
+}
+
+fn parsed_nominal_time(parsed: ParsedDateTime) -> f64 {
+    let day = MakeDay(
+        parsed.year as f64,
+        (parsed.month - 1) as f64,
+        parsed.day as f64,
+    )
+    let time = MakeTime(
+        parsed.hour as f64,
+        parsed.minute as f64,
+        parsed.second as f64,
+        parsed.millisecond as f64,
+    )
+    return MakeDate(day, time)
+}
+
+pub fn resolve_parsed(parsed: ParsedDateTime,
+    local_zone: TimeZone,
+) -> Result[f64, DateError] {
+    let nominal = parsed_nominal_time(parsed)
+    if !is_finite(nominal) {
+        return Err(DateError.range("date components are outside the representable range"))
+    }
+    let utc = match parsed.zone {
+        ParsedZone.Utc => nominal,
+        ParsedZone.Offset(minutes) => nominal - minutes as f64 * 60000.0,
+        ParsedZone.Missing => if parsed.has_time {
+            local_time_to_utc(nominal, local_zone)
+        } else {
+            nominal
+        },
+    }
+    let clipped = TimeClip(utc)
+    if is_nan(clipped) {
+        return Err(DateError.range("date is outside the ECMAScript time range"))
+    }
+    return Ok(clipped)
+}
+
+pub fn parse_date_value_in_zone(text: String,
+    zone: TimeZone,
+) -> Result[f64, DateError] {
+    let parsed = try parse_iso(text)
+    return resolve_parsed(parsed, zone)
+}
+
+pub fn parse_date_in_zone(text: String, zone: TimeZone) -> f64 {
+    return match parse_date_value_in_zone(text, zone) {
+        Ok(value) => value,
+        Err(_) => 0.0 / 0.0,
+    }
+}
+
+pub fn parse_date_value(text: String) -> Result[f64, DateError] {
+    return parse_date_value_in_zone(text, TimeZone.Utc)
+}
+
+pub fn parse_date(text: String) -> f64 {
+    return parse_date_in_zone(text, TimeZone.Utc)
+}

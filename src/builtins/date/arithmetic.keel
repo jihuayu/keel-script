@@ -1,0 +1,427 @@
+//! ECMA-262 time-value arithmetic over the proleptic Gregorian calendar.
+
+package builtins.date
+
+import std.math.{ceil, floor, is_inf, is_nan}
+
+pub const MS_PER_SECOND: i64 = 1000
+pub const MS_PER_MINUTE: i64 = 60000
+pub const MS_PER_HOUR: i64 = 3600000
+pub const MS_PER_DAY: i64 = 86400000
+
+pub const MAX_TIME_VALUE: f64 = 8640000000000000.0
+pub const MIN_TIME_VALUE: f64 = -8640000000000000.0
+
+pub struct CivilDate {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+}
+
+pub struct TimeParts {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub weekday: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub millisecond: i64,
+}
+
+pub fn is_finite(value: f64) -> bool {
+    return !is_nan(value) && !is_inf(value)
+}
+
+fn floor_value(value: f64) -> f64 {
+    return unsafe { floor(value) }
+}
+
+fn ceil_value(value: f64) -> f64 {
+    return unsafe { ceil(value) }
+}
+
+pub fn trunc_number(value: f64) -> f64 {
+    return if value < 0.0 { ceil_value(value) } else { floor_value(value) }
+}
+
+pub fn floor_div(value: i64, divisor: i64) -> i64 {
+    let quotient = value / divisor
+    return if value % divisor < 0 { quotient - 1 } else { quotient }
+}
+
+pub fn floor_mod(value: i64, divisor: i64) -> i64 {
+    let remainder = value % divisor
+    return if remainder < 0 { remainder + divisor } else { remainder }
+}
+
+pub fn is_leap_year(year: i64) -> bool {
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+pub fn days_in_month(year: i64, month: i64) -> i64 {
+    return match month {
+        1 => 31,
+        2 => if is_leap_year(year) { 29 } else { 28 },
+        3 => 31,
+        4 => 30,
+        5 => 31,
+        6 => 30,
+        7 => 31,
+        8 => 31,
+        9 => 30,
+        10 => 31,
+        11 => 30,
+        12 => 31,
+        _ => 0,
+    }
+}
+
+// Howard Hinnant's civil calendar conversion. The month is 1-based.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let adjusted_year = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(adjusted_year, 400)
+    let year_of_era = adjusted_year - era * 400
+    let march_month = if month > 2 { month - 3 } else { month + 9 }
+    let day_of_year = (153 * march_month + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    return era * 146097 + day_of_era - 719468
+}
+
+pub fn civil_from_days(days: i64) -> CivilDate {
+    let shifted = days + 719468
+    let era = floor_div(shifted, 146097)
+    let day_of_era = shifted - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 -
+        day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let march_month = (5 * day_of_year + 2) / 153
+    let month = if march_month < 10 { march_month + 3 } else { march_month - 9 }
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1
+    let year = era * 400 + year_of_era + (if month <= 2 { 1 } else { 0 })
+    return CivilDate { year: year, month: month, day: day }
+}
+
+pub fn day_from_year_i64(year: i64) -> i64 {
+    return 365 * (year - 1970) + floor_div(year - 1969, 4) -
+    floor_div(year - 1901, 100) + floor_div(year - 1601, 400)
+}
+
+pub fn time_from_year_i64(year: i64) -> i64 {
+    return day_from_year_i64(year) * MS_PER_DAY
+}
+
+fn day_from_year_number(year: f64) -> f64 {
+    return 365.0 * (year - 1970.0) + floor_value((year - 1969.0) / 4.0) -
+    floor_value((year - 1901.0) / 100.0) + floor_value((year - 1601.0) / 400.0)
+}
+
+fn is_leap_year_number(year: f64) -> bool {
+    let by_four = year - floor_value(year / 4.0) * 4.0
+    let by_hundred = year - floor_value(year / 100.0) * 100.0
+    let by_four_hundred = year - floor_value(year / 400.0) * 400.0
+    return by_four == 0.0 && (by_hundred != 0.0 || by_four_hundred == 0.0)
+}
+
+fn month_offset_number(year: f64, month: i64) -> f64 {
+    let leap = if is_leap_year_number(year) { 1 } else { 0 }
+    return match month {
+        0 => 0.0,
+        1 => 31.0,
+        2 => 59.0 + leap as f64,
+        3 => 90.0 + leap as f64,
+        4 => 120.0 + leap as f64,
+        5 => 151.0 + leap as f64,
+        6 => 181.0 + leap as f64,
+        7 => 212.0 + leap as f64,
+        8 => 243.0 + leap as f64,
+        9 => 273.0 + leap as f64,
+        10 => 304.0 + leap as f64,
+        11 => 334.0 + leap as f64,
+        _ => 0.0,
+    }
+}
+
+fn positive_mod_number(value: f64, divisor: f64) -> f64 {
+    return value - floor_value(value / divisor) * divisor
+}
+
+// Converts an integral Number to an integer when it is in the Date range.
+pub fn time_to_i64(time: f64) -> Option[i64] {
+    if !is_finite(time) {
+        return None
+    }
+    let clipped = TimeClip(time)
+    if is_nan(clipped) {
+        return None
+    }
+    return Some(clipped as i64)
+}
+
+pub fn TimeClip(time: f64) -> f64 {
+    if !is_finite(time) {
+        return 0.0 / 0.0
+    }
+    let integral = trunc_number(time)
+    if integral < MIN_TIME_VALUE || integral > MAX_TIME_VALUE {
+        return 0.0 / 0.0
+    }
+    if integral == 0.0 {
+        return 0.0
+    }
+    return integral
+}
+
+pub fn time_clip(time: f64) -> f64 {
+    return TimeClip(time)
+}
+
+pub fn MakeTime(hour: f64, minute: f64, second: f64,
+    millisecond: f64,
+) -> f64 {
+    if !is_finite(hour) || !is_finite(minute) || !is_finite(second) ||
+    !is_finite(millisecond) {
+        return 0.0 / 0.0
+    }
+    let h = trunc_number(hour)
+    let m = trunc_number(minute)
+    let s = trunc_number(second)
+    let ms = trunc_number(millisecond)
+    return h * 3600000.0 + m * 60000.0 + s * 1000.0 + ms
+}
+
+pub fn make_time(hour: f64, minute: f64, second: f64,
+    millisecond: f64,
+) -> f64 {
+    return MakeTime(hour, minute, second, millisecond)
+}
+
+pub fn MakeDay(year: f64, month: f64, day: f64) -> f64 {
+    if !is_finite(year) || !is_finite(month) || !is_finite(day) {
+        return 0.0 / 0.0
+    }
+    let y = trunc_number(year)
+    let m = trunc_number(month)
+    let dt = trunc_number(day)
+    let twelve = 12.0
+    let ym = y + floor_value(m / twelve)
+    let mn_float = m - floor_value(m / twelve) * twelve
+    let mn = mn_float as i64
+    return day_from_year_number(ym) + month_offset_number(ym, mn) + dt - 1.0
+}
+
+pub fn make_day(year: f64, month: f64, day: f64) -> f64 {
+    return MakeDay(year, month, day)
+}
+
+pub fn MakeDate(day: f64, time: f64) -> f64 {
+    if !is_finite(day) || !is_finite(time) {
+        return 0.0 / 0.0
+    }
+    return day * MS_PER_DAY as f64 + time
+}
+
+pub fn make_date(day: f64, time: f64) -> f64 {
+    return MakeDate(day, time)
+}
+
+pub fn Day(time: f64) -> f64 {
+    return floor_value(time / MS_PER_DAY as f64)
+}
+
+pub fn day(time: f64) -> f64 {
+    return Day(time)
+}
+
+pub fn TimeWithinDay(time: f64) -> f64 {
+    return positive_mod_number(time, MS_PER_DAY as f64)
+}
+
+pub fn time_within_day(time: f64) -> f64 {
+    return TimeWithinDay(time)
+}
+
+pub fn DaysInYear(year: f64) -> f64 {
+    if !is_finite(year) {
+        return 0.0 / 0.0
+    }
+    return if is_leap_year_number(trunc_number(year)) { 366.0 } else { 365.0 }
+}
+
+pub fn days_in_year(year: f64) -> f64 {
+    return DaysInYear(year)
+}
+
+pub fn DayFromYear(year: f64) -> f64 {
+    if !is_finite(year) {
+        return 0.0 / 0.0
+    }
+    return day_from_year_number(trunc_number(year))
+}
+
+pub fn day_from_year(year: f64) -> f64 {
+    return DayFromYear(year)
+}
+
+pub fn TimeFromYear(year: f64) -> f64 {
+    let day_number = DayFromYear(year)
+    if is_nan(day_number) {
+        return day_number
+    }
+    return day_number * MS_PER_DAY as f64
+}
+
+pub fn time_from_year(year: f64) -> f64 {
+    return TimeFromYear(year)
+}
+
+pub fn parts_from_time(time: f64) -> Option[TimeParts] {
+    if !is_finite(time) {
+        return None
+    }
+    let day_number = floor_value(time / MS_PER_DAY as f64)
+    if day_number < -100000001.0 || day_number > 100000001.0 {
+        return None
+    }
+    let days = day_number as i64
+    let within = time - day_number * MS_PER_DAY as f64
+    let within_ms = trunc_number(within) as i64
+    let civil = civil_from_days(days)
+    return Some(TimeParts {
+        year: civil.year,
+        month: civil.month,
+        day: civil.day,
+        weekday: floor_mod(days + 4, 7),
+        hour: within_ms / MS_PER_HOUR,
+        minute: within_ms / MS_PER_MINUTE % 60,
+        second: within_ms / MS_PER_SECOND % 60,
+        millisecond: within_ms % MS_PER_SECOND,
+    })
+}
+
+pub fn YearFromTime(time: f64) -> f64 {
+    return match parts_from_time(time) {
+        Some(parts) => parts.year as f64,
+        None => 0.0 / 0.0,
+    }
+}
+
+pub fn year_from_time(time: f64) -> f64 {
+    return YearFromTime(time)
+}
+
+pub fn InLeapYear(time: f64) -> f64 {
+    return match parts_from_time(time) {
+        Some(parts) => if is_leap_year(parts.year) { 1.0 } else { 0.0 },
+        None => 0.0 / 0.0,
+    }
+}
+
+pub fn in_leap_year(time: f64) -> f64 {
+    return InLeapYear(time)
+}
+
+pub fn DayWithinYear(time: f64) -> f64 {
+    let day_number = Day(time)
+    let year = YearFromTime(time)
+    if is_nan(day_number) || is_nan(year) {
+        return 0.0 / 0.0
+    }
+    return day_number - DayFromYear(year)
+}
+
+pub fn day_within_year(time: f64) -> f64 {
+    return DayWithinYear(time)
+}
+
+pub fn MonthFromTime(time: f64) -> f64 {
+    return match parts_from_time(time) {
+        Some(parts) => (parts.month - 1) as f64,
+        None => 0.0 / 0.0,
+    }
+}
+
+pub fn month_from_time(time: f64) -> f64 {
+    return MonthFromTime(time)
+}
+
+pub fn DateFromTime(time: f64) -> f64 {
+    return match parts_from_time(time) {
+        Some(parts) => parts.day as f64,
+        None => 0.0 / 0.0,
+    }
+}
+
+pub fn date_from_time(time: f64) -> f64 {
+    return DateFromTime(time)
+}
+
+pub fn WeekDay(time: f64) -> f64 {
+    return match parts_from_time(time) {
+        Some(parts) => parts.weekday as f64,
+        None => 0.0 / 0.0,
+    }
+}
+
+pub fn week_day(time: f64) -> f64 {
+    return WeekDay(time)
+}
+
+pub fn HourFromTime(time: f64) -> f64 {
+    return match parts_from_time(time) {
+        Some(parts) => parts.hour as f64,
+        None => 0.0 / 0.0,
+    }
+}
+
+pub fn hour_from_time(time: f64) -> f64 {
+    return HourFromTime(time)
+}
+
+pub fn MinFromTime(time: f64) -> f64 {
+    return match parts_from_time(time) {
+        Some(parts) => parts.minute as f64,
+        None => 0.0 / 0.0,
+    }
+}
+
+pub fn min_from_time(time: f64) -> f64 {
+    return MinFromTime(time)
+}
+
+pub fn SecFromTime(time: f64) -> f64 {
+    return match parts_from_time(time) {
+        Some(parts) => parts.second as f64,
+        None => 0.0 / 0.0,
+    }
+}
+
+pub fn sec_from_time(time: f64) -> f64 {
+    return SecFromTime(time)
+}
+
+pub fn msFromTime(time: f64) -> f64 {
+    return match parts_from_time(time) {
+        Some(parts) => parts.millisecond as f64,
+        None => 0.0 / 0.0,
+    }
+}
+
+pub fn millisecond_from_time(time: f64) -> f64 {
+    return msFromTime(time)
+}
+
+pub fn MakeFullYear(year: f64) -> f64 {
+    if !is_finite(year) {
+        return year
+    }
+    let integral = trunc_number(year)
+    if integral >= 0.0 && integral <= 99.0 {
+        return integral + 1900.0
+    }
+    return integral
+}
+
+pub fn make_full_year(year: f64) -> f64 {
+    return MakeFullYear(year)
+}

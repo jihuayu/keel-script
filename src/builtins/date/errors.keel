@@ -1,0 +1,53 @@
+//! Error values shared by Date parsing, serialization, and host adapters.
+
+package builtins.date
+
+pub enum DateErrorKind {
+    RangeError,
+    TypeError,
+    SyntaxError,
+}
+
+pub struct DateError {
+    pub kind: DateErrorKind,
+    pub name: String,
+    pub message: String,
+}
+
+impl DateError {
+    pub fn range(message: String) -> DateError {
+        return DateError {
+            kind: DateErrorKind.RangeError,
+            name: "RangeError",
+            message: message,
+        }
+    }
+
+    pub fn type_error(message: String) -> DateError {
+        return DateError {
+            kind: DateErrorKind.TypeError,
+            name: "TypeError",
+            message: message,
+        }
+    }
+
+    pub fn syntax(message: String) -> DateError {
+        return DateError {
+            kind: DateErrorKind.SyntaxError,
+            name: "SyntaxError",
+            message: message,
+        }
+    }
+
+    pub fn format(self) -> String {
+        return self.name ++ ": " ++ self.message
+    }
+
+    pub fn code(self) -> String {
+        return match self.kind {
+            DateErrorKind.RangeError => "RangeError",
+            DateErrorKind.TypeError => "TypeError",
+            DateErrorKind.SyntaxError => "SyntaxError",
+        }
+    }
+}

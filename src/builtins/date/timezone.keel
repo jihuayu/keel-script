@@ -1,0 +1,390 @@
+//! Pinned timezone and DST rules used by Date local-time operations.
+//!
+//! The named zones below are deterministic rules, not host timezone
+//! discovery. New York covers the post-1967 US rule eras, Berlin covers the
+//! post-1980 German/EU rules, and Tokyo is pinned to JST. Years outside those
+//! eras use the applicable standard offset without DST.
+
+package builtins.date
+
+import arithmetic
+
+pub enum TimeZone {
+    Utc,
+    AmericaNewYork,
+    EuropeBerlin,
+    AsiaTokyo,
+    FixedOffset(i64),
+}
+
+pub struct DateFields {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub weekday: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub millisecond: i64,
+    pub offset_minutes: i64,
+    pub is_dst: bool,
+}
+
+pub fn utc_zone() -> TimeZone {
+    return TimeZone.Utc
+}
+
+pub fn new_york_zone() -> TimeZone {
+    return TimeZone.AmericaNewYork
+}
+
+pub fn berlin_zone() -> TimeZone {
+    return TimeZone.EuropeBerlin
+}
+
+pub fn tokyo_zone() -> TimeZone {
+    return TimeZone.AsiaTokyo
+}
+
+pub fn fixed_offset(minutes: i64) -> TimeZone {
+    return TimeZone.FixedOffset(minutes)
+}
+
+fn civil_ms(year: i64, month: i64, day: i64, hour: i64,
+    minute: i64,
+) -> i64 {
+    return days_from_civil(year, month, day) * MS_PER_DAY +
+    hour * MS_PER_HOUR + minute * MS_PER_MINUTE
+}
+
+fn first_weekday_day(year: i64, month: i64, weekday: i64) -> i64 {
+    let first = days_from_civil(year, month, 1)
+    let first_weekday = floor_mod(first + 4, 7)
+    return 1 + floor_mod(weekday - first_weekday, 7)
+}
+
+fn last_weekday_day(year: i64, month: i64, weekday: i64) -> i64 {
+    let last = days_in_month(year, month)
+    let last_weekday = floor_mod(days_from_civil(year, month, last) + 4, 7)
+    return last - floor_mod(last_weekday - weekday, 7)
+}
+
+fn new_york_dst_start(year: i64) -> i64 {
+    if year >= 2007 {
+        return civil_ms(year, 3, first_weekday_day(year, 3, 0) +
+            7, 2, 0,
+        ) + 5 * MS_PER_HOUR
+    }
+    if year >= 1987 {
+        return civil_ms(year, 4, first_weekday_day(year, 4, 0), 2, 0) +
+        5 * MS_PER_HOUR
+    }
+    if year == 1975 {
+        return civil_ms(year, 2, 23, 2, 0) + 5 * MS_PER_HOUR
+    }
+    if year == 1974 {
+        return civil_ms(year, 1, 6, 2, 0) + 5 * MS_PER_HOUR
+    }
+    return civil_ms(year, 4, last_weekday_day(year, 4, 0), 2, 0) +
+    5 * MS_PER_HOUR
+}
+
+fn new_york_dst_end(year: i64) -> i64 {
+    if year >= 2007 {
+        return civil_ms(year, 11, first_weekday_day(year, 11, 0), 2, 0) +
+        4 * MS_PER_HOUR
+    }
+    return civil_ms(year, 10, last_weekday_day(year, 10, 0), 2, 0) +
+    4 * MS_PER_HOUR
+}
+
+fn berlin_dst_start(year: i64) -> i64 {
+    if year == 1980 {
+        return civil_ms(year, 4, 6, 2, 0) - MS_PER_HOUR
+    }
+    return civil_ms(year, 3, last_weekday_day(year, 3, 0), 2, 0) -
+    MS_PER_HOUR
+}
+
+fn berlin_dst_end(year: i64) -> i64 {
+    if year == 1980 {
+        return civil_ms(year, 9, 28, 3, 0) - 2 * MS_PER_HOUR
+    }
+    if year <= 1995 {
+        return civil_ms(year, 9, last_weekday_day(year, 9, 0), 3, 0) -
+        2 * MS_PER_HOUR
+    }
+    return civil_ms(year, 10, last_weekday_day(year, 10, 0), 3, 0) -
+    2 * MS_PER_HOUR
+}
+
+fn utc_year_at(ms: i64) -> i64 {
+    return civil_from_days(floor_div(ms, MS_PER_DAY)).year
+}
+
+fn new_york_is_dst(ms: i64) -> bool {
+    let year = utc_year_at(ms)
+    if year < 1967 {
+        return false
+    }
+    return ms >= new_york_dst_start(year) && ms < new_york_dst_end(year)
+}
+
+fn berlin_is_dst(ms: i64) -> bool {
+    let year = utc_year_at(ms)
+    if year < 1980 {
+        return false
+    }
+    return ms >= berlin_dst_start(year) && ms < berlin_dst_end(year)
+}
+
+pub fn offset_minutes_at(zone: TimeZone, utc_ms: i64) -> i64 {
+    return match zone {
+        TimeZone.Utc => 0,
+        TimeZone.FixedOffset(minutes) => minutes,
+        TimeZone.AmericaNewYork => if new_york_is_dst(utc_ms) { -240 } else { -300 },
+        TimeZone.EuropeBerlin => if berlin_is_dst(utc_ms) { 120 } else { 60 },
+        TimeZone.AsiaTokyo => 540,
+    }
+}
+
+pub fn offset_ms_at(zone: TimeZone, utc_ms: i64) -> i64 {
+    return offset_minutes_at(zone, utc_ms) * MS_PER_MINUTE
+}
+
+pub fn is_dst_at(zone: TimeZone, utc_ms: i64) -> bool {
+    return match zone {
+        TimeZone.AmericaNewYork => new_york_is_dst(utc_ms),
+        TimeZone.EuropeBerlin => berlin_is_dst(utc_ms),
+        _ => false,
+    }
+}
+
+fn standard_and_dst_offsets(zone: TimeZone) -> (i64, i64) {
+    return match zone {
+        TimeZone.AmericaNewYork => (-300, -240),
+        TimeZone.EuropeBerlin => (60, 120),
+        TimeZone.AsiaTokyo => (540, 540),
+        TimeZone.Utc => (0, 0),
+        TimeZone.FixedOffset(minutes) => (minutes, minutes),
+    }
+}
+
+pub fn zone_name(zone: TimeZone) -> String {
+    return match zone {
+        TimeZone.Utc => "UTC",
+        TimeZone.AmericaNewYork => "America/New_York",
+        TimeZone.EuropeBerlin => "Europe/Berlin",
+        TimeZone.AsiaTokyo => "Asia/Tokyo",
+        TimeZone.FixedOffset(minutes) => fixed_offset_name(minutes),
+    }
+}
+
+fn fixed_offset_name(minutes: i64) -> String {
+    let sign = if minutes < 0 { "-" } else { "+" }
+    let absolute = if minutes < 0 { -minutes } else { minutes }
+    let hour = absolute / 60
+    let minute = absolute % 60
+    return "UTC" ++ sign ++ two_digits(hour) ++ ":" ++ two_digits(minute)
+}
+
+fn two_digits(value: i64) -> String {
+    return if value < 10 { "0" ++ single_digit(value) } else { decimal(value) }
+}
+
+fn single_digit(value: i64) -> String {
+    return match value {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        _ => "9",
+    }
+}
+
+fn decimal(value: i64) -> String {
+    if value < 10 {
+        return single_digit(value)
+    }
+    return decimal(value / 10) ++ single_digit(value % 10)
+}
+
+pub fn zone_abbreviation(zone: TimeZone, utc_ms: i64) -> String {
+    return match zone {
+        TimeZone.Utc => "UTC",
+        TimeZone.AmericaNewYork => if new_york_is_dst(utc_ms) { "EDT" } else { "EST" },
+        TimeZone.EuropeBerlin => if berlin_is_dst(utc_ms) { "CEST" } else { "CET" },
+        TimeZone.AsiaTokyo => "JST",
+        TimeZone.FixedOffset(minutes) => fixed_offset_name(minutes),
+    }
+}
+
+pub fn zone_long_name(zone: TimeZone, utc_ms: i64) -> String {
+    return match zone {
+        TimeZone.Utc => "Coordinated Universal Time",
+        TimeZone.AmericaNewYork => if new_york_is_dst(utc_ms) {
+            "Eastern Daylight Time"
+        } else {
+            "Eastern Standard Time"
+        },
+        TimeZone.EuropeBerlin => if berlin_is_dst(utc_ms) {
+            "Central European Summer Time"
+        } else {
+            "Central European Standard Time"
+        },
+        TimeZone.AsiaTokyo => "Japan Standard Time",
+        TimeZone.FixedOffset(_) => zone_name(zone),
+    }
+}
+
+fn parse_two_digits(text: String, start: i64) -> i64 {
+    let first = unsafe { keel_str_byte_at(text, start) }
+    let second = unsafe { keel_str_byte_at(text, start + 1) }
+    if first < 48 || first > 57 || second < 48 || second > 57 {
+        return -1
+    }
+    return (first - 48) * 10 + second - 48
+}
+
+fn parse_fixed_zone(name: String) -> Option[TimeZone] {
+    let size = unsafe { keel_str_byte_len(name) }
+    let mut start = 0
+    if size >= 3 && unsafe { keel_str_byte_at(name, 0) } == 85 &&
+    unsafe { keel_str_byte_at(name, 1) } == 84 &&
+    unsafe { keel_str_byte_at(name, 2) } == 67 {
+        start = 3
+    } else if size >= 3 && unsafe { keel_str_byte_at(name, 0) } == 71 &&
+    unsafe { keel_str_byte_at(name, 1) } == 77 &&
+    unsafe { keel_str_byte_at(name, 2) } == 84 {
+        start = 3
+    }
+    let width = size - start
+    if width != 6 {
+        return None
+    }
+    let sign_byte = unsafe { keel_str_byte_at(name, start) }
+    if sign_byte != 43 && sign_byte != 45 {
+        return None
+    }
+    if unsafe { keel_str_byte_at(name, start + 3) } != 58 {
+        return None
+    }
+    let hour = parse_two_digits(name, start + 1)
+    let minute = parse_two_digits(name, start + 4)
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+        return None
+    }
+    let total = hour * 60 + minute
+    return Some(TimeZone.FixedOffset(if sign_byte == 45 { -total } else { total }))
+}
+
+pub fn time_zone_from_name(name: String) -> Option[TimeZone] {
+    if name == "UTC" || name == "Etc/UTC" || name == "GMT" {
+        return Some(TimeZone.Utc)
+    }
+    if name == "America/New_York" || name == "US/Eastern" ||
+    name == "Eastern" {
+        return Some(TimeZone.AmericaNewYork)
+    }
+    if name == "Europe/Berlin" {
+        return Some(TimeZone.EuropeBerlin)
+    }
+    if name == "Asia/Tokyo" || name == "Japan" {
+        return Some(TimeZone.AsiaTokyo)
+    }
+    return parse_fixed_zone(name)
+}
+
+pub fn utc_fields(time: f64) -> Option[DateFields] {
+    return match parts_from_time(time) {
+        Some(parts) => Some(DateFields {
+            year: parts.year,
+            month: parts.month - 1,
+            day: parts.day,
+            weekday: parts.weekday,
+            hour: parts.hour,
+            minute: parts.minute,
+            second: parts.second,
+            millisecond: parts.millisecond,
+            offset_minutes: 0,
+            is_dst: false,
+        }),
+        None => None,
+    }
+}
+
+pub fn local_fields(time: f64, zone: TimeZone) -> Option[DateFields] {
+    if !is_finite(time) {
+        return None
+    }
+    let utc_ms = trunc_number(time) as i64
+    let offset = offset_ms_at(zone, utc_ms)
+    let local_ms = utc_ms + offset
+    return match utc_fields(local_ms as f64) {
+        Some(fields) => Some(DateFields {
+            year: fields.year,
+            month: fields.month,
+            day: fields.day,
+            weekday: fields.weekday,
+            hour: fields.hour,
+            minute: fields.minute,
+            second: fields.second,
+            millisecond: fields.millisecond,
+            offset_minutes: offset / MS_PER_MINUTE,
+            is_dst: is_dst_at(zone, utc_ms),
+        }),
+        None => None,
+    }
+}
+
+// Resolve wall fields against both possible offsets. Folds select the earlier
+// instant; gaps use the standard offset, which shifts the wall time forward by
+// the gap duration. No host clock or timezone database is consulted.
+pub fn local_time_to_utc(local_time: f64, zone: TimeZone) -> f64 {
+    if !is_finite(local_time) {
+        return 0.0 / 0.0
+    }
+    let local_ms = trunc_number(local_time) as i64
+    let (standard, daylight) = standard_and_dst_offsets(zone)
+    if standard == daylight {
+        return (local_ms - standard * MS_PER_MINUTE) as f64
+    }
+    let standard_candidate = local_ms - standard * MS_PER_MINUTE
+    let daylight_candidate = local_ms - daylight * MS_PER_MINUTE
+    let standard_valid = offset_minutes_at(zone, standard_candidate) == standard
+    let daylight_valid = offset_minutes_at(zone, daylight_candidate) == daylight
+    if standard_valid && daylight_valid {
+        return (if standard_candidate < daylight_candidate {
+            standard_candidate
+        } else {
+            daylight_candidate
+        }) as f64
+    }
+    if standard_valid {
+        return standard_candidate as f64
+    }
+    if daylight_valid {
+        return daylight_candidate as f64
+    }
+    return (local_ms - standard * MS_PER_MINUTE) as f64
+}
+
+pub fn utc_time_to_local(utc_time: f64, zone: TimeZone) -> f64 {
+    if !is_finite(utc_time) {
+        return 0.0 / 0.0
+    }
+    let utc_ms = trunc_number(utc_time) as i64
+    return (utc_ms + offset_ms_at(zone, utc_ms)) as f64
+}
+
+pub fn offset_label(zone: TimeZone, utc_ms: i64) -> String {
+    let minutes = offset_minutes_at(zone, utc_ms)
+    let sign = if minutes < 0 { "-" } else { "+" }
+    let absolute = if minutes < 0 { -minutes } else { minutes }
+    return "GMT" ++ sign ++ two_digits(absolute / 60) ++ two_digits(absolute % 60)
+}

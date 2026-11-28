@@ -1,0 +1,565 @@
+//! Deterministic ECMAScript Date builtins.
+
+package builtins.date
+
+import arithmetic
+import clock
+import errors
+import format
+import parser
+import timezone
+
+pub struct Date {
+    pub time: f64,
+    pub zone: TimeZone,
+}
+
+fn nan() -> f64 {
+    return 0.0 / 0.0
+}
+
+fn choose(value: Option[f64], fallback: i64) -> f64 {
+    return match value {
+        Some(number) => number,
+        None => fallback as f64,
+    }
+}
+
+fn utc_time_from_fields(year: f64, month: f64, day: f64,
+    hour: f64, minute: f64, second: f64, millisecond: f64,
+) -> f64 {
+    let day_value = MakeDay(year, month, day)
+    let time_value = MakeTime(hour, minute, second, millisecond)
+    return TimeClip(MakeDate(day_value, time_value))
+}
+
+fn local_time_from_fields(year: f64, month: f64, day: f64,
+    hour: f64, minute: f64, second: f64, millisecond: f64,
+    zone: TimeZone,
+) -> f64 {
+    let day_value = MakeDay(year, month, day)
+    let time_value = MakeTime(hour, minute, second, millisecond)
+    let nominal = MakeDate(day_value, time_value)
+    if !is_finite(nominal) {
+        return nan()
+    }
+    return TimeClip(local_time_to_utc(nominal, zone))
+}
+
+fn replace_utc_fields(current: f64, allow_invalid_base: bool,
+    year: Option[f64], month: Option[f64], day: Option[f64],
+    hour: Option[f64], minute: Option[f64], second: Option[f64],
+    millisecond: Option[f64],
+) -> f64 {
+    let fields = if is_finite(current) {
+        match utc_fields(current) {
+            Some(value) => value,
+            None => { return nan() },
+        }
+    } else if allow_invalid_base {
+        match utc_fields(0.0) {
+            Some(value) => value,
+            None => { return nan() },
+        }
+    } else {
+        return nan()
+    }
+    return utc_time_from_fields(
+        choose(year, fields.year),
+        choose(month, fields.month),
+        choose(day, fields.day),
+        choose(hour, fields.hour),
+        choose(minute, fields.minute),
+        choose(second, fields.second),
+        choose(millisecond, fields.millisecond),
+    )
+}
+
+fn replace_local_fields(current: f64, current_zone: TimeZone,
+    allow_invalid_base: bool, year: Option[f64], month: Option[f64],
+    day: Option[f64], hour: Option[f64], minute: Option[f64],
+    second: Option[f64], millisecond: Option[f64],
+) -> f64 {
+    let fields = if is_finite(current) {
+        match local_fields(current, current_zone) {
+            Some(value) => value,
+            None => { return nan() },
+        }
+    } else if allow_invalid_base {
+        match utc_fields(0.0) {
+            Some(value) => value,
+            None => { return nan() },
+        }
+    } else {
+        return nan()
+    }
+    return local_time_from_fields(
+        choose(year, fields.year),
+        choose(month, fields.month),
+        choose(day, fields.day),
+        choose(hour, fields.hour),
+        choose(minute, fields.minute),
+        choose(second, fields.second),
+        choose(millisecond, fields.millisecond),
+        current_zone,
+    )
+}
+
+impl Date {
+    pub fn invalid() -> Date {
+        return Date { time: nan(), zone: TimeZone.Utc }
+    }
+
+    pub fn from_time(value: f64) -> Date {
+        return Date { time: TimeClip(value), zone: TimeZone.Utc }
+    }
+
+    pub fn from_time_in_zone(value: f64, zone: TimeZone) -> Date {
+        return Date { time: TimeClip(value), zone: zone }
+    }
+
+    pub fn from_milliseconds(milliseconds: i64) -> Date {
+        return Date.from_time(milliseconds as f64)
+    }
+
+    pub fn from_seconds(seconds: f64) -> Date {
+        return Date.from_time(seconds * 1000.0)
+    }
+
+    pub fn from_iso(text: String) -> Date {
+        return Date { time: parse_date(text), zone: TimeZone.Utc }
+    }
+
+    pub fn from_iso_in_zone(text: String, zone: TimeZone) -> Date {
+        return Date { time: parse_date_in_zone(text, zone), zone: zone }
+    }
+
+    pub fn from_utc_components(year: f64, month: f64, date: f64,
+        hour: f64, minute: f64, second: f64, millisecond: f64,
+    ) -> Date {
+        return Date {
+            time: Date.utc(year, month, date, hour, minute, second, millisecond),
+            zone: TimeZone.Utc,
+        }
+    }
+
+    pub fn from_local_components(year: f64, month: f64, date: f64,
+        hour: f64, minute: f64, second: f64, millisecond: f64,
+        zone: TimeZone,
+    ) -> Date {
+        let full_year = MakeFullYear(year)
+        return Date {
+            time: local_time_from_fields(
+                full_year, month, date, hour, minute, second, millisecond, zone,
+            ),
+            zone: zone,
+        }
+    }
+
+    pub fn parse(text: String) -> f64 {
+        return parse_date(text)
+    }
+
+    pub fn parse_in_zone(text: String, zone: TimeZone) -> f64 {
+        return parse_date_in_zone(text, zone)
+    }
+
+    pub fn utc(year: f64, month: f64, date: f64, hour: f64,
+        minute: f64, second: f64, millisecond: f64,
+    ) -> f64 {
+        return utc_time_from_fields(
+            MakeFullYear(year), month, date, hour, minute, second, millisecond,
+        )
+    }
+
+    pub fn UTC(year: f64, month: f64, date: f64, hour: f64,
+        minute: f64, second: f64, millisecond: f64,
+    ) -> f64 {
+        return Date.utc(year, month, date, hour, minute, second, millisecond)
+    }
+
+    pub fn utc_year_month(year: f64, month: f64) -> f64 {
+        return Date.utc(year, month, 1.0, 0.0, 0.0, 0.0, 0.0)
+    }
+
+    pub fn utc_year_month_date(year: f64, month: f64, date: f64) -> f64 {
+        return Date.utc(year, month, date, 0.0, 0.0, 0.0, 0.0)
+    }
+
+    pub fn now(clock: Clock) -> f64 {
+        return TimeClip(clock.now_ms() as f64)
+    }
+
+    pub fn now_in_zone(clock: Clock, zone: TimeZone) -> Date {
+        return Date { time: Date.now(clock), zone: zone }
+    }
+
+    pub fn is_valid(self) -> bool {
+        return is_finite(self.time)
+    }
+
+    pub fn with_zone(mut self, zone: TimeZone) -> Date {
+        self.zone = zone
+        return self
+    }
+
+    pub fn get_time(self) -> f64 {
+        return self.time
+    }
+
+    pub fn value_of(self) -> f64 {
+        return self.time
+    }
+
+    pub fn get_utc_full_year(self) -> f64 {
+        return match utc_fields(self.time) {
+            Some(fields) => fields.year as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_full_year(self) -> f64 {
+        return match local_fields(self.time, self.zone) {
+            Some(fields) => fields.year as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_utc_year(self) -> f64 {
+        let year = self.get_utc_full_year()
+        return if is_nan(year) { year } else { year - 1900.0 }
+    }
+
+    pub fn get_year(self) -> f64 {
+        let year = self.get_full_year()
+        return if is_nan(year) { year } else { year - 1900.0 }
+    }
+
+    pub fn get_utc_month(self) -> f64 {
+        return match utc_fields(self.time) {
+            Some(fields) => fields.month as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_month(self) -> f64 {
+        return match local_fields(self.time, self.zone) {
+            Some(fields) => fields.month as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_utc_date(self) -> f64 {
+        return match utc_fields(self.time) {
+            Some(fields) => fields.day as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_date(self) -> f64 {
+        return match local_fields(self.time, self.zone) {
+            Some(fields) => fields.day as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_utc_day(self) -> f64 {
+        return match utc_fields(self.time) {
+            Some(fields) => fields.weekday as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_day(self) -> f64 {
+        return match local_fields(self.time, self.zone) {
+            Some(fields) => fields.weekday as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_utc_hours(self) -> f64 {
+        return match utc_fields(self.time) {
+            Some(fields) => fields.hour as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_hours(self) -> f64 {
+        return match local_fields(self.time, self.zone) {
+            Some(fields) => fields.hour as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_utc_minutes(self) -> f64 {
+        return match utc_fields(self.time) {
+            Some(fields) => fields.minute as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_minutes(self) -> f64 {
+        return match local_fields(self.time, self.zone) {
+            Some(fields) => fields.minute as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_utc_seconds(self) -> f64 {
+        return match utc_fields(self.time) {
+            Some(fields) => fields.second as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_seconds(self) -> f64 {
+        return match local_fields(self.time, self.zone) {
+            Some(fields) => fields.second as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_utc_milliseconds(self) -> f64 {
+        return match utc_fields(self.time) {
+            Some(fields) => fields.millisecond as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_milliseconds(self) -> f64 {
+        return match local_fields(self.time, self.zone) {
+            Some(fields) => fields.millisecond as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_timezone_offset(self) -> f64 {
+        let utc_ms = time_to_i64(self.time)
+        return match utc_ms {
+            Some(value) => (0 - offset_minutes_at(self.zone, value)) as f64,
+            None => nan(),
+        }
+    }
+
+    pub fn get_timezone_offset_minutes(self) -> f64 {
+        return self.get_timezone_offset()
+    }
+
+    pub fn get_timezone_offset_ms(self) -> f64 {
+        let minutes = self.get_timezone_offset()
+        return if is_nan(minutes) { minutes } else { minutes * 60000.0 }
+    }
+
+    pub fn get_timezone_name(self) -> String {
+        return zone_name(self.zone)
+    }
+
+    pub fn to_iso_string(self) -> Result[String, DateError] {
+        return format_iso(self.time)
+    }
+
+    pub fn to_utc_string(self) -> String {
+        return format_utc_string(self.time)
+    }
+
+    pub fn to_date_string(self) -> String {
+        return format_date_string(self.time, self.zone)
+    }
+
+    pub fn to_time_string(self) -> String {
+        return format_time_string(self.time, self.zone)
+    }
+
+    pub fn to_string(self) -> String {
+        return format_local(self.time, self.zone)
+    }
+
+    pub fn to_json(self) -> String {
+        return format_json(self.time)
+    }
+
+    pub fn toISOString(self) -> Result[String, DateError] {
+        return self.to_iso_string()
+    }
+
+    pub fn toUTCString(self) -> String {
+        return self.to_utc_string()
+    }
+
+    pub fn toDateString(self) -> String {
+        return self.to_date_string()
+    }
+
+    pub fn toTimeString(self) -> String {
+        return self.to_time_string()
+    }
+
+    pub fn toJSON(self) -> String {
+        return self.to_json()
+    }
+
+    pub fn getTime(self) -> f64 {
+        return self.get_time()
+    }
+
+    pub fn getTimezoneOffset(self) -> f64 {
+        return self.get_timezone_offset()
+    }
+
+    pub fn set_time(mut self, value: f64) -> f64 {
+        self.time = TimeClip(value)
+        return self.time
+    }
+
+    pub fn set_utc_full_year(mut self, year: f64, month: Option[f64],
+        date: Option[f64],
+    ) -> f64 {
+        self.time = replace_utc_fields(
+            self.time, true, Some(year), month, date,
+            None, None, None, None,
+        )
+        return self.time
+    }
+
+    pub fn set_full_year(mut self, year: f64, month: Option[f64],
+        date: Option[f64],
+    ) -> f64 {
+        self.time = replace_local_fields(
+            self.time, self.zone, true, Some(year), month, date,
+            None, None, None, None,
+        )
+        return self.time
+    }
+
+    pub fn set_utc_month(mut self, month: f64, date: Option[f64]) -> f64 {
+        self.time = replace_utc_fields(
+            self.time, false, None, Some(month), date,
+            None, None, None, None,
+        )
+        return self.time
+    }
+
+    pub fn set_month(mut self, month: f64, date: Option[f64]) -> f64 {
+        self.time = replace_local_fields(
+            self.time, self.zone, false, None, Some(month), date,
+            None, None, None, None,
+        )
+        return self.time
+    }
+
+    pub fn set_utc_date(mut self, date: f64) -> f64 {
+        self.time = replace_utc_fields(
+            self.time, false, None, None, Some(date),
+            None, None, None, None,
+        )
+        return self.time
+    }
+
+    pub fn set_date(mut self, date: f64) -> f64 {
+        self.time = replace_local_fields(
+            self.time, self.zone, false, None, None, Some(date),
+            None, None, None, None,
+        )
+        return self.time
+    }
+
+    pub fn set_utc_hours(mut self, hour: f64, minute: Option[f64],
+        second: Option[f64], millisecond: Option[f64],
+    ) -> f64 {
+        self.time = replace_utc_fields(
+            self.time, false, None, None, None,
+            Some(hour), minute, second, millisecond,
+        )
+        return self.time
+    }
+
+    pub fn set_hours(mut self, hour: f64, minute: Option[f64],
+        second: Option[f64], millisecond: Option[f64],
+    ) -> f64 {
+        self.time = replace_local_fields(
+            self.time, self.zone, false, None, None, None,
+            Some(hour), minute, second, millisecond,
+        )
+        return self.time
+    }
+
+    pub fn set_utc_minutes(mut self, minute: f64, second: Option[f64],
+        millisecond: Option[f64],
+    ) -> f64 {
+        self.time = replace_utc_fields(
+            self.time, false, None, None, None,
+            None, Some(minute), second, millisecond,
+        )
+        return self.time
+    }
+
+    pub fn set_minutes(mut self, minute: f64, second: Option[f64],
+        millisecond: Option[f64],
+    ) -> f64 {
+        self.time = replace_local_fields(
+            self.time, self.zone, false, None, None, None,
+            None, Some(minute), second, millisecond,
+        )
+        return self.time
+    }
+
+    pub fn set_utc_seconds(mut self, second: f64,
+        millisecond: Option[f64],
+    ) -> f64 {
+        self.time = replace_utc_fields(
+            self.time, false, None, None, None,
+            None, None, Some(second), millisecond,
+        )
+        return self.time
+    }
+
+    pub fn set_seconds(mut self, second: f64, millisecond: Option[f64]) -> f64 {
+        self.time = replace_local_fields(
+            self.time, self.zone, false, None, None, None,
+            None, None, Some(second), millisecond,
+        )
+        return self.time
+    }
+
+    pub fn set_utc_milliseconds(mut self, millisecond: f64) -> f64 {
+        self.time = replace_utc_fields(
+            self.time, false, None, None, None,
+            None, None, None, Some(millisecond),
+        )
+        return self.time
+    }
+
+    pub fn set_milliseconds(mut self, millisecond: f64) -> f64 {
+        self.time = replace_local_fields(
+            self.time, self.zone, false, None, None, None,
+            None, None, None, Some(millisecond),
+        )
+        return self.time
+    }
+
+    pub fn set_utc_year(mut self, year: f64) -> f64 {
+        self.time = replace_utc_fields(
+            self.time, true, Some(MakeFullYear(year)), None, None,
+            None, None, None, None,
+        )
+        return self.time
+    }
+
+    pub fn set_year(mut self, year: f64) -> f64 {
+        self.time = replace_local_fields(
+            self.time, self.zone, true, Some(MakeFullYear(year)), None, None,
+            None, None, None, None,
+        )
+        return self.time
+    }
+}
+
+pub fn date_now(clock: Clock) -> f64 {
+    return Date.now(clock)
+}
+
+pub fn date_utc(year: f64, month: f64, date: f64, hour: f64,
+    minute: f64, second: f64, millisecond: f64,
+) -> f64 {
+    return Date.utc(year, month, date, hour, minute, second, millisecond)
+}

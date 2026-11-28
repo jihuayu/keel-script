@@ -1,0 +1,674 @@
+//! DWU 094 acceptance vectors for ECMAScript Date.
+
+package dwu.date_test
+
+import std.fmt.{fmt_i64}
+import std.math.{is_inf, is_nan}
+
+import builtins.date.{
+    Clock,
+    Date,
+    DateErrorKind,
+    MAX_TIME_VALUE,
+    MIN_TIME_VALUE,
+    TimeZone,
+    DateFromTime,
+    Day,
+    DayFromYear,
+    DaysInYear,
+    HourFromTime,
+    InLeapYear,
+    MakeDate,
+    MakeDay,
+    MakeTime,
+    MinFromTime,
+    MonthFromTime,
+    SecFromTime,
+    TimeClip,
+    TimeWithinDay,
+    WeekDay,
+    YearFromTime,
+    berlin_zone,
+    civil_from_days,
+    day_from_year_i64,
+    days_from_civil,
+    days_in_month,
+    fixed_offset,
+    is_dst_at,
+    is_leap_year,
+    local_fields,
+    local_time_to_utc,
+    new_york_zone,
+    offset_minutes_at,
+    parse_date,
+    parse_date_in_zone,
+    parse_date_value,
+    parse_iso,
+    time_zone_from_name,
+    tokyo_zone,
+    utc_fields,
+    utc_zone,
+}
+
+fn check_bool(actual: bool, expected: bool, label: String) -> void {
+    if actual != expected {
+        println("FAIL " ++ label ++ ": boolean mismatch")
+        assert_msg(false, label)
+    }
+}
+
+fn check_i64(actual: i64, expected: i64, label: String) -> void {
+    if actual != expected {
+        println("FAIL " ++ label ++ ": got " ++ fmt_i64(actual) ++
+            ", expected " ++ fmt_i64(expected))
+        assert_msg(false, label)
+    }
+}
+
+fn check_f64(actual: f64, expected: f64, label: String) -> void {
+    if is_nan(expected) {
+        if !is_nan(actual) {
+            println("FAIL " ++ label ++ ": expected NaN")
+            assert_msg(false, label)
+        }
+        return
+    }
+    if is_nan(actual) || actual != expected {
+        if is_nan(actual) || is_inf(actual) {
+            println("FAIL " ++ label ++ ": got a non-finite value")
+        } else {
+            println("FAIL " ++ label ++ ": got " ++ fmt_i64(actual as i64) ++
+                ", expected " ++ fmt_i64(expected as i64))
+        }
+        assert_msg(false, label)
+    }
+}
+
+fn check_string(actual: String, expected: String, label: String) -> void {
+    if actual != expected {
+        println("FAIL " ++ label ++ ": got [" ++ actual ++ "], expected [" ++
+            expected ++ "]")
+        assert_msg(false, label)
+    }
+}
+
+fn check_positive_zero(value: f64, label: String) -> void {
+    check_bool(value == 0.0, true, label ++ " is zero")
+    check_bool(1.0 / value > 0.0, true, label ++ " is positive")
+}
+
+fn check_invalid_parse(text: String, label: String) -> void {
+    check_f64(parse_date(text), 0.0 / 0.0, label)
+}
+
+fn check_parse_error(text: String, expected: DateErrorKind,
+    label: String,
+) -> void {
+    match parse_iso(text) {
+        Ok(_) => {
+            println("FAIL " ++ label ++ ": accepted invalid input")
+            assert_msg(false, label)
+        },
+        Err(error) => {
+            check_bool(error.kind == expected, true, label ++ " kind")
+            check_string(error.name, "SyntaxError", label ++ " name")
+            check_bool(error.message.len > 0, true, label ++ " message")
+        },
+    }
+}
+
+fn utc_milliseconds(year: i64, month: i64, day: i64, hour: i64,
+    minute: i64, second: i64, millisecond: i64,
+) -> i64 {
+    return Date.utc(
+        year as f64, month as f64, day as f64, hour as f64,
+        minute as f64, second as f64, millisecond as f64,
+    ) as i64
+}
+
+fn local_date(year: i64, month: i64, day: i64, hour: i64,
+    minute: i64, zone: TimeZone,
+) -> Date {
+    return Date.from_local_components(
+        year as f64, month as f64, day as f64, hour as f64,
+        minute as f64, 0.0, 0.0, zone,
+    )
+}
+
+fn test_time_clip() -> void {
+    check_f64(TimeClip(0.0), 0.0, "TimeClip zero")
+    check_positive_zero(TimeClip(-0.0), "TimeClip negative zero")
+    check_positive_zero(TimeClip(-0.9), "TimeClip negative fraction")
+    check_f64(TimeClip(0.9), 0.0, "TimeClip positive fraction")
+    check_f64(TimeClip(1.9), 1.0, "TimeClip truncates positive")
+    check_f64(TimeClip(-1.9), -1.0, "TimeClip truncates negative")
+    check_f64(TimeClip(MAX_TIME_VALUE), MAX_TIME_VALUE, "TimeClip maximum")
+    check_f64(TimeClip(MIN_TIME_VALUE), MIN_TIME_VALUE, "TimeClip minimum")
+    check_f64(TimeClip(MAX_TIME_VALUE + 1.0), 0.0 / 0.0, "TimeClip above maximum")
+    check_f64(TimeClip(MIN_TIME_VALUE - 1.0), 0.0 / 0.0, "TimeClip below minimum")
+    check_f64(TimeClip(0.0 / 0.0), 0.0 / 0.0, "TimeClip NaN")
+    check_f64(TimeClip(1.0 / 0.0), 0.0 / 0.0, "TimeClip +Infinity")
+    check_f64(TimeClip(-1.0 / 0.0), 0.0 / 0.0, "TimeClip -Infinity")
+    check_f64(TimeClip(MakeDate(100000001.0, 0.0)), 0.0 / 0.0,
+        "MakeDate overflow clip",
+    )
+}
+
+fn test_arithmetic_and_calendar() -> void {
+    check_i64(days_from_civil(1970, 1, 1), 0, "epoch civil")
+    check_i64(days_from_civil(1969, 12, 31), -1, "day before epoch")
+    check_i64(days_from_civil(2000, 3, 1), 11017, "2000-03-01 ordinal")
+    check_i64(civil_from_days(0).year, 1970, "civil epoch year")
+    check_i64(civil_from_days(0).month, 1, "civil epoch month")
+    check_i64(civil_from_days(0).day, 1, "civil epoch day")
+    check_i64(civil_from_days(-1).year, 1969, "negative day year")
+    check_i64(civil_from_days(-1).month, 12, "negative day month")
+    check_i64(civil_from_days(-1).day, 31, "negative day day")
+
+    check_i64(day_from_year_i64(1970), 0, "DayFromYear epoch")
+    check_i64(day_from_year_i64(1971), 365, "DayFromYear next")
+    check_i64(day_from_year_i64(1969), -365, "DayFromYear previous")
+    check_f64(DayFromYear(1970.0), 0.0, "ECMA DayFromYear")
+    check_f64(Day(0.0), 0.0, "ECMA Day")
+    check_f64(Day(-1.0), -1.0, "ECMA Day negative")
+    check_f64(TimeWithinDay(-1.0), 86399999.0, "TimeWithinDay wraps")
+    check_f64(MakeTime(1.5, 2.5, 3.5, 4.5),
+        3723004.0, "MakeTime truncates fields",
+    )
+    check_f64(MakeDay(2024.0, 2.0, 10.0), 19792.0, "MakeDay 2024-03-10")
+    check_f64(MakeDay(2024.0, 14.0, 1.0), 20148.0, "MakeDay month rollover")
+    check_f64(MakeDay(2024.0, -1.0, 1.0), 19692.0, "MakeDay negative month")
+    check_f64(MakeDate(0.0, 0.0), 0.0, "MakeDate epoch")
+    check_f64(MakeDate(19792.0, MakeTime(7.0, 30.0, 0.0, 0.0)),
+        1710055800000.0, "MakeDate vector",
+    )
+    check_f64(MakeTime(0.0 / 0.0, 0.0, 0.0, 0.0),
+        0.0 / 0.0, "MakeTime NaN",
+    )
+    check_f64(MakeDay(0.0 / 0.0, 0.0, 1.0),
+        0.0 / 0.0, "MakeDay NaN",
+    )
+    check_f64(MakeDate(0.0, 1.0 / 0.0),
+        0.0 / 0.0, "MakeDate Infinity",
+    )
+
+    check_f64(YearFromTime(0.0), 1970.0, "YearFromTime epoch")
+    check_f64(MonthFromTime(0.0), 0.0, "MonthFromTime epoch")
+    check_f64(DateFromTime(0.0), 1.0, "DateFromTime epoch")
+    check_f64(WeekDay(0.0), 4.0, "WeekDay epoch Thursday")
+    check_f64(WeekDay(Date.utc(2024.0, 2.0, 10.0, 0.0, 0.0, 0.0, 0.0)),
+        0.0, "WeekDay 2024-03-10 Sunday",
+    )
+    check_f64(WeekDay(Date.parse("1900-01-01T00:00:00.000Z")),
+        1.0, "WeekDay 1900-01-01 Monday",
+    )
+    check_f64(WeekDay(Date.parse("2000-01-01T00:00:00.000Z")),
+        6.0, "WeekDay 2000-01-01 Saturday",
+    )
+    check_f64(HourFromTime(3661001.0), 1.0, "HourFromTime")
+    check_f64(MinFromTime(3661001.0), 1.0, "MinFromTime")
+    check_f64(SecFromTime(3661001.0), 1.0, "SecFromTime")
+    check_f64(YearFromTime(MIN_TIME_VALUE), -271821.0, "minimum year")
+    check_f64(YearFromTime(MAX_TIME_VALUE), 275760.0, "maximum year")
+    check_f64(DateFromTime(MIN_TIME_VALUE), 20.0, "minimum day")
+    check_f64(DateFromTime(MAX_TIME_VALUE), 13.0, "maximum day")
+
+    check_bool(is_leap_year(1900), false, "1900 is not a leap year")
+    check_bool(is_leap_year(2000), true, "2000 is a leap year")
+    check_bool(is_leap_year(2100), false, "2100 is not a leap year")
+    check_bool(is_leap_year(0), true, "year zero is leap")
+    check_bool(is_leap_year(-4), true, "year -4 is leap")
+    check_bool(is_leap_year(-100), false, "year -100 is not leap")
+    check_bool(is_leap_year(-400), true, "year -400 is leap")
+    check_i64(days_in_month(1900, 2), 28, "1900 February")
+    check_i64(days_in_month(2000, 2), 29, "2000 February")
+    check_i64(days_in_month(-4, 2), 29, "negative leap February")
+    check_f64(DaysInYear(1900.0), 365.0, "DaysInYear 1900")
+    check_f64(DaysInYear(2000.0), 366.0, "DaysInYear 2000")
+    check_f64(InLeapYear(Date.parse("2000-01-01T00:00:00.000Z")),
+        1.0, "InLeapYear 2000",
+    )
+}
+
+fn test_utc_constructor() -> void {
+    check_f64(Date.utc(1970.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0),
+        0.0, "Date.utc epoch",
+    )
+    check_f64(Date.UTC(2024.0, 2.0, 10.0, 7.0, 30.0, 0.0, 0.0),
+        1710055800000.0, "Date.UTC alias",
+    )
+    check_f64(Date.utc(2024.0, 12.0, 1.0, 0.0, 0.0, 0.0, 0.0),
+        utc_milliseconds(2025, 0, 1, 0, 0, 0, 0) as f64,
+        "Date.utc month rollover",
+    )
+    check_f64(Date.utc(2024.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        utc_milliseconds(2023, 11, 31, 0, 0, 0, 0) as f64,
+        "Date.utc day rollover",
+    )
+    check_f64(Date.utc(2024.0, 0.0, 1.0, 25.0, 60.0, 60.0, 1000.0),
+        utc_milliseconds(2024, 0, 2, 2, 1, 1, 0) as f64,
+        "Date.utc time rollover",
+    )
+    let year_99 = Date.from_time(Date.utc(99.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0))
+    check_f64(year_99.get_utc_full_year(), 1999.0, "Date.utc two-digit year")
+    let year_100 = Date.from_time(Date.utc(100.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0))
+    check_f64(year_100.get_utc_full_year(), 100.0, "Date.utc year 100")
+    check_f64(Date.utc(2024.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0 / 0.0),
+        0.0 / 0.0, "Date.utc NaN component",
+    )
+    check_f64(Date.utc(275760.0, 8.0, 13.0, 0.0, 0.0, 0.0, 1.0),
+        0.0 / 0.0, "Date.utc above maximum",
+    )
+}
+
+fn test_parse_valid() -> void {
+    check_f64(parse_date("1970"), 0.0, "parse year only")
+    check_f64(parse_date("1970-01"), 0.0, "parse year month")
+    check_f64(parse_date("1970-01-01"), 0.0, "parse date only")
+    check_f64(parse_date("1970-01-01T00:00:00.000Z"), 0.0, "parse full UTC")
+    check_f64(parse_date("2000-02-29T12:34:56.789Z"),
+        951827696789.0, "parse leap day milliseconds",
+    )
+    check_f64(parse_date("2024-03-10T09:30:00.000+05:30"),
+        1710043200000.0, "parse positive offset",
+    )
+    check_f64(parse_date("2024-03-10T03:30:00.000-04:00"),
+        1710055800000.0, "parse negative offset",
+    )
+    check_f64(parse_date("2024-01-01T24:00:00.000Z"),
+        1704153600000.0, "parse 24:00 rollover",
+    )
+    check_f64(parse_date("2024-01-01t00:00:00.000z"),
+        1704067200000.0, "parse lowercase separators",
+    )
+    check_f64(parse_date("0000-01-01T00:00:00.000Z"),
+        -62167219200000.0, "parse year zero",
+    )
+    let year_zero_leap = Date.from_iso("0000-02-29T00:00:00.000Z")
+    check_f64(year_zero_leap.get_utc_full_year(), 0.0, "year zero parse")
+    check_f64(year_zero_leap.get_utc_month(), 1.0, "year zero leap month")
+    check_f64(year_zero_leap.get_utc_date(), 29.0, "year zero leap day")
+    check_f64(parse_date("-000001-01-01T00:00:00.000Z"),
+        -62198755200000.0, "parse negative expanded year",
+    )
+    let negative_leap = Date.from_iso("-000004-02-29T00:00:00.000Z")
+    check_f64(negative_leap.get_utc_full_year(), -4.0,
+        "negative year parse",
+    )
+    check_f64(negative_leap.get_utc_month(), 1.0,
+        "negative year leap month",
+    )
+    check_f64(negative_leap.get_utc_date(), 29.0, "negative year leap day")
+    check_f64(parse_date("+275760-09-13T00:00:00.000Z"),
+        MAX_TIME_VALUE, "parse maximum instant",
+    )
+    check_f64(parse_date("-271821-04-20T00:00:00.000Z"),
+        MIN_TIME_VALUE, "parse minimum instant",
+    )
+    check_f64(parse_date_in_zone("2024-03-10", new_york_zone()),
+        1710028800000.0, "date-only parse is UTC",
+    )
+    check_f64(parse_date_in_zone("2024-03-10T02:30:00.000", new_york_zone()),
+        1710055800000.0, "local parse spring gap",
+    )
+    check_f64(parse_date_in_zone("2024-11-03T01:30:00.000", new_york_zone()),
+        1730611800000.0, "local parse fall fold",
+    )
+    check_f64(parse_date_in_zone("2024-03-31T02:30:00.000", berlin_zone()),
+        1711848600000.0, "Berlin local parse gap",
+    )
+    check_f64(parse_date_value("2024-02-29T00:00:00.000Z") catch |_| {
+        0.0 / 0.0
+    }, 1709164800000.0, "strict parse value",
+    )
+}
+
+fn test_parse_invalid() -> void {
+    check_invalid_parse("", "empty input")
+    check_invalid_parse("2024-02-30T00:00:00.000Z", "February 30")
+    check_invalid_parse("1900-02-29T00:00:00.000Z", "1900 February 29")
+    check_invalid_parse("-000100-02-29T00:00:00.000Z",
+        "negative century February 29",
+    )
+    check_invalid_parse("2023-02-29T00:00:00.000Z", "2023 February 29")
+    check_invalid_parse("2024-13-01T00:00:00.000Z", "month 13")
+    check_invalid_parse("2024-00-01T00:00:00.000Z", "month zero")
+    check_invalid_parse("2024-01-00T00:00:00.000Z", "day zero")
+    check_invalid_parse("2024-01-01T24:00:01.000Z", "24:00 with seconds")
+    check_invalid_parse("2024-01-01T24:01:00.000Z", "24:01")
+    check_invalid_parse("2024-01-01T00:60:00.000Z", "minute 60")
+    check_invalid_parse("2024-01-01T00:00:60.000Z", "second 60")
+    check_invalid_parse("2024-01-01T00:00:00.12Z", "two millisecond digits")
+    check_invalid_parse("2024-01-01T00:00:00.1234Z", "four millisecond digits")
+    check_invalid_parse("2024-01T00:00:00.000Z", "time without day")
+    check_invalid_parse("2024-01-01 00:00:00.000Z", "space separator")
+    check_invalid_parse("2024-01-01T00:00:00.000+24:00", "offset hour 24")
+    check_invalid_parse("2024-01-01T00:00:00.000+05:60", "offset minute 60")
+    check_invalid_parse("2024-01-01T00:00:00.000+0530", "offset missing colon")
+    check_invalid_parse("2024-01-01T00:00:00.000Zx", "trailing data")
+    check_invalid_parse("+12345-01-01T00:00:00.000Z", "short expanded year")
+    check_invalid_parse("-000000-01-01T00:00:00.000Z", "negative zero year")
+    check_invalid_parse("+275760-09-13T00:00:00.001Z", "above maximum")
+    check_invalid_parse("-271821-04-20T00:00:00.000+00:01", "below minimum")
+    check_parse_error("2024-02-30", DateErrorKind.SyntaxError, "parse error kind")
+    match parse_date_value("+275760-09-14T00:00:00.000Z") {
+        Ok(_) => assert_msg(false, "range error expected"),
+        Err(error) => {
+            check_bool(error.kind == DateErrorKind.RangeError, true,
+                "range error kind",
+            )
+            check_string(error.name, "RangeError", "range error name")
+        },
+    }
+}
+
+fn test_timezone_rules() -> void {
+    let ny = new_york_zone()
+    let berlin = berlin_zone()
+    let tokyo = tokyo_zone()
+    let utc = utc_zone()
+
+    check_i64(offset_minutes_at(ny, 1710053999999), -300, "NY before spring")
+    check_i64(offset_minutes_at(ny, 1710054000000), -240, "NY spring transition")
+    check_i64(offset_minutes_at(ny, 1730613599999), -240, "NY before fall")
+    check_i64(offset_minutes_at(ny, 1730613600000), -300, "NY fall transition")
+    check_bool(is_dst_at(ny, 1710054000000), true, "NY DST active")
+    check_bool(is_dst_at(ny, 1730613600000), false, "NY standard active")
+    check_i64(offset_minutes_at(berlin, 1711846799999), 60, "Berlin before spring")
+    check_i64(offset_minutes_at(berlin, 1711846800000), 120, "Berlin spring transition")
+    check_i64(offset_minutes_at(berlin, 1729990799999), 120, "Berlin before fall")
+    check_i64(offset_minutes_at(berlin, 1729990800000), 60, "Berlin fall transition")
+    check_i64(offset_minutes_at(tokyo, 0), 540, "Tokyo fixed offset")
+    check_bool(is_dst_at(tokyo, 0), false, "Tokyo has no DST")
+    check_i64(offset_minutes_at(utc, 0), 0, "UTC offset")
+
+    let ny_fields = match local_fields(1710055800000.0, ny) {
+        Some(fields) => fields,
+        None => {
+            assert_msg(false, "NY fields")
+            return
+        },
+    }
+    check_i64(ny_fields.year, 2024, "NY local year")
+    check_i64(ny_fields.month, 2, "NY local month")
+    check_i64(ny_fields.day, 10, "NY local day")
+    check_i64(ny_fields.hour, 3, "NY local hour")
+    check_i64(ny_fields.minute, 30, "NY local minute")
+    check_i64(ny_fields.offset_minutes, -240, "NY local offset")
+    check_bool(ny_fields.is_dst, true, "NY local DST flag")
+    let utc_parts = match utc_fields(0.0) {
+        Some(fields) => fields,
+        None => {
+            assert_msg(false, "UTC fields")
+            return
+        },
+    }
+    check_i64(utc_parts.year, 1970, "UTC fields year")
+    check_i64(utc_parts.month, 0, "UTC fields month")
+    check_i64(utc_parts.weekday, 4, "UTC fields weekday")
+
+    match time_zone_from_name("UTC") {
+        Some(zone) => check_i64(offset_minutes_at(zone, 0), 0, "zone name UTC"),
+        None => assert_msg(false, "UTC zone lookup"),
+    }
+    match time_zone_from_name("America/New_York") {
+        Some(zone) => check_i64(offset_minutes_at(zone, 0), -300,
+            "zone name New York",
+        ),
+        None => assert_msg(false, "New York zone lookup"),
+    }
+    match time_zone_from_name("+05:30") {
+        Some(zone) => {
+            check_i64(offset_minutes_at(zone, 0), 330, "fixed name offset")
+            let fixed_date = Date.from_time_in_zone(0.0, zone)
+            check_f64(fixed_date.get_hours(), 5.0, "fixed local hour")
+            check_f64(fixed_date.get_minutes(), 30.0, "fixed local minute")
+            check_f64(fixed_date.get_timezone_offset(), -330.0,
+                "fixed timezone offset",
+            )
+        },
+        None => assert_msg(false, "fixed zone name"),
+    }
+    match time_zone_from_name("UTC-04:00") {
+        Some(zone) => check_i64(offset_minutes_at(zone, 0), -240,
+            "prefixed fixed zone",
+        ),
+        None => assert_msg(false, "prefixed fixed zone lookup"),
+    }
+    let custom = fixed_offset(120)
+    check_i64(offset_minutes_at(custom, 0), 120, "fixed_offset constructor")
+}
+
+fn test_local_construction_and_setters() -> void {
+    let ny = new_york_zone()
+    let utc = utc_zone()
+
+    let gap_date = local_date(2024, 2, 10, 2, 30, ny)
+    check_f64(gap_date.get_time(), 1710055800000.0, "local gap construction")
+    check_f64(gap_date.get_hours(), 3.0, "gap construction normalized hour")
+    check_f64(gap_date.get_minutes(), 30.0, "gap construction minute")
+    let fold_date = local_date(2024, 10, 3, 1, 30, ny)
+    check_f64(fold_date.get_time(), 1730611800000.0,
+        "local fold chooses earlier instant",
+    )
+
+    let two_digit = Date.from_local_components(
+        99.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, utc,
+    )
+    check_f64(two_digit.get_utc_full_year(), 1999.0,
+        "local constructor two-digit year",
+    )
+
+    let mut gap_setter = Date.from_time_in_zone(1710052200000.0, ny)
+    check_f64(gap_setter.set_hours(2.0, Some(30.0), Some(0.0), Some(0.0)),
+        1710055800000.0, "local setter across spring gap",
+    )
+    let mut fold_setter = Date.from_time_in_zone(1730615400000.0, ny)
+    check_f64(fold_setter.set_hours(1.0, None, None, None),
+        1730611800000.0, "local setter across fall fold",
+    )
+    let mut minute_setter = Date.from_time_in_zone(1730615400000.0, ny)
+    check_f64(minute_setter.set_minutes(15.0, None, None),
+        1730610900000.0, "local minute setter across fold",
+    )
+
+    let mut rollover = Date.from_time(1706702400000.0)
+    check_f64(rollover.set_utc_month(1.0, None),
+        1709380800000.0, "UTC month rollover",
+    )
+    check_f64(rollover.get_utc_date(), 2.0, "UTC month rollover day")
+    let mut date_rollover = Date.from_time(1706702400000.0)
+    check_f64(date_rollover.set_utc_date(0.0),
+        1704024000000.0, "UTC date zero rollover",
+    )
+    check_f64(date_rollover.get_utc_month(), 11.0, "UTC date zero month")
+    let mut hour_rollover = Date.from_time(0.0)
+    check_f64(hour_rollover.set_utc_hours(25.0, Some(0.0), Some(0.0), Some(0.0)),
+        90000000.0, "UTC hour rollover",
+    )
+    let mut minute_rollover = Date.from_time(0.0)
+    check_f64(minute_rollover.set_utc_minutes(90.0, None, None),
+        5400000.0, "UTC minute rollover",
+    )
+    let mut second_rollover = Date.from_time(0.0)
+    check_f64(second_rollover.set_utc_seconds(90.0, None),
+        90000.0, "UTC second rollover",
+    )
+    let mut millisecond_rollover = Date.from_time(0.0)
+    check_f64(millisecond_rollover.set_utc_milliseconds(1500.0),
+        1500.0, "UTC millisecond rollover",
+    )
+
+    let mut full_year = Date.from_time(0.0)
+    check_f64(full_year.set_utc_full_year(2000.0, None, None),
+        946684800000.0, "setUTCFullYear",
+    )
+    let mut invalid = Date.from_time(0.0 / 0.0)
+    check_f64(invalid.set_utc_month(1.0, None), 0.0 / 0.0,
+        "invalid setUTCMonth propagates NaN",
+    )
+    check_f64(invalid.set_utc_full_year(2000.0, None, None),
+        946684800000.0, "invalid setUTCFullYear starts from zero",
+    )
+    let mut invalid_local = Date.from_time_in_zone(0.0 / 0.0, ny)
+    check_f64(invalid_local.set_full_year(2000.0, None, None),
+        946702800000.0, "invalid local setFullYear starts from UTC zero",
+    )
+    let mut invalid_month = Date.from_time_in_zone(0.0 / 0.0, ny)
+    check_f64(invalid_month.set_month(1.0, None), 0.0 / 0.0,
+        "invalid setMonth propagates NaN",
+    )
+    let mut time_setter = Date.from_time(0.0)
+    check_f64(time_setter.set_time(1234.9), 1234.0, "setTime clips and truncates")
+    check_f64(time_setter.get_time(), 1234.0, "setTime mutation")
+}
+
+fn test_clock_and_serialization() -> void {
+    let clock = Clock.fixed(1710055800123)
+    check_f64(Date.now(clock), 1710055800123.0, "Date.now fixed clock")
+    check_f64(Date.now(clock), 1710055800123.0,
+        "Date.now deterministic repeated read",
+    )
+    let ny_now = Date.now_in_zone(clock, new_york_zone())
+    check_f64(ny_now.get_time(), 1710055800123.0, "Date.now_in_zone time")
+    check_f64(ny_now.get_hours(), 3.0, "Date.now_in_zone local hour")
+    let mut advancing = Clock.fixed(1000)
+    advancing.advance(250)
+    check_f64(Date.now(advancing), 1250.0, "Clock.advance")
+    advancing.set(42)
+    check_f64(Date.now(advancing), 42.0, "Clock.set")
+    let outside = Clock.fixed(8640000000000001)
+    check_f64(Date.now(outside), 0.0 / 0.0, "Date.now outside time range")
+
+    let epoch = Date.from_time(0.0)
+    match epoch.to_iso_string() {
+        Ok(text) => check_string(text, "1970-01-01T00:00:00.000Z",
+            "toISOString epoch",
+        ),
+        Err(_) => assert_msg(false, "toISOString epoch failed"),
+    }
+    check_string(epoch.to_utc_string(), "Thu, 01 Jan 1970 00:00:00 GMT",
+        "toUTCString epoch",
+    )
+    check_string(epoch.to_date_string(), "Thu Jan 01 1970", "toDateString epoch")
+    check_string(epoch.to_time_string(),
+        "00:00:00 GMT+0000 (Coordinated Universal Time)",
+        "toTimeString epoch",
+    )
+    check_string(epoch.to_string(),
+        "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)",
+        "toString epoch",
+    )
+    check_string(epoch.to_json(), "1970-01-01T00:00:00.000Z", "toJSON epoch")
+    match epoch.toISOString() {
+        Ok(text) => check_string(text, "1970-01-01T00:00:00.000Z",
+            "toISOString alias",
+        ),
+        Err(_) => assert_msg(false, "toISOString alias failed"),
+    }
+    check_string(epoch.toUTCString(), "Thu, 01 Jan 1970 00:00:00 GMT",
+        "toUTCString alias",
+    )
+    check_string(epoch.toDateString(), "Thu Jan 01 1970",
+        "toDateString alias",
+    )
+    check_string(epoch.toTimeString(),
+        "00:00:00 GMT+0000 (Coordinated Universal Time)",
+        "toTimeString alias",
+    )
+    check_string(epoch.toJSON(), "1970-01-01T00:00:00.000Z", "toJSON alias")
+    check_f64(epoch.getTime(), 0.0, "getTime alias")
+    check_f64(epoch.getTimezoneOffset(), 0.0, "getTimezoneOffset alias")
+
+    let ny = Date.from_time_in_zone(1710055800000.0, new_york_zone())
+    check_string(ny.to_date_string(), "Sun Mar 10 2024", "NY date string")
+    check_string(ny.to_time_string(),
+        "03:30:00 GMT-0400 (Eastern Daylight Time)", "NY time string",
+    )
+    check_string(ny.to_string(),
+        "Sun Mar 10 2024 03:30:00 GMT-0400 (Eastern Daylight Time)",
+        "NY toString",
+    )
+    check_f64(ny.get_timezone_offset(), 240.0, "NY timezone offset")
+    check_f64(ny.get_timezone_offset_ms(), 14400000.0,
+        "NY timezone offset milliseconds",
+    )
+    check_string(ny.get_timezone_name(), "America/New_York", "NY zone name")
+
+    let maximum = Date.from_time(MAX_TIME_VALUE)
+    match maximum.to_iso_string() {
+        Ok(text) => check_string(text, "+275760-09-13T00:00:00.000Z",
+            "maximum ISO serialization",
+        ),
+        Err(_) => assert_msg(false, "maximum ISO serialization failed"),
+    }
+    let minimum = Date.from_time(MIN_TIME_VALUE)
+    match minimum.to_iso_string() {
+        Ok(text) => check_string(text, "-271821-04-20T00:00:00.000Z",
+            "minimum ISO serialization",
+        ),
+        Err(_) => assert_msg(false, "minimum ISO serialization failed"),
+    }
+    let minimum_local = Date.from_time_in_zone(MIN_TIME_VALUE, new_york_zone())
+    check_f64(minimum_local.get_full_year(), -271821.0,
+        "minimum local year",
+    )
+    check_f64(minimum_local.get_hours(), 19.0, "minimum local hour")
+    let maximum_local = Date.from_time_in_zone(MAX_TIME_VALUE, tokyo_zone())
+    check_f64(maximum_local.get_full_year(), 275760.0,
+        "maximum local year",
+    )
+    check_f64(maximum_local.get_hours(), 9.0, "maximum local hour")
+    let year_zero = Date.from_time(-62167219200000.0)
+    match year_zero.to_iso_string() {
+        Ok(text) => check_string(text, "0000-01-01T00:00:00.000Z",
+            "year zero ISO serialization",
+        ),
+        Err(_) => assert_msg(false, "year zero ISO serialization failed"),
+    }
+    let negative_year = Date.from_time(-62198755200000.0)
+    match negative_year.to_iso_string() {
+        Ok(text) => check_string(text, "-000001-01-01T00:00:00.000Z",
+            "negative year ISO serialization",
+        ),
+        Err(_) => assert_msg(false, "negative year ISO serialization failed"),
+    }
+
+    let invalid = Date.from_time(0.0 / 0.0)
+    check_bool(invalid.is_valid(), false, "invalid Date predicate")
+    check_string(invalid.to_utc_string(), "Invalid Date", "invalid toUTCString")
+    check_string(invalid.to_date_string(), "Invalid Date", "invalid toDateString")
+    check_string(invalid.to_time_string(), "Invalid Date", "invalid toTimeString")
+    check_string(invalid.to_string(), "Invalid Date", "invalid toString")
+    check_string(invalid.to_json(), "null", "invalid toJSON")
+    match invalid.to_iso_string() {
+        Ok(_) => assert_msg(false, "invalid toISOString accepted"),
+        Err(error) => {
+            check_bool(error.kind == DateErrorKind.RangeError, true,
+                "invalid toISOString kind",
+            )
+            check_string(error.name, "RangeError", "invalid toISOString name")
+        },
+    }
+}
+
+fn main() -> i64 {
+    test_time_clip()
+    println("TimeClip boundaries ok")
+    test_arithmetic_and_calendar()
+    println("calendar arithmetic ok")
+    test_utc_constructor()
+    println("Date.UTC ok")
+    test_parse_valid()
+    println("Date.parse valid vectors ok")
+    test_parse_invalid()
+    println("Date.parse invalid vectors ok")
+    test_timezone_rules()
+    println("timezone and DST rules ok")
+    test_local_construction_and_setters()
+    println("local construction and setters ok")
+    test_clock_and_serialization()
+    println("clock and serialization ok")
+    println("DWU 094 Date: all tests passed")
+    return 0
+}
