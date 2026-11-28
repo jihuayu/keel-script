@@ -1,0 +1,193 @@
+//! Chunk-oriented WHATWG TextEncoderStream and TextDecoderStream adapters.
+
+package builtins.text_codec
+
+import std.collections.{Vec}
+
+import common
+import decoder
+import encoder
+
+pub struct TextEncoderStream {
+    pub encoding: String,
+    pending_high: i64,
+    finished: bool,
+}
+
+impl TextEncoderStream {
+    pub fn new() -> TextEncoderStream {
+        return TextEncoderStream {
+            encoding: TEXT_ENCODER_ENCODING,
+            pending_high: -1,
+            finished: false,
+        }
+    }
+
+    pub fn create() -> TextEncoderStream {
+        return TextEncoderStream.new()
+    }
+
+    pub fn is_finished(self) -> bool {
+        return self.finished
+    }
+
+    pub fn destroy(self) -> void {
+    }
+
+    fn state_error(self, message: String) -> TextCodecError {
+        return TextCodecError.invalid_state(message)
+    }
+
+    pub fn transform(mut self, chunk: String) -> Result[Vec[u8], TextCodecError] {
+        if self.finished {
+            return Err(self.state_error("TextEncoderStream is already flushed"))
+        }
+        let output = Vec[u8].with_capacity(string_byte_len(chunk))
+        let total = string_byte_len(chunk)
+        let mut position = 0
+        while position < total {
+            let step = wtf8_next(chunk, position, total)
+            if step.code > 0xffff {
+                if self.pending_high >= 0 {
+                    push_encoded_scalar(output, REPLACEMENT_CHARACTER)
+                    self.pending_high = -1
+                }
+                push_encoded_scalar(output, step.code)
+            } else if is_high_surrogate(step.code) {
+                if self.pending_high >= 0 {
+                    push_encoded_scalar(output, REPLACEMENT_CHARACTER)
+                }
+                self.pending_high = step.code
+            } else if is_low_surrogate(step.code) {
+                if self.pending_high >= 0 {
+                    push_encoded_scalar(
+                        output,
+                        combine_surrogates(self.pending_high, step.code),
+                    )
+                    self.pending_high = -1
+                } else {
+                    push_encoded_scalar(output, REPLACEMENT_CHARACTER)
+                }
+            } else {
+                if self.pending_high >= 0 {
+                    push_encoded_scalar(output, REPLACEMENT_CHARACTER)
+                    self.pending_high = -1
+                }
+                push_encoded_scalar(output, step.code)
+            }
+            position += step.width
+        }
+        return Ok(output)
+    }
+
+    pub fn write(mut self, chunk: String) -> Result[Vec[u8], TextCodecError] {
+        return self.transform(chunk)
+    }
+
+    pub fn flush(mut self) -> Result[Vec[u8], TextCodecError] {
+        let output = Vec[u8].with_capacity(if self.pending_high >= 0 { 3 } else { 0 })
+        if self.pending_high >= 0 {
+            push_encoded_scalar(output, REPLACEMENT_CHARACTER)
+            self.pending_high = -1
+        }
+        self.finished = true
+        return Ok(output)
+    }
+}
+
+pub struct TextDecoderStream {
+    pub encoding: String,
+    pub fatal: bool,
+    pub ignore_bom: bool,
+    decoder: TextDecoder,
+    finished: bool,
+    errored: bool,
+}
+
+impl TextDecoderStream {
+    pub fn new() -> TextDecoderStream {
+        let decoder = TextDecoder.new()
+        return TextDecoderStream {
+            encoding: decoder.encoding,
+            fatal: decoder.fatal,
+            ignore_bom: decoder.ignore_bom,
+            decoder: decoder,
+            finished: false,
+            errored: false,
+        }
+    }
+
+    pub fn create() -> TextDecoderStream {
+        return TextDecoderStream.new()
+    }
+
+    pub fn with_label(label: String) -> Result[TextDecoderStream, TextCodecError] {
+        return TextDecoderStream.with_options(label, TextDecoderOptions.new())
+    }
+
+    pub fn with_options(
+        label: String,
+        options: TextDecoderOptions,
+    ) -> Result[TextDecoderStream, TextCodecError] {
+        let decoder = try TextDecoder.with_options(label, options)
+        return Ok(TextDecoderStream {
+            encoding: decoder.encoding,
+            fatal: decoder.fatal,
+            ignore_bom: decoder.ignore_bom,
+            decoder: decoder,
+            finished: false,
+            errored: false,
+        })
+    }
+
+    pub fn is_finished(self) -> bool {
+        return self.finished
+    }
+
+    pub fn destroy(self) -> void {
+    }
+
+    fn state_error(self, message: String) -> TextCodecError {
+        return TextCodecError.invalid_state(message)
+    }
+
+    pub fn transform(mut self, chunk: Vec[u8]) -> Result[String, TextCodecError] {
+        if self.finished || self.errored {
+            return Err(self.state_error("TextDecoderStream is not writable"))
+        }
+        let result = self.decoder.decode(chunk, TextDecodeOptions.streaming())
+        return match result {
+            Ok(text) => Ok(text),
+            Err(error) => {
+                self.errored = true
+                Err(error)
+            },
+        }
+    }
+
+    pub fn write(mut self, chunk: Vec[u8]) -> Result[String, TextCodecError] {
+        return self.transform(chunk)
+    }
+
+    pub fn flush(mut self) -> Result[String, TextCodecError] {
+        if self.finished {
+            return Ok("")
+        }
+        if self.errored {
+            return Err(self.state_error("TextDecoderStream failed"))
+        }
+        let empty = Vec[u8].with_capacity(0)
+        let result = self.decoder.decode(empty, TextDecodeOptions.finish())
+        empty.destroy()
+        return match result {
+            Ok(text) => {
+                self.finished = true
+                Ok(text)
+            },
+            Err(error) => {
+                self.errored = true
+                Err(error)
+            },
+        }
+    }
+}

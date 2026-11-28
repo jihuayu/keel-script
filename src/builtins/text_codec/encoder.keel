@@ -1,0 +1,224 @@
+//! WHATWG UTF-8 TextEncoder and encodeInto implementation.
+
+package builtins.text_codec
+
+import std.collections.{Vec}
+
+import common
+
+pub struct Utf8Step {
+    pub code: i64,
+    pub width: i64,
+}
+
+fn continuation(byte: i64) -> bool {
+    return byte >= 0x80 && byte <= 0xbf
+}
+
+pub fn wtf8_next(text: String, position: i64, total: i64) -> Utf8Step {
+    let first = codec_string_byte_at(text, position)
+    if first < 0x80 {
+        return Utf8Step { code: first, width: 1 }
+    }
+    if position + 1 < total && first >= 0xc2 && first <= 0xdf {
+        let second = codec_string_byte_at(text, position + 1)
+        if continuation(second) {
+            return Utf8Step {
+                code: ((first & 0x1f) << 6) | (second & 0x3f),
+                width: 2,
+            }
+        }
+        return Utf8Step { code: REPLACEMENT_CHARACTER, width: 1 }
+    }
+    if position + 2 < total && first >= 0xe0 && first <= 0xef {
+        let second = codec_string_byte_at(text, position + 1)
+        let third = codec_string_byte_at(text, position + 2)
+        let valid_second = if first == 0xe0 {
+            second >= 0xa0 && second <= 0xbf
+        } else {
+            continuation(second)
+        }
+        if valid_second && continuation(third) {
+            return Utf8Step {
+                code: ((first & 0x0f) << 12) | ((second & 0x3f) << 6) | (third & 0x3f),
+                width: 3,
+            }
+        }
+        return Utf8Step { code: REPLACEMENT_CHARACTER, width: 1 }
+    }
+    if position + 3 < total && first >= 0xf0 && first <= 0xf4 {
+        let second = codec_string_byte_at(text, position + 1)
+        let third = codec_string_byte_at(text, position + 2)
+        let fourth = codec_string_byte_at(text, position + 3)
+        let valid_second = if first == 0xf0 {
+            second >= 0x90 && second <= 0xbf
+        } else if first == 0xf4 {
+            second >= 0x80 && second <= 0x8f
+        } else {
+            continuation(second)
+        }
+        if valid_second && continuation(third) && continuation(fourth) {
+            return Utf8Step {
+                code: ((first & 0x07) << 18) | ((second & 0x3f) << 12) |
+                ((third & 0x3f) << 6) | (fourth & 0x3f),
+                width: 4,
+            }
+        }
+        return Utf8Step { code: REPLACEMENT_CHARACTER, width: 1 }
+    }
+    return Utf8Step { code: REPLACEMENT_CHARACTER, width: 1 }
+}
+
+pub fn push_encoded_scalar(vector: Vec[u8], code_point: i64) -> void {
+    if code_point <= 0x7f {
+        vector.push(code_point as u8)
+    } else if code_point <= 0x7ff {
+        vector.push((0xc0 | (code_point >> 6)) as u8)
+        vector.push((0x80 | (code_point & 0x3f)) as u8)
+    } else if code_point <= 0xffff {
+        vector.push((0xe0 | (code_point >> 12)) as u8)
+        vector.push((0x80 | ((code_point >> 6) & 0x3f)) as u8)
+        vector.push((0x80 | (code_point & 0x3f)) as u8)
+    } else {
+        vector.push((0xf0 | (code_point >> 18)) as u8)
+        vector.push((0x80 | ((code_point >> 12) & 0x3f)) as u8)
+        vector.push((0x80 | ((code_point >> 6) & 0x3f)) as u8)
+        vector.push((0x80 | (code_point & 0x3f)) as u8)
+    }
+}
+
+fn source_scalar(text: String, position: i64, total: i64) -> Utf8Step {
+    let step = wtf8_next(text, position, total)
+    if is_high_surrogate(step.code) && step.width == 3 && position + step.width < total {
+        let low = wtf8_next(text, position + step.width, total)
+        if is_low_surrogate(low.code) && low.width == 3 {
+            return Utf8Step {
+                code: combine_surrogates(step.code, low.code),
+                width: step.width + low.width,
+            }
+        }
+    }
+    return step
+}
+
+fn scalar_read_units(code_point: i64) -> i64 {
+    if code_point > 0xffff {
+        return 2
+    }
+    return 1
+}
+
+fn scalar_encoded_byte(code_point: i64, index: i64) -> u8 {
+    if code_point <= 0x7f {
+        return code_point as u8
+    }
+    if code_point <= 0x7ff {
+        if index == 0 {
+            return (0xc0 | (code_point >> 6)) as u8
+        }
+        return (0x80 | (code_point & 0x3f)) as u8
+    }
+    if code_point <= 0xffff {
+        if index == 0 {
+            return (0xe0 | (code_point >> 12)) as u8
+        }
+        if index == 1 {
+            return (0x80 | ((code_point >> 6) & 0x3f)) as u8
+        }
+        return (0x80 | (code_point & 0x3f)) as u8
+    }
+    if index == 0 {
+        return (0xf0 | (code_point >> 18)) as u8
+    }
+    if index == 1 {
+        return (0x80 | ((code_point >> 12) & 0x3f)) as u8
+    }
+    if index == 2 {
+        return (0x80 | ((code_point >> 6) & 0x3f)) as u8
+    }
+    return (0x80 | (code_point & 0x3f)) as u8
+}
+
+pub struct TextEncoder {
+    pub encoding: String,
+}
+
+impl TextEncoder {
+    pub fn new() -> TextEncoder {
+        return TextEncoder { encoding: TEXT_ENCODER_ENCODING }
+    }
+
+    pub fn create() -> TextEncoder {
+        return TextEncoder.new()
+    }
+
+    pub fn encode(self, input: String) -> Vec[u8] {
+        let total = string_byte_len(input)
+        let output = Vec[u8].with_capacity(total)
+        let mut position = 0
+        while position < total {
+            let step = source_scalar(input, position, total)
+            if is_surrogate(step.code) {
+                push_encoded_scalar(output, REPLACEMENT_CHARACTER)
+            } else {
+                push_encoded_scalar(output, step.code)
+            }
+            position += step.width
+        }
+        return output
+    }
+
+    pub fn encode_into(self, source: String, destination: Vec[u8]) -> TextEncodeIntoResult {
+        let capacity = destination.len()
+        let total = string_byte_len(source)
+        let mut read = 0
+        let mut written = 0
+        let mut position = 0
+        while position < total {
+            let step = source_scalar(source, position, total)
+            let code_point = if is_surrogate(step.code) {
+                REPLACEMENT_CHARACTER
+            } else {
+                step.code
+            }
+            let width = utf8_scalar_width(code_point)
+            if written + width > capacity {
+                break
+            }
+            let mut offset = 0
+            while offset < width {
+                let _ = destination.set(written + offset, scalar_encoded_byte(code_point, offset))
+                offset += 1
+            }
+            written += width
+            read += scalar_read_units(code_point)
+            position += step.width
+        }
+        return TextEncodeIntoResult { read: read, written: written }
+    }
+
+    pub fn encode_into_slice(self, source: String, destination: []mut u8) -> TextEncodeIntoResult {
+        let mirror = Vec[u8].with_capacity(destination.len)
+        let mut index = 0
+        while index < destination.len {
+            mirror.push(destination[index])
+            index += 1
+        }
+        let result = self.encode_into(source, mirror)
+        index = 0
+        while index < result.written {
+            destination[index] = mirror.iter_get(index)
+            index += 1
+        }
+        mirror.destroy()
+        return result
+    }
+}
+
+pub fn encode_utf8(input: String) -> Vec[u8] {
+    return TextEncoder.new().encode(input)
+}
+
+pub fn encode_utf8_into(source: String, destination: Vec[u8]) -> TextEncodeIntoResult {
+    return TextEncoder.new().encode_into(source, destination)
+}

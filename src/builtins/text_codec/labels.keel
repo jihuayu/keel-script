@@ -1,0 +1,79 @@
+//! WHATWG encoding-label normalization and supported-encoding selection.
+
+package builtins.text_codec
+
+import std.internal.rt.{keel_buf_free, keel_buf_new}
+
+import common
+
+fn ascii_space(byte: i64) -> bool {
+    return byte == 0x09 || byte == 0x0a || byte == 0x0c || byte == 0x0d || byte == 0x20
+}
+
+fn ascii_lower(byte: i64) -> i64 {
+    if byte >= 0x41 && byte <= 0x5a {
+        return byte + 0x20
+    }
+    return byte
+}
+
+fn normalized_label(label: String) -> String {
+    let size = string_byte_len(label)
+    let mut start = 0
+    let mut end = size
+    while start < end && ascii_space(codec_string_byte_at(label, start)) {
+        start += 1
+    }
+    while end > start && ascii_space(codec_string_byte_at(label, end - 1)) {
+        end -= 1
+    }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index = start
+    while index < end {
+        push_byte(buffer, ascii_lower(codec_string_byte_at(label, index)))
+        index += 1
+    }
+    return buffer_string(buffer)
+}
+
+pub fn canonicalize_label(label: String) -> Result[String, TextCodecError] {
+    let normalized = normalized_label(label)
+    if normalized == "utf-8" || normalized == "utf8" ||
+    normalized == "unicode-1-1-utf-8" || normalized == "unicode11utf8" ||
+    normalized == "unicode20utf8" || normalized == "x-unicode20utf8" {
+        return Ok(UTF_8_ENCODING)
+    }
+    if normalized == "utf-16le" || normalized == "utf-16" ||
+    normalized == "ucs-2" || normalized == "unicode" ||
+    normalized == "csunicode" || normalized == "iso-10646-ucs-2" ||
+    normalized == "unicodefeff" {
+        return Ok(UTF_16LE_ENCODING)
+    }
+    if normalized == "utf-16be" || normalized == "unicodefffe" {
+        return Ok(UTF_16BE_ENCODING)
+    }
+    if normalized == "windows-1252" || normalized == "cp1252" ||
+    normalized == "x-cp1252" || normalized == "latin1" ||
+    normalized == "l1" || normalized == "iso-8859-1" ||
+    normalized == "iso8859-1" || normalized == "iso88591" ||
+    normalized == "iso_8859-1" || normalized == "iso_8859-1:1987" ||
+    normalized == "iso-ir-100" || normalized == "cp819" ||
+    normalized == "ibm819" || normalized == "csisolatin1" ||
+    normalized == "ansi_x3.4-1968" || normalized == "ascii" ||
+    normalized == "us-ascii" {
+        return Ok(WINDOWS_1252_ENCODING)
+    }
+    return Err(TextCodecError.range("The encoding label is not supported: " ++ label))
+}
+
+pub fn is_supported_label(label: String) -> bool {
+    return match canonicalize_label(label) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn encoding_for_label(label: String) -> Result[String, TextCodecError] {
+    return canonicalize_label(label)
+}

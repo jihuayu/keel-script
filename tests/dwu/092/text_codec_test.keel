@@ -1,0 +1,1192 @@
+//! DWU 092 vectors for WHATWG TextEncoder/TextDecoder and stream adapters.
+
+package tests.dwu_092
+
+import std.collections.{Vec}
+import std.internal.rt.{keel_buf_free, keel_buf_new, keel_buf_push_byte}
+
+import builtins.text_codec.{
+    REPLACEMENT_CHARACTER, TEXT_ENCODER_ENCODING, UTF_16BE_ENCODING, UTF_16LE_ENCODING,
+    UTF_8_ENCODING, WINDOWS_1252_ENCODING, TextCodecError, TextCodecErrorKind,
+    TextDecodeOptions, TextDecoder, TextDecoderOptions, TextDecoderStream, TextEncodeIntoResult,
+    TextEncoder, TextEncoderStream, canonicalize_label, decode_all, encode_utf8, encoding_for_label,
+    is_supported_label,
+}
+
+extern "c" fn keel_buf_take_text_value(handle: i64) -> i64
+
+fn raw_string(values: []u8) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index = 0
+    while index < values.len {
+        unsafe { keel_buf_push_byte(buffer, values[index] as i64) }
+        index += 1
+    }
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+}
+
+fn byte_vec(values: []u8) -> Vec[u8] {
+    let output = Vec[u8].with_capacity(values.len)
+    let mut index = 0
+    while index < values.len {
+        output.push(values[index])
+        index += 1
+    }
+    return output
+}
+
+fn byte_slice_vec(values: []u8, start: i64, end: i64) -> Vec[u8] {
+    let output = Vec[u8].with_capacity(end - start)
+    let mut index = start
+    while index < end {
+        output.push(values[index])
+        index += 1
+    }
+    return output
+}
+
+fn expect_bytes(actual: Vec[u8], expected: []u8, label: String) -> void {
+    if actual.len() != expected.len {
+        assert_msg(false, label ++ ": byte length mismatch")
+    }
+    let mut index = 0
+    while index < expected.len {
+        if actual.iter_get(index) != expected[index] {
+            assert_msg(false, label ++ ": byte mismatch")
+        }
+        index += 1
+    }
+}
+
+fn expect_text(actual: String, expected: []u8, label: String) -> void {
+    if actual != raw_string(expected) {
+        assert_msg(false, label ++ ": text mismatch")
+    }
+}
+
+fn join_texts(items: Vec[String]) -> String {
+    let mut output = ""
+    let mut index = 0
+    while index < items.len() {
+        output = output ++ items.iter_get(index)
+        index += 1
+    }
+    return output
+}
+
+fn expect_encoding(label: String, expected: String) -> void {
+    let actual = canonicalize_label(label) catch |error| {
+        assert_msg(false, "label rejected: " ++ label ++ ": " ++ error.format())
+        return
+    }
+    if actual != expected {
+        assert_msg(false, "label canonicalization mismatch: " ++ label)
+    }
+}
+
+fn decoder_with(label: String, fatal: bool, ignore_bom: bool) -> TextDecoder {
+    return TextDecoder.with_flags(label, fatal, ignore_bom) catch |error| {
+        assert_msg(false, "decoder construction failed: " ++ error.format())
+        return TextDecoder.new()
+    }
+}
+
+fn decode_ok(
+    label: String,
+    input: []u8,
+    fatal: bool,
+    ignore_bom: bool,
+) -> String {
+    let mut decoder = decoder_with(label, fatal, ignore_bom)
+    let bytes = byte_vec(input)
+    defer bytes.destroy()
+    return decoder.decode_all(bytes) catch |error| {
+        assert_msg(false, "decode failed: " ++ error.format())
+        return ""
+    }
+}
+
+fn expect_decode_error(
+    label: String,
+    input: []u8,
+    ignore_bom: bool,
+    description: String,
+) -> void {
+    let mut decoder = decoder_with(label, true, ignore_bom)
+    let bytes = byte_vec(input)
+    defer bytes.destroy()
+    match decoder.decode_all(bytes) {
+        Ok(_) => {
+            assert_msg(false, description ++ ": expected an encoding error")
+        },
+        Err(error) => {
+            if error.kind != TextCodecErrorKind.EncodingError {
+                assert_msg(false, description ++ ": wrong error kind")
+            }
+            if error.name != "TypeError" || error.message.len == 0 {
+                assert_msg(false, description ++ ": malformed error diagnostic")
+            }
+        },
+    }
+}
+
+test "encoding labels are trimmed, case-folded, and strict" {
+    expect_encoding("utf-8", UTF_8_ENCODING)
+    expect_encoding(" UTF8\t", UTF_8_ENCODING)
+    expect_encoding("unicode-1-1-utf-8", UTF_8_ENCODING)
+    expect_encoding("UTF-16LE", UTF_16LE_ENCODING)
+    expect_encoding("utf-16", UTF_16LE_ENCODING)
+    expect_encoding("utf-16be", UTF_16BE_ENCODING)
+    expect_encoding(" latin1\n", WINDOWS_1252_ENCODING)
+    expect_encoding("iso-8859-1", WINDOWS_1252_ENCODING)
+    expect_encoding("windows-1252", WINDOWS_1252_ENCODING)
+
+    let invalid_labels: []String = [
+        "",
+        "utf-16x",
+        "unicode-1-1-utf-16",
+        "iso-8859-2",
+        "replacement",
+        "utf 8",
+        "text/plain",
+    ]
+    let mut index = 0
+    while index < invalid_labels.len {
+        let label = invalid_labels[index]
+        if is_supported_label(label) {
+            assert_msg(false, "unsupported label accepted: " ++ label)
+        }
+        match canonicalize_label(label) {
+            Ok(_) => assert_msg(false, "canonicalized unsupported label"),
+            Err(error) => {
+                if error.kind != TextCodecErrorKind.RangeError ||
+                error.name != "RangeError" {
+                    assert_msg(false, "wrong label error diagnostic")
+                }
+            },
+        }
+        index += 1
+    }
+
+    let encoder = TextEncoder.new()
+    if encoder.encoding != TEXT_ENCODER_ENCODING {
+        assert_msg(false, "TextEncoder encoding")
+    }
+    let decoder = TextDecoder.new()
+    if decoder.encoding != UTF_8_ENCODING || decoder.fatal || decoder.ignore_bom {
+        assert_msg(false, "TextDecoder defaults")
+    }
+    let utf16 = TextDecoder.with_label("utf-16le") catch |_| {
+        assert_msg(false, "utf-16le constructor")
+        return
+    }
+    if utf16.encoding != UTF_16LE_ENCODING {
+        assert_msg(false, "TextDecoder canonical encoding")
+    }
+}
+
+test "TextEncoder emits UTF-8 and replaces lone UTF-16 surrogates" {
+    let encoder = TextEncoder.new()
+    let sample = encoder.encode("Aé€😀Z")
+    defer sample.destroy()
+    let expected_sample: []u8 = [
+        0x41, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80, 0x5a,
+    ]
+    expect_bytes(sample, expected_sample, "basic UTF-8 encoding")
+
+    let nul = encoder.encode(raw_string([0]))
+    defer nul.destroy()
+    expect_bytes(nul, [0], "NUL encoding")
+
+    let high = encoder.encode(raw_string([0xed, 0xa0, 0x80]))
+    defer high.destroy()
+    expect_bytes(high, [0xef, 0xbf, 0xbd], "lone high surrogate")
+
+    let low = encoder.encode(raw_string([0xed, 0xb0, 0x80]))
+    defer low.destroy()
+    expect_bytes(low, [0xef, 0xbf, 0xbd], "lone low surrogate")
+
+    let pair = encoder.encode(raw_string([0xed, 0xa0, 0x80, 0xed, 0xb0, 0x80]))
+    defer pair.destroy()
+    expect_bytes(pair, [0xf0, 0x90, 0x80, 0x80], "WTF-8 surrogate pair")
+
+    let high_then_ascii = encoder.encode(raw_string([0xed, 0xa0, 0x80, 0x41]))
+    defer high_then_ascii.destroy()
+    expect_bytes(
+        high_then_ascii,
+        [0xef, 0xbf, 0xbd, 0x41],
+        "high surrogate before ASCII",
+    )
+
+    let malformed = encoder.encode(raw_string([0x80, 0xe2, 0x82]))
+    defer malformed.destroy()
+    expect_bytes(
+        malformed,
+        [
+            0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd,
+            0xef, 0xbf, 0xbd,
+        ],
+        "malformed source bytes",
+    )
+
+    let max_scalar = encoder.encode(raw_string([0xf4, 0x8f, 0xbf, 0xbf]))
+    defer max_scalar.destroy()
+    expect_bytes(max_scalar, [0xf4, 0x8f, 0xbf, 0xbf], "U+10FFFF")
+}
+
+test "encodeInto never writes a partial scalar at capacity boundaries" {
+    let encoder = TextEncoder.new()
+    let source = "Aé€😀"
+    let full = encoder.encode(source)
+    defer full.destroy()
+    let boundaries: []i64 = [0, 1, 3, 6, 10]
+    let reads: []i64 = [0, 1, 2, 3, 5]
+
+    let mut capacity = 0
+    while capacity <= full.len() {
+        let destination = Vec[u8].with_capacity(capacity)
+        let mut sentinel = 0
+        while sentinel < capacity {
+            destination.push(0xaa)
+            sentinel += 1
+        }
+        let result = encoder.encode_into(source, destination)
+        if result.written > capacity {
+            assert_msg(false, "encodeInto exceeded destination capacity")
+        }
+        let mut index = 0
+        while index < result.written {
+            if destination.iter_get(index) != full.iter_get(index) {
+                assert_msg(false, "encodeInto prefix mismatch")
+            }
+            index += 1
+        }
+        while index < capacity {
+            if destination.iter_get(index) != 0xaa {
+                assert_msg(false, "encodeInto wrote past the completed prefix")
+            }
+            index += 1
+        }
+        let mut boundary_index = 0
+        let mut matched = false
+        while boundary_index < boundaries.len {
+            if result.written == boundaries[boundary_index] {
+                matched = true
+                if result.read != reads[boundary_index] {
+                    assert_msg(false, "encodeInto read count at boundary")
+                }
+            }
+            boundary_index += 1
+        }
+        if !matched {
+            assert_msg(false, "encodeInto stopped inside a UTF-8 scalar")
+        }
+        destination.destroy()
+        capacity += 1
+    }
+
+    let surrogate_destination = Vec[u8].with_capacity(3)
+    surrogate_destination.push(0xaa)
+    surrogate_destination.push(0xaa)
+    surrogate_destination.push(0xaa)
+    let surrogate_result = encoder.encode_into(
+        raw_string([0xed, 0xa0, 0x80, 0xed, 0xb0, 0x80]),
+        surrogate_destination,
+    )
+    if surrogate_result.read != 0 || surrogate_result.written != 0 {
+        assert_msg(false, "surrogate pair crossed destination capacity")
+    }
+    expect_bytes(
+        surrogate_destination,
+        [0xaa, 0xaa, 0xaa],
+        "encodeInto left undersized destination untouched",
+    )
+    surrogate_destination.destroy()
+
+    let single_surrogate_destination = Vec[u8].with_capacity(3)
+    single_surrogate_destination.push(0xaa)
+    single_surrogate_destination.push(0xaa)
+    single_surrogate_destination.push(0xaa)
+    let single_surrogate_result = encoder.encode_into(
+        raw_string([0xed, 0xa0, 0x80]),
+        single_surrogate_destination,
+    )
+    if single_surrogate_result.read != 1 || single_surrogate_result.written != 3 {
+        assert_msg(false, "encodeInto unpaired surrogate accounting")
+    }
+    expect_bytes(
+        single_surrogate_destination,
+        [0xef, 0xbf, 0xbd],
+        "encodeInto unpaired surrogate replacement",
+    )
+    single_surrogate_destination.destroy()
+
+    let mut slice_destination: []mut u8 = [0xaa, 0xaa]
+    let slice_result = encoder.encode_into_slice("Aé", slice_destination)
+    if slice_result.read != 1 || slice_result.written != 1 ||
+    slice_destination[0] != 0x41 || slice_destination[1] != 0xaa {
+        assert_msg(false, "encodeInto slice destination")
+    }
+}
+
+test "UTF-8 decoder handles valid boundary vectors and replacement" {
+    let valid: []u8 = [
+        0x00, 0x41, 0xc2, 0xa2, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80, 0xf4, 0x8f, 0xbf, 0xbf,
+    ]
+    let expected = raw_string([
+        0x00, 0x41, 0xc2, 0xa2, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80, 0xf4, 0x8f, 0xbf, 0xbf,
+    ])
+    let decoded = decode_ok(UTF_8_ENCODING, valid, false, false)
+    if decoded != expected {
+        assert_msg(false, "UTF-8 scalar boundary vectors")
+    }
+
+    let replacement: []u8 = [0xef, 0xbf, 0xbd]
+    expect_text(
+        decode_ok(UTF_8_ENCODING, [0xe2, 0x82], false, false),
+        replacement,
+        "truncated sequence replacement",
+    )
+    expect_text(
+        decode_ok(UTF_8_ENCODING, [0xe2, 0x41], false, false),
+        [0xef, 0xbf, 0xbd, 0x41],
+        "non-continuation replacement",
+    )
+    expect_text(
+        decode_ok(UTF_8_ENCODING, [0xc0, 0xaf], false, false),
+        [0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd],
+        "overlong replacement",
+    )
+    expect_text(
+        decode_ok(UTF_8_ENCODING, [0xed, 0xa0, 0x80], false, false),
+        [0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd],
+        "UTF-8 surrogate replacement",
+    )
+    expect_text(
+        decode_ok(UTF_8_ENCODING, [0xf4, 0x90, 0x80, 0x80], false, false),
+        [
+            0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd,
+            0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd,
+        ],
+        "out-of-range replacement",
+    )
+    expect_text(
+        decode_ok(UTF_8_ENCODING, [0xf0, 0x9f, 0x92], false, false),
+        replacement,
+        "truncated four-byte replacement",
+    )
+    expect_text(
+        decode_ok(UTF_8_ENCODING, [0x80, 0x80], false, false),
+        [0xef, 0xbf, 0xbd, 0xef, 0xbf, 0xbd],
+        "stray continuation replacement",
+    )
+}
+
+test "UTF-8 stream splits every byte boundary" {
+    let sample: []u8 = [
+        0x41, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80, 0x5a,
+    ]
+    let expected = "Aé€😀Z"
+    let mut split = 0
+    while split <= sample.len {
+        let mut decoder = TextDecoder.new()
+        let first = byte_slice_vec(sample, 0, split)
+        let second = byte_slice_vec(sample, split, sample.len)
+        defer first.destroy()
+        defer second.destroy()
+        let first_text = decoder.decode(first, TextDecodeOptions.streaming()) catch |error| {
+            assert_msg(false, "UTF-8 split first chunk: " ++ error.format())
+            return
+        }
+        let second_text = decoder.decode(second, TextDecodeOptions.streaming()) catch |error| {
+            assert_msg(false, "UTF-8 split second chunk: " ++ error.format())
+            return
+        }
+        let empty = Vec[u8].with_capacity(0)
+        let tail = decoder.decode(empty, TextDecodeOptions.finish()) catch |error| {
+            empty.destroy()
+            assert_msg(false, "UTF-8 split flush: " ++ error.format())
+            return
+        }
+        empty.destroy()
+        if first_text ++ second_text ++ tail != expected {
+            assert_msg(false, "UTF-8 split produced the wrong text")
+        }
+        split += 1
+    }
+
+    let mut decoder = TextDecoder.new()
+    let output = Vec[String].with_capacity(sample.len)
+    let mut index = 0
+    while index < sample.len {
+        let chunk = byte_slice_vec(sample, index, index + 1)
+        let text = decoder.decode(chunk, TextDecodeOptions.streaming()) catch |error| {
+            chunk.destroy()
+            output.destroy()
+            assert_msg(false, "UTF-8 byte stream: " ++ error.format())
+            return
+        }
+        chunk.destroy()
+        output.push(text)
+        index += 1
+    }
+    let empty = Vec[u8].with_capacity(0)
+    let tail = decoder.decode(empty, TextDecodeOptions.finish()) catch |error| {
+        empty.destroy()
+        output.destroy()
+        assert_msg(false, "UTF-8 byte stream flush: " ++ error.format())
+        return
+    }
+    empty.destroy()
+    let mut combined = ""
+    index = 0
+    while index < output.len() {
+        combined = combined ++ output.iter_get(index)
+        index += 1
+    }
+    output.destroy()
+    if combined ++ tail != expected {
+        assert_msg(false, "byte-at-a-time UTF-8 stream")
+    }
+}
+
+test "UTF-8 fatal mode rejects truncated overlong and surrogate input" {
+    let invalid: []([]u8) = [
+        [0x80],
+        [0xe2, 0x82],
+        [0xc0, 0xaf],
+        [0xed, 0xa0, 0x80],
+        [0xf4, 0x90, 0x80, 0x80],
+        [0xf5, 0x80, 0x80, 0x80],
+        [0xe2, 0x41],
+    ]
+    let mut index = 0
+    while index < invalid.len {
+        expect_decode_error(
+            UTF_8_ENCODING,
+            invalid[index],
+            false,
+            "fatal UTF-8 vector",
+        )
+        index += 1
+    }
+
+    let mut decoder = decoder_with(UTF_8_ENCODING, true, false)
+    let partial = byte_vec([0xe2])
+    let first = decoder.decode(partial, TextDecodeOptions.streaming()) catch |error| {
+        partial.destroy()
+        assert_msg(false, "fatal partial chunk: " ++ error.format())
+        return
+    }
+    partial.destroy()
+    if first != "" {
+        assert_msg(false, "incomplete UTF-8 sequence leaked output")
+    }
+    let finish = byte_vec([0x82])
+    match decoder.decode(finish, TextDecodeOptions.finish()) {
+        Ok(_) => {
+            finish.destroy()
+            assert_msg(false, "fatal truncated stream was accepted")
+        },
+        Err(error) => {
+            finish.destroy()
+            if error.kind != TextCodecErrorKind.EncodingError {
+                assert_msg(false, "fatal stream error kind")
+            }
+        },
+    }
+}
+
+test "UTF-16LE and UTF-16BE decode vectors and endianness" {
+    expect_text(
+        decode_ok(UTF_16LE_ENCODING, [0x41, 0x00, 0xe9, 0x00], false, false),
+        [0x41, 0xc3, 0xa9],
+        "UTF-16LE ASCII and two-byte scalar",
+    )
+    expect_text(
+        decode_ok(UTF_16BE_ENCODING, [0x00, 0x41, 0x00, 0xe9], false, false),
+        [0x41, 0xc3, 0xa9],
+        "UTF-16BE ASCII and two-byte scalar",
+    )
+    expect_text(
+        decode_ok(UTF_16LE_ENCODING, [0x00, 0xd8, 0x00, 0xdc], false, false),
+        [0xf0, 0x90, 0x80, 0x80],
+        "UTF-16LE surrogate pair",
+    )
+    expect_text(
+        decode_ok(UTF_16BE_ENCODING, [0xd8, 0x00, 0xdc, 0x00], false, false),
+        [0xf0, 0x90, 0x80, 0x80],
+        "UTF-16BE surrogate pair",
+    )
+    expect_text(
+        decode_ok(UTF_16LE_ENCODING, [0x00, 0xdc], false, false),
+        [0xef, 0xbf, 0xbd],
+        "UTF-16LE lone low surrogate",
+    )
+    expect_text(
+        decode_ok(UTF_16LE_ENCODING, [0x00, 0xd8, 0x41, 0x00], false, false),
+        [0xef, 0xbf, 0xbd, 0x41],
+        "UTF-16LE high surrogate before BMP scalar",
+    )
+    expect_text(
+        decode_ok(UTF_16LE_ENCODING, [0x41], false, false),
+        [0xef, 0xbf, 0xbd],
+        "UTF-16LE odd trailing byte",
+    )
+    expect_text(
+        decode_ok(UTF_16BE_ENCODING, [0xff, 0xfe, 0x41, 0x00], false, false),
+        [0xef, 0xbf, 0xbe, 0xe4, 0x84, 0x80],
+        "UTF-16BE does not auto-detect a little-endian BOM",
+    )
+
+    expect_decode_error(
+        UTF_16LE_ENCODING,
+        [0x00, 0xd8],
+        false,
+        "fatal UTF-16LE lone high surrogate",
+    )
+    expect_decode_error(
+        UTF_16LE_ENCODING,
+        [0x00, 0xdc],
+        false,
+        "fatal UTF-16LE lone low surrogate",
+    )
+    expect_decode_error(
+        UTF_16LE_ENCODING,
+        [0x41],
+        false,
+        "fatal UTF-16LE odd byte",
+    )
+    expect_decode_error(
+        UTF_16BE_ENCODING,
+        [0xd8, 0x00],
+        false,
+        "fatal UTF-16BE lone high surrogate",
+    )
+    expect_decode_error(
+        UTF_16BE_ENCODING,
+        [0xd8, 0x00, 0x00, 0x41],
+        false,
+        "fatal UTF-16BE surrogate mismatch",
+    )
+}
+
+test "UTF-16 streams split every byte boundary" {
+    let le_sample: []u8 = [0xff, 0xfe, 0x00, 0xd8, 0x00, 0xdc, 0x41, 0x00]
+    let be_sample: []u8 = [0xfe, 0xff, 0xd8, 0x00, 0xdc, 0x00, 0x00, 0x41]
+    let expected = raw_string([0xf0, 0x90, 0x80, 0x80, 0x41])
+
+    let mut split = 0
+    while split <= le_sample.len {
+        let mut decoder = TextDecoder.with_label(UTF_16LE_ENCODING) catch |_| {
+            assert_msg(false, "UTF-16LE decoder")
+            return
+        }
+        let first = byte_slice_vec(le_sample, 0, split)
+        let second = byte_slice_vec(le_sample, split, le_sample.len)
+        let first_text = decoder.decode(first, TextDecodeOptions.streaming()) catch |error| {
+            first.destroy()
+            second.destroy()
+            assert_msg(false, "UTF-16LE first split: " ++ error.format())
+            return
+        }
+        let second_text = decoder.decode(second, TextDecodeOptions.streaming()) catch |error| {
+            first.destroy()
+            second.destroy()
+            assert_msg(false, "UTF-16LE second split: " ++ error.format())
+            return
+        }
+        first.destroy()
+        second.destroy()
+        let empty = Vec[u8].with_capacity(0)
+        let tail = decoder.decode(empty, TextDecodeOptions.finish()) catch |error| {
+            empty.destroy()
+            assert_msg(false, "UTF-16LE flush: " ++ error.format())
+            return
+        }
+        empty.destroy()
+        if first_text ++ second_text ++ tail != expected {
+            assert_msg(false, "UTF-16LE split mismatch")
+        }
+        split += 1
+    }
+
+    split = 0
+    while split <= be_sample.len {
+        let mut decoder = TextDecoder.with_label(UTF_16BE_ENCODING) catch |_| {
+            assert_msg(false, "UTF-16BE decoder")
+            return
+        }
+        let first = byte_slice_vec(be_sample, 0, split)
+        let second = byte_slice_vec(be_sample, split, be_sample.len)
+        let first_text = decoder.decode(first, TextDecodeOptions.streaming()) catch |error| {
+            first.destroy()
+            second.destroy()
+            assert_msg(false, "UTF-16BE first split: " ++ error.format())
+            return
+        }
+        let second_text = decoder.decode(second, TextDecodeOptions.streaming()) catch |error| {
+            first.destroy()
+            second.destroy()
+            assert_msg(false, "UTF-16BE second split: " ++ error.format())
+            return
+        }
+        first.destroy()
+        second.destroy()
+        let empty = Vec[u8].with_capacity(0)
+        let tail = decoder.decode(empty, TextDecodeOptions.finish()) catch |error| {
+            empty.destroy()
+            assert_msg(false, "UTF-16BE flush: " ++ error.format())
+            return
+        }
+        empty.destroy()
+        if first_text ++ second_text ++ tail != expected {
+            assert_msg(false, "UTF-16BE split mismatch")
+        }
+        split += 1
+    }
+
+    let mut byte_decoder = decoder_with(UTF_16LE_ENCODING, true, false)
+    let pieces = Vec[String].with_capacity(le_sample.len)
+    let mut index = 0
+    while index < le_sample.len {
+        let chunk = byte_slice_vec(le_sample, index, index + 1)
+        let text = byte_decoder.decode(chunk, TextDecodeOptions.streaming()) catch |error| {
+            chunk.destroy()
+            pieces.destroy()
+            assert_msg(false, "UTF-16 byte stream: " ++ error.format())
+            return
+        }
+        chunk.destroy()
+        pieces.push(text)
+        index += 1
+    }
+    let empty = Vec[u8].with_capacity(0)
+    let tail = byte_decoder.decode(empty, TextDecodeOptions.finish()) catch |error| {
+        empty.destroy()
+        pieces.destroy()
+        assert_msg(false, "UTF-16 byte stream flush: " ++ error.format())
+        return
+    }
+    empty.destroy()
+    let combined = join_texts(pieces)
+    pieces.destroy()
+    if combined ++ tail != expected {
+        assert_msg(false, "UTF-16 byte-at-a-time stream")
+    }
+}
+
+test "BOM stripping respects ignoreBOM and decoder lifetime" {
+    let utf8_bom_a: []u8 = [0xef, 0xbb, 0xbf, 0x41]
+    expect_text(
+        decode_ok(UTF_8_ENCODING, utf8_bom_a, false, false),
+        [0x41],
+        "UTF-8 BOM stripped",
+    )
+    expect_text(
+        decode_ok(UTF_8_ENCODING, utf8_bom_a, false, true),
+        [0xef, 0xbb, 0xbf, 0x41],
+        "UTF-8 BOM preserved by ignoreBOM",
+    )
+    expect_text(
+        decode_ok(UTF_8_ENCODING, [0xef, 0xbb, 0xbf], false, false),
+        [],
+        "BOM-only input",
+    )
+
+    let mut decoder = TextDecoder.new()
+    let first_bytes = byte_vec(utf8_bom_a)
+    let first = decoder.decode_all(first_bytes) catch |_| {
+        first_bytes.destroy()
+        assert_msg(false, "lifetime first decode")
+        return
+    }
+    first_bytes.destroy()
+    if first != "A" {
+        assert_msg(false, "lifetime BOM was not stripped once")
+    }
+    let second_bytes = byte_vec([0xef, 0xbb, 0xbf, 0x42])
+    let second = decoder.decode_all(second_bytes) catch |_| {
+        second_bytes.destroy()
+        assert_msg(false, "lifetime second decode")
+        return
+    }
+    second_bytes.destroy()
+    if second != raw_string([0xef, 0xbb, 0xbf, 0x42]) {
+        assert_msg(false, "BOM seen state must persist for decoder reuse")
+    }
+
+    let mut empty_first = TextDecoder.new()
+    let empty = Vec[u8].with_capacity(0)
+    let empty_text = empty_first.decode(empty, TextDecodeOptions.finish()) catch |_| {
+        empty.destroy()
+        assert_msg(false, "empty decode")
+        return
+    }
+    empty.destroy()
+    if empty_text != "" {
+        assert_msg(false, "empty decode output")
+    }
+    let after_empty = byte_vec(utf8_bom_a)
+    let after_text = empty_first.decode_all(after_empty) catch |_| {
+        after_empty.destroy()
+        assert_msg(false, "decode after empty")
+        return
+    }
+    after_empty.destroy()
+    if after_text != "A" {
+        assert_msg(false, "empty decode must not consume the BOM opportunity")
+    }
+
+    let split_bom: []u8 = [0xef, 0xbb, 0xbf, 0x41]
+    let mut split = 0
+    while split <= split_bom.len {
+        let mut stream_decoder = TextDecoder.new()
+        let first_part = byte_slice_vec(split_bom, 0, split)
+        let second_part = byte_slice_vec(split_bom, split, split_bom.len)
+        let one = stream_decoder.decode(first_part, TextDecodeOptions.streaming()) catch |_| {
+            first_part.destroy()
+            second_part.destroy()
+            assert_msg(false, "split BOM first")
+            return
+        }
+        let two = stream_decoder.decode(second_part, TextDecodeOptions.streaming()) catch |_| {
+            first_part.destroy()
+            second_part.destroy()
+            assert_msg(false, "split BOM second")
+            return
+        }
+        first_part.destroy()
+        second_part.destroy()
+        let empty_tail = Vec[u8].with_capacity(0)
+        let three = stream_decoder.decode(empty_tail, TextDecodeOptions.finish()) catch |_| {
+            empty_tail.destroy()
+            assert_msg(false, "split BOM flush")
+            return
+        }
+        empty_tail.destroy()
+        if one ++ two ++ three != "A" {
+            assert_msg(false, "split UTF-8 BOM was not stripped")
+        }
+        split += 1
+    }
+
+    expect_text(
+        decode_ok(UTF_16LE_ENCODING, [0xff, 0xfe, 0x41, 0x00], false, false),
+        [0x41],
+        "UTF-16LE BOM stripped",
+    )
+    expect_text(
+        decode_ok(UTF_16LE_ENCODING, [0xff, 0xfe, 0x41, 0x00], false, true),
+        [0xef, 0xbb, 0xbf, 0x41],
+        "UTF-16LE BOM preserved by ignoreBOM",
+    )
+    expect_text(
+        decode_ok(UTF_16BE_ENCODING, [0xfe, 0xff, 0x00, 0x41], false, false),
+        [0x41],
+        "UTF-16BE BOM stripped",
+    )
+    expect_text(
+        decode_ok(UTF_16BE_ENCODING, [0xfe, 0xff, 0x00, 0x41], false, true),
+        [0xef, 0xbb, 0xbf, 0x41],
+        "UTF-16BE BOM preserved by ignoreBOM",
+    )
+}
+
+test "windows-1252 aliases map the WHATWG index" {
+    let sample: []u8 = [
+        0x41, 0x80, 0x81, 0x8d, 0x8f, 0x90, 0x91, 0x9d, 0x9f, 0xff,
+    ]
+    let expected: []u8 = [
+        0x41,
+        0xe2, 0x82, 0xac,
+        0xc2, 0x81,
+        0xc2, 0x8d,
+        0xc2, 0x8f,
+        0xc2, 0x90,
+        0xe2, 0x80, 0x98,
+        0xc2, 0x9d,
+        0xc5, 0xb8,
+        0xc3, 0xbf,
+    ]
+    expect_text(
+        decode_ok(WINDOWS_1252_ENCODING, sample, false, false),
+        expected,
+        "windows-1252 specials and controls",
+    )
+    expect_text(
+        decode_ok("latin1", [0x93, 0x94], true, false),
+        [0xe2, 0x80, 0x9c, 0xe2, 0x80, 0x9d],
+        "windows-1252 fatal accepts all bytes",
+    )
+    expect_text(
+        decode_ok("iso-8859-1", [0xa0, 0xff], false, false),
+        [0xc2, 0xa0, 0xc3, 0xbf],
+        "windows-1252 Latin-1 range",
+    )
+    expect_text(
+        decode_ok(WINDOWS_1252_ENCODING, [0xef, 0xbb, 0xbf], false, false),
+        [0xc3, 0xaf, 0xc2, 0xbb, 0xc2, 0xbf],
+        "windows-1252 does not strip a UTF-8 BOM",
+    )
+}
+
+test "TextEncoderStream buffers high surrogates across chunks" {
+    let mut stream = TextEncoderStream.new()
+    if stream.encoding != UTF_8_ENCODING {
+        assert_msg(false, "TextEncoderStream encoding")
+    }
+    let first = stream.write("A") catch |error| {
+        assert_msg(false, "encoder stream A: " ++ error.format())
+        return
+    }
+    expect_bytes(first, [0x41], "encoder stream ASCII")
+    first.destroy()
+
+    let high = stream.write(raw_string([0xed, 0xa0, 0x80])) catch |error| {
+        assert_msg(false, "encoder stream high: " ++ error.format())
+        return
+    }
+    expect_bytes(high, [], "encoder stream buffers high surrogate")
+    high.destroy()
+
+    let low = stream.write(raw_string([0xed, 0xb0, 0x80])) catch |error| {
+        assert_msg(false, "encoder stream low: " ++ error.format())
+        return
+    }
+    expect_bytes(low, [0xf0, 0x90, 0x80, 0x80], "encoder stream surrogate pair")
+    low.destroy()
+
+    let final_chunk = stream.write("B") catch |error| {
+        assert_msg(false, "encoder stream B: " ++ error.format())
+        return
+    }
+    expect_bytes(final_chunk, [0x42], "encoder stream final ASCII")
+    final_chunk.destroy()
+    let tail = stream.flush() catch |error| {
+        assert_msg(false, "encoder stream flush: " ++ error.format())
+        return
+    }
+    expect_bytes(tail, [], "encoder stream empty flush")
+    tail.destroy()
+    match stream.write("C") {
+        Ok(_) => assert_msg(false, "encoder stream accepted a write after flush"),
+        Err(error) => {
+            if error.kind != TextCodecErrorKind.InvalidState {
+                assert_msg(false, "encoder stream post-flush error kind")
+            }
+        },
+    }
+
+    let mut trailing = TextEncoderStream.new()
+    let high_only = trailing.write(raw_string([0xed, 0xa0, 0x80])) catch |_| {
+        assert_msg(false, "trailing high")
+        return
+    }
+    expect_bytes(high_only, [], "trailing high buffered")
+    high_only.destroy()
+    let replacement = trailing.flush() catch |_| {
+        assert_msg(false, "trailing high flush")
+        return
+    }
+    expect_bytes(replacement, [0xef, 0xbf, 0xbd], "trailing high replacement")
+    replacement.destroy()
+
+    let mut mismatch = TextEncoderStream.new()
+    let high_chunk = mismatch.write(raw_string([0xed, 0xa0, 0x80])) catch |_| {
+        assert_msg(false, "mismatch high")
+        return
+    }
+    high_chunk.destroy()
+    let ascii_chunk = mismatch.write("A") catch |_| {
+        assert_msg(false, "mismatch ASCII")
+        return
+    }
+    expect_bytes(
+        ascii_chunk,
+        [0xef, 0xbf, 0xbd, 0x41],
+        "high surrogate before ASCII in stream",
+    )
+    ascii_chunk.destroy()
+    let mismatch_tail = mismatch.flush() catch |_| {
+        assert_msg(false, "mismatch flush")
+        return
+    }
+    mismatch_tail.destroy()
+
+    let mut lone_low = TextEncoderStream.new()
+    let lone_low_output = lone_low.write(raw_string([0xed, 0xb0, 0x80])) catch |_| {
+        assert_msg(false, "lone low stream")
+        return
+    }
+    expect_bytes(
+        lone_low_output,
+        [0xef, 0xbf, 0xbd],
+        "encoder stream lone low surrogate",
+    )
+    lone_low_output.destroy()
+    let lone_low_tail = lone_low.flush() catch |_| {
+        assert_msg(false, "lone low flush")
+        return
+    }
+    lone_low_tail.destroy()
+}
+
+test "TextDecoderStream transforms chunks and flushes state" {
+    let sample: []u8 = [
+        0xf0, 0x9f, 0x98, 0x80, 0xe2, 0x82, 0xac, 0x41,
+    ]
+    let mut stream = TextDecoderStream.new()
+    let pieces = Vec[String].with_capacity(sample.len)
+    let mut index = 0
+    while index < sample.len {
+        let chunk = byte_slice_vec(sample, index, index + 1)
+        let text = stream.write(chunk) catch |error| {
+            chunk.destroy()
+            pieces.destroy()
+            assert_msg(false, "decoder stream write: " ++ error.format())
+            return
+        }
+        chunk.destroy()
+        pieces.push(text)
+        index += 1
+    }
+    let tail = stream.flush() catch |error| {
+        pieces.destroy()
+        assert_msg(false, "decoder stream flush: " ++ error.format())
+        return
+    }
+    let combined = join_texts(pieces)
+    pieces.destroy()
+    if combined ++ tail != "😀€A" {
+        assert_msg(false, "decoder stream byte-at-a-time output")
+    }
+
+    let mut bom_split = TextDecoderStream.new()
+    let first_bom = byte_vec([0xef])
+    let first_bom_text = bom_split.write(first_bom) catch |_| {
+        first_bom.destroy()
+        assert_msg(false, "BOM split first chunk")
+        return
+    }
+    first_bom.destroy()
+    let second_bom = byte_vec([0xbb, 0xbf, 0x41])
+    let second_bom_text = bom_split.write(second_bom) catch |_| {
+        second_bom.destroy()
+        assert_msg(false, "BOM split second chunk")
+        return
+    }
+    second_bom.destroy()
+    let bom_split_tail = bom_split.flush() catch |_| {
+        assert_msg(false, "BOM split flush")
+        return
+    }
+    if first_bom_text ++ second_bom_text ++ bom_split_tail != "A" {
+        assert_msg(false, "decoder stream split BOM")
+    }
+
+    let mut truncated = TextDecoderStream.new()
+    let truncated_chunk = byte_vec([0xe2, 0x82])
+    let truncated_text = truncated.write(truncated_chunk) catch |_| {
+        truncated_chunk.destroy()
+        assert_msg(false, "truncated decoder stream write")
+        return
+    }
+    truncated_chunk.destroy()
+    let truncated_tail = truncated.flush() catch |_| {
+        assert_msg(false, "truncated decoder stream flush")
+        return
+    }
+    if truncated_text ++ truncated_tail != raw_string([0xef, 0xbf, 0xbd]) {
+        assert_msg(false, "decoder stream non-fatal truncated flush")
+    }
+
+    let fatal_utf8 = TextDecoderOptions { fatal: true, ignore_bom: false }
+    let mut fatal_utf8_stream = TextDecoderStream.with_options(
+        UTF_8_ENCODING,
+        fatal_utf8,
+    ) catch |_| {
+        assert_msg(false, "fatal UTF-8 decoder stream constructor")
+        return
+    }
+    let fatal_prefix = byte_vec([0xe2])
+    let fatal_prefix_text = fatal_utf8_stream.write(fatal_prefix) catch |_| {
+        fatal_prefix.destroy()
+        assert_msg(false, "fatal UTF-8 prefix")
+        return
+    }
+    fatal_prefix.destroy()
+    if fatal_prefix_text != "" {
+        assert_msg(false, "fatal UTF-8 prefix leaked output")
+    }
+    match fatal_utf8_stream.flush() {
+        Ok(_) => assert_msg(false, "fatal UTF-8 stream flush accepted truncation"),
+        Err(error) => {
+            if error.kind != TextCodecErrorKind.EncodingError {
+                assert_msg(false, "fatal UTF-8 stream error kind")
+            }
+        },
+    }
+
+    let mut utf16_stream = TextDecoderStream.with_label(UTF_16LE_ENCODING) catch |_| {
+        assert_msg(false, "UTF-16 decoder stream constructor")
+        return
+    }
+    let utf16_first = byte_vec([0xff, 0xfe, 0x00])
+    let utf16_first_text = utf16_stream.write(utf16_first) catch |_| {
+        utf16_first.destroy()
+        assert_msg(false, "UTF-16 decoder stream first")
+        return
+    }
+    utf16_first.destroy()
+    let utf16_second = byte_vec([0xd8, 0x00])
+    let utf16_second_text = utf16_stream.write(utf16_second) catch |_| {
+        utf16_second.destroy()
+        assert_msg(false, "UTF-16 decoder stream second")
+        return
+    }
+    utf16_second.destroy()
+    let utf16_third = byte_vec([0xdc])
+    let utf16_third_text = utf16_stream.write(utf16_third) catch |_| {
+        utf16_third.destroy()
+        assert_msg(false, "UTF-16 decoder stream third")
+        return
+    }
+    utf16_third.destroy()
+    let utf16_tail = utf16_stream.flush() catch |_| {
+        assert_msg(false, "UTF-16 decoder stream flush")
+        return
+    }
+    if utf16_first_text ++ utf16_second_text ++ utf16_third_text ++ utf16_tail != "𐀀" {
+        assert_msg(false, "UTF-16 decoder stream split pair")
+    }
+
+    let options = TextDecoderOptions { fatal: true, ignore_bom: false }
+    let mut fatal_stream = TextDecoderStream.with_options(UTF_16LE_ENCODING, options) catch |_| {
+        assert_msg(false, "fatal decoder stream constructor")
+        return
+    }
+    let high = byte_vec([0x00, 0xd8])
+    let high_text = fatal_stream.write(high) catch |_| {
+        high.destroy()
+        assert_msg(false, "decoder stream high surrogate")
+        return
+    }
+    high.destroy()
+    if high_text != "" {
+        assert_msg(false, "decoder stream leaked incomplete surrogate")
+    }
+    match fatal_stream.flush() {
+        Ok(_) => assert_msg(false, "fatal decoder stream flush accepted truncation"),
+        Err(error) => {
+            if error.kind != TextCodecErrorKind.EncodingError {
+                assert_msg(false, "decoder stream fatal error kind")
+            }
+        },
+    }
+    let after_failure = byte_vec([0x41, 0x00])
+    match fatal_stream.write(after_failure) {
+        Ok(_) => {
+            after_failure.destroy()
+            assert_msg(false, "decoder stream accepted write after failure")
+        },
+        Err(error) => {
+            after_failure.destroy()
+            if error.kind != TextCodecErrorKind.InvalidState {
+                assert_msg(false, "decoder stream failed-state error kind")
+            }
+        },
+    }
+
+    let ignore_options = TextDecoderOptions { fatal: false, ignore_bom: true }
+    let mut bom_stream = TextDecoderStream.with_options(UTF_8_ENCODING, ignore_options) catch |_| {
+        assert_msg(false, "BOM decoder stream")
+        return
+    }
+    let bom_chunk = byte_vec([0xef, 0xbb, 0xbf, 0x41])
+    let bom_text = bom_stream.write(bom_chunk) catch |_| {
+        bom_chunk.destroy()
+        assert_msg(false, "BOM decoder stream write")
+        return
+    }
+    bom_chunk.destroy()
+    let bom_tail = bom_stream.flush() catch |_| {
+        assert_msg(false, "BOM decoder stream flush")
+        return
+    }
+    if bom_text ++ bom_tail != raw_string([0xef, 0xbb, 0xbf, 0x41]) {
+        assert_msg(false, "decoder stream ignoreBOM")
+    }
+
+    match TextDecoderStream.with_label("not-an-encoding") {
+        Ok(_) => assert_msg(false, "decoder stream accepted an invalid label"),
+        Err(error) => {
+            if error.kind != TextCodecErrorKind.RangeError {
+                assert_msg(false, "decoder stream invalid-label error kind")
+            }
+        },
+    }
+}
+
+test "decoder convenience APIs preserve labels and byte bounds" {
+    let mut utf8 = TextDecoder.new()
+    let empty = Vec[u8].with_capacity(0)
+    let empty_text = utf8.decode(empty, TextDecodeOptions.finish()) catch |_| {
+        empty.destroy()
+        assert_msg(false, "empty UTF-8")
+        return
+    }
+    empty.destroy()
+    if empty_text != "" {
+        assert_msg(false, "empty UTF-8 output")
+    }
+
+    let slice_text = utf8.decode_slice([0xe2, 0x82, 0xac], TextDecodeOptions.finish()) catch |_| {
+        assert_msg(false, "decode_slice")
+        return
+    }
+    if slice_text != "€" {
+        assert_msg(false, "decode_slice output")
+    }
+
+    let string_text = utf8.decode_string("A\0B", TextDecodeOptions.finish()) catch |_| {
+        assert_msg(false, "decode_string")
+        return
+    }
+    if string_text != "A\0B" {
+        assert_msg(false, "decode_string preserves NUL")
+    }
+
+    let free_bytes = byte_vec([0xf0, 0x9f, 0x98, 0x80])
+    let free_text = decode_all(UTF_8_ENCODING, free_bytes) catch |_| {
+        free_bytes.destroy()
+        assert_msg(false, "free decode_all")
+        return
+    }
+    free_bytes.destroy()
+    if free_text != "😀" {
+        assert_msg(false, "free decode_all output")
+    }
+
+    let mut label_decoder = decoder_with(" UTF-16LE ", false, false)
+    let label_bytes = byte_vec([0x41, 0x00])
+    let label_text = label_decoder.decode_all(label_bytes) catch |_| {
+        label_bytes.destroy()
+        assert_msg(false, "trimmed label decode")
+        return
+    }
+    label_bytes.destroy()
+    if label_text != "A" {
+        assert_msg(false, "trimmed label output")
+    }
+
+    match encoding_for_label("UTF-16LE") {
+        Ok(name) => {
+            if name != UTF_16LE_ENCODING {
+                assert_msg(false, "encoding_for_label result")
+            }
+        },
+        Err(_) => assert_msg(false, "encoding_for_label rejected a valid label"),
+    }
+}
