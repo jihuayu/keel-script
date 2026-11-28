@@ -6,6 +6,7 @@ import value
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.internal.rt.{keel_str_byte_at, keel_str_byte_len}
+import std.text.{starts_with}
 
 pub enum ScriptErrKind {
     SyntaxError,
@@ -83,7 +84,6 @@ impl LineMap {
 
 pub struct ScriptError {
     pub kind: ScriptErrKind,
-    pub phase: ScriptErrPhase,
     pub name: String,
     pub message: String,
     pub file: String,
@@ -97,13 +97,12 @@ impl ScriptError {
     pub fn syntax(file: String, line: i64, col: i64, message: String) -> ScriptError {
         return ScriptError {
             kind: ScriptErrKind.SyntaxError,
-            phase: ScriptErrPhase.Parse,
             name: "SyntaxError",
             message: message,
             file: file,
             line: line,
             col: col,
-            stack: file ++ ":" ++ fmt_i64(line) ++ ":" ++ fmt_i64(col),
+            stack: "phase:parse\n" ++ file ++ ":" ++ fmt_i64(line) ++ ":" ++ fmt_i64(col),
             thrown: ScriptValue.undefined(),
         }
     }
@@ -111,7 +110,6 @@ impl ScriptError {
     pub fn runtime(kind: ScriptErrKind, name: String, message: String) -> ScriptError {
         return ScriptError {
             kind: kind,
-            phase: ScriptErrPhase.Runtime,
             name: name,
             message: message,
             file: "",
@@ -125,13 +123,12 @@ impl ScriptError {
     pub fn resolution(kind: ScriptErrKind, name: String, message: String) -> ScriptError {
         return ScriptError {
             kind: kind,
-            phase: ScriptErrPhase.Resolution,
             name: name,
             message: message,
             file: "",
             line: 0,
             col: 0,
-            stack: "",
+            stack: "phase:resolution",
             thrown: ScriptValue.undefined(),
         }
     }
@@ -139,7 +136,6 @@ impl ScriptError {
     pub fn from_thrown(val: ScriptValue, summary: String) -> ScriptError {
         return ScriptError {
             kind: ScriptErrKind.ThrownValue,
-            phase: ScriptErrPhase.Runtime,
             name: "Error",
             message: summary,
             file: "",
@@ -148,6 +144,16 @@ impl ScriptError {
             stack: "",
             thrown: val,
         }
+    }
+
+    pub fn eval_phase(self) -> ScriptErrPhase {
+        if starts_with(self.stack, "phase:parse") {
+            return ScriptErrPhase.Parse
+        }
+        if self.stack == "phase:resolution" {
+            return ScriptErrPhase.Resolution
+        }
+        return ScriptErrPhase.Runtime
     }
 
     pub fn format(self) -> String {
