@@ -296,6 +296,28 @@ test "pattern parser accepts standard groups, references, and quantifiers" {
     assert_eq(nested_disjoint.named_groups, 2)
 }
 
+test "braced Unicode atom escapes require u or v mode" {
+    let source = "\\u{12}*"
+    expect_pattern_error(source, "", GateErrorKind.NothingToRepeat, "legacy double quantifier")
+    for flags in ["u", "v"] {
+        let _ = parse_pattern(source, flags) catch |error| {
+            assert_msg(false, error.format())
+            return
+        }
+    }
+    let _ = parse_pattern("\\u{110000}", "") catch |error| {
+        assert_msg(false, error.format())
+        return
+    }
+    for flags in ["", "u", "v"] {
+        let parsed = parse_pattern("(?<\\u{61}>x)\\k<\\u{61}>", flags) catch |error| {
+            assert_msg(false, error.format())
+            return
+        }
+        assert_eq(parsed.named_groups, 1)
+    }
+}
+
 test "decimal backreferences cannot wrap to a valid capture number" {
     for flags in ["u", "v"] {
         for source in [

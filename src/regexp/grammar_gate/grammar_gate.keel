@@ -1693,7 +1693,7 @@ impl PatternParser {
                     ))
                 }
                 self.advance(1)
-                let value = self.read_unicode_escape() catch |error| {
+                let value = self.read_unicode_escape(true) catch |error| {
                     return Err(error)
                 }
                 value
@@ -1767,8 +1767,8 @@ impl PatternParser {
         return Ok(value)
     }
 
-    fn read_unicode_escape(mut self) -> Result[i64, GateError] {
-        if self.peek() == 123 {
+    fn read_unicode_escape(mut self, unicode: bool) -> Result[i64, GateError] {
+        if unicode && self.peek() == 123 {
             self.advance(1)
             let mut value = 0
             let mut digits = 0
@@ -2064,7 +2064,7 @@ impl PatternParser {
         }
         if escaped == 117 {
             let saved = self.pos
-            match self.read_unicode_escape() {
+            match self.read_unicode_escape(self.mode.is_unicode()) {
                 Ok(_) => {
                     return Ok(void)
                 },
