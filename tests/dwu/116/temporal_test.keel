@@ -376,6 +376,30 @@ fn test_durations() -> void {
     assert_msg(total == 90.0, "ninety minutes")
 }
 
+fn test_duration_arithmetic() -> void {
+    let hour = Duration.new(0, 0, 0, 0, 1, 0, 0, 0, 0, 0)
+    let half_hour = Duration.new(0, 0, 0, 0, 0, 30, 0, 0, 0, 0)
+    let positive = hour.subtract(half_hour) catch |err| {
+        assert_msg(false, "subtract half an hour: " ++ err.format())
+        return
+    }
+    assert_eq(positive.to_string(), "PT30M")
+    let negative = half_hour.add(hour.negated()) catch |err| {
+        assert_msg(false, "add negative hour: " ++ err.format())
+        return
+    }
+    assert_eq(negative.to_string(), "-PT30M")
+
+    let month = Duration.new(0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+    let mixed = month.subtract(hour) catch |err| {
+        assert_msg(err.kind == TemporalErrorKind.InvalidDuration,
+            "mixed calendar and time arithmetic requires a relative date",
+        )
+        return
+    }
+    assert_msg(false, "mixed-sign duration: " ++ mixed.to_string())
+}
+
 fn test_duration_second_carry() -> void {
     let whole = Duration.new(0, 0, 0, 0, 0, 0, 0, 1000, 0, 0)
     assert_eq(whole.to_string(), "PT1S")
@@ -532,6 +556,8 @@ fn main() -> i64 {
     println("zones ok")
     test_durations()
     println("durations ok")
+    test_duration_arithmetic()
+    println("duration arithmetic ok")
     test_duration_second_carry()
     println("duration second carry ok")
     test_instant_difference_range()
@@ -544,6 +570,6 @@ fn main() -> i64 {
     println("duration grammar ok")
     test_plain_time_difference_units()
     println("plain-time difference units ok")
-    println("DWU 116: 14 groups passed, 0 skipped")
+    println("DWU 116: 15 groups passed, 0 skipped")
     return 0
 }

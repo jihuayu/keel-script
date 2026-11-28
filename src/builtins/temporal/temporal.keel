@@ -913,18 +913,12 @@ impl Duration {
         )
     }
 
-    pub fn add(self, other: Duration) -> Duration {
-        return Duration.new(
-            self.years + other.years, self.months + other.months,
-            self.weeks + other.weeks, self.days + other.days,
-            self.hours + other.hours, self.minutes + other.minutes,
-            self.seconds + other.seconds, self.milliseconds + other.milliseconds,
-            self.microseconds + other.microseconds, self.nanoseconds + other.nanoseconds,
-        )
+    pub fn add(self, other: Duration) -> Result[Duration, TemporalError] {
+        return combine_durations(self, other, 1)
     }
 
-    pub fn subtract(self, other: Duration) -> Duration {
-        return self.add(other.negated())
+    pub fn subtract(self, other: Duration) -> Result[Duration, TemporalError] {
+        return combine_durations(self, other, -1)
     }
 
     pub fn is_zero(self) -> bool {
@@ -1042,6 +1036,10 @@ fn largest_time_unit(duration: Duration) -> DurationUnit {
     duration.years != 0 || duration.months != 0 {
         return DurationUnit.Day
     }
+    return largest_subday_unit(duration)
+}
+
+fn largest_subday_unit(duration: Duration) -> DurationUnit {
     if duration.hours != 0 {
         return DurationUnit.Hour
     }
@@ -1060,6 +1058,44 @@ fn largest_time_unit(duration: Duration) -> DurationUnit {
     return DurationUnit.Nanosecond
 }
 
+fn checked_duration_field(value: i128) -> Result[i64, TemporalError] {
+    if value < -9223372036854775808 || value > 9223372036854775807 {
+        return Err(temporal_error(TemporalErrorKind.OutOfRange,
+            "duration field is outside the supported range",
+        ))
+    }
+    return Ok(value as i64)
+}
+
+fn combine_durations(left: Duration, right: Duration, right_sign: i128,
+) -> Result[Duration, TemporalError] {
+    let years = try checked_duration_field(left.years as i128 + right.years as i128 * right_sign)
+    let months = try checked_duration_field(left.months as i128 + right.months as i128 * right_sign)
+    let weeks = try checked_duration_field(left.weeks as i128 + right.weeks as i128 * right_sign)
+    let days = try checked_duration_field(left.days as i128 + right.days as i128 * right_sign)
+    let time = (try duration_time_nanoseconds(left)) +
+    (try duration_time_nanoseconds(right)) * right_sign
+    let has_negative = years < 0 || months < 0 || weeks < 0 || days < 0 || time < 0
+    let has_positive = years > 0 || months > 0 || weeks > 0 || days > 0 || time > 0
+    if has_negative && has_positive {
+        return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+            "mixed-sign duration fields require a relative date",
+        ))
+    }
+    let left_unit = largest_subday_unit(left)
+    let right_unit = largest_subday_unit(right)
+    let largest = if duration_unit_code(left_unit) <= duration_unit_code(right_unit) {
+        left_unit
+    } else {
+        right_unit
+    }
+    let balanced = try duration_from_nanoseconds(time, largest)
+    return Ok(Duration.new(years, months, weeks, days,
+        balanced.hours, balanced.minutes, balanced.seconds, balanced.milliseconds,
+        balanced.microseconds, balanced.nanoseconds,
+    ))
+}
+
 fn duration_from_nanoseconds(value: i128,
     largest: DurationUnit,
 ) -> Result[Duration, TemporalError] {
@@ -1070,12 +1106,8 @@ fn duration_from_nanoseconds(value: i128,
         ))
     }
     // Once the largest field fits, every remaining field is bounded by its radix.
-    let largest_field = value / (try duration_unit_nanoseconds(largest))
-    if largest_field < -9223372036854775808 || largest_field > 9223372036854775807 {
-        return Err(temporal_error(TemporalErrorKind.OutOfRange,
-            "duration is outside the range of the requested unit",
-        ))
-    }
+    let increment = try duration_unit_nanoseconds(largest)
+    let _ = try checked_duration_field(value / increment)
     let mut remaining = value
     let mut weeks = 0
     let mut days = 0
