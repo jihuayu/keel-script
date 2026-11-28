@@ -110,6 +110,24 @@ fn print_script_error(error: ScriptError) -> void {
     print_error(error.name, error_kind_name(error.kind), error.message)
 }
 
+fn is_call_depth_error(error: ScriptError) -> bool {
+    return error.kind == ScriptErrKind.RangeError &&
+        error.message == "Maximum call stack size exceeded"
+}
+
+fn error_exit_code(error: ScriptError) -> i64 {
+    if error.kind == ScriptErrKind.FuelExhausted || error.kind == ScriptErrKind.MemoryQuotaExceeded {
+        return 3
+    }
+    if is_call_depth_error(error) {
+        return 3
+    }
+    if error.kind == ScriptErrKind.SyntaxError && error.file != "" {
+        return 2
+    }
+    return 1
+}
+
 fn usage() -> void {
     println("usage: keel-script-eval [--file] <path> [--harness <path>]... [--fuel <n>]")
     println("       [--max-objects <n>] [--max-call-depth <n>] [--module] [--check-leaks] [--async]")
@@ -355,7 +373,8 @@ fn run_eval(options: Options, source: String) -> i64 {
     }
     let rt = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch |error| {
         print_script_error(error)
-        return 4
+        return if error.kind == ScriptErrKind.MemoryQuotaExceeded ||
+            error.kind == ScriptErrKind.FuelExhausted { 3 } else { 4 }
     }
     let registered = rt.register_fn("$DONE", host_done)
     let register_error: Option[ScriptError] = match registered {
@@ -396,12 +415,7 @@ fn run_eval(options: Options, source: String) -> i64 {
         },
         Err(error) => {
             print_script_error(error)
-            let code = match error.kind {
-                ScriptErrKind.FuelExhausted => 3,
-                ScriptErrKind.MemoryQuotaExceeded => 3,
-                ScriptErrKind.SyntaxError => if error.file != "" { 2 } else { 1 },
-                _ => 1,
-            }
+            let code = error_exit_code(error)
             rt.destroy()
             return code
         },
