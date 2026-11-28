@@ -630,6 +630,7 @@ struct GrammarClassParser {
     source: String,
     length: i64,
     pos: i64,
+    pending_trail: i64,
     mode: RegexpMode,
     ignore_case: bool,
     has_named_captures: bool,
@@ -973,6 +974,9 @@ fn vset_error(error: ParseError, base: i64) -> GateError {
 
 impl GrammarClassParser {
     fn peek(self) -> i64 {
+        if self.pending_trail >= 0 {
+            return self.pending_trail
+        }
         return byte_at(self.source, self.pos)
     }
 
@@ -981,7 +985,7 @@ impl GrammarClassParser {
     }
 
     fn at_end(self) -> bool {
-        return self.pos >= self.length
+        return self.pending_trail < 0 && self.pos >= self.length
     }
 
     fn advance(mut self, count: i64) -> void {
@@ -990,6 +994,28 @@ impl GrammarClassParser {
 
     fn fail(self, kind: GateErrorKind, message: String) -> GateError {
         return make_error(kind, self.pos, 1, message)
+    }
+
+    fn read_source_character(mut self) -> Result[i64, GateError] {
+        if self.pending_trail >= 0 {
+            let trail = self.pending_trail
+            self.pending_trail = -1
+            return Ok(trail)
+        }
+        let scalar = scalar_at(self.source, self.pos)
+        if scalar.width <= 0 {
+            return Err(self.fail(
+                GateErrorKind.InvalidCharacterClass,
+                "invalid scalar in character class",
+            ))
+        }
+        self.advance(scalar.width)
+        if self.mode == RegexpMode.Legacy && scalar.code >= 0x10000 {
+            let value = scalar.code - 0x10000
+            self.pending_trail = 0xdc00 + (value & 0x3ff)
+            return Ok(0xd800 + (value >> 10))
+        }
+        return Ok(scalar.code)
     }
 
     fn read_hex(mut self, count: i64) -> Result[i64, GateError] {
@@ -1146,8 +1172,7 @@ impl GrammarClassParser {
                 "trailing backslash in character class",
             ))
         }
-        let escaped = self.peek()
-        self.advance(1)
+        let escaped = try self.read_source_character()
         if (escaped == 112 || escaped == 80) && self.mode != RegexpMode.Legacy {
             return self.property_atom(start)
         }
@@ -1269,15 +1294,8 @@ impl GrammarClassParser {
         if self.peek() == 92 {
             return self.parse_escape_atom()
         }
-        let scalar = scalar_at(self.source, self.pos)
-        if scalar.width <= 0 {
-            return Err(self.fail(
-                GateErrorKind.InvalidCharacterClass,
-                "invalid scalar in character class",
-            ))
-        }
-        self.advance(scalar.width)
-        return Ok(self.single_atom(scalar.code))
+        let code = try self.read_source_character()
+        return Ok(self.single_atom(code))
     }
 
     fn union_atom(
@@ -1387,6 +1405,7 @@ fn resolve_class(
         source: source,
         length: byte_len(source),
         pos: 0,
+        pending_trail: -1,
         mode: mode,
         ignore_case: ignore_case,
         has_named_captures: has_named_captures,

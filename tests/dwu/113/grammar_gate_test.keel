@@ -686,6 +686,39 @@ test "legacy classes leave braces after identity escapes in the class body" {
     }
 }
 
+test "legacy classes use UTF-16 code units for literals and identity escapes" {
+    for source in ["[😀]", "[\\😀]"] {
+        let set = must_class(source, "", source)
+        defer set.destroy()
+        assert_eq(set.contains_code_point(0xd83d), true)
+        assert_eq(set.contains_code_point(0xde00), true)
+        assert_eq(set.contains_code_point(0x1f600), false)
+    }
+    let bmp = must_class("[\\é-ê]", "", "legacy escaped BMP range")
+    defer bmp.destroy()
+    assert_eq(bmp.contains_code_point(0xe9), true)
+    assert_eq(bmp.contains_code_point(0xea), true)
+    assert_eq(bmp.contains_code_point(0xc3), false)
+    assert_eq(bmp.contains_code_point(0xfffd), false)
+
+    let endpoint = must_class("[a-😀]", "", "legacy range ending with a surrogate pair")
+    defer endpoint.destroy()
+    assert_eq(endpoint.contains_code_point(0xd83d), true)
+    assert_eq(endpoint.contains_code_point(0xd83e), false)
+    assert_eq(endpoint.contains_code_point(0xde00), true)
+
+    for source in ["[😀-😁]", "[\\😀-😁]", "[\\u{1F600}-\\u{1F601}]"] {
+        expect_pattern_error(source, "", GateErrorKind.InvalidRange, source)
+    }
+    for flags in ["u", "v"] {
+        let set = must_class("[😀-😁]", flags, "Unicode literal range")
+        defer set.destroy()
+        assert_eq(set.contains_code_point(0x1f600), true)
+        assert_eq(set.contains_code_point(0x1f601), true)
+        assert_eq(set.contains_code_point(0xd83d), false)
+    }
+}
+
 test "legacy ignore-case class resolution and queries use uppercase canonicalization" {
     let word = must_class("[\\w]", "i", "legacy word class")
     defer word.destroy()
