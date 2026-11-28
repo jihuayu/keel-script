@@ -1,0 +1,139 @@
+//! ECMA-262 Atomics wait and notify with FIFO waiter queues.
+
+package builtins.atomics
+
+import std.math.{is_inf, is_nan}
+
+import errors.{AtomicsError}
+import ops.{AtomicAccess, Atomics, atomic_access, coerce_operand}
+import typed_array.{AtomicBacking, TypedArrayView, shared_memory_error}
+import value.{AtomicsValue}
+import vm.shared_memory.{WaitOutcome}
+
+pub enum WaitResult {
+    Ok,
+    NotEqual,
+    TimedOut,
+}
+
+impl WaitResult {
+    pub fn as_string(self) -> String {
+        return match self {
+            WaitResult.Ok => "ok",
+            WaitResult.NotEqual => "not-equal",
+            WaitResult.TimedOut => "timed-out",
+        }
+    }
+}
+
+impl Atomics {
+    /// ECMA-262 `Atomics.wait(typedArray, index, value, timeout)`.
+    pub fn wait(
+        view: TypedArrayView,
+        index: AtomicsValue,
+        expected: AtomicsValue,
+        timeout: AtomicsValue,
+    ) -> Result[WaitResult, AtomicsError] {
+        let access = try atomic_access(view, index, true)
+        let expected_value = try coerce_operand(view.kind, expected)
+        let timeout_ns = try timeout_to_nanoseconds(timeout)
+        let buffer = match view.backing {
+            AtomicBacking.Shared(buffer) => buffer,
+            _ => {
+                return Err(AtomicsError.type_error(
+                    "Atomics.wait requires a SharedArrayBuffer",
+                ))
+            },
+        }
+        let outcome = match buffer.wait_width(
+            access.offset,
+            expected_value,
+            access.width,
+            timeout_ns,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(shared_memory_error(error))
+            },
+        }
+        return match outcome {
+            WaitOutcome.Notified => Ok(WaitResult.Ok),
+            WaitOutcome.NotEqual => Ok(WaitResult.NotEqual),
+            WaitOutcome.TimedOut => Ok(WaitResult.TimedOut),
+            WaitOutcome.Canceled => Err(AtomicsError.operation_error(
+                "Atomics.wait was canceled by the host",
+            )),
+            WaitOutcome.Closed => Err(AtomicsError.operation_error(
+                "Atomics.wait backing store was closed",
+            )),
+            WaitOutcome.Pending => Err(AtomicsError.operation_error(
+                "Atomics.wait ended without a terminal outcome",
+            )),
+        }
+    }
+
+    /// ECMA-262 `Atomics.notify(typedArray, index, count)`.
+    pub fn notify(
+        view: TypedArrayView,
+        index: AtomicsValue,
+        count: AtomicsValue,
+    ) -> Result[i64, AtomicsError] {
+        let access = try atomic_access(view, index, true)
+        let notify_count = try count_to_i64(count)
+        let buffer = match view.backing {
+            AtomicBacking.Shared(buffer) => buffer,
+            _ => {
+                return Err(AtomicsError.type_error(
+                    "Atomics.notify requires a SharedArrayBuffer",
+                ))
+            },
+        }
+        return match buffer.notify(access.offset, notify_count) {
+            Ok(woken) => Ok(woken),
+            Err(error) => Err(shared_memory_error(error)),
+        }
+    }
+}
+
+fn timeout_to_nanoseconds(timeout: AtomicsValue) -> Result[i64, AtomicsError] {
+    let milliseconds = match timeout {
+        AtomicsValue.Undefined => {
+            return Ok(-1)
+        },
+        _ => try timeout.to_number(),
+    }
+    if is_nan(milliseconds) || is_inf(milliseconds) {
+        if milliseconds < 0.0 {
+            return Ok(0)
+        }
+        return Ok(-1)
+    }
+    if milliseconds <= 0.0 {
+        return Ok(0)
+    }
+    let nanoseconds = milliseconds * 1000000.0
+    if nanoseconds >= 9223372036854775807.0 {
+        return Ok(9223372036854775807)
+    }
+    let converted = nanoseconds as i64
+    if converted == 0 {
+        return Ok(1)
+    }
+    return Ok(converted)
+}
+
+fn count_to_i64(count: AtomicsValue) -> Result[i64, AtomicsError] {
+    let integer = match count {
+        AtomicsValue.Undefined => {
+            return Ok(9223372036854775807)
+        },
+        _ => try count.to_integer_or_infinity(),
+    }
+    if is_nan(integer) || integer <= 0.0 {
+        return Ok(0)
+    }
+    if is_inf(integer) || integer >= 9223372036854775807.0 {
+        return Ok(9223372036854775807)
+    }
+    return Ok(integer as i64)
+}

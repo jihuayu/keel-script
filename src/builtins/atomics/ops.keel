@@ -16,10 +16,10 @@ import typed_array.{
 import value.{AtomicsValue, canonical_integer, number_to_unsigned}
 import vm.shared_memory.{SharedBuffer}
 
-struct AtomicAccess {
-    offset: i64,
-    width: i64,
-    index: i64,
+pub struct AtomicAccess {
+    pub offset: i64,
+    pub width: i64,
+    pub index: i64,
 }
 
 pub struct Atomics {}
@@ -209,7 +209,7 @@ enum FetchKind {
     Xor,
 }
 
-fn atomic_access(
+pub fn atomic_access(
     view: TypedArrayView,
     index: AtomicsValue,
     waitable: bool,
@@ -228,7 +228,7 @@ fn atomic_access(
     })
 }
 
-fn coerce_operand(kind: TypedArrayKind, value: AtomicsValue) -> Result[i64, AtomicsError] {
+pub fn coerce_operand(kind: TypedArrayKind, value: AtomicsValue) -> Result[i64, AtomicsError] {
     if kind.is_bigint() {
         return match value {
             AtomicsValue.BigInt(integer) => Ok(integer),

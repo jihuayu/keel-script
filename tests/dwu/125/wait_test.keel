@@ -1,0 +1,326 @@
+//! Test262-style Atomics.wait and Atomics.notify FIFO, timeout, and error cases.
+
+package dwu.atomics_test
+
+import std.collections.{Vec}
+import std.sync.{Mutex}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+
+import builtins.atomics.{
+    Atomics,
+    AtomicsError,
+    AtomicsErrorKind,
+    AtomicsValue,
+    TypedArrayKind,
+    TypedArrayView,
+    WaitResult,
+}
+import vm.shared_memory.{
+    SharedBlock,
+    SharedBuffer,
+    SharedEventKind,
+    WaitOutcome,
+}
+
+fn must_block(byte_length: i64) -> SharedBlock {
+    return match SharedBlock.create(byte_length, byte_length) {
+        Ok(block) => block,
+        Err(error) => {
+            assert_msg(false, "create shared block: " ++ error.format())
+            return must_block(0)
+        },
+    }
+}
+
+fn view_on_buffer(buffer: SharedBuffer, length: i64) -> TypedArrayView {
+    return match TypedArrayView.shared(buffer, TypedArrayKind.Int32, 0, length) {
+        Ok(view) => view,
+        Err(error) => {
+            assert_msg(false, "create waiting view: " ++ error.format())
+            return TypedArrayView.detached(TypedArrayKind.Int32, 0)
+        },
+    }
+}
+
+fn store(view: TypedArrayView, index: i64, value: i64) -> void {
+    match Atomics.store(view, AtomicsValue.integer(index), AtomicsValue.integer(value)) {
+        Ok(_) => {},
+        Err(error) => assert_msg(false, "store: " ++ error.format()),
+    }
+}
+
+fn wait(
+    view: TypedArrayView,
+    index: i64,
+    expected: AtomicsValue,
+    timeout: AtomicsValue,
+) -> Result[WaitResult, AtomicsError] {
+    return Atomics.wait(view, AtomicsValue.integer(index), expected, timeout)
+}
+
+fn notify(
+    view: TypedArrayView,
+    index: i64,
+    count: AtomicsValue,
+) -> Result[i64, AtomicsError] {
+    return Atomics.notify(view, AtomicsValue.integer(index), count)
+}
+
+fn must_notify(view: TypedArrayView, index: i64, count: AtomicsValue) -> i64 {
+    return match notify(view, index, count) {
+        Ok(woken) => woken,
+        Err(error) => {
+            assert_msg(false, "Atomics.notify: " ++ error.format())
+            return -1
+        },
+    }
+}
+
+fn expect_wait_type_error(
+    result: Result[WaitResult, AtomicsError],
+    label: String,
+) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected TypeError"),
+        Err(error) => assert_eq(error.kind, AtomicsErrorKind.TypeError),
+    }
+}
+
+fn expect_wait_range_error(
+    result: Result[WaitResult, AtomicsError],
+    label: String,
+) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected RangeError"),
+        Err(error) => assert_eq(error.kind, AtomicsErrorKind.RangeError),
+    }
+}
+
+fn expect_notify_type_error(result: Result[i64, AtomicsError], label: String) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected TypeError"),
+        Err(error) => assert_eq(error.kind, AtomicsErrorKind.TypeError),
+    }
+}
+
+fn expect_notify_range_error(result: Result[i64, AtomicsError], label: String) -> void {
+    match result {
+        Ok(_) => assert_msg(false, label ++ ": expected RangeError"),
+        Err(error) => assert_eq(error.kind, AtomicsErrorKind.RangeError),
+    }
+}
+
+test "wait rejects invalid views, indices, and coercions in order" {
+    let block = must_block(16)
+    defer {
+        let _ = block.release(1)
+    }
+    let view = view_on_buffer(block.buffer(1), 4)
+    store(view, 0, 7)
+
+    let mismatch = wait(view, 0, AtomicsValue.integer(6), AtomicsValue.undefined())
+    match mismatch {
+        Ok(result) => assert_eq(result, WaitResult.NotEqual),
+        Err(error) => assert_msg(false, error.format()),
+    }
+    assert_eq(block.waiter_count(), 0)
+
+    let zero_timeout = wait(view, 0, AtomicsValue.integer(7), AtomicsValue.integer(0))
+    match zero_timeout {
+        Ok(result) => assert_eq(result, WaitResult.TimedOut),
+        Err(error) => assert_msg(false, error.format()),
+    }
+
+    expect_wait_range_error(
+        wait(view, 4, AtomicsValue.bigint(1), AtomicsValue.object(1)),
+        "index bounds before value and timeout coercion",
+    )
+    expect_wait_type_error(
+        wait(view, 0, AtomicsValue.bigint(7), AtomicsValue.object(1)),
+        "BigInt expected value on Int32Array",
+    )
+    expect_wait_type_error(
+        wait(view, 0, AtomicsValue.integer(7), AtomicsValue.bigint(1)),
+        "BigInt timeout",
+    )
+    expect_wait_type_error(
+        wait(view.as_detached(), 0, AtomicsValue.bigint(7), AtomicsValue.object(1)),
+        "detached view before coercion",
+    )
+
+    let unshared = match TypedArrayView.exclusive(TypedArrayKind.Int32, 4) {
+        Ok(unshared) => unshared,
+        Err(error) => {
+            assert_msg(false, error.format())
+            TypedArrayView.detached(TypedArrayKind.Int32, 0)
+        },
+    }
+    defer unshared.destroy()
+    expect_wait_type_error(
+        wait(unshared, 0, AtomicsValue.integer(0), AtomicsValue.undefined()),
+        "unshared wait",
+    )
+
+    let bytes = match TypedArrayView.shared(
+        block.buffer(2),
+        TypedArrayKind.Uint8,
+        0,
+        16,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            assert_msg(false, error.format())
+            TypedArrayView.detached(TypedArrayKind.Uint8, 0)
+        },
+    }
+    expect_wait_type_error(
+        wait(bytes, 0, AtomicsValue.integer(0), AtomicsValue.undefined()),
+        "unwaitable element type",
+    )
+}
+
+test "notify validates count and wakes the exact FIFO prefix" {
+    let block = must_block(16)
+    let manager = TaskMgr.isolated(4, 32)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let outcomes = Mutex[i64].create(0)
+    defer outcomes.destroy()
+    let failures = Mutex[i64].create(0)
+    defer failures.destroy()
+
+    let notifier = view_on_buffer(block.buffer(20), 4)
+    store(notifier, 0, 0)
+
+    let mut spawned = 0
+    while spawned < 4 {
+        let agent = spawned + 1
+        let share = block.retain(agent)
+        let waiter = view_on_buffer(share.buffer(agent), 4)
+        let local_outcomes = outcomes
+        let local_failures = failures
+        match scope.spawn(move || {
+            match wait(waiter, 0, AtomicsValue.integer(0), AtomicsValue.undefined()) {
+                Ok(WaitResult.Ok) => {
+                    let _ = local_outcomes.update(|value| { return value + 1 })
+                },
+                _ => {
+                    let _ = local_failures.update(|value| { return value + 1 })
+                },
+            }
+            let _ = share.release(agent)
+        }) {
+            Ok(_) => {},
+            Err(_) => {
+                let _ = failures.update(|value| { return value + 100 })
+            },
+        }
+        spawned += 1
+        let deadline = monotonic_now_ns() + 5000000000
+        while block.waiter_count() < spawned && monotonic_now_ns() < deadline {}
+        assert_eq(block.waiter_count(), spawned)
+    }
+
+    expect_notify_range_error(
+        notify(notifier, 4, AtomicsValue.bigint(1)),
+        "notify index bounds before count coercion",
+    )
+    expect_notify_type_error(
+        notify(notifier, 0, AtomicsValue.bigint(1)),
+        "BigInt notify count",
+    )
+    expect_notify_type_error(
+        notify(
+            view_on_buffer(block.buffer(21), 4).as_detached(),
+            0,
+            AtomicsValue.bigint(1),
+        ),
+        "detached notify before count coercion",
+    )
+
+    let before = block.events()
+    defer before.destroy()
+    let enqueued = Vec[i64].new()
+    defer enqueued.destroy()
+    let mut index = 0
+    while index < before.len() {
+        let event = before.iter_get(index)
+        if event.kind == SharedEventKind.WaitEnqueue {
+            enqueued.push(event.auxiliary)
+        }
+        index += 1
+    }
+    assert_eq(enqueued.len(), 4)
+
+    assert_eq(must_notify(notifier, 0, AtomicsValue.integer(2)), 2)
+    assert_eq(block.waiter_count(), 2)
+    let after = block.events()
+    defer after.destroy()
+    let notified = Vec[i64].new()
+    defer notified.destroy()
+    index = 0
+    while index < after.len() {
+        let event = after.iter_get(index)
+        if event.kind == SharedEventKind.WaitNotify {
+            notified.push(event.value)
+        }
+        index += 1
+    }
+    assert_eq(notified.len(), 2)
+    assert_eq(notified.iter_get(0), enqueued.iter_get(0))
+    assert_eq(notified.iter_get(1), enqueued.iter_get(1))
+
+    assert_eq(must_notify(notifier, 0, AtomicsValue.integer(0)), 0)
+    assert_eq(block.waiter_count(), 2)
+    assert_eq(must_notify(notifier, 0, AtomicsValue.undefined()), 2)
+    assert_eq(block.waiter_count(), 0)
+    assert_eq(must_notify(notifier, 0, AtomicsValue.integer(1)), 0)
+    assert_eq(scope.join(), 0)
+    assert_eq(failures.get(), 0)
+    assert_eq(outcomes.get(), 4)
+    assert_eq(block.release(99), 0)
+}
+
+test "wait timeout leaves no waiter and a late notify cannot resurrect it" {
+    let block = must_block(16)
+    defer {
+        let _ = block.release(1)
+    }
+    let view = view_on_buffer(block.buffer(1), 4)
+    store(view, 0, 0)
+
+    let started = monotonic_now_ns()
+    match wait(view, 0, AtomicsValue.integer(0), AtomicsValue.number(2.0)) {
+        Ok(result) => assert_eq(result, WaitResult.TimedOut),
+        Err(error) => assert_msg(false, error.format()),
+    }
+    assert_msg(monotonic_now_ns() - started >= 1000000,
+        "wait does not return before its deadline",
+    )
+    assert_eq(block.waiter_count(), 0)
+    assert_eq(must_notify(view, 0, AtomicsValue.integer(1)), 0)
+}
+
+test "notify count truncates and wakes all waiters when omitted" {
+    let block = must_block(16)
+    defer {
+        let _ = block.release(1)
+    }
+    let view = view_on_buffer(block.buffer(1), 4)
+    store(view, 0, 0)
+    let negative = match TypedArrayView.exclusive(TypedArrayKind.Int32, 4) {
+        Ok(unshared) => unshared,
+        Err(error) => {
+            assert_msg(false, error.format())
+            TypedArrayView.detached(TypedArrayKind.Int32, 0)
+        },
+    }
+    defer negative.destroy()
+    expect_notify_type_error(
+        notify(negative, 0, AtomicsValue.integer(1)),
+        "notify rejects a non-shared view",
+    )
+    assert_eq(must_notify(view, 0, AtomicsValue.integer(-5)), 0)
+    assert_eq(must_notify(view, 0, AtomicsValue.number(0.9)), 0)
+}
