@@ -1,0 +1,174 @@
+//! IEEE-754 binary64 <-> binary16 conversion primitives.
+//!
+//! The conversions are performed with integer bit manipulation so every
+//! rounding decision is explicit. Finite binary16 values are converted back to
+//! binary64 exactly. NaN payloads are shifted into the matching IEEE-754
+//! fields, which preserves the sign and quiet/signaling distinction.
+
+package builtins.float16
+
+import std.mem.{__alloc_state, __free_state}
+
+pub const F16_BYTES_PER_ELEMENT: i64 = 2
+pub const F16_FRACTION_BITS: i64 = 10
+pub const F16_EXPONENT_BITS: i64 = 5
+pub const F16_EXPONENT_BIAS: i64 = 15
+
+pub const F16_SIGN_MASK: u16 = 0x8000
+pub const F16_POSITIVE_ZERO_BITS: u16 = 0x0000
+pub const F16_NEGATIVE_ZERO_BITS: u16 = 0x8000
+pub const F16_MIN_SUBNORMAL_BITS: u16 = 0x0001
+pub const F16_MAX_SUBNORMAL_BITS: u16 = 0x03ff
+pub const F16_MIN_NORMAL_BITS: u16 = 0x0400
+pub const F16_ONE_BITS: u16 = 0x3c00
+pub const F16_MAX_FINITE_BITS: u16 = 0x7bff
+pub const F16_POSITIVE_INFINITY_BITS: u16 = 0x7c00
+pub const F16_NEGATIVE_INFINITY_BITS: u16 = 0xfc00
+pub const F16_CANONICAL_NAN_BITS: u16 = 0x7e00
+
+const F64_FRACTION_MASK: u64 = 0x000fffffffffffff
+const F64_SIGN_MASK: u64 = 0x8000000000000000
+const F64_EXPONENT_MASK: u64 = 0x7ff0000000000000
+const F64_INFINITY_BITS: u64 = 0x7ff0000000000000
+
+fn f64_to_bits(value: f64) -> u64 {
+    let address = __alloc_state(8)
+    defer __free_state(address)
+    unsafe { ptr_store[f64](address, 0, value) }
+    return unsafe { ptr_load[u64](address, 0) }
+}
+
+fn bits_to_f64(bits: u64) -> f64 {
+    let address = __alloc_state(8)
+    defer __free_state(address)
+    unsafe { ptr_store[u64](address, 0, bits) }
+    return unsafe { ptr_load[f64](address, 0) }
+}
+
+pub fn f64_bits(value: f64) -> u64 {
+    return f64_to_bits(value)
+}
+
+pub fn f64_from_bits(bits: u64) -> f64 {
+    return bits_to_f64(bits)
+}
+
+pub fn f16_is_nan_bits(bits: u16) -> bool {
+    return (bits & 0x7c00) == 0x7c00 && (bits & 0x03ff) != 0
+}
+
+pub fn f16_is_finite_bits(bits: u16) -> bool {
+    return (bits & 0x7c00) != 0x7c00
+}
+
+pub fn f16_is_infinite_bits(bits: u16) -> bool {
+    return (bits & 0x7fff) == 0x7c00
+}
+
+pub fn copy_f16_sign(value: u16, source: u16) -> u16 {
+    return (value & 0x7fff) | (source & 0x8000)
+}
+
+pub fn f64_bits_to_f16_bits(bits: u64) -> u16 {
+    let sign = (((bits >> 63) & 1) as u16) << 15
+    let exponent = ((bits >> 52) & 0x7ff) as i64
+    let fraction = bits & F64_FRACTION_MASK
+
+    if exponent == 0x7ff {
+        if fraction == 0 {
+            return sign | F16_POSITIVE_INFINITY_BITS
+        }
+        let mut payload = ((fraction >> 42) & 0x03ff) as u16
+        if payload == 0 {
+            payload = 1
+        }
+        return sign | F16_POSITIVE_INFINITY_BITS | payload
+    }
+
+    if exponent == 0 {
+        if fraction == 0 {
+            return sign
+        }
+        return sign
+    }
+
+    let unbiased = exponent - 1023
+    if unbiased > 15 {
+        return sign | F16_POSITIVE_INFINITY_BITS
+    }
+
+    if unbiased >= -14 {
+        let mut significand = (fraction >> 42) as u16
+        let round_bit: u64 = (fraction >> 41) & 1
+        let sticky = (fraction & ((1 as u64) << 41) - 1) != 0
+        if round_bit != 0 && (sticky || (significand & 1) != 0) {
+            significand += 1
+        }
+        let mut encoded_exponent = (unbiased + F16_EXPONENT_BIAS) as u16
+        if significand >= 1024 {
+            significand = 0
+            encoded_exponent += 1
+        }
+        if encoded_exponent >= 31 {
+            return sign | F16_POSITIVE_INFINITY_BITS
+        }
+        return sign | (encoded_exponent << 10) | significand
+    }
+
+    if unbiased < -25 {
+        return sign
+    }
+
+    let significand: u64 = fraction | ((1 as u64) << 52)
+    let shift: u64 = (28 - unbiased) as u64
+    let half: u64 = (1 as u64) << (shift - 1)
+    let mask: u64 = ((1 as u64) << shift) - 1
+    let mut rounded: u64 = significand >> shift
+    let remainder: u64 = significand & mask
+    if remainder > half || (remainder == half && (rounded & 1) != 0) {
+        rounded += 1
+    }
+    return sign | (rounded as u16)
+}
+
+pub fn f64_to_f16_bits(value: f64) -> u16 {
+    return f64_bits_to_f16_bits(f64_to_bits(value))
+}
+
+pub fn f16_bits_to_f64_bits(bits: u16) -> u64 {
+    let sign = (((bits >> 15) & 1) as u64) << 63
+    let exponent = ((bits >> 10) & 0x1f) as i64
+    let fraction = (bits & 0x03ff) as u64
+
+    if exponent == 0 {
+        if fraction == 0 {
+            return sign
+        }
+        let mut highest: i64 = 9
+        while ((fraction >> (highest as u64)) & 1) == 0 {
+            highest -= 1
+        }
+        let exponent64: u64 = (highest + 999) as u64
+        let lower_mask: u64 = ((1 as u64) << (highest as u64)) - 1
+        let fraction64 = (fraction & lower_mask) << (52 - highest) as u64
+        return sign | (exponent64 << 52) | fraction64
+    }
+
+    if exponent == 31 {
+        if fraction == 0 {
+            return sign | F64_INFINITY_BITS
+        }
+        return sign | F64_INFINITY_BITS | (fraction << 42)
+    }
+
+    let exponent64: u64 = (exponent + 1008) as u64
+    return sign | (exponent64 << 52) | (fraction << 42)
+}
+
+pub fn f16_bits_to_f64(bits: u16) -> f64 {
+    return bits_to_f64(f16_bits_to_f64_bits(bits))
+}
+
+pub fn f16round(value: f64) -> f64 {
+    return f16_bits_to_f64(f64_to_f16_bits(value))
+}

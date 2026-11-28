@@ -1,0 +1,135 @@
+//! IEEE-754 binary16 conversion vectors.
+
+package dwu.float16_test
+
+import std.internal.rt.{keel_str_slice_cstr}
+import std.math.{is_inf, is_nan, min_f64}
+
+import builtins.float16.{
+    F16_CANONICAL_NAN_BITS, F16_MAX_FINITE_BITS, F16_MAX_SUBNORMAL_BITS,
+    F16_MIN_NORMAL_BITS, F16_MIN_SUBNORMAL_BITS, F16_NEGATIVE_INFINITY_BITS,
+    F16_NEGATIVE_ZERO_BITS, F16_ONE_BITS, F16_POSITIVE_INFINITY_BITS,
+    F16_POSITIVE_ZERO_BITS, f16_bits_to_f64, f16_bits_to_f64_bits, f16_is_nan_bits,
+    f16round, f64_bits, f64_bits_to_f16_bits, f64_from_bits, f64_to_f16_bits,
+}
+
+fn expect_bits(value: f64, expected: u16, label: String) -> void {
+    let actual = f64_to_f16_bits(value)
+    assert_msg(actual == expected,
+        label ++ ": expected 0x" ++ hex16(expected) ++ ", got 0x" ++ hex16(actual),
+    )
+}
+
+fn expect_round_trip(bits: u16, label: String) -> void {
+    assert_msg(f64_to_f16_bits(f16_bits_to_f64(bits)) == bits,
+        label ++ ": finite binary16 round trip",
+    )
+}
+
+fn hex16(value: u16) -> String {
+    let digits = "0123456789abcdef"
+    let mut output = ""
+    let mut shift = 12
+    while shift >= 0 {
+        let digit = ((value >> (shift as u16)) & 0xf) as i64
+        output = output ++ slice_char(digits, digit)
+        shift -= 4
+    }
+    return output
+}
+
+fn slice_char(text: String, index: i64) -> String {
+    return unsafe { keel_str_slice_cstr(text, index, index + 1) }
+}
+
+test "canonical encodings and signed zero" {
+    expect_bits(0.0, F16_POSITIVE_ZERO_BITS, "+0")
+    expect_bits(-0.0, F16_NEGATIVE_ZERO_BITS, "-0")
+    expect_bits(1.0, F16_ONE_BITS, "one")
+    expect_bits(-1.0, 0xbc00, "negative one")
+    expect_bits(65504.0, F16_MAX_FINITE_BITS, "max finite")
+    expect_bits(0.0 / 0.0, F16_CANONICAL_NAN_BITS, "canonical NaN")
+}
+
+test "subnormal and normal boundaries" {
+    expect_bits(5.960464477539063e-8, F16_MIN_SUBNORMAL_BITS, "min subnormal")
+    expect_bits(6.097555160522461e-5, F16_MAX_SUBNORMAL_BITS, "max subnormal")
+    expect_bits(6.103515625e-5, F16_MIN_NORMAL_BITS, "min normal")
+    expect_bits(2.9802322387695312e-8, F16_POSITIVE_ZERO_BITS, "half min subnormal tie")
+    expect_bits(2.980232238769532e-8, F16_MIN_SUBNORMAL_BITS, "above half min subnormal")
+    expect_bits(5.960464477539063e-8, F16_MIN_SUBNORMAL_BITS, "min subnormal exact")
+    expect_bits(8.940696716308594e-8, 0x0002, "one and a half min subnormals ties even")
+    expect_bits(1.4901161193847656e-7, 0x0002, "1.25 ulps ties to even")
+    expect_bits(1.490116119384766e-7, 0x0003, "above tie rounds up")
+    expect_bits(6.097555160522461e-5, F16_MAX_SUBNORMAL_BITS, "subnormal to normal boundary")
+}
+
+test "round-to-nearest-even normal ties" {
+    expect_bits(1.0, 0x3c00, "one tie even")
+    expect_bits(1.00048828125, 0x3c00, "halfway below one ulp ties even")
+    expect_bits(1.0009765625, 0x3c01, "one ulp")
+    expect_bits(1.00146484375, 0x3c02, "halfway between one and two ulps ties even")
+    expect_bits(1.0024414062500002, 0x3c03, "round up above tie")
+    expect_bits(2049.0, 0x6800, "integer tie to even")
+    expect_bits(2051.0, 0x6802, "integer tie to even upper")
+    expect_bits(1.0006, 0x3c01, "TC39 byteConversionValues 1.0006")
+    expect_bits(1.1, 0x3c66, "TC39 byteConversionValues 1.1")
+    expect_bits(0.1, 0x2e66, "TC39 byteConversionValues 0.1")
+    expect_bits(0.5, 0x3800, "half")
+    expect_bits(0.50000001, 0x3800, "just above half")
+}
+
+test "overflow boundary is 65520" {
+    expect_bits(65519.99999999999, F16_MAX_FINITE_BITS, "below overflow tie")
+    expect_bits(65520.0, F16_POSITIVE_INFINITY_BITS, "overflow tie to even")
+    expect_bits(65520.00000000001, F16_POSITIVE_INFINITY_BITS, "above overflow tie")
+    expect_bits(65536.0, F16_POSITIVE_INFINITY_BITS, "next binary16 exponent")
+    expect_bits(1.0 / 0.0, F16_POSITIVE_INFINITY_BITS, "+Infinity")
+    expect_bits(-1.0 / 0.0, F16_NEGATIVE_INFINITY_BITS, "-Infinity")
+}
+
+test "all finite binary16 values round trip exactly" {
+    let mut bits: i64 = 0
+    while bits <= 0x7bff {
+        let encoded = bits as u16
+        expect_round_trip(encoded, "positive finite")
+        expect_round_trip((encoded | 0x8000) as u16, "negative finite")
+        bits += 1
+    }
+    expect_round_trip(F16_POSITIVE_INFINITY_BITS, "positive infinity")
+    expect_round_trip(F16_NEGATIVE_INFINITY_BITS, "negative infinity")
+}
+
+test "NaN payload and quietness survive the bit-domain conversions" {
+    let quiet_nan: u64 = 0x7ff8000000000000
+    let quiet16 = f64_bits_to_f16_bits(quiet_nan)
+    assert_eq(quiet16 & 0x7c00, 0x7c00)
+    assert_msg((quiet16 & 0x0200) != 0, "quiet bit is preserved")
+    assert_msg(f16_is_nan_bits(quiet16), "quiet NaN remains NaN")
+    let quiet_round_trip = f16_bits_to_f64_bits(quiet16)
+    assert_msg((quiet_round_trip & 0x0008000000000000) != 0, "quiet bit maps to binary64")
+
+    let signaling_nan: u64 = 0x7ff0000000000001
+    let signaling16 = f64_bits_to_f16_bits(signaling_nan)
+    assert_msg(f16_is_nan_bits(signaling16), "signaling NaN remains NaN")
+    assert_eq(signaling16 & 0x0200, 0)
+    let signaling_round_trip = f16_bits_to_f64_bits(signaling16)
+    assert_eq(signaling_round_trip & 0x0008000000000000, 0)
+    assert_msg(is_nan(f64_from_bits(signaling_round_trip)), "signaling NaN is still NaN")
+
+    let negative_nan: u64 = 0xfff8000000000042
+    let negative_payload = f64_bits_to_f16_bits(negative_nan)
+    assert_eq(negative_payload & 0x8000, 0x8000)
+    assert_eq(negative_payload & 0x03ff, 0x0200)
+}
+
+test "Math.f16round matches binary64 to binary16 to binary64" {
+    assert_eq(f16round(1.0006), 1.0009765625)
+    assert_eq(f16round(-0.0), -0.0)
+    assert_msg(min_f64(f16round(-0.0), 0.0) == -0.0, "f16round preserves -0")
+    assert_eq(f16round(65504.0), 65504.0)
+    assert_msg(is_inf(f16round(65520.0)), "f16round overflow")
+    assert_msg(is_nan(f16round(0.0 / 0.0)), "f16round NaN")
+    let expected_bits: u64 = 0x3ff0040000000000
+    assert_eq(f64_bits(f16round(1.0006)), expected_bits)
+}
