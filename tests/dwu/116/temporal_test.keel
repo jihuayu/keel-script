@@ -15,6 +15,13 @@ fn hours_unit() -> DurationUnit {
     }
 }
 
+fn minutes_unit() -> DurationUnit {
+    return parse_duration_unit("minutes") catch |_| {
+        assert_msg(false, "minutes is a valid duration unit")
+        return DurationUnit.Minute
+    }
+}
+
 fn test_instant_exactness() -> void {
     let positive = Instant.from_string("2024-01-01T00:00:00.123456789+05:30") catch |err| {
         assert_msg(false, "positive instant: " ++ err.format())
@@ -393,6 +400,71 @@ fn test_maximum_instant() -> void {
     )
 }
 
+fn test_half_rounding_ties() -> void {
+    let time = PlainTime.from_string("01:30") catch |err| {
+        assert_msg(false, "tie fixture: " ++ err.format())
+        return
+    }
+    let floor = time.round_with("hour", RoundingMode.HalfFloor) catch |err| {
+        assert_msg(false, "half-floor tie: " ++ err.format())
+        return
+    }
+    assert_eq(floor.to_string(), "01:00:00")
+    let ceil = time.round_with("hour", RoundingMode.HalfCeil) catch |err| {
+        assert_msg(false, "half-ceil tie: " ++ err.format())
+        return
+    }
+    assert_eq(ceil.to_string(), "02:00:00")
+
+    let negative = Duration.from_string("-PT1H30M") catch |err| {
+        assert_msg(false, "negative tie fixture: " ++ err.format())
+        return
+    }
+    let truncated = negative.round_with("hour", RoundingMode.HalfTrunc) catch |err| {
+        assert_msg(false, "negative half-trunc: " ++ err.format())
+        return
+    }
+    assert_eq(truncated.to_string(), "-PT1H")
+    let expanded = negative.round_with("hour", RoundingMode.HalfExpand) catch |err| {
+        assert_msg(false, "negative half-expand: " ++ err.format())
+        return
+    }
+    assert_eq(expanded.to_string(), "-PT2H")
+}
+
+fn test_duration_grammar() -> void {
+    match Duration.from_string("P1D2D") {
+        Ok(_) => assert_msg(false, "duplicate day components must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.InvalidDuration),
+    }
+    match Duration.from_string("PT1M2H") {
+        Ok(_) => assert_msg(false, "time components must stay ordered"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.InvalidDuration),
+    }
+    match Duration.from_string("P1DT") {
+        Ok(_) => assert_msg(false, "a trailing T must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.InvalidDuration),
+    }
+}
+
+fn test_plain_time_difference_units() -> void {
+    let start = PlainTime.from_string("00:00") catch |_| {
+        assert_msg(false, "plain-time start fixture")
+        return
+    }
+    let end = PlainTime.from_string("01:30") catch |_| {
+        assert_msg(false, "plain-time end fixture")
+        return
+    }
+    let difference = start.until_with_largest(end, minutes_unit()) catch |err| {
+        assert_msg(false, "minute difference: " ++ err.format())
+        return
+    }
+    assert_eq(difference.hours, 0)
+    assert_eq(difference.minutes, 90)
+    assert_eq(difference.to_string(), "PT90M")
+}
+
 fn main() -> i64 {
     test_instant_exactness()
     println("instant exactness ok")
@@ -412,6 +484,12 @@ fn main() -> i64 {
     println("durations ok")
     test_maximum_instant()
     println("maximum instant ok")
-    println("DWU 116: 9 groups passed, 0 skipped")
+    test_half_rounding_ties()
+    println("half rounding ties ok")
+    test_duration_grammar()
+    println("duration grammar ok")
+    test_plain_time_difference_units()
+    println("plain-time difference units ok")
+    println("DWU 116: 12 groups passed, 0 skipped")
     return 0
 }

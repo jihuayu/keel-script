@@ -682,6 +682,12 @@ fn local_nanoseconds(year: i64, month: i64, day: i64,
     nanosecond as i128
 }
 
+fn fractional_nanoseconds(millisecond: i64, microsecond: i64,
+    nanosecond: i64,
+) -> i64 {
+    return millisecond * 1000000 + microsecond * 1000 + nanosecond
+}
+
 fn local_from_epoch_nanoseconds(epoch_nanoseconds: i128) -> ParsedDateTime {
     let days128 = floor_div_i128(epoch_nanoseconds, NANOS_PER_DAY)
     let within_day = floor_mod_i128(epoch_nanoseconds, NANOS_PER_DAY)
@@ -768,16 +774,30 @@ pub fn round_i128(value: i128, increment: i128,
         RoundingMode.Trunc => Ok(truncated),
         RoundingMode.Expand => Ok(if value < 0 { lower } else { upper }),
         RoundingMode.HalfFloor => {
-            Ok(if remainder * 2 >= increment { upper } else { lower })
+            Ok(if remainder * 2 > increment { upper } else { lower })
         },
         RoundingMode.HalfCeil => {
-            Ok(if remainder * 2 > increment { upper } else { lower })
+            Ok(if remainder * 2 >= increment { upper } else { lower })
         },
         RoundingMode.HalfTrunc => {
-            Ok(if remainder * 2 > increment { upper } else { lower })
+            let twice = remainder * 2
+            if twice > increment {
+                Ok(upper)
+            } else if twice < increment {
+                Ok(lower)
+            } else {
+                Ok(truncated)
+            }
         },
         RoundingMode.HalfExpand => {
-            Ok(if remainder * 2 >= increment { upper } else { lower })
+            let twice = remainder * 2
+            if twice > increment {
+                Ok(upper)
+            } else if twice < increment {
+                Ok(lower)
+            } else {
+                Ok(if value < 0 { lower } else { upper })
+            }
         },
         RoundingMode.HalfEven => {
             let twice = remainder * 2
@@ -1062,18 +1082,34 @@ fn duration_from_nanoseconds(value: i128,
         days = (remaining / NANOS_PER_DAY) as i64
         remaining -= (days as i128) * NANOS_PER_DAY
     }
-    let hours = (remaining / NANOS_PER_HOUR) as i64
-    remaining -= (hours as i128) * NANOS_PER_HOUR
-    let minutes = (remaining / NANOS_PER_MINUTE) as i64
-    remaining -= (minutes as i128) * NANOS_PER_MINUTE
-    let seconds = (remaining / NANOS_PER_SECOND) as i64
-    remaining -= (seconds as i128) * NANOS_PER_SECOND
-    let milliseconds = (remaining / NANOS_PER_MILLISECOND) as i64
-    remaining -= (milliseconds as i128) * NANOS_PER_MILLISECOND
-    let microseconds = (remaining / NANOS_PER_MICROSECOND) as i64
-    remaining -= (microseconds as i128) * NANOS_PER_MICROSECOND
+    let mut hours = 0
+    if largest_code <= 4 {
+        hours = (remaining / NANOS_PER_HOUR) as i64
+        remaining -= (hours as i128) * NANOS_PER_HOUR
+    }
+    let mut minutes = 0
+    if largest_code <= 5 {
+        minutes = (remaining / NANOS_PER_MINUTE) as i64
+        remaining -= (minutes as i128) * NANOS_PER_MINUTE
+    }
+    let mut seconds = 0
+    if largest_code <= 6 {
+        seconds = (remaining / NANOS_PER_SECOND) as i64
+        remaining -= (seconds as i128) * NANOS_PER_SECOND
+    }
+    let mut milliseconds = 0
+    if largest_code <= 7 {
+        milliseconds = (remaining / NANOS_PER_MILLISECOND) as i64
+        remaining -= (milliseconds as i128) * NANOS_PER_MILLISECOND
+    }
+    let mut microseconds = 0
+    if largest_code <= 8 {
+        microseconds = (remaining / NANOS_PER_MICROSECOND) as i64
+        remaining -= (microseconds as i128) * NANOS_PER_MICROSECOND
+    }
+    let nanoseconds = if largest_code <= 9 { remaining as i64 } else { 0 }
     return Ok(Duration.new(years, months, weeks, days, hours, minutes, seconds,
-        milliseconds, microseconds, remaining as i64,
+        milliseconds, microseconds, nanoseconds,
     ))
 }
 
@@ -1107,6 +1143,9 @@ fn parse_duration(text: String) -> Result[Duration, TemporalError] {
     let mut nanoseconds = 0
     let mut in_time = false
     let mut components = 0
+    let mut time_components = 0
+    let mut last_date_code = -1
+    let mut last_time_code = -1
     while position < size {
         if text_byte(text, position) == 84 || text_byte(text, position) == 116 {
             if in_time {
@@ -1164,6 +1203,23 @@ fn parse_duration(text: String) -> Result[Duration, TemporalError] {
         let designator = text_byte(text, position)
         position += 1
         if in_time {
+            let time_code = if designator == 72 || designator == 104 {
+                0
+            } else if designator == 77 || designator == 109 {
+                1
+            } else if designator == 83 || designator == 115 {
+                2
+            } else {
+                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                    "invalid time component designator",
+                ))
+            }
+            if time_code <= last_time_code {
+                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                    "duration time components must be unique and ordered",
+                ))
+            }
+            last_time_code = time_code
             if designator == 72 || designator == 104 {
                 if has_fraction {
                     return Err(temporal_error(TemporalErrorKind.InvalidDuration,
@@ -1181,17 +1237,33 @@ fn parse_duration(text: String) -> Result[Duration, TemporalError] {
             } else if designator == 83 || designator == 115 {
                 seconds = component * sign
                 nanoseconds = fraction * sign
-            } else {
-                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
-                    "invalid time component designator",
-                ))
             }
+            time_components += 1
         } else {
             if has_fraction {
                 return Err(temporal_error(TemporalErrorKind.InvalidDuration,
                     "fractional date components are not supported",
                 ))
             }
+            let date_code = if designator == 89 || designator == 121 {
+                0
+            } else if designator == 77 || designator == 109 {
+                1
+            } else if designator == 87 || designator == 119 {
+                2
+            } else if designator == 68 || designator == 100 {
+                3
+            } else {
+                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                    "invalid date component designator",
+                ))
+            }
+            if date_code <= last_date_code {
+                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                    "duration date components must be unique and ordered",
+                ))
+            }
+            last_date_code = date_code
             if designator == 89 || designator == 121 {
                 years = component * sign
             } else if designator == 77 || designator == 109 {
@@ -1200,10 +1272,6 @@ fn parse_duration(text: String) -> Result[Duration, TemporalError] {
                 weeks = component * sign
             } else if designator == 68 || designator == 100 {
                 days = component * sign
-            } else {
-                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
-                    "invalid date component designator",
-                ))
             }
         }
         components += 1
@@ -1211,6 +1279,11 @@ fn parse_duration(text: String) -> Result[Duration, TemporalError] {
     if components == 0 {
         return Err(temporal_error(TemporalErrorKind.InvalidDuration,
             "duration has no components",
+        ))
+    }
+    if in_time && time_components == 0 {
+        return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+            "'T' must be followed by a time component",
         ))
     }
     return Ok(Duration.new(years, months, weeks, days, hours, minutes, seconds,
@@ -2770,11 +2843,19 @@ fn resolved_local_fields(instant_nanoseconds: i128, offset_seconds: i64) -> Reso
 fn resolved_at_epoch(zone: ZoneSpec,
     instant_nanoseconds: i128,
 ) -> Result[ResolvedZoned, TemporalError] {
-    let seconds = floor_div_i128(instant_nanoseconds, NANOS_PER_SECOND) as i64
+    let checked = try checked_instant_value(instant_nanoseconds)
+    let seconds = floor_div_i128(checked, NANOS_PER_SECOND) as i64
     let offset = offset_at_spec(zone, seconds) catch |error| {
         return Err(map_zone_error(error))
     }
-    return Ok(resolved_local_fields(instant_nanoseconds, offset))
+    return Ok(resolved_local_fields(checked, offset))
+}
+
+fn checked_resolved_local_fields(instant_nanoseconds: i128,
+    offset_seconds: i64,
+) -> Result[ResolvedZoned, TemporalError] {
+    let checked = try checked_instant_value(instant_nanoseconds)
+    return Ok(resolved_local_fields(checked, offset_seconds))
 }
 
 fn resolve_local_zoned(zone: ZoneSpec,
@@ -2810,7 +2891,7 @@ fn resolve_local_zoned(zone: ZoneSpec,
         let actual = offset_at_spec(zone, candidate_epoch) catch |error| {
             return Err(map_zone_error(error))
         }
-        if has_expected && candidate_offset == expected {
+        if has_expected && candidate_offset == expected && actual == expected {
             expected_epoch = candidate_epoch
             expected_zone_offset = actual
             found_expected = true
@@ -2828,12 +2909,12 @@ fn resolve_local_zoned(zone: ZoneSpec,
         }
         let instant = (expected_epoch as i128) * NANOS_PER_SECOND +
         nanosecond as i128
-        return Ok(resolved_local_fields(instant, expected_zone_offset))
+        return checked_resolved_local_fields(instant, expected_zone_offset)
     }
     if pair.count == 1 {
         let instant = (pair.first_epoch_seconds as i128) * NANOS_PER_SECOND +
         nanosecond as i128
-        return Ok(resolved_local_fields(instant, pair.first_offset))
+        return checked_resolved_local_fields(instant, pair.first_offset)
     }
     if pair.count == 2 {
         let earlier_epoch = if pair.first_epoch_seconds < pair.second_epoch_seconds {
@@ -2855,9 +2936,9 @@ fn resolve_local_zoned(zone: ZoneSpec,
         let offset = offset_at_spec(zone, chosen) catch |error| {
             return Err(map_zone_error(error))
         }
-        return Ok(resolved_local_fields(
+        return checked_resolved_local_fields(
             (chosen as i128) * NANOS_PER_SECOND + nanosecond as i128, offset,
-        ))
+        )
     }
     if disambiguation == 3 {
         return Err(temporal_error(TemporalErrorKind.NonexistentTime,
@@ -2890,9 +2971,115 @@ fn resolve_local_zoned(zone: ZoneSpec,
     let offset = offset_at_spec(zone, chosen) catch |error| {
         return Err(map_zone_error(error))
     }
-    return Ok(resolved_local_fields(
+    return checked_resolved_local_fields(
         (chosen as i128) * NANOS_PER_SECOND + nanosecond as i128, offset,
-    ))
+    )
+}
+
+fn calendar_unit_duration(unit: DurationUnit,
+    count: i64,
+) -> Result[Duration, TemporalError] {
+    return match unit {
+        DurationUnit.Year => Ok(Duration.new(count, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+        DurationUnit.Month => Ok(Duration.new(0, count, 0, 0, 0, 0, 0, 0, 0, 0)),
+        DurationUnit.Week => Ok(Duration.new(0, 0, count, 0, 0, 0, 0, 0, 0, 0)),
+        DurationUnit.Day => Ok(Duration.new(0, 0, 0, count, 0, 0, 0, 0, 0, 0)),
+        _ => Err(temporal_error(TemporalErrorKind.InvalidUnit,
+            "a calendar unit is required",
+        )),
+    }
+}
+
+fn shift_zoned_calendar_units(start: ZonedDateTime, unit: DurationUnit,
+    count: i64,
+) -> Result[ZonedDateTime, TemporalError] {
+    return start.add(try calendar_unit_duration(unit, count))
+}
+
+fn zoned_whole_calendar_units(start: ZonedDateTime, end: ZonedDateTime,
+    unit: DurationUnit,
+) -> Result[i64, TemporalError] {
+    let difference = try start.until_with_largest(end, unit)
+    return match unit {
+        DurationUnit.Year => Ok(difference.years),
+        DurationUnit.Month => Ok(difference.years * 12 + difference.months),
+        DurationUnit.Week => Ok(difference.weeks),
+        DurationUnit.Day => Ok(difference.days),
+        _ => Err(temporal_error(TemporalErrorKind.InvalidUnit,
+            "a calendar unit is required",
+        )),
+    }
+}
+
+fn zoned_calendar_total(start: ZonedDateTime, end: ZonedDateTime,
+    unit: DurationUnit,
+) -> Result[f64, TemporalError] {
+    if end.epoch_nanoseconds == start.epoch_nanoseconds {
+        return Ok(0.0)
+    }
+    if end.epoch_nanoseconds < start.epoch_nanoseconds {
+        return Ok(- (try zoned_calendar_total(end, start, unit)))
+    }
+    let whole = try zoned_whole_calendar_units(start, end, unit)
+    let lower = try shift_zoned_calendar_units(start, unit, whole)
+    let upper = try shift_zoned_calendar_units(start, unit, whole + 1)
+    let span = upper.epoch_nanoseconds - lower.epoch_nanoseconds
+    if span <= 0 {
+        return Err(temporal_error(TemporalErrorKind.OutOfRange,
+            "zoned calendar boundary is not increasing",
+        ))
+    }
+    let remainder = end.epoch_nanoseconds - lower.epoch_nanoseconds
+    return Ok(whole as f64 + (remainder as f64) / (span as f64))
+}
+
+fn round_zoned_calendar_count(negative: bool, whole: i64,
+    remainder: i128, span: i128, mode: RoundingMode,
+) -> Result[i64, TemporalError] {
+    if remainder < 0 || remainder >= span || span <= 0 {
+        return Err(temporal_error(TemporalErrorKind.OutOfRange,
+            "zoned rounding remainder is outside the calendar unit",
+        ))
+    }
+    if remainder == 0 {
+        return Ok(if negative { -whole } else { whole })
+    }
+    let toward_zero = if negative { -whole } else { whole }
+    let away = if negative { - (whole + 1) } else { whole + 1 }
+    let twice = remainder * 2
+    return Ok(match mode {
+        RoundingMode.Floor => if negative { away } else { toward_zero },
+        RoundingMode.Ceil => if negative { toward_zero } else { away },
+        RoundingMode.Trunc => toward_zero,
+        RoundingMode.Expand => away,
+        RoundingMode.HalfFloor => {
+            if twice > span { away }
+            else if twice < span { toward_zero }
+            else if negative { away } else { toward_zero }
+        },
+        RoundingMode.HalfCeil => {
+            if twice > span { away }
+            else if twice < span { toward_zero }
+            else if negative { toward_zero } else { away }
+        },
+        RoundingMode.HalfTrunc => {
+            if twice > span { away } else { toward_zero }
+        },
+        RoundingMode.HalfExpand => {
+            if twice < span { toward_zero } else { away }
+        },
+        RoundingMode.HalfEven => {
+            if twice > span {
+                away
+            } else if twice < span {
+                toward_zero
+            } else if whole % 2 == 0 {
+                toward_zero
+            } else {
+                away
+            }
+        },
+    })
 }
 
 impl ZonedDateTime {
@@ -2978,7 +3165,9 @@ impl ZonedDateTime {
         let resolved = try resolve_local_zoned(spec, LocalResolveRequest {
             year: date_time.year, month: date_time.month, day: date_time.day,
             hour: date_time.hour, minute: date_time.minute, second: date_time.second,
-            nanosecond: date_time.nanosecond,
+            nanosecond: fractional_nanoseconds(date_time.millisecond,
+                date_time.microsecond, date_time.nanosecond,
+            ),
             disambiguation: disambiguation_code(disambiguation),
             has_expected: 0, expected_offset: 0,
         },
@@ -3098,7 +3287,9 @@ impl ZonedDateTime {
                 year: local_result.year, month: local_result.month,
                 day: local_result.day, hour: local_result.hour,
                 minute: local_result.minute, second: local_result.second,
-                nanosecond: local_result.nanosecond,
+                nanosecond: fractional_nanoseconds(local_result.millisecond,
+                    local_result.microsecond, local_result.nanosecond,
+                ),
                 disambiguation: disambiguation_code(disambiguation),
                 has_expected: 0, expected_offset: 0,
             },
@@ -3142,7 +3333,6 @@ impl ZonedDateTime {
     pub fn until_with_largest(self, other: ZonedDateTime,
         largest: DurationUnit,
     ) -> Result[Duration, TemporalError] {
-        let largest_code = duration_unit_code(largest)
         if !unit_is_calendar(largest) {
             return duration_from_nanoseconds(other.epoch_nanoseconds -
                 self.epoch_nanoseconds, largest,
@@ -3154,35 +3344,22 @@ impl ZonedDateTime {
         if other.epoch_nanoseconds < self.epoch_nanoseconds {
             return Ok((try other.until_with_largest(self, largest)).negated())
         }
-        if largest_code == 0 || largest_code == 1 {
-            let plain = try self.to_plain_date_time().until_with_largest(
-                other.to_plain_date_time(), largest,
-            )
-            return Ok(plain)
-        }
-        let mut days = days_between(self.year, self.month, self.day,
-            other.year, other.month, other.day,
-        )
-        let self_nanos = self.hour * 3600 + self.minute * 60 + self.second
-        let other_nanos = other.hour * 3600 + other.minute * 60 + other.second
-        if other_nanos < self_nanos {
-            days -= 1
-        }
-        if days < 0 {
-            days = 0
-        }
         let zone = zone_from_zoned(self)
+        let mut date_part = try date_until_duration(self.to_plain_date(),
+            other.to_plain_date(), largest,
+        )
         let mut candidate = self
-        let mut guard = 0
-        while guard < 8 {
+        if duration_has_calendar_fields(date_part) {
             let local = self.to_plain_date_time()
             let shifted = try local.add_with_overflow(
-                Duration.new(0, 0, 0, days, 0, 0, 0, 0, 0, 0), Overflow.Constrain,
+                date_part, Overflow.Constrain,
             )
             let resolved = try resolve_local_zoned(zone, LocalResolveRequest {
                 year: shifted.year, month: shifted.month, day: shifted.day,
                 hour: shifted.hour, minute: shifted.minute, second: shifted.second,
-                nanosecond: shifted.nanosecond,
+                nanosecond: fractional_nanoseconds(shifted.millisecond,
+                    shifted.microsecond, shifted.nanosecond,
+                ),
                 disambiguation: disambiguation_code(Disambiguation.Compatible),
                 has_expected: 0, expected_offset: 0,
             },
@@ -3198,22 +3375,69 @@ impl ZonedDateTime {
                 fixed_offset_seconds: self.fixed_offset_seconds,
                 calendar: self.calendar,
             }
-            if candidate.epoch_nanoseconds <= other.epoch_nanoseconds {
-                break
+            if candidate.epoch_nanoseconds > other.epoch_nanoseconds {
+                let adjusted_date = add_days(candidate.year, candidate.month,
+                    candidate.day, -1,
+                ) orelse {
+                    return Err(temporal_error(TemporalErrorKind.OutOfRange,
+                        "zoned difference is outside the supported range",
+                    ))
+                }
+                date_part = try date_until_duration(self.to_plain_date(),
+                    PlainDate {
+                        year: adjusted_date.year, month: adjusted_date.month,
+                        day: adjusted_date.day, calendar: self.calendar,
+                    },
+                    largest,
+                )
+                if duration_has_calendar_fields(date_part) {
+                    let adjusted_shifted = try local.add_with_overflow(
+                        date_part, Overflow.Constrain,
+                    )
+                    let adjusted_resolved = try resolve_local_zoned(zone,
+                        LocalResolveRequest {
+                            year: adjusted_shifted.year,
+                            month: adjusted_shifted.month,
+                            day: adjusted_shifted.day,
+                            hour: adjusted_shifted.hour,
+                            minute: adjusted_shifted.minute,
+                            second: adjusted_shifted.second,
+                            nanosecond: fractional_nanoseconds(
+                                adjusted_shifted.millisecond,
+                                adjusted_shifted.microsecond,
+                                adjusted_shifted.nanosecond,
+                            ),
+                            disambiguation: disambiguation_code(
+                                Disambiguation.Compatible,
+                            ),
+                            has_expected: 0, expected_offset: 0,
+                        },
+                    )
+                    candidate = ZonedDateTime {
+                        year: adjusted_resolved.year,
+                        month: adjusted_resolved.month,
+                        day: adjusted_resolved.day,
+                        hour: adjusted_resolved.hour,
+                        minute: adjusted_resolved.minute,
+                        second: adjusted_resolved.second,
+                        millisecond: adjusted_resolved.millisecond,
+                        microsecond: adjusted_resolved.microsecond,
+                        nanosecond: adjusted_resolved.nanosecond,
+                        epoch_nanoseconds: adjusted_resolved.epoch_nanoseconds,
+                        offset_seconds: adjusted_resolved.offset_seconds,
+                        time_zone: self.time_zone, zone_code: self.zone_code,
+                        fixed_offset_seconds: self.fixed_offset_seconds,
+                        calendar: self.calendar,
+                    }
+                } else {
+                    candidate = self
+                }
             }
-            days -= 1
-            guard += 1
         }
         let remainder = other.epoch_nanoseconds - candidate.epoch_nanoseconds
         let time_part = try duration_from_nanoseconds(remainder, DurationUnit.Hour)
-        if largest_code == 2 {
-            return Ok(Duration.new(0, 0, days / 7, days % 7,
-                time_part.hours, time_part.minutes, time_part.seconds,
-                time_part.milliseconds, time_part.microseconds,
-                time_part.nanoseconds,
-            ))
-        }
-        return Ok(Duration.new(0, 0, 0, days, time_part.hours,
+        return Ok(Duration.new(date_part.years, date_part.months,
+            date_part.weeks, date_part.days, time_part.hours,
             time_part.minutes, time_part.seconds, time_part.milliseconds,
             time_part.microseconds, time_part.nanoseconds,
         ))
@@ -3241,13 +3465,24 @@ impl ZonedDateTime {
             smallest_unit, mode,
         )
         let zone = zone_from_zoned(self)
+        let nominal_seconds = local_seconds(rounded_local.year,
+            rounded_local.month, rounded_local.day, rounded_local.hour,
+            rounded_local.minute, rounded_local.second,
+        )
+        let preferred_epoch = nominal_seconds - self.offset_seconds as i128
+        let actual_offset = offset_at_spec(zone, preferred_epoch as i64) catch |error| {
+            return Err(map_zone_error(error))
+        }
+        let has_expected = if actual_offset == self.offset_seconds { 1 } else { 0 }
         let resolved = try resolve_local_zoned(zone, LocalResolveRequest {
             year: rounded_local.year, month: rounded_local.month,
             day: rounded_local.day, hour: rounded_local.hour,
             minute: rounded_local.minute, second: rounded_local.second,
-            nanosecond: rounded_local.nanosecond,
+            nanosecond: fractional_nanoseconds(rounded_local.millisecond,
+                rounded_local.microsecond, rounded_local.nanosecond,
+            ),
             disambiguation: disambiguation_code(Disambiguation.Compatible),
-            has_expected: 0, expected_offset: 0,
+            has_expected: has_expected, expected_offset: self.offset_seconds,
         },
         )
         return Ok(ZonedDateTime {
@@ -3332,6 +3567,9 @@ impl Duration {
         start: ZonedDateTime,
     ) -> Result[f64, TemporalError] {
         let end = try start.add(self)
+        if unit_is_calendar(unit) {
+            return zoned_calendar_total(start, end, unit)
+        }
         let elapsed = end.epoch_nanoseconds - start.epoch_nanoseconds
         let increment = try duration_unit_nanoseconds(unit)
         return Ok((elapsed as f64) / (increment as f64))
@@ -3342,6 +3580,16 @@ impl Duration {
     ) -> Result[i128, TemporalError] {
         let parsed = try parse_duration_unit(unit)
         let end = try start.add(self)
+        if unit_is_calendar(parsed) {
+            if end.epoch_nanoseconds == start.epoch_nanoseconds {
+                return Ok(0)
+            }
+            if end.epoch_nanoseconds < start.epoch_nanoseconds {
+                let whole = try zoned_whole_calendar_units(end, start, parsed)
+                return Ok(- (whole as i128))
+            }
+            return Ok((try zoned_whole_calendar_units(start, end, parsed)) as i128)
+        }
         let elapsed = end.epoch_nanoseconds - start.epoch_nanoseconds
         let increment = try duration_unit_nanoseconds(parsed)
         return Ok(elapsed / increment)
@@ -3352,6 +3600,24 @@ impl Duration {
     ) -> Result[Duration, TemporalError] {
         let unit = try parse_duration_unit(smallest_unit)
         let end = try start.add(self)
+        if unit_is_calendar(unit) {
+            if end.epoch_nanoseconds == start.epoch_nanoseconds {
+                return Ok(Duration.zero())
+            }
+            let negative = end.epoch_nanoseconds < start.epoch_nanoseconds
+            let base = if negative { end } else { start }
+            let target = if negative { start } else { end }
+            let whole = try zoned_whole_calendar_units(base, target, unit)
+            let lower = try shift_zoned_calendar_units(base, unit, whole)
+            let upper = try shift_zoned_calendar_units(base, unit, whole + 1)
+            let span = upper.epoch_nanoseconds - lower.epoch_nanoseconds
+            let remainder = target.epoch_nanoseconds - lower.epoch_nanoseconds
+            let count = try round_zoned_calendar_count(
+                negative, whole, remainder, span, mode,
+            )
+            let rounded_end = try shift_zoned_calendar_units(start, unit, count)
+            return start.until_with_largest(rounded_end, unit)
+        }
         let elapsed = end.epoch_nanoseconds - start.epoch_nanoseconds
         let increment = try duration_unit_nanoseconds(unit)
         let rounded = try round_i128(elapsed, increment, mode)
