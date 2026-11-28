@@ -96,6 +96,14 @@ pub struct AccessorPair {
     pub setter: ScriptValue,
 }
 
+pub struct PropertyDescriptor {
+    pub attrs: u8,
+    pub attr_mask: u8,
+    pub value: Option[ScriptValue],
+    pub getter: Option[ScriptValue],
+    pub setter: Option[ScriptValue],
+}
+
 pub struct HeapObject {
     pub alive: u8,
     pub gc_mark: u8,
@@ -577,7 +585,7 @@ impl Realm {
     }
 
     pub fn define_accessor(self, obj_id: u32, key: u32, getter: ScriptValue, setter: ScriptValue) -> Result[void, ScriptError] {
-        let mut obj = self.get_object(obj_id) orelse {
+        let obj = self.get_object(obj_id) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
         }
         if let Some(existing) = self.shapes.find_prop(obj.shape_id, key) {
@@ -589,23 +597,70 @@ impl Realm {
                 let _ = obj.accessors.set(acc_idx, AccessorPair { getter: next_get, setter: next_set })
                 return Ok(void)
             }
-            let acc_idx = obj.accessors.len()
-            obj.accessors.push(AccessorPair { getter: getter, setter: setter })
-            let _ = obj.slots.set(existing.slot as i64, ScriptValue.from_i64(acc_idx))
-            obj.shape_id = self.shapes.fork_update_attrs(obj.shape_id, key, PROP_ACCESSOR | PROP_ENUMERABLE | PROP_CONFIGURABLE)
-            self.update_object(obj_id, obj)
-            return Ok(void)
         }
-        if (obj.flags & OBJ_EXTENSIBLE) == 0 {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot define accessor on non-extensible object"))
-        }
-        let acc_idx = obj.accessors.len()
-        obj.accessors.push(AccessorPair { getter: getter, setter: setter })
-        let next_shape = self.shapes.transition_add(obj.shape_id, key, PROP_ACCESSOR | PROP_ENUMERABLE | PROP_CONFIGURABLE)
-        obj.slots.push(ScriptValue.from_i64(acc_idx))
-        obj.shape_id = next_shape
-        self.update_object(obj_id, obj)
+        return self.add_accessor(obj_id, obj, key, AccessorPair { getter: getter, setter: setter },
+            PROP_ACCESSOR | PROP_ENUMERABLE | PROP_CONFIGURABLE)
+    }
+
+    fn add_accessor(self, obj_id: u32, obj: HeapObject, key: u32, pair: AccessorPair, attrs: u8) -> Result[void, ScriptError] {
+        try self.define_own_prop(obj_id, key, ScriptValue.from_i64(obj.accessors.len()), attrs)
+        obj.accessors.push(pair)
         return Ok(void)
+    }
+
+    pub fn define_property(self, obj_id: u32, key: u32, desc: PropertyDescriptor) -> Result[void, ScriptError] {
+        let obj = self.get_object(obj_id) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
+        }
+        let mut accessor = false
+        if let Some(_) = desc.getter { accessor = true }
+        if let Some(_) = desc.setter { accessor = true }
+        let mut data = (desc.attr_mask & PROP_WRITABLE) != 0
+        if let Some(_) = desc.value { data = true }
+        if accessor && data {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot mix data and accessor descriptors"))
+        }
+        let existing = self.shapes.find_prop(obj.shape_id, key)
+        let mut old_attrs: u8 = 0
+        let mut old_value = ScriptValue.undefined()
+        if let Some(prop) = existing {
+            old_attrs = prop.attrs
+            if (obj.flags & OBJ_SEALED) != 0 { old_attrs &= ~PROP_CONFIGURABLE }
+            old_value = obj.slots.iter_get(prop.slot as i64)
+            if !accessor && !data { accessor = (old_attrs & PROP_ACCESSOR) != 0 }
+        }
+        let was_accessor = (old_attrs & PROP_ACCESSOR) != 0
+        let mut attrs = (old_attrs & ~desc.attr_mask) | desc.attrs
+        attrs = if accessor { (attrs | PROP_ACCESSOR) & ~PROP_WRITABLE } else { attrs & ~PROP_ACCESSOR }
+        let locked = match existing { Some(_) => (old_attrs & PROP_CONFIGURABLE) == 0, None => false }
+        let invalid = ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot redefine a non-configurable property")
+        if locked && ((attrs ^ old_attrs) & (PROP_CONFIGURABLE | PROP_ENUMERABLE | PROP_ACCESSOR)) != 0 {
+            return Err(invalid)
+        }
+
+        if accessor {
+            let mut pair = AccessorPair { getter: ScriptValue.undefined(), setter: ScriptValue.undefined() }
+            if was_accessor { pair = obj.accessors.iter_get(old_value.payload) }
+            let getter = desc.getter orelse pair.getter
+            let setter = desc.setter orelse pair.setter
+            if locked && (!pair.getter.same_value(getter) || !pair.setter.same_value(setter)) {
+                return Err(invalid)
+            }
+            pair = AccessorPair { getter: getter, setter: setter }
+            if was_accessor {
+                try self.define_own_prop(obj_id, key, old_value, attrs)
+                let _ = obj.accessors.set(old_value.payload, pair)
+                return Ok(void)
+            }
+            return self.add_accessor(obj_id, obj, key, pair, attrs)
+        }
+
+        let value = desc.value orelse (if was_accessor { ScriptValue.undefined() } else { old_value })
+        if locked && (old_attrs & PROP_WRITABLE) == 0 &&
+            ((attrs & PROP_WRITABLE) != 0 || !value.same_value(old_value)) {
+            return Err(invalid)
+        }
+        return self.define_own_prop(obj_id, key, value, attrs)
     }
 
     pub fn register_module_owned(self, module: ScriptModule, owns: bool) -> Result[u32, ScriptError] {

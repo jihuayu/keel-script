@@ -24,7 +24,7 @@ import x.script.{
     ITER_ARRAY_ENTRIES, ITER_ARRAY_KEYS, ITER_ARRAY_VALUES, ITER_GENERATOR,
     ITER_HELPER_CONCAT, ITER_HELPER_DROP, ITER_HELPER_FILTER, ITER_HELPER_MAP, ITER_HELPER_TAKE,
     ITER_MAP_ENTRIES, ITER_MAP_KEYS, ITER_MAP_VALUES, ITER_SET_VALUES, ITER_STRING_CHARS,
-    OBJ_EXTENSIBLE, OBJ_FROZEN, OBJ_SEALED,
+    OBJ_EXTENSIBLE, OBJ_FROZEN, OBJ_SEALED, PropertyDescriptor,
     PROMISE_FULFILLED, PROMISE_PENDING, PROMISE_REJECTED,
     PROP_ACCESSOR, PROP_CONFIGURABLE, PROP_DEFAULT, PROP_ENUMERABLE, PROP_METHOD, PROP_WRITABLE,
     SYM_ASYNC_DISPOSE, SYM_ASYNC_ITERATOR, SYM_DISPOSE, SYM_HAS_INSTANCE, SYM_ITERATOR,
@@ -1354,6 +1354,50 @@ fn indexed_property_count(vm: RegisterVm, val: ScriptValue) -> i64 {
     return 0
 }
 
+fn read_descriptor_field(vm: RegisterVm, desc: ScriptValue, key: u32) -> Result[Option[ScriptValue], ScriptError] {
+    if !(try has_property_js(vm, desc.obj_id(), key)) { return Ok(None) }
+    let value = try vm.get_prop_fast_or_slow(desc, key, -1)
+    vm.realm.pinned_roots.push(value)
+    return Ok(Some(value))
+}
+
+fn read_property_descriptor(vm: RegisterVm, desc: ScriptValue) -> Result[PropertyDescriptor, ScriptError] {
+    if !desc.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Property descriptor must be an object"))
+    }
+    let roots = vm.realm.pinned_roots
+    let base = roots.len()
+    defer { while roots.len() > base { let _ = roots.pop() } }
+    let mut attrs: u8 = 0
+    let mut mask: u8 = 0
+    if let Some(value) = try read_descriptor_field(vm, desc, vm.realm.atoms.intern("enumerable")) {
+        mask |= PROP_ENUMERABLE
+        if vm.lang.is_truthy(vm.realm, value) { attrs |= PROP_ENUMERABLE }
+    }
+    if let Some(value) = try read_descriptor_field(vm, desc, vm.realm.atoms.intern("configurable")) {
+        mask |= PROP_CONFIGURABLE
+        if vm.lang.is_truthy(vm.realm, value) { attrs |= PROP_CONFIGURABLE }
+    }
+    let value = try read_descriptor_field(vm, desc, ATOM_VALUE)
+    if let Some(writable) = try read_descriptor_field(vm, desc, vm.realm.atoms.intern("writable")) {
+        mask |= PROP_WRITABLE
+        if vm.lang.is_truthy(vm.realm, writable) { attrs |= PROP_WRITABLE }
+    }
+    let getter = try read_descriptor_field(vm, desc, vm.realm.atoms.intern("get"))
+    if let Some(getter_fn) = getter {
+        if !getter_fn.is_undefined() && !is_callable_obj(vm.realm, getter_fn) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Property getter must be callable"))
+        }
+    }
+    let setter = try read_descriptor_field(vm, desc, vm.realm.atoms.intern("set"))
+    if let Some(setter_fn) = setter {
+        if !setter_fn.is_undefined() && !is_callable_obj(vm.realm, setter_fn) {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Property setter must be callable"))
+        }
+    }
+    return Ok(PropertyDescriptor { attrs: attrs, attr_mask: mask, value: value, getter: getter, setter: setter })
+}
+
 fn dispatch_object_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     let a0 = arg_at(args, 0)
     if bid == BI_OBJECT_CTOR {
@@ -1516,25 +1560,9 @@ fn dispatch_object_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
     }
     if bid == BI_OBJECT_DEFINE_PROP {
         if !a0.is_object() { return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Object.defineProperty called on non-object")) }
-        if (vm.realm.objects.iter_get(a0.obj_id() as i64).flags & OBJ_FROZEN) != 0 {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot redefine a frozen property"))
-        }
-        let pk = try sem.to_prop_key(vm, arg_at(args, 1))
-        let desc = arg_at(args, 2)
-        if desc.is_object() {
-            let get_fn = try vm.get_prop_fast_or_slow(desc, vm.realm.atoms.intern("get"), -1)
-            let set_fn = try vm.get_prop_fast_or_slow(desc, vm.realm.atoms.intern("set"), -1)
-            if !get_fn.is_undefined() || !set_fn.is_undefined() {
-                try vm.realm.define_accessor(a0.obj_id(), pk, get_fn, set_fn)
-                return Ok(a0)
-            }
-            let val = try vm.get_prop_fast_or_slow(desc, ATOM_VALUE, -1)
-            let mut attrs: u8 = 0
-            if sem.is_truthy(vm.realm, try vm.get_prop_fast_or_slow(desc, vm.realm.atoms.intern("writable"), -1)) { attrs |= PROP_WRITABLE }
-            if sem.is_truthy(vm.realm, try vm.get_prop_fast_or_slow(desc, vm.realm.atoms.intern("enumerable"), -1)) { attrs |= PROP_ENUMERABLE }
-            if sem.is_truthy(vm.realm, try vm.get_prop_fast_or_slow(desc, vm.realm.atoms.intern("configurable"), -1)) { attrs |= PROP_CONFIGURABLE }
-            try vm.realm.define_own_prop(a0.obj_id(), pk, val, attrs)
-        }
+        let key = try sem.to_prop_key(vm, arg_at(args, 1))
+        let desc = try read_property_descriptor(vm, arg_at(args, 2))
+        try vm.realm.define_property(a0.obj_id(), key, desc)
         return Ok(a0)
     }
     if bid == BI_OBJECT_GROUP_BY {
