@@ -17,10 +17,12 @@ Compiler resolution is:
 4. `keelc` on `PATH`.
 
 The implementation imports `std.unicode.properties` for Unicode 16.0.0
-code-point ranges, aliases, and properties of strings. When that package is
-not yet present in this worktree, the runner uses the verified reference tree
-at `/tmp/keel-wt-w3-038`. Override it with `KEEL_UNICODE16_STDLIB`
-(a standard-library directory) or `KEEL_UNICODE16_REPO` (a repository root).
+code-point ranges, aliases, and properties of strings. The runner tries the
+compiler's normal library resolution first. If the compiler cannot resolve
+the package, the runner retries with the reference tree at
+`/tmp/keel-wt-w3-038`. Set `KEEL_UNICODE16_STDLIB` (a standard-library
+directory) or `KEEL_UNICODE16_REPO` (a repository root) to select a different
+fallback.
 
 The runner creates a private scratch directory, uses it for the compiler
 cache and temporary files, and removes it on exit. It also verifies that the

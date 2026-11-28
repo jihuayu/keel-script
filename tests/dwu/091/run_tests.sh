@@ -25,6 +25,9 @@ if [[ ! -x "$compiler" ]]; then
         exit 1
     fi
 fi
+if [[ "$compiler" != /* ]]; then
+    compiler="$PWD/$compiler"
+fi
 
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/kscript-dwu-091.XXXXXX")"
 cleanup() {
@@ -35,42 +38,52 @@ trap cleanup EXIT HUP INT TERM
 export TMPDIR="$scratch/tmp"
 mkdir -p "$TMPDIR"
 
-reference_std=""
-if [[ -n "${KEEL_UNICODE16_STDLIB:-}" &&
-    -f "$KEEL_UNICODE16_STDLIB/unicode/properties/properties.keel" ]]; then
-    reference_std="$KEEL_UNICODE16_STDLIB"
-elif [[ -n "${KEEL_UNICODE16_REPO:-}" &&
-    -f "$KEEL_UNICODE16_REPO/std/unicode/properties/properties.keel" ]]; then
-    reference_std="$KEEL_UNICODE16_REPO/std"
-elif [[ -f /tmp/keel-wt-w3-038/std/unicode/properties/properties.keel ]]; then
-    reference_std=/tmp/keel-wt-w3-038/std
-fi
+invocation_dir="$PWD"
+cd "$root"
+before="$(git status --porcelain --untracked-files=all -- src/regexp/v_sets tests/dwu/091)"
+test_file=tests/dwu/091/v_sets_test.keel
 
-if [[ ! -f "$root/std/unicode/properties/properties.keel" ]]; then
-    if [[ -z "$reference_std" ]]; then
-        printf 'error: std.unicode.properties is unavailable\n' >&2
-        printf 'set KEEL_UNICODE16_STDLIB or KEEL_UNICODE16_REPO\n' >&2
-        exit 1
+echo "==> Checking formatting"
+"$compiler" fmt --check src/regexp/v_sets "$test_file"
+
+echo "==> Running /v class-set tests"
+if "$compiler" test "$test_file" 2>"$scratch/test.stderr"; then
+    cat "$scratch/test.stderr" >&2
+else
+    status=$?
+    if [[ $(<"$scratch/test.stderr") != *'cannot resolve imported module `std.unicode.properties`'* ]]; then
+        cat "$scratch/test.stderr" >&2
+        exit "$status"
     fi
+
+    reference_std="$(
+        cd "$invocation_dir"
+        if [[ -n "${KEEL_UNICODE16_STDLIB:-}" &&
+            -f "$KEEL_UNICODE16_STDLIB/unicode/properties/properties.keel" ]]; then
+            cd "$KEEL_UNICODE16_STDLIB" && pwd -P
+        elif [[ -n "${KEEL_UNICODE16_REPO:-}" &&
+            -f "$KEEL_UNICODE16_REPO/std/unicode/properties/properties.keel" ]]; then
+            cd "$KEEL_UNICODE16_REPO/std" && pwd -P
+        elif [[ -f /tmp/keel-wt-w3-038/std/unicode/properties/properties.keel ]]; then
+            printf '%s\n' /tmp/keel-wt-w3-038/std
+        fi
+    )"
+    if [[ -z "$reference_std" ]]; then
+        cat "$scratch/test.stderr" >&2
+        printf 'set KEEL_UNICODE16_STDLIB or KEEL_UNICODE16_REPO\n' >&2
+        exit "$status"
+    fi
+
+    echo "==> Retrying with Unicode standard library at $reference_std"
     mkdir -p "$scratch/tool/bin"
     cp "$compiler" "$scratch/tool/bin/keelc"
     ln -s "$reference_std" "$scratch/tool/std"
     compiler="$scratch/tool/bin/keelc"
+    "$compiler" test "$test_file"
 fi
 
-cd "$root"
-before="$(git status --porcelain --untracked-files=all -- src/regexp/v_sets tests/dwu/091)"
-
-echo "==> Checking formatting"
-"$compiler" fmt --check \
-    src/regexp/v_sets \
-    tests/dwu/091/v_sets_test.keel
-
-echo "==> Running /v class-set tests"
-"$compiler" test tests/dwu/091/v_sets_test.keel
-
 echo "==> Running /v class-set tests (--sanitize=mem)"
-"$compiler" test --sanitize=mem tests/dwu/091/v_sets_test.keel
+"$compiler" test --sanitize=mem "$test_file"
 
 after="$(git status --porcelain --untracked-files=all -- src/regexp/v_sets tests/dwu/091)"
 if [[ "$before" != "$after" ]]; then
