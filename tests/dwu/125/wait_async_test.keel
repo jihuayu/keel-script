@@ -284,6 +284,42 @@ test "waitAsync resolves from a real notifying agent and schedules one microtask
     assert_msg(block.release(99) == 0, "notify test block release")
 }
 
+test "waitAsync completion IDs are unique across blocks sharing a queue" {
+    let first = must_block(4)
+    defer { let _ = first.release(1) }
+    let second = must_block(4)
+    defer { let _ = second.release(2) }
+    let queue = WaitAsyncMicrotaskQueue.create()
+    defer queue.destroy()
+    let first_view = view_on_buffer(first.buffer(1), 1)
+    let second_view = view_on_buffer(second.buffer(2), 1)
+    let zero = AtomicsValue.integer(0)
+    let forever = AtomicsValue.undefined()
+    let a = must_promise(wait_async(first_view, 0, zero, forever, queue), "first promise")
+    defer a.destroy()
+    let b = must_promise(wait_async(second_view, 0, zero, forever, queue), "second promise")
+    defer b.destroy()
+
+    assert_msg(a.id() != b.id(), "promise IDs must distinguish blocks on one queue")
+    for view in [first_view, second_view] {
+        match Atomics.notify(view, zero, AtomicsValue.integer(1)) {
+            Ok(woken) => assert_eq(woken, 1),
+            Err(error) => assert_msg(false, error.format()),
+        }
+    }
+    expect_fulfilled(a.poll(), WaitAsyncValue.Ok, "first notified promise")
+    expect_fulfilled(b.poll(), WaitAsyncValue.Ok, "second notified promise")
+
+    let jobs = queue.drain()
+    defer jobs.destroy()
+    assert_eq(jobs.len(), 2)
+    let first_id = jobs.iter_get(0).promise_id
+    let second_id = jobs.iter_get(1).promise_id
+    assert_msg((first_id == a.id() && second_id == b.id()) ||
+        (first_id == b.id() && second_id == a.id()), "completion IDs match their promises",
+    )
+}
+
 test "waitAsync timeout settles asynchronously and removes its waiter" {
     let block = must_block(16)
     defer {

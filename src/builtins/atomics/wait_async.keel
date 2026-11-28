@@ -52,13 +52,19 @@ pub struct WaitAsyncCompletion {
 /// returns the settled records in settlement order and empties the queue.
 pub struct WaitAsyncMicrotaskQueue {
     jobs: Mutex[Vec[WaitAsyncCompletion]],
+    next_id: Mutex[i64],
 }
 
 impl WaitAsyncMicrotaskQueue {
     pub fn create() -> WaitAsyncMicrotaskQueue {
         return WaitAsyncMicrotaskQueue {
             jobs: Mutex[Vec[WaitAsyncCompletion]].create(Vec[WaitAsyncCompletion].new()),
+            next_id: Mutex[i64].create(1),
         }
+    }
+
+    fn allocate_id(self) -> i64 {
+        return self.next_id.update(|next: i64| -> i64 { return next + 1 }) - 1
     }
 
     pub fn enqueue(self, completion: WaitAsyncCompletion) -> void {
@@ -82,7 +88,10 @@ impl WaitAsyncMicrotaskQueue {
     pub fn destroy(self) -> void {
         let jobs = self.jobs.replace(Vec[WaitAsyncCompletion].new())
         jobs.destroy()
-        self.jobs.destroy()
+        let jobs_gate = self.jobs
+        let next_id = self.next_id
+        jobs_gate.destroy()
+        next_id.destroy()
     }
 }
 
@@ -132,7 +141,7 @@ pub struct WaitAsyncPromise {
 
 impl WaitAsyncPromise {
     fn create(waiter: SharedWaiter, queue: WaitAsyncMicrotaskQueue) -> WaitAsyncPromise {
-        let id = waiter.id()
+        let id = queue.allocate_id()
         let status = Vec[i64].with_capacity(1)
         status.push(PROMISE_PENDING)
         let scheduled = Vec[i64].with_capacity(1)
