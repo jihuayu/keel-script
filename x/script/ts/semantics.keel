@@ -269,6 +269,9 @@ impl LangSemantics for TsSemantics {
             if lp.is_string() || rp.is_string() {
                 let ls = try self.to_string_val(vm, lp)
                 let rs = try self.to_string_val(vm, rp)
+                let result_bytes = unsafe { keel_str_byte_len(ls) + keel_str_byte_len(rs) }
+                try vm.realm.reserve_arena_bytes(result_bytes)
+                try vm.realm.consume_fuel(1 + result_bytes / 4096)
                 return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ls ++ rs)))
             }
             if lp.is_bigint() && rp.is_bigint() {
@@ -806,6 +809,11 @@ impl LangSemantics for TsSemantics {
             if args.len() == 1 && arg_at(args, 0).is_number() {
                 let len = arg_at(args, 0).as_f64() as i64
                 if len < 0 { return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid array length")) }
+                let array_bytes = len.checked_mul(16) orelse {
+                    return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid array length"))
+                }
+                try vm.realm.reserve_arena_bytes(array_bytes)
+                try vm.realm.consume_fuel(1 + len / 64)
                 let aid = try vm.realm.alloc_array(len)
                 let mut aobj = vm.realm.objects.iter_get(aid as i64)
                 let mut i = 0
@@ -1966,6 +1974,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
         if s < 0 { s = if len + s < 0 { 0 } else { len + s } }
         if e < 0 { e = if len + e < 0 { 0 } else { len + e } }
         if e > len { e = len }
+        if e > s { try vm.realm.consume_fuel(e - s) }
         let mut i = s
         while i < e { let _ = obj.elements.set(i, fill_v); i += 1 }
         return Ok(this_val)
@@ -2378,8 +2387,17 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
     if bid == BI_STR_TO_LOWER { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(to_lower(s)))) }
     if bid == BI_STR_TO_UPPER { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(to_upper(s)))) }
     if bid == BI_STR_REPEAT {
-        let cnt = (try js_to_number(vm, arg_at(args, 0))) as i64
-        if cnt < 0 { return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat")) }
+        let count_number = try js_to_number(vm, arg_at(args, 0))
+        if is_nan(count_number) || is_inf(count_number) || count_number < 0.0 || count_number > 9007199254740991.0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
+        }
+        let cnt = count_number as i64
+        if cnt == 0 || unsafe { keel_str_byte_len(s) } == 0 { return Ok(ScriptValue.from_atom(ATOM_EMPTY)) }
+        let result_bytes = (unsafe { keel_str_byte_len(s) }).checked_mul(cnt) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
+        }
+        try vm.realm.reserve_arena_bytes(result_bytes)
+        try vm.realm.consume_fuel(cnt)
         let buf = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buf) } }
         let mut i = 0
@@ -2392,6 +2410,11 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let pad_s = if arg_at(args, 1).is_undefined() { " " } else { try sem.to_string_val(vm, arg_at(args, 1)) }
         let pad_ul = utf16_len(pad_s, vm.realm.atoms.is_ascii(vm.realm.atoms.intern(pad_s)))
         if pad_ul == 0 { return Ok(ScriptValue.from_atom(sid)) }
+        let budget_bytes = target_len.checked_mul(4) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
+        }
+        try vm.realm.reserve_arena_bytes(budget_bytes)
+        try vm.realm.consume_fuel(1 + target_len / 16)
         let needed = target_len - ulen
         let mut fill = ""
         while utf16_len(fill, false) < needed {
@@ -3454,6 +3477,10 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         }
         if new_len > ab.max_byte_len {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid ArrayBuffer resize length"))
+        }
+        if new_len > ab.bytes.len() {
+            try vm.realm.reserve_arena_bytes(new_len - ab.bytes.len())
+            try vm.realm.consume_fuel(1 + (new_len - ab.bytes.len()) / 4096)
         }
         while ab.bytes.len() > new_len { let _ = ab.bytes.pop() }
         while ab.bytes.len() < new_len { ab.bytes.push(0) }

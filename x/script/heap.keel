@@ -87,7 +87,9 @@ pub const CNT_PROTO_ARRAYBUFFER: i64 = 24
 pub const CNT_PROTO_REGEXP: i64 = 25
 pub const CNT_INTRINSIC_PROMISE_RESOLVE: i64 = 26
 pub const CNT_INTRINSIC_PROMISE_ADOPT: i64 = 27
-pub const CNT_COUNT: i64 = 28
+pub const CNT_ARENA_BUDGET_BYTES: i64 = 28
+pub const CNT_ARENA_USED_BYTES: i64 = 29
+pub const CNT_COUNT: i64 = 30
 
 pub struct ExternalResourceTag {}
 
@@ -398,6 +400,8 @@ impl Realm {
         let _ = counters.set(CNT_FUEL, limits.fuel)
         let _ = counters.set(CNT_MAX_DEPTH, limits.max_call_depth)
         let _ = counters.set(CNT_MAX_OBJECTS, limits.max_objects)
+        let _ = counters.set(CNT_ARENA_BUDGET_BYTES, 0)
+        let _ = counters.set(CNT_ARENA_USED_BYTES, 0)
         return Realm {
             atoms: AtomTable.create(),
             shapes: ShapeTable.create(),
@@ -454,6 +458,27 @@ impl Realm {
             return Err(ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
         }
         self.set_counter(CNT_FUEL, cur - steps)
+        return Ok(void)
+    }
+
+    pub fn configure_arena_budget(self, used_bytes: i64, budget_bytes: i64) -> void {
+        let bounded_used = if used_bytes > 0 { used_bytes } else { 0 }
+        self.set_counter(CNT_ARENA_BUDGET_BYTES, if budget_bytes > 0 { budget_bytes } else { 0 })
+        self.set_counter(CNT_ARENA_USED_BYTES, bounded_used)
+    }
+
+    // Large builtins reserve their result before allocating. String arena
+    // exhaustion is otherwise a host trap, which would bypass ScriptError and
+    // `std.err.isolate` recovery.
+    pub fn reserve_arena_bytes(self, bytes: i64) -> Result[void, ScriptError] {
+        if bytes <= 0 { return Ok(void) }
+        let budget = self.counter(CNT_ARENA_BUDGET_BYTES)
+        if budget <= 0 { return Ok(void) }
+        let used = self.counter(CNT_ARENA_USED_BYTES)
+        if used < 0 || bytes > budget - used {
+            return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm arena budget exceeded"))
+        }
+        self.set_counter(CNT_ARENA_USED_BYTES, used + bytes)
         return Ok(void)
     }
 

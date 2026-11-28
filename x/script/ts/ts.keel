@@ -58,6 +58,7 @@ impl TsRuntime {
             let vm = RegisterVm.create(realm, lang)
             TsRuntime { string_arena: arena, realm: realm, vm: vm }
         }
+        runtime.realm.configure_arena_budget(arena.used(), arena_budget_bytes)
         return Ok(runtime)
     }
 

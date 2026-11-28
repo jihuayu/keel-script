@@ -11,6 +11,11 @@ import shape
 import value
 import std.collections.{Vec}
 
+// The register VM currently lowers nested script calls through host recursion.
+// Keep a conservative ceiling so a high configured limit cannot exhaust the
+// native stack before the deterministic RangeError path runs.
+const SAFE_NATIVE_CALL_DEPTH: i64 = 16
+
 enum ExportResolution {
     Missing,
     Ambiguous,
@@ -1348,7 +1353,9 @@ impl RegisterVm {
 
     fn exec_loop(self, mut frame: ExecFrame, resume_mode: u8, resume_val: ScriptValue, resumed_disposal: Option[DisposeWork]) -> Result[StepSignal, ScriptError] {
         let cur_depth = self.depth()
-        if cur_depth >= self.realm.counter(CNT_MAX_DEPTH) {
+        let configured_depth = self.realm.counter(CNT_MAX_DEPTH)
+        let max_depth = if configured_depth < SAFE_NATIVE_CALL_DEPTH { configured_depth } else { SAFE_NATIVE_CALL_DEPTH }
+        if cur_depth >= max_depth {
             self.cleanup_frame_stack(frame.base_reg, frame)
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum call stack size exceeded"))
         }
@@ -2242,6 +2249,7 @@ impl RegisterVm {
 
     fn drain_iter_into_array(self, arr_id: u32, iter_v: ScriptValue) -> Result[void, ScriptError] {
         while true {
+            try self.realm.consume_fuel(1)
             let step = try self.lang.iter_next(self, iter_v)
             if step.done { break }
             let mut obj = self.realm.objects.iter_get(arr_id as i64)
