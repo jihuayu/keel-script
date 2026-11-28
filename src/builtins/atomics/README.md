@@ -16,7 +16,7 @@ corresponding invalid receiver states for conformance tests.
 `validate_integer(false)` applies `ValidateIntegerTypedArray` for numeric
 Atomics: detached and out-of-bounds views throw `TypeError`, and only
 unclamped integer views are accepted. `validate_integer(true)` additionally
-requires `Int32Array` or `BigInt64Array` backed by shared memory.
+requires `Int32Array` or `BigInt64Array`.
 
 ## Operations
 
@@ -43,7 +43,9 @@ results use the same 64-bit pattern in an `i64`.
 `Atomics.wait` returns `WaitResult.Ok`, `NotEqual`, or `TimedOut`.
 `Atomics.notify` converts an omitted count to `+Infinity`, clamps negative
 counts to zero, and delegates to the shared-memory FIFO queue. Both operations
-require a waitable shared view and validate the index before coercing values.
+validate the waitable element kind and the index before coercing values.
+`Atomics.wait` requires shared backing. `Atomics.notify` returns zero for
+non-shared backing after converting the index and count.
 
 `Atomics.wait_async` returns `WaitAsyncResult.Synchronous` for the zero-timeout
 and expected-value-mismatch paths, or `WaitAsyncResult.Asynchronous` with a

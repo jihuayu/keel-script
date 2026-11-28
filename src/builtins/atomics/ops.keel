@@ -220,6 +220,13 @@ pub fn atomic_access(
     waitable: bool,
 ) -> Result[AtomicAccess, AtomicsError] {
     try view.validate_integer(waitable)
+    return atomic_index(view, index)
+}
+
+pub fn atomic_index(
+    view: TypedArrayView,
+    index: AtomicsValue,
+) -> Result[AtomicAccess, AtomicsError] {
     let converted_index = try index.to_index()
     if converted_index >= view.element_length {
         return Err(AtomicsError.range_error(

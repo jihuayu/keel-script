@@ -155,9 +155,34 @@ test "ValidateIntegerTypedArray receiver and waitable checks" {
         unshared.validate_integer(false) == Ok(void),
         "numeric atomics accept an unshared view",
     )
-    match unshared.validate_integer(true) {
-        Ok(_) => assert_msg(false, "wait operations reject an unshared view"),
-        Err(error) => assert_eq(error.kind, AtomicsErrorKind.TypeError),
+    assert_msg(unshared.validate_integer(true) == Ok(void), "non-shared Int32Array is waitable")
+}
+
+test "a shared view requires an aligned backing offset" {
+    let block = must_block(16)
+    defer { let _ = block.release(1) }
+    let buffer = block.buffer(1)
+    let unaligned = match buffer.slice(1, 5) {
+        Ok(slice) => slice,
+        Err(error) => {
+            assert_msg(false, error.format())
+            buffer
+        },
+    }
+    match TypedArrayView.shared_all(unaligned, TypedArrayKind.Int32) {
+        Ok(_) => assert_msg(false, "construction must reject unaligned backing"),
+        Err(error) => assert_eq(error.kind, AtomicsErrorKind.RangeError),
+    }
+    let aligned = match buffer.slice(4, 16) {
+        Ok(slice) => slice,
+        Err(error) => {
+            assert_msg(false, error.format())
+            buffer
+        },
+    }
+    match TypedArrayView.shared(aligned, TypedArrayKind.Int32, 4, 1) {
+        Ok(view) => assert_eq(view.byte_offset(), 8),
+        Err(error) => assert_msg(false, error.format()),
     }
 }
 

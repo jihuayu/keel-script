@@ -214,6 +214,10 @@ impl TypedArrayView {
         if end > buffer.byte_length() {
             return Err(AtomicsError.range_error("TypedArray view exceeds its buffer"))
         }
+        let backing_offset = buffer.byte_offset() + byte_offset
+        if backing_offset % width != 0 {
+            return Err(AtomicsError.range_error("TypedArray backing offset is not element-aligned"))
+        }
         let slice = buffer.slice(byte_offset, end) catch |error| {
             return Err(AtomicsError.range_error(
                 "TypedArray view exceeds its buffer: " ++ error.message,
@@ -222,14 +226,14 @@ impl TypedArrayView {
         return Ok(TypedArrayView {
             kind: kind,
             backing: AtomicBacking.Shared(slice),
-            byte_offset: buffer.byte_offset() + byte_offset,
+            byte_offset: backing_offset,
             element_length: element_length,
             state: ViewState.InBounds,
         })
     }
 
     /// Create a non-shared integer TypedArray. Atomics load/store/RMW are
-    /// valid on this view, while wait/waitAsync/notify reject it.
+    /// valid on this view, and notify returns zero after validation.
     pub fn exclusive(
         kind: TypedArrayKind,
         element_length: i64,
@@ -330,8 +334,7 @@ impl TypedArrayView {
         }
     }
 
-    /// ECMA-262 `ValidateIntegerTypedArray`, including the waitable and shared
-    /// requirements used by wait, waitAsync, and notify.
+    /// ECMA-262 `ValidateIntegerTypedArray`, including the waitable kind check.
     pub fn validate_integer(self, waitable: bool) -> Result[void, AtomicsError] {
         if self.state == ViewState.Detached {
             return Err(AtomicsError.type_error(
@@ -348,19 +351,20 @@ impl TypedArrayView {
                 "Atomics requires an integer TypedArray, not " ++ self.kind.name(),
             ))
         }
-        if waitable {
-            if !self.kind.is_waitable() {
-                return Err(AtomicsError.type_error(
-                    "Atomics wait operations require Int32Array or BigInt64Array",
-                ))
-            }
-            if !self.is_shared() {
-                return Err(AtomicsError.type_error(
-                    "Atomics wait operations require a SharedArrayBuffer",
-                ))
-            }
+        if waitable && !self.kind.is_waitable() {
+            return Err(AtomicsError.type_error(
+                "Atomics wait operations require Int32Array or BigInt64Array",
+            ))
         }
         return Ok(void)
+    }
+
+    pub fn shared_wait_buffer(self) -> Result[SharedBuffer, AtomicsError] {
+        try self.validate_integer(true)
+        return match self.backing {
+            AtomicBacking.Shared(buffer) => Ok(buffer),
+            _ => Err(AtomicsError.type_error("Atomics wait operations require a SharedArrayBuffer")),
+        }
     }
 
     pub fn destroy(self) -> void {

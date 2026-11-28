@@ -8,11 +8,11 @@ import std.sync.{CoMutex, Mutex}
 import errors.{AtomicsError}
 import ops.{
     Atomics,
-    atomic_access,
+    atomic_index,
     coerce_operand,
     normalize_bits,
 }
-import typed_array.{AtomicBacking, TypedArrayView, shared_memory_error}
+import typed_array.{TypedArrayView, shared_memory_error}
 import value.{AtomicsValue}
 import vm.shared_memory.{
     AsyncWait,
@@ -343,17 +343,10 @@ impl Atomics {
         timeout: AtomicsValue,
         queue: WaitAsyncMicrotaskQueue,
     ) -> Result[WaitAsyncResult, AtomicsError] {
-        let access = try atomic_access(view, index, true)
+        let buffer = try view.shared_wait_buffer()
+        let access = try atomic_index(view, index)
         let expected_value = try coerce_operand(view.kind, expected)
         let timeout_ns = try timeout_to_nanoseconds(timeout)
-        let buffer = match view.backing {
-            AtomicBacking.Shared(buffer) => buffer,
-            _ => {
-                return Err(AtomicsError.type_error(
-                    "Atomics.waitAsync requires a SharedArrayBuffer",
-                ))
-            },
-        }
 
         if timeout_ns == 0 {
             let current = match buffer.load(access.offset, access.width) {
