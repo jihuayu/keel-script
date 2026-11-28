@@ -12,10 +12,87 @@ import heap
 import host
 import vm
 
+import std.collections.{HashMap, Vec}
 import std.mem.{FrozenIsland, MutIsland}
 
-// Freeze a compiled ScriptModule into a zero-RC cross-fiber shareable FrozenIsland.
+// Copy every buffer into the active manager. Bytecode uses numeric atom IDs,
+// so preserve the exact ordering of the source table, including symbols.
+fn copy_module(module: ScriptModule) -> ScriptModule {
+    let src_atoms = module.atoms
+    let strings = Vec[String].with_capacity(src_atoms.strings.len())
+    let names = HashMap[String, i64].with_capacity(src_atoms.strings.len())
+    let mut i = 0
+    while i < src_atoms.strings.len() {
+        let name = "" ++ src_atoms.strings.iter_get(i)
+        strings.push(name)
+        let _ = names.insert(name, i)
+        i += 1
+    }
+    let symbols = Vec[String].with_capacity(src_atoms.sym_descriptions.len())
+    i = 0
+    while i < src_atoms.sym_descriptions.len() {
+        symbols.push("" ++ src_atoms.sym_descriptions.iter_get(i))
+        i += 1
+    }
+    let symbol_keys = src_atoms.global_sym_map.keys()
+    defer symbol_keys.destroy()
+    let globals = HashMap[String, i64].with_capacity(symbol_keys.len())
+    i = 0
+    while i < symbol_keys.len() {
+        let key = symbol_keys.iter_get(i)
+        let _ = globals.insert("" ++ key, src_atoms.global_sym_map.get(key) orelse 0)
+        i += 1
+    }
+
+    let funcs = Vec[CompiledFunc].with_capacity(module.funcs.len())
+    i = 0
+    while i < module.funcs.len() {
+        let mut func = module.funcs.iter_get(i)
+        func.code = func.code.clone()
+        func.upvals = func.upvals.clone()
+        funcs.push(func)
+        i += 1
+    }
+    return ScriptModule {
+        name: "" ++ module.name,
+        atoms: AtomTable {
+            strings: strings,
+            ascii_flags: src_atoms.ascii_flags.clone(),
+            map: names,
+            sym_descriptions: symbols,
+            global_sym_map: globals,
+        },
+        constants: module.constants.clone(),
+        funcs: funcs,
+        imports: module.imports.clone(),
+        exports: module.exports.clone(),
+        line_map: module.line_map.clone(),
+        entry_func: module.entry_func,
+        total_ic_slots: module.total_ic_slots,
+    }
+}
+
+// The caller owns the input module. The island owns a deep copy of its buffers.
 pub fn freeze_module(budget_bytes: i64, module: ScriptModule) -> FrozenIsland[ScriptModule] {
-    let island = MutIsland[ScriptModule].create(budget_bytes, module)
-    return island.freeze()
+    using let island = MutIsland[ScriptModule].create(budget_bytes, module)
+    island.with_mut(|root: ref mut ScriptModule| -> void {
+        *root = copy_module(module)
+    })
+    return freeze(move island)
+}
+
+fn copy_into(slot: Vec[ScriptModule], source: ScriptModule) -> void {
+    slot.push(copy_module(source))
+}
+
+// Put a realm-owned copy in the current arena. The transfer consumes one
+// frozen share, so the realm can continue to run closures after it is released.
+pub fn copy_frozen_module(move frozen: FrozenIsland[ScriptModule]) -> ScriptModule {
+    defer frozen.destroy()
+    let slot = Vec[ScriptModule].with_capacity(1)
+    defer slot.destroy()
+    frozen.with_ref(|root: ref ScriptModule| -> void {
+        copy_into(slot, *root)
+    })
+    return slot.iter_get(0)
 }
