@@ -117,6 +117,28 @@ test('replacing frames and dropping slots close captures using the prior publica
     }
 });
 
+test('reusing an initialized slot closes its old lexical capture only', () => {
+    const realm = new CoroutineRealm(100);
+    realm.create('thread');
+    for (const value of ['initial', 'updated', 'replacement', 'other']) realm.defineValue(value);
+    const publish = (value, binding) => realm.setFrames('thread', [{
+        id: 'frame', registers: [value, 'other'], registerBindings: [binding, 'unchanged'],
+    }]);
+
+    publish('initial', 'first binding');
+    assert.equal(realm.capture('old cell', 'thread', 0, 0), 'old cell');
+    assert.equal(realm.capture('other cell', 'thread', 0, 1), 'other cell');
+    publish('updated', 'first binding');
+    assert.equal(realm.capture('same cell', 'thread', 0, 0), 'old cell');
+
+    publish('replacement', 'second binding');
+    assert.deepEqual(realm.rootsAtSafepoint({ pins: ['old cell'] }), new Set(['main', 'old cell', 'updated']));
+    assert.equal(realm.capture('new cell', 'thread', 0, 0), 'new cell');
+    assert.equal(realm.capture('same other cell', 'thread', 0, 1), 'other cell');
+    assert.deepEqual(realm.rootsAtSafepoint({ pins: ['new cell', 'other cell'] }),
+        new Set(['main', 'new cell', 'other cell', 'thread', 'replacement', 'other']));
+});
+
 test('failed dead stacks and errors are rooted until close and receiver handoff', () => {
     const realm = new CoroutineRealm(90);
     realm.create('thread');

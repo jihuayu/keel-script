@@ -51,6 +51,11 @@ replacement closes cells before recycling slots.
 In the fixture model, repeated `setFrames` publications can identify a live
 frame with the same `id` or by reusing its input frame object. Use distinct
 identities for new frames, including those occupying a previous frame's index.
+Use `registerBindings[slot]` to identify a lexical binding when a live frame
+reuses an initialized register. Keep that identity across value updates and
+change it when a new binding takes the slot. If both publications omit the
+binding identity, the capture stays open while the same frame and slot remain
+present.
 
 Each published frame describes initialized register roots, its closure and
 upvalue cells, varargs and open-result segments, protected handlers and error

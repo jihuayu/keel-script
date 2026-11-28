@@ -71,6 +71,7 @@ export class CoroutineRealm {
         check(thread.state !== 'dead', 'dead frame owner');
         const snapshots = frames.map(frame => ({
             identity: frame.id ?? frame,
+            registerBindings: [...(frame.registerBindings ?? [])],
             ...Object.fromEntries(frameFields.map(field => [field, [...(frame[field] ?? [])]])),
         }));
         this.#replaceFrames(id, snapshots);
@@ -92,12 +93,14 @@ export class CoroutineRealm {
         check(nextFrames.size === frames.length, 'duplicate frame identity');
         for (const [cell, capture] of this.#captures) {
             if (capture.owner !== id) continue;
-            const next = nextFrames.get(capture.frame.identity);
-            if (next && Object.hasOwn(next.registers, capture.slot)) {
+            const { frame, slot } = capture;
+            const next = nextFrames.get(frame.identity);
+            if (next && Object.hasOwn(next.registers, slot)
+                && Object.is(next.registerBindings[slot], frame.registerBindings[slot])) {
                 capture.frame = next;
                 continue;
             }
-            const value = capture.frame.registers[capture.slot];
+            const value = frame.registers[slot];
             this.#captures.delete(cell);
             this.#heap.set(cell, [value]);
         }
