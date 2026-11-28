@@ -13,6 +13,7 @@ import vm.shared_memory.{
     SharedMemoryErrorKind,
     SharedEvent,
     SharedEventKind,
+    SharedWaiter,
     WaitOutcome,
     hash_events,
     proves_publication,
@@ -260,6 +261,37 @@ fn test_deterministic_trace() -> Result[void, SharedMemoryError] {
     return Ok(void)
 }
 
+fn timed_wait_trace_hash() -> Result[u64, SharedMemoryError] {
+    let block = try SharedBlock.create(8, 8)
+    let view = block.buffer(61)
+    try view.store(0, 0, 4)
+    let waiter = match try view.wait_async(0, 0, 1000000) {
+        AsyncWait.Pending(pending) => pending,
+        _ => {
+            let _ = block.release(61)
+            return Err(SharedMemoryError {
+                kind: SharedMemoryErrorKind.InvalidState,
+                message: "timed trace waiter did not become pending",
+            })
+        },
+    }
+    while waiter.poll() == WaitOutcome.Pending {}
+    let hash = block.trace_hash()
+    waiter.destroy()
+    let _ = block.release(61)
+    return Ok(hash)
+}
+
+fn test_timed_trace_determinism() -> Result[void, SharedMemoryError] {
+    let first = try timed_wait_trace_hash()
+    let second = try timed_wait_trace_hash()
+    assert_msg(
+        first == second,
+        "identical timed waits hash independently of the monotonic clock",
+    )
+    return Ok(void)
+}
+
 fn test_concurrent_rmw_and_cas() -> Result[void, SharedMemoryError] {
     let block = try SharedBlock.create(32, 32)
     let base = block.buffer(0)
@@ -458,6 +490,111 @@ fn test_wait_async_and_cancel() -> Result[void, SharedMemoryError] {
     )
     assert_msg(expired_waiter.poll() == WaitOutcome.TimedOut, "expired waiter stays timed out")
     expired_waiter.destroy()
+
+    try view.store(12, 0, 4)
+    let elapsed_waiter = match try view.wait_async(12, 0, 1000000) {
+        AsyncWait.Pending(pending) => pending,
+        _ => {
+            assert_msg(false, "elapsed waiter registration")
+            return Err(SharedMemoryError {
+                kind: SharedMemoryErrorKind.InvalidState,
+                message: "elapsed waiter did not become pending",
+            })
+        },
+    }
+    while monotonic_now_ns() < elapsed_waiter.deadline_ns() {}
+    assert_msg(!elapsed_waiter.cancel(), "cancel cannot override an elapsed timeout")
+    assert_msg(
+        elapsed_waiter.poll() == WaitOutcome.TimedOut,
+        "cancel preserves the timeout that elapsed before it",
+    )
+    assert_msg(view.notify(12, 1) == Ok(0), "elapsed cancel removed the waiter")
+    elapsed_waiter.destroy()
+    return Ok(void)
+}
+
+fn test_concurrent_waiter_retirement() -> Result[void, SharedMemoryError] {
+    let block = try SharedBlock.create(16, 16)
+    let view = block.buffer(62)
+    try view.store(0, 0, 4)
+
+    let waiter_count: i64 = 64
+    let waiters = Vec[SharedWaiter].with_capacity(waiter_count)
+    let mut registered = 0
+    while registered < waiter_count {
+        let waiter = match try view.wait_async(0, 0, -1) {
+            AsyncWait.Pending(pending) => pending,
+            _ => {
+                let _ = block.release(62)
+                return Err(SharedMemoryError {
+                    kind: SharedMemoryErrorKind.InvalidState,
+                    message: "retirement waiter did not become pending",
+                })
+            },
+        }
+        waiters.push(waiter)
+        registered += 1
+    }
+
+    try view.store_release(0, 1, 4)
+    assert_msg(
+        view.notify(0, waiter_count) == Ok(waiter_count),
+        "notify every shared waiter before polling",
+    )
+    assert_msg(
+        block.ref_count() == waiter_count + 1,
+        "owner and every waiter each hold one reference",
+    )
+
+    let agents: i64 = 8
+    let manager = TaskMgr.isolated(agents, 64)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let ready = Mutex[i64].create(0)
+    defer ready.destroy()
+    let failures = Mutex[i64].create(0)
+    defer failures.destroy()
+
+    let mut spawned = 0
+    while spawned < agents {
+        match scope.spawn(move || {
+            let _ = ready.update(|value| { return value + 1 })
+            let start = monotonic_now_ns() + 5000000000
+            while ready.get() < agents && monotonic_now_ns() < start {}
+            let mut index = 0
+            while index < waiters.len() {
+                let pending = waiters.index_get(index)
+                if pending.poll() != WaitOutcome.Notified {
+                    let _ = failures.update(|value| { return value + 1 })
+                }
+                index += 1
+            }
+        }) {
+            Ok(_) => {},
+            Err(_) => {
+                let _ = failures.update(|value| { return value + 100 })
+            },
+        }
+        spawned += 1
+    }
+
+    assert_msg(scope.join() == 0, "concurrent waiter pollers join")
+    assert_msg(failures.get() == 0, "every concurrent poll observes the notification")
+    assert_msg(block.is_alive(), "waiter retirement keeps the owner's block alive")
+    assert_msg(
+        block.ref_count() == 1,
+        "concurrent polls release the waiter reference exactly once",
+    )
+    assert_msg(view.load(0, 4) == Ok(1), "owner payload remains readable after retirement")
+    let mut index = 0
+    while index < waiters.len() {
+        let waiter = waiters.index_get(index)
+        waiter.destroy()
+        index += 1
+    }
+    waiters.destroy()
+    assert_msg(block.release(62) == 0, "concurrent retirement block release")
     return Ok(void)
 }
 
@@ -584,15 +721,17 @@ fn main() -> i64 {
     failures += run_one("grow and slice safety", test_grow_and_slice_safety)
     failures += run_one("atomic load/store/CAS/RMW", test_atomic_operations)
     failures += run_one("deterministic trace", test_deterministic_trace)
+    failures += run_one("timed trace determinism", test_timed_trace_determinism)
     failures += run_one("concurrent RMW and CAS", test_concurrent_rmw_and_cas)
     failures += run_one("waiter notify and timeout", test_waiter_notify_and_timeout)
     failures += run_one("waitAsync and cancel", test_wait_async_and_cancel)
+    failures += run_one("concurrent waiter retirement", test_concurrent_waiter_retirement)
     failures += run_one("multi-agent refcount teardown", test_refcount_agents)
     failures += run_one("happens-before publication", test_happens_before_publication)
     if failures != 0 {
         println("DWU-114 failed")
         return 1
     }
-    println("DWU-114: 10 passed, 0 skipped, 0 failed")
+    println("DWU-114: 12 passed, 0 skipped, 0 failed")
     return 0
 }

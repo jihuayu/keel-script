@@ -56,5 +56,9 @@ deadline, and a positive value is a relative nanosecond timeout.
 `waiter.poll()`, `waiter.wait()`, or `waiter.cancel()`. Notify and timeout
 claim the same registered waiter under the queue lock, so a late notify cannot
 resurrect a timed-out entry. `notify(offset, count)` returns the exact number
-of claimed waiters.
+of claimed waiters. Concurrent polls of one waiter share one backing reference
+and retire it exactly once. Cancellation checks the deadline under the queue
+lock, so it cannot overwrite an elapsed timeout. Timeout trace events record
+the stable waiter ID rather than the monotonic deadline, keeping identical
+timed schedules hash-comparable.
 

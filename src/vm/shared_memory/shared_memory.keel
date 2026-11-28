@@ -440,22 +440,18 @@ impl SharedCore {
         return refs
     }
 
-    fn release_ref(self, agent: i64) -> i64 {
-        self.gate.lock()
+    fn release_ref_locked(self, agent: i64) -> i64 {
         if self.meta_word(SHARED_META_ALIVE) == 0 {
-            self.gate.unlock()
             return -1
         }
         let refs = self.meta_word(SHARED_META_REFS)
         if refs <= 0 {
-            self.gate.unlock()
             return -1
         }
         let remaining = refs - 1
         if remaining > 0 {
             self.set_meta_word(SHARED_META_REFS, remaining)
             self.log(SharedEventKind.Release, agent, 0, 0, remaining, 0)
-            self.gate.unlock()
             return remaining
         }
 
@@ -463,9 +459,31 @@ impl SharedCore {
         self.set_meta_word(SHARED_META_ALIVE, 0)
         self.log(SharedEventKind.Release, agent, 0, 0, 0, 0)
         self.log(SharedEventKind.Destroy, agent, 0, 0, 0, 0)
-        self.gate.unlock()
-        self.destroy_resources()
         return 0
+    }
+
+    fn release_ref(self, agent: i64) -> i64 {
+        self.gate.lock()
+        let remaining = self.release_ref_locked(agent)
+        self.gate.unlock()
+        if remaining == 0 {
+            self.destroy_resources()
+        }
+        return remaining
+    }
+
+    fn retire_waiter(self, agent: i64, consumed: Vec[i64]) -> void {
+        self.gate.lock()
+        if consumed.index_get(0) != 0 {
+            self.gate.unlock()
+            return
+        }
+        let _ = consumed.set(0, 1)
+        let remaining = self.release_ref_locked(agent)
+        self.gate.unlock()
+        if remaining == 0 {
+            self.destroy_resources()
+        }
     }
 
     fn grow(self, agent: i64, new_length: i64) -> Result[void, SharedMemoryError] {
@@ -680,7 +698,7 @@ impl SharedCore {
                     record.agent,
                     record.offset,
                     0,
-                    record.deadline_ns,
+                    record.id,
                     0,
                 )
                 record.completion.complete()
@@ -758,7 +776,7 @@ impl SharedCore {
                     agent,
                     offset,
                     0,
-                    record.deadline_ns,
+                    record.id,
                     0,
                 )
             }
@@ -891,6 +909,21 @@ impl SharedCore {
             return false
         }
         let record = self.waiters.index_get(index)
+        let now_ns = monotonic_now_ns()
+        if record.deadline_ns > 0 && now_ns >= record.deadline_ns {
+            let _ = record.state.set(0, WAIT_TIMED_OUT)
+            self.log(
+                SharedEventKind.WaitTimeout,
+                agent,
+                offset,
+                0,
+                record.id,
+                0,
+            )
+            record.completion.complete()
+            let _ = self.waiters.remove(index)
+            return false
+        }
         let _ = record.state.set(0, WAIT_CANCELED)
         self.log(SharedEventKind.WaitCancel, agent, offset, 0, id, 0)
         record.completion.complete()
@@ -915,7 +948,7 @@ impl SharedCore {
             agent,
             offset,
             0,
-            record.deadline_ns,
+            record.id,
             0,
         )
         record.completion.complete()
@@ -1443,11 +1476,7 @@ impl SharedWaiter {
     }
 
     fn retire(self) -> void {
-        if self.is_consumed() {
-            return
-        }
-        let _ = self.consumed.set(0, 1)
-        let _ = self.core.release_ref(self.agent)
+        self.core.retire_waiter(self.agent, self.consumed)
     }
 
     pub fn poll(self) -> WaitOutcome {

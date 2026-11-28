@@ -26,7 +26,9 @@ Coverage includes:
 - four-agent fetch-add and CAS contention with exact final totals;
 - blocking notify, double notify, timeout cleanup, expected-value mismatch,
   `waitAsync` poll/wait/cancel, and notify-versus-timeout linearization;
-- deterministic trace hashes for fixed agent schedules;
+- cancellation retaining an elapsed timeout instead of overwriting it;
+- concurrent polls retiring one waiter reference exactly once;
+- deterministic trace hashes for fixed and timed agent schedules;
 - happens-before publication through payload write, release store, acquire
   load, and payload read, including trace predicate verification.
 
