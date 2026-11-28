@@ -27,7 +27,9 @@ Coverage includes:
 - blocking notify, double notify, timeout cleanup, expected-value mismatch,
   `waitAsync` poll/wait/cancel, and notify-versus-timeout linearization;
 - cancellation retaining an elapsed timeout instead of overwriting it;
-- concurrent polls retiring one waiter reference exactly once;
+- concurrent polls retiring one waiter reference exactly once, including
+  when it is the block's last reference;
+- task cancellation waking other callers blocked on the same waiter;
 - deterministic trace hashes for fixed and timed agent schedules;
 - happens-before publication through payload write, release store, acquire
   load, and payload read, including trace predicate verification.

@@ -81,4 +81,4 @@ done
 echo "==> Running DWU-114 shared-memory suite (--sanitize=mem)"
 "$tool" run --sanitize=mem tests/shared_memory_test.keel
 
-echo "==> DWU 114 passed: 12 tests, 0 skipped"
+echo "==> DWU 114 passed: 13 tests, 0 skipped"

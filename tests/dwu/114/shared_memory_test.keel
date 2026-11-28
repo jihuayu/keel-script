@@ -3,7 +3,7 @@
 package dwu.shared_memory_test
 
 import std.collections.{Vec}
-import std.sync.{Mutex}
+import std.sync.{Completion, Mutex}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 
 import vm.shared_memory.{
@@ -624,6 +624,74 @@ fn test_concurrent_waiter_retirement() -> Result[void, SharedMemoryError] {
     return Ok(void)
 }
 
+fn test_waiter_task_cancellation() -> Result[void, SharedMemoryError] {
+    let block = try SharedBlock.create_exact(4)
+    defer {
+        let _ = block.release(64)
+    }
+    let view = block.buffer(64)
+    let waiter = match try view.wait_async(0, 0, -1) {
+        AsyncWait.Pending(pending) => pending,
+        _ => {
+            return Err(SharedMemoryError {
+                kind: SharedMemoryErrorKind.InvalidState,
+                message: "shared cancellation waiter did not become pending",
+            })
+        },
+    }
+    defer waiter.destroy()
+
+    let peer_started = Completion.create()
+    defer peer_started.destroy()
+    let canceled_started = Completion.create()
+    defer canceled_started.destroy()
+    let peer_outcome = Mutex[WaitOutcome].create(WaitOutcome.Pending)
+    defer peer_outcome.destroy()
+    let canceled_outcome = Mutex[WaitOutcome].create(WaitOutcome.Pending)
+    defer canceled_outcome.destroy()
+
+    // One worker lets each caller park in wait() before the next task runs.
+    let manager = TaskMgr.isolated(1, 8)
+    defer manager.destroy()
+    let peer_scope = TaskScope.create(manager, 0)
+    defer peer_scope.destroy()
+    let canceled_scope = TaskScope.create(manager, 0)
+    defer canceled_scope.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+
+    match peer_scope.spawn(move || {
+        peer_started.complete()
+        peer_outcome.set(waiter.wait())
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "spawn the peer waiter task"),
+    }
+    assert_msg(peer_started.wait_until(deadline) == Ok(void), "peer reached wait")
+
+    match canceled_scope.spawn(move || {
+        canceled_started.complete()
+        canceled_outcome.set(waiter.wait())
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "spawn the task to cancel"),
+    }
+    assert_msg(canceled_started.wait_until(deadline) == Ok(void), "second task reached wait")
+
+    match peer_scope.spawn(move || {
+        canceled_scope.cancel()
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "spawn the task that cancels the second caller"),
+    }
+
+    assert_msg(manager.join(deadline), "canceling one task wakes both waiter tasks")
+    assert_msg(canceled_outcome.get() == WaitOutcome.Canceled, "canceled task sees cancellation")
+    assert_msg(peer_outcome.get() == WaitOutcome.Canceled, "peer sees the same terminal outcome")
+    assert_msg(view.waiter_count() == 0, "task cancellation drains the waiter queue")
+    assert_msg(block.ref_count() == 1, "both callers retire the single waiter reference")
+    return Ok(void)
+}
+
 fn test_refcount_agents() -> Result[void, SharedMemoryError] {
     let block = try SharedBlock.create(16, 16)
     let base = block.buffer(0)
@@ -752,12 +820,13 @@ fn main() -> i64 {
     failures += run_one("waiter notify and timeout", test_waiter_notify_and_timeout)
     failures += run_one("waitAsync and cancel", test_wait_async_and_cancel)
     failures += run_one("concurrent waiter retirement", test_concurrent_waiter_retirement)
+    failures += run_one("task cancellation wakes peer waiters", test_waiter_task_cancellation)
     failures += run_one("multi-agent refcount teardown", test_refcount_agents)
     failures += run_one("happens-before publication", test_happens_before_publication)
     if failures != 0 {
         println("DWU-114 failed")
         return 1
     }
-    println("DWU-114: 12 passed, 0 skipped, 0 failed")
+    println("DWU-114: 13 passed, 0 skipped, 0 failed")
     return 0
 }

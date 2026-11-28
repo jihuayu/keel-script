@@ -766,14 +766,10 @@ impl SharedCore {
                     0,
                 )
             }
+            record.completion.complete()
         }
 
-        let word = state.index_get(0)
-        if word == WAIT_PENDING {
-            let _ = state.set(0, WAIT_TIMED_OUT)
-            return WaitOutcome.TimedOut
-        }
-        return wait_outcome_from_word(word)
+        return wait_outcome_from_word(state.index_get(0))
     }
 
     fn wait(
