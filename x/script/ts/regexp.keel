@@ -465,8 +465,9 @@ fn compile_tagged(pattern: String, flags: String) -> Result[TaggedRegex, RegexEr
 fn prepare_regexp(pattern: String, flags: String) -> Result[PreparedRegex, ScriptError] {
     let backend = try regexp_backend_pattern(pattern)
     // Use std.regex directly when ECMAScript's additional predicates and
-    // capture bookkeeping do not change its result.
-    if backend != "" && !contains(flags, "i") && !contains(flags, "m") && !contains(flags, "s") &&
+    // capture bookkeeping do not change its result. Repeated global
+    // searches need the tagged matcher's per-state fuel accounting.
+    if backend != "" && !contains(flags, "g") && !contains(flags, "i") && !contains(flags, "m") && !contains(flags, "s") &&
         !contains(backend, "(") && !contains(backend, ".") && !contains(backend, "\\s") && !contains(backend, "\\S") &&
         !contains(backend, "?") && !contains(backend, "[]") {
         if let Ok(regex) = RxRegex.compile(backend) { return Ok(PreparedRegex.Standard(regex)) }
@@ -604,12 +605,14 @@ impl TaggedStates {
 
     // At the same input position all paths reaching a state have the same
     // possible suffixes. Only the highest-priority path's tags can win.
-    fn add(self, code: Vec[i64], entry: i64, origin: i64, pos: MatchPosition, seed: Vec[i64], seed_state: i64) -> void {
+    fn add(self, code: Vec[i64], entry: i64, origin: i64, pos: MatchPosition, seed: Vec[i64], seed_state: i64) -> i64 {
+        let mut visited = 0
         self.schedule(entry, -1)
         while let Some(thread) = self.stack.pop() {
             let state = thread.state
             if self.seen.iter_get(state) == pos.byte { continue }
             let _ = self.seen.set(state, pos.byte)
+            visited += 1
             let row = state * self.width
             let mut i = 0
             while i < self.width {
@@ -643,6 +646,7 @@ impl TaggedStates {
                 self.origins.push(origin)
             }
         }
+        return visited
     }
 }
 
@@ -661,10 +665,11 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
     let mut end = -1
     let mut pos = position_at(text, from, length, regex.multiline)
     while pos.byte <= length {
+        let mut cost = 1
         if begin < 0 && (!sticky || pos.byte == from) {
-            current.add(regex.code, regex.entry, pos.byte, pos, current.tags, -1)
+            cost += current.add(regex.code, regex.entry, pos.byte, pos, current.tags, -1)
         }
-        try vm.realm.consume_fuel(1 + current.active.len())
+        cost += current.active.len()
         let scalar = if pos.byte < length { utf8_next(text, pos.byte, length).code } else { -1 }
         let step = if scalar < 0 { 0 } else { utf8_next(text, pos.byte, length).width }
         let cases = if regex.ignore_case && scalar >= 0 { regex_case_equivalents(scalar, regex.unicode) }
@@ -693,10 +698,11 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
             }
             if scalar >= 0 && regex.accepts(state, scalar, cases) {
                 let target = regex.code.iter_get(state * 3 + 2)
-                next.add(regex.code, target, origin, advance, current.tags, state)
+                cost += next.add(regex.code, target, origin, advance, current.tags, state)
             }
             i += 1
         }
+        try vm.realm.consume_fuel(cost)
         if pos.byte == length || (next.active.len() == 0 && (begin >= 0 || sticky)) { break }
         let tmp = current
         current = next

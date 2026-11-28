@@ -195,6 +195,17 @@ fn exhausted_realm() -> Result[void, ScriptError] {
     return Ok(void)
 }
 
+fn exhausted_regexp() -> Result[void, ScriptError] {
+    let limits = SandboxLimits { fuel: 500, max_call_depth: 128, max_objects: 4096 }
+    let rt = try TsRuntime.with_limits(limits, 4 * 1024 * 1024)
+    defer rt.destroy()
+    match rt.eval("'a'.repeat(1000).match(/a*b|/g);") {
+        Err(err) => assert_msg(err.kind == ScriptErrKind.FuelExhausted, "global RegExp search charges scanning against fuel"),
+        Ok(_) => assert_msg(false, "global RegExp scanning must obey the fuel limit"),
+    }
+    return Ok(void)
+}
+
 fn sandbox_recovery() -> void {
     match eval_ts_sandboxed("while (true) {}", 10, 4096) {
         Err(error) => assert_msg(contains(error, "script execution fuel limit exceeded"), "sandbox reports fuel exhaustion"),
@@ -695,6 +706,8 @@ fn run() -> Result[void, ScriptError] {
     try realm_features()
     baseline.unchanged()
     try exhausted_realm()
+    baseline.unchanged()
+    try exhausted_regexp()
     baseline.unchanged()
     sandbox_recovery()
     baseline.unchanged()
