@@ -42,6 +42,11 @@ runs in one job, and only becomes collectible after `end_job()` followed by
 another collection. Symbols are immediates in this model and therefore always
 dereference while the WeakRef host handle is rooted.
 
+`WeakRef.deref_object(heap, weak_ref.handle())` checks the VM receiver kind
+and returns `Result[Option[WeakValue], WeakRefsError]`. Use the full builtin
+handle for prototype calls so the symbol tag is available. For VM operations
+that take an `ObjectId`, use `weak_ref.handle().object_id()`.
+
 The builtin holds a host root on its own weak-ref object. `destroy()` releases
 that root; it does not root the target.
 
@@ -111,7 +116,8 @@ let _ = queue.enqueue(registry)
 let delivered = queue.drain_after_collection(-1)
 ```
 
-Registries drain in enqueue order. `drain_after_collection` performs exactly
+The queue accepts registries from its own heap and drains them in enqueue order
+through their `cleanup_some` lifecycle. `drain_after_collection` performs exactly
 one explicit `collect_garbage()` and then drains the snapshot. `end_job()` is
 the only operation that clears KeepDuringJob; no wall-clock GC participates in
 the decision.

@@ -508,39 +508,36 @@ impl FinalizationRegistry {
 /// an explicit collection; no wall-clock or allocator-triggered work is used.
 pub struct FinalizationJobQueue {
     heap: WeakLiveness,
-    registries: Vec[ObjectId],
+    registries: Vec[FinalizationRegistry],
 }
 
 impl FinalizationJobQueue {
     pub fn new(heap: WeakLiveness) -> FinalizationJobQueue {
         return FinalizationJobQueue {
             heap: heap,
-            registries: Vec[ObjectId].with_capacity(4),
+            registries: Vec[FinalizationRegistry].with_capacity(4),
         }
     }
 
     pub fn enqueue(self, registry: FinalizationRegistry) -> bool {
-        let object = registry.handle()
-        if !self.heap.is_alive(object) ||
-        self.heap.kind_of(object) != Some(ObjectKind.FinalizationRegistry) {
+        // WeakLiveness copies share the same VM storage handles.
+        if registry.driver() != self.heap || registry.state.is_destroyed() ||
+        self.heap.kind_of(registry.handle()) != Some(ObjectKind.FinalizationRegistry) ||
+        self.contains(registry) {
             return false
         }
-        let mut index = 0
-        while index < self.registries.len() {
-            if same_object(self.registries.iter_get(index), object) {
-                return false
-            }
-            index += 1
-        }
-        self.registries.push(object)
+        self.registries.push(registry)
         return true
     }
 
     pub fn contains(self, registry: FinalizationRegistry) -> bool {
+        if registry.driver() != self.heap {
+            return false
+        }
         let object = registry.handle()
         let mut index = 0
         while index < self.registries.len() {
-            if same_object(self.registries.iter_get(index), object) {
+            if same_object(self.registries.iter_get(index).handle(), object) {
                 return true
             }
             index += 1
@@ -564,8 +561,8 @@ impl FinalizationJobQueue {
                 break
             }
             let remaining = if limit < 0 { -1 } else { limit - delivered }
-            let object = self.registries.iter_get(index)
-            delivered += self.heap.cleanup_some(object, remaining)
+            let registry = self.registries.iter_get(index)
+            delivered += registry.cleanup_some(None, remaining)
             index += 1
         }
         return delivered

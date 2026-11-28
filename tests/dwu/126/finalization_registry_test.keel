@@ -31,7 +31,7 @@ import builtins.weak_refs.{
     finalization_registry_to_string_tag_descriptor,
     finalization_registry_unregister_descriptor,
 }
-import vm.weak_liveness.{ObjectId, WeakLiveness}
+import vm.weak_liveness.{ObjectId, WeakLiveness, same_object}
 
 fn noop(_entry: CleanupEntry) -> void {}
 
@@ -676,4 +676,77 @@ test "FinalizationJobQueue drains in deterministic enqueue order" {
     assert_eq(second.delivered_count(), 1)
     assert_eq(first.drain(), 0)
     assert_eq(second.drain(), 0)
+}
+
+test "FinalizationJobQueue defers registry destruction until cleanup unwinds" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let seen = Vec[i64].new()
+    defer seen.destroy()
+    let registry = registry_ok(
+        heap,
+        FinalizationRegistry.with_callback(heap, |entry: CleanupEntry| -> void {
+            let held = held_integer(entry)
+            seen.push(held)
+            if held == 1 {
+                entry.registry.destroy()
+            }
+        },
+        ),
+        "queue deferred destroy registry",
+    )
+    defer registry.destroy()
+
+    register_ok(registry, WeakValue.object(heap.new_object()), WeakValue.integer(1), None,
+        "queue deferred destroy first cell",
+    )
+    register_ok(registry, WeakValue.object(heap.new_object()), WeakValue.integer(2), None,
+        "queue deferred destroy second cell",
+    )
+
+    let queue = FinalizationJobQueue.new(heap)
+    defer queue.destroy()
+    assert_msg(queue.enqueue(registry), "enqueue registry")
+    assert_eq(queue.drain_after_collection(-1), 2)
+    assert_eq(registry.delivered_count(), 2)
+    assert_eq(seen.len(), 2)
+    assert_eq(seen.iter_get(0), 1)
+    assert_eq(seen.iter_get(1), 2)
+    assert_eq(queue.drain(-1), 0)
+    let _ = heap.collect_garbage()
+    assert_msg(!registry.is_alive(), "queue cleanup released the registry host root")
+}
+
+test "FinalizationJobQueue rejects a foreign registry with a matching handle" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let other_heap = WeakLiveness.new()
+    defer other_heap.destroy()
+    let local = registry_ok(heap, FinalizationRegistry.with_callback(heap, noop), "local registry")
+    defer local.destroy()
+    let foreign = registry_ok(other_heap, FinalizationRegistry.with_callback(other_heap, noop),
+        "foreign registry",
+    )
+    defer foreign.destroy()
+    assert_msg(same_object(local.handle(), foreign.handle()), "handles collide across heaps")
+
+    register_ok(local, WeakValue.object(heap.new_object()), WeakValue.integer(1), None,
+        "local registration",
+    )
+    register_ok(foreign, WeakValue.object(other_heap.new_object()), WeakValue.integer(2), None,
+        "foreign registration",
+    )
+
+    let queue = FinalizationJobQueue.new(heap)
+    defer queue.destroy()
+    assert_msg(!queue.enqueue(foreign), "reject foreign enqueue before local membership exists")
+    assert_eq(queue.count(), 0)
+    assert_eq(queue.drain_after_collection(-1), 0)
+    assert_eq(local.delivered_count(), 0)
+    assert_msg(queue.enqueue(local), "accept a registry from the queue heap")
+    assert_msg(queue.contains(local), "find the local registry")
+    assert_msg(!queue.contains(foreign), "foreign handle collision is outside queue membership")
+    assert_eq(queue.drain(-1), 1)
+    assert_eq(local.delivered_count(), 1)
+    assert_eq(foreign.delivered_count(), 0)
 }

@@ -15,7 +15,8 @@ Coverage:
 - WeakRef constructor rejection of undefined, null, booleans, numbers, strings,
   bigints, stale handles, and missing receivers;
 - object and unregistered-symbol targets, repeated derefs, construction-time
-  KeepDuringJob, multi-GC retention, and post-`end_job()` reclamation;
+  KeepDuringJob, multi-GC retention, post-`end_job()` reclamation, and tagged
+  prototype derefs for VM WeakRef receivers;
 - FinalizationRegistry callable validation, property metadata, primitive and
   stale target/token rejection, and self-held target rejection;
 - object-valued held-value rooting across reentrant collection;
@@ -24,6 +25,7 @@ Coverage:
 - multiple registries observing the same target independently;
 - callback reentrancy that unregisters, registers, nests cleanup, allocates a
   WeakRef, and creates another registry;
-- deferred lifetime-safe destruction requested from inside an active callback;
-- deterministic `FinalizationJobQueue` delivery in enqueue order;
+- deferred destruction requested from a direct or queue-driven cleanup callback;
+- deterministic `FinalizationJobQueue` delivery in enqueue order and rejection
+  of foreign registries with matching object IDs;
 - zero skipped tests under normal and `--sanitize=mem` execution.
