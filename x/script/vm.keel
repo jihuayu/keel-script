@@ -23,7 +23,7 @@ enum StepSignal {
 }
 
 struct DisposeProgress {
-    error: Option[ScriptError],
+    work: DisposeWork,
     awaited: Option[ScriptValue],
 }
 
@@ -906,12 +906,16 @@ impl RegisterVm {
         return Ok(self.error_from_js_val(new_js))
     }
 
-    fn dispose_to(self, stack: Vec[DisposeEntry], work: DisposeWork) -> Result[DisposeProgress, ScriptError] {
-        let mut error = work.error
+    fn dispose_to(self, stack: Vec[DisposeEntry], mut work: DisposeWork) -> Result[DisposeProgress, ScriptError] {
+        let mut needs_await = false
         while stack.len() > work.target {
-            let entry = stack.pop() orelse { break }
+            let entry = stack.last() orelse { break }
+            if !entry.is_async && needs_await && !work.has_awaited {
+                return Ok(DisposeProgress { work: work, awaited: Some(ScriptValue.undefined()) })
+            }
+            let _ = stack.pop()
             if entry.resource.is_nullish() {
-                if entry.is_async { return Ok(DisposeProgress { error: error, awaited: Some(ScriptValue.undefined()) }) }
+                if entry.is_async { needs_await = true }
                 continue
             }
             let empty = Vec[ScriptValue].new()
@@ -919,14 +923,27 @@ impl RegisterVm {
             match self.call_value(entry.method, entry.resource, empty) {
                 Ok(value) => {
                     if entry.is_async {
+                        work.has_awaited = true
                         let awaited = if entry.await_result { value } else { ScriptValue.undefined() }
-                        return Ok(DisposeProgress { error: error, awaited: Some(awaited) })
+                        return Ok(DisposeProgress { work: work, awaited: Some(awaited) })
                     }
                 },
-                Err(err) => { error = Some(try self.combine_disposal_error(err, error)) },
+                Err(err) => {
+                    if entry.is_async && !entry.await_result {
+                        if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                            return Err(err)
+                        }
+                        let rejected = try self.alloc_promise_object()
+                        try self.settle_promise(rejected, false, try self.error_to_js_val(err))
+                        work.has_awaited = true
+                        return Ok(DisposeProgress { work: work, awaited: Some(ScriptValue.from_object(rejected)) })
+                    }
+                    work.error = Some(try self.combine_disposal_error(err, work.error))
+                },
             }
         }
-        return Ok(DisposeProgress { error: error, awaited: None })
+        let awaited: Option[ScriptValue] = if needs_await && !work.has_awaited { Some(ScriptValue.undefined()) } else { None }
+        return Ok(DisposeProgress { work: work, awaited: awaited })
     }
 
     fn suspend_frame(self, frame: ExecFrame, depth: i64, status: u8, value: ScriptValue, disposal: Option[DisposeWork]) -> StepSignal {
@@ -1062,7 +1079,7 @@ impl RegisterVm {
         } else if resume_mode == 2 {
             pending_err = Some(self.error_from_js_val(resume_val))
         } else if resume_mode == 1 {
-            disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(resume_val), error: None })
+            disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(resume_val), error: None, has_awaited: false })
         }
 
         while true {
@@ -1071,7 +1088,7 @@ impl RegisterVm {
                 disposal = None
                 match self.dispose_to(frame.dispose_stack, work) {
                     Ok(progress) => {
-                        work.error = progress.error
+                        work = progress.work
                         if let Some(awaited) = progress.awaited {
                             return Ok(self.suspend_frame(frame, cur_depth, SUSP_AWAIT, awaited, Some(work)))
                         }
@@ -1123,6 +1140,8 @@ impl RegisterVm {
                     },
                     DisposeAfter.Propagate => {
                         let mut final_err = work.error orelse {
+                            self.set_depth(cur_depth)
+                            self.cleanup_frame_stack(base, frame)
                             return Err(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing exception during disposal"))
                         }
                         if final_err.line == 0 && frame.pc > 0 && frame.pc <= code.len() {
@@ -1148,16 +1167,16 @@ impl RegisterVm {
                 }
                 if let Some(handler) = frame.try_stack.pop() {
                     disposal = Some(DisposeWork {
-                        target: handler.dispose_base, after: DisposeAfter.Handle(handler), error: Some(err),
+                        target: handler.dispose_base, after: DisposeAfter.Handle(handler), error: Some(err), has_awaited: false,
                     })
                 } else {
-                    disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Propagate, error: Some(err) })
+                    disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Propagate, error: Some(err), has_awaited: false })
                 }
                 continue
             }
 
             if frame.pc >= code.len() {
-                disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(ScriptValue.undefined()), error: None })
+                disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(ScriptValue.undefined()), error: None, has_awaited: false })
                 continue
             }
 
@@ -1749,7 +1768,7 @@ impl RegisterVm {
                     Err(e) => { pending_err = Some(e) },
                 }
             } else if op == OP_RUN_DISPOSE {
-                disposal = Some(DisposeWork { target: ins.imm, after: DisposeAfter.Continue, error: None })
+                disposal = Some(DisposeWork { target: ins.imm, after: DisposeAfter.Continue, error: None, has_awaited: false })
             } else if op == OP_GET_ITER {
                 let iterable = self.reg_stack.iter_get(rb)
                 match self.lang.get_iterator(self, iterable, ins.c != 0) {
@@ -1802,7 +1821,7 @@ impl RegisterVm {
                 let thrown_val = self.reg_stack.iter_get(ra)
                 pending_err = Some(self.error_from_js_val(thrown_val))
             } else if op == OP_RETURN {
-                disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(self.reg_stack.iter_get(ra)), error: None })
+                disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Return(self.reg_stack.iter_get(ra)), error: None, has_awaited: false })
             }
         }
         return Ok(StepSignal.ReturnVal(ScriptValue.undefined()))

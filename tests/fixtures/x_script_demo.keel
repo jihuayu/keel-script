@@ -433,6 +433,19 @@ fn modern_syntax() -> Result[void, ScriptError] {
         "    }};\n" ++
         "}\n" ++
         "check(thenableOrder.join(',') === 'thenable,fallback', 'async cleanup adopts thenables and fallback ignores its result');\n" ++
+        "const nullishOrder = [];\n" ++
+        "async function leaveNullish() {\n" ++
+        "    {\n" ++
+        "        using outer = { [Symbol.dispose]() { nullishOrder.push('outer'); } };\n" ++
+        "        await using first = null; await using second = undefined;\n" ++
+        "    }\n" ++
+        "    nullishOrder.push('after');\n" ++
+        "}\n" ++
+        "const leaving = leaveNullish();\n" ++
+        "check(nullishOrder.length === 0, 'nullish async cleanup yields before an enclosing sync disposer');\n" ++
+        "Promise.resolve().then(() => nullishOrder.push('observer'));\n" ++
+        "await leaving;\n" ++
+        "check(nullishOrder.join(',') === 'outer,after,observer', 'adjacent nullish async declarations share one await');\n" ++
         "async function earlyReturn() {\n" ++
         "    await using resource = { async [Symbol.asyncDispose]() {\n" ++
         "        await Promise.resolve(); cleanupOrder.push('before return');\n" ++
