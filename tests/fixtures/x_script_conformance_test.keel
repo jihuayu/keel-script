@@ -1,0 +1,178 @@
+//! Keel-native ES2023-ES2026 conformance and runtime leak checks.
+
+import x.script.{HostCallCtx, ScriptErrKind, ScriptError, ScriptValue}
+import x.script.ts.{TsRuntime}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
+struct Audit {
+    bytes: i64,
+    handles: i64,
+}
+
+impl Audit {
+    fn read() -> Audit {
+        return Audit {
+            bytes: unsafe { keel_rt_audit_live_bytes() },
+            handles: unsafe { keel_rt_audit_live_handles() },
+        }
+    }
+
+    fn message(self) -> String {
+        let after = Audit.read()
+        let bytes = after.bytes - self.bytes
+        let handles = after.handles - self.handles
+        if bytes == 0 && handles == 0 {
+            return ""
+        }
+        return "live_bytes_delta=" ++ i64_text(bytes) ++ ",live_handles_delta=" ++ i64_text(handles)
+    }
+}
+
+fn i64_text(value: i64) -> String {
+    return if value == 0 { "0" }
+        else if value < 0 { "-" ++ i64_text(-value) }
+        else { i64_text_positive(value) }
+}
+
+fn i64_text_positive(value: i64) -> String {
+    if value < 10 {
+        return digit_text(value)
+    }
+    return i64_text_positive(value / 10) ++ digit_text(value % 10)
+}
+
+fn digit_text(value: i64) -> String {
+    return match value {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        _ => "9",
+    }
+}
+
+fn check_script(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let condition = args.iter_get(0)
+    let label = args.iter_get(1)
+    if condition.is_bool() && condition.payload != 0 {
+        return Ok(ScriptValue.undefined())
+    }
+    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "ConformanceError",
+        ctx.realm.atoms.resolve(label.atom_id())))
+}
+
+fn conformance_source() -> String {
+    let source =
+        "const original = [3, 1, 2];\n" ++
+        "const sorted = original.toSorted();\n" ++
+        "check(sorted.join(',') === '1,2,3' && original.join(',') === '3,1,2', 'ES2023 toSorted');\n" ++
+        "check([1, 2, 3].findLast((value) => value < 3) === 2, 'ES2023 findLast');\n" ++
+        "const cause = { code: 'offline' };\n" ++
+        "check(new Error('failed', { cause: cause }).cause === cause, 'ES2023 Error cause');\n" ++
+        "check(Object.hasOwn({ own: 1 }, 'own') && !Object.hasOwn({}, 'toString'), 'ES2023 Object.hasOwn');\n" ++
+        "const grouped = Object.groupBy([1, 2, 3, 4], (value) => value % 2 ? 'odd' : 'even');\n" ++
+        "check(grouped.odd.join(',') === '1,3' && grouped.even.join(',') === '2,4', 'ES2024 Object.groupBy');\n" ++
+        "const mapKey = {};\n" ++
+        "const mapGrouped = Map.groupBy([1, 2], (value) => value === 1 ? mapKey : {});\n" ++
+        "check(mapGrouped.get(mapKey).join(',') === '1', 'ES2024 Map.groupBy');\n" ++
+        "const deferred = Promise.withResolvers(); deferred.resolve(41);\n" ++
+        "check((await deferred.promise) === 41 && typeof deferred.reject === 'function', 'ES2024 Promise.withResolvers');\n" ++
+        "const buffer = new ArrayBuffer(2, { maxByteLength: 8 });\n" ++
+        "const tracking = new Uint8Array(buffer); tracking[0] = 7; buffer.resize(4);\n" ++
+        "check(buffer.resizable && tracking.length === 4 && tracking[0] === 7, 'ES2024 resizable ArrayBuffer');\n" ++
+        "const transferred = buffer.transfer(2);\n" ++
+        "check(buffer.detached && transferred.byteLength === 2 && new Uint8Array(transferred)[0] === 7, 'ES2024 ArrayBuffer.transfer');\n" ++
+        "check(/^.$/v.test('😀'), 'ES2024 RegExp v flag');\n" ++
+        "const lone = String.fromCharCode(0xD800);\n" ++
+        "check('ok'.isWellFormed() && !lone.isWellFormed() && lone.toWellFormed() === String.fromCharCode(0xFFFD), 'ES2024 String well-formedness');\n" ++
+        "const left = new Set([1, 2, 3]);\n" ++
+        "check([...left.union(new Set([3, 4]))].join(',') === '1,2,3,4', 'ES2025 Set.union');\n" ++
+        "let pulls = 0; const lazy = Iterator.from([1, 2, 3]).map((value) => { pulls += 1; return value * 2; }).take(2);\n" ++
+        "check(pulls === 0, 'ES2025 iterator laziness');\n" ++
+        "check(lazy.toArray().join(',') === '2,4' && pulls === 2, 'ES2025 iterator helpers');\n" ++
+        "check((await Promise.try(async () => (await Promise.resolve(21)) * 2)) === 42, 'ES2025 Promise.try');\n" ++
+        "check(new RegExp('^' + RegExp.escape('a+b') + '$').test('a+b'), 'ES2025 RegExp.escape');\n" ++
+        "const half = new Float16Array([1.0006, -0, 65504]);\n" ++
+        "check(half[0] === 1.0009765625 && Object.is(half[1], -0) && half[2] === 65504, 'ES2025 Float16Array');\n" ++
+        "let sourceText; JSON.parse('{\\\"n\\\":9007199254740993}', (key, value, context) => { if (key === 'n') { sourceText = context.source; } return value; });\n" ++
+        "const raw = JSON.rawJSON('9007199254740993');\n" ++
+        "check(sourceText === '9007199254740993' && JSON.isRawJSON(raw) && JSON.stringify({ n: raw }) === '{\\\"n\\\":9007199254740993}', 'ES2025 JSON source/rawJSON');\n" ++
+        "const disposeLog = [];\n" ++
+        "{ using first = { [Symbol.dispose]() { disposeLog.push('first'); } }; using second = { [Symbol.dispose]() { disposeLog.push('second'); } }; using ignored = null; disposeLog.push('body'); }\n" ++
+        "check(disposeLog.join(',') === 'body,second,first', 'ES2026 using LIFO');\n" ++
+        "const asyncDisposeLog = [];\n" ++
+        "{ await using resource = { async [Symbol.asyncDispose]() { await Promise.resolve(); asyncDisposeLog.push('dispose'); } }; asyncDisposeLog.push('body'); }\n" ++
+        "check(asyncDisposeLog.join(',') === 'body,dispose', 'ES2026 await using');\n" ++
+        "let suppressed; try { using resource = { [Symbol.dispose]() { throw new Error('dispose'); } }; throw new Error('body'); } catch (error) { suppressed = error; }\n" ++
+        "check(suppressed.name === 'SuppressedError' && suppressed.error.message === 'dispose' && suppressed.suppressed.message === 'body', 'ES2026 SuppressedError');\n" ++
+        "check(Math.sumPrecise([1e20, 1, -1e20]) === 1 && Object.is(Math.sumPrecise([-0, -0]), -0), 'ES2026 Math.sumPrecise');\n" ++
+        "check(Error.isError(new Error('x')) && !Error.isError({ name: 'Error' }), 'ES2026 Error.isError');\n" ++
+        "const hex = Uint8Array.fromHex('00ff107f');\n" ++
+        "check(hex.toHex() === '00ff107f' && hex.toBase64() === 'AP8Qfw==', 'ES2026 Uint8Array hex/base64');\n" ++
+        "const lookup = new Map();\n" ++
+        "check(lookup.getOrInsert('key', 41) === 41 && lookup.getOrInsert('key', 99) === 41, 'ES2026 Map.getOrInsert');\n" ++
+        "check(Iterator.concat([1, 2], new Set([3])).toArray().join(',') === '1,2,3', 'ES2026 Iterator.concat');\n" ++
+        "const fromAsync = await Array.fromAsync([Promise.resolve(4), 7], async (value, index) => (await Promise.resolve(value)) + index);\n" ++
+        "check(fromAsync.join(',') === '4,8', 'ES2026 Array.fromAsync');\n" ++
+        "let tdzName; try { uninitialized; let uninitialized = 1; } catch (error) { tdzName = error.name; }\n" ++
+        "check(tdzName === 'ReferenceError', 'TDZ ReferenceError');\n" ++
+        "const closures = []; for (let index = 0; index < 3; index++) { closures.push(() => index); }\n" ++
+        "check(closures.map((closure) => closure()).join(',') === '0,1,2', 'for-let per-iteration bindings');\n" ++
+        "let effects = 0; const absent = null;\n" ++
+        "check(absent?.value[effects++].call(effects++) === undefined && effects === 0, 'optional chain short-circuit');\n" ++
+        "class Base { constructor(value) { this.value = value; } doubled() { return this.value * 2; } }\n" ++
+        "class Derived extends Base { #extra = 1; static { this.marker = 42; } get total() { return super.doubled() + this.#extra; } hasBrand(other) { return #extra in other; } }\n" ++
+        "const derived = new Derived(5);\n" ++
+        "check(derived.total === 11 && Derived.marker === 42 && derived.hasBrand(derived) && !derived.hasBrand({}), 'class super/private brand');\n" ++
+        "function* pair() { yield 4; return 5; }\n" ++
+        "const generator = pair();\n" ++
+        "check(generator.next().value === 4 && generator.next().value === 5, 'generator');\n" ++
+        "interface Item { value: number }\n" ++
+        "type Boxed<T> = { item: T };\n" ++
+        "function identity<T>(value: T): T { return value; }\n" ++
+        "const item: Item = { value: 42 } satisfies Item;\n" ++
+        "const boxed: Boxed<Item> = { item: identity<Item>(item as Item)! };\n" ++
+        "check(boxed.item.value === 42, 'TypeScript type stripping');\n"
+    return source
+}
+
+fn run() -> i64 {
+    let baseline = Audit.read()
+    let rt = TsRuntime.create() catch |error| {
+        println("failed to create runtime: " ++ error.format())
+        return 1
+    }
+    let registered = rt.register_fn("check", check_script)
+    if let Err(error) = registered {
+        rt.destroy()
+        println("failed to register check: " ++ error.format())
+        return 1
+    }
+    let result = rt.eval(conformance_source())
+    rt.destroy()
+    match result {
+        Ok(_) => {},
+        Err(error) => {
+            println("conformance failure: " ++ error.format())
+            return 1
+        },
+    }
+    let leak = baseline.message()
+    if leak != "" {
+        println("runtime leak: " ++ leak)
+        return 1
+    }
+    println("x_script ES2023-ES2026 conformance checks passed")
+    return 0
+}
+
+fn main() -> i64 {
+    return run()
+}
