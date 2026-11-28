@@ -9,10 +9,13 @@ advance it with `collect_garbage()` and `end_job()`.
 
 `WeakRef.deref()` follows ECMA-262 `KeepDuringJob`:
 
-1. A successful `deref()` returns the target and adds it to `KeptObjects`.
-2. `KeptObjects` is a GC root for every collection in the current job.
-3. `collect_garbage()` never clears the keep set on its own.
-4. `end_job()` (or the explicit `clear_kept_objects()` /
+1. Successful `new_weak_ref(target)` construction adds the target to
+   `KeptObjects`, so the first `deref()` still succeeds if only the weak ref is
+   pinned across an explicit collection.
+2. A successful `deref()` returns the target and adds it to `KeptObjects`.
+3. `KeptObjects` is a GC root for every collection in the current job.
+4. `collect_garbage()` never clears the keep set on its own.
+5. `end_job()` (or the explicit `clear_kept_objects()` /
    `clearKeptObjects()` hook) is the only operation that clears it.
 
 Consequently a target obtained from `deref()` survives any number of explicit
@@ -82,6 +85,8 @@ let _ = heap.register_with_object(
 Lifecycle rules:
 
 - `register` and `register_with_object` accept only live objects.
+- `register_with_object` rejects a `held_object` that is the target itself,
+  because that registration could never become collectible.
 - A pending or queued cell's held object is a strong root while its registry is
   live.
 - When a collection proves the target dead, the cell moves from `Pending` to
@@ -107,9 +112,14 @@ Each `collect_garbage()` call performs:
 1. seed pinned roots, `KeptObjects`, and temporary callback roots;
 2. trace strong edges, ephemeron edges, and live-registry held objects to a
    fixed point;
-3. clear dead weak references and prune dead weak-map/weak-set entries;
+3. clear dead weak references and physically remove dead weak-map/weak-set
+   entries;
 4. queue dead-target cleanup cells and cancel cells owned by dead registries;
-5. sweep unmarked objects, clear marks, and recycle slots generational-safe.
+5. sweep unmarked objects, clear marks, recycle slots generational-safe, and
+   physically remove strong edges whose endpoints died;
+
+Dead edge and weak-entry records are removed rather than left as tombstones, so
+repeated churn with a fixed live graph does not grow collection scan work.
 
 `GcReport` reports the reclamation, weak-ref clearing, weak-entry pruning, and
 cleanup scheduling performed by that one call. Cumulative counters are exposed

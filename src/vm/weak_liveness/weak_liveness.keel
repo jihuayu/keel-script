@@ -81,14 +81,12 @@ struct ObjectSlot {
 struct StrongEdge {
     pub from: ObjectId,
     pub to: ObjectId,
-    pub alive: bool,
 }
 
 struct WeakEntry {
     pub owner: ObjectId,
     pub key: ObjectId,
     pub value: Option[ObjectId],
-    pub alive: bool,
 }
 
 pub struct CleanupCell {
@@ -229,27 +227,19 @@ impl WeakLiveness {
     }
 
     pub fn strong_edge_count(self) -> i64 {
-        let mut count = 0
-        let mut index = 0
-        while index < self.strong_edges.len() {
-            if self.strong_edges.iter_get(index).alive {
-                count += 1
-            }
-            index += 1
-        }
-        return count
+        return self.strong_edges.len()
+    }
+
+    pub fn strong_edge_slot_count(self) -> i64 {
+        return self.strong_edges.len()
     }
 
     pub fn weak_entry_count(self) -> i64 {
-        let mut count = 0
-        let mut index = 0
-        while index < self.weak_entries.len() {
-            if self.weak_entries.iter_get(index).alive {
-                count += 1
-            }
-            index += 1
-        }
-        return count
+        return self.weak_entries.len()
+    }
+
+    pub fn weak_entry_slot_count(self) -> i64 {
+        return self.weak_entries.len()
     }
 
     pub fn cleanup_cell_count(self) -> i64 {
@@ -341,6 +331,7 @@ impl WeakLiveness {
         slot.kind = ObjectKind.WeakRef
         slot.weak_target = Some(target)
         let _ = self.objects.set(weak_ref.index, slot)
+        self.keep_during_job(target)
         return weak_ref
     }
 
@@ -482,7 +473,7 @@ impl WeakLiveness {
         let mut index = 0
         while index < self.strong_edges.len() {
             let edge = self.strong_edges.iter_get(index)
-            if edge.alive && same_object(edge.from, from) && same_object(edge.to, to) {
+            if same_object(edge.from, from) && same_object(edge.to, to) {
                 return true
             }
             index += 1
@@ -490,7 +481,6 @@ impl WeakLiveness {
         self.strong_edges.push(StrongEdge {
             from: from,
             to: to,
-            alive: true,
         })
         return true
     }
@@ -498,10 +488,9 @@ impl WeakLiveness {
     pub fn remove_strong_edge(self, from: ObjectId, to: ObjectId) -> bool {
         let mut index = 0
         while index < self.strong_edges.len() {
-            let mut edge = self.strong_edges.iter_get(index)
-            if edge.alive && same_object(edge.from, from) && same_object(edge.to, to) {
-                edge.alive = false
-                let _ = self.strong_edges.set(index, edge)
+            let edge = self.strong_edges.iter_get(index)
+            if same_object(edge.from, from) && same_object(edge.to, to) {
+                let _ = self.strong_edges.remove(index)
                 return true
             }
             index += 1
@@ -524,7 +513,7 @@ impl WeakLiveness {
         let mut index = 0
         while index < self.weak_entries.len() {
             let mut entry = self.weak_entries.iter_get(index)
-            if entry.alive && same_object(entry.owner, map) && same_object(entry.key, key) {
+            if same_object(entry.owner, map) && same_object(entry.key, key) {
                 entry.value = Some(value)
                 let _ = self.weak_entries.set(index, entry)
                 return true
@@ -535,7 +524,6 @@ impl WeakLiveness {
             owner: map,
             key: key,
             value: Some(value),
-            alive: true,
         })
         return true
     }
@@ -550,7 +538,7 @@ impl WeakLiveness {
         let mut index = 0
         while index < self.weak_entries.len() {
             let entry = self.weak_entries.iter_get(index)
-            if entry.alive && same_object(entry.owner, map) && same_object(entry.key, key) {
+            if same_object(entry.owner, map) && same_object(entry.key, key) {
                 let value = entry.value orelse {
                     return None
                 }
@@ -570,10 +558,9 @@ impl WeakLiveness {
         }
         let mut index = 0
         while index < self.weak_entries.len() {
-            let mut entry = self.weak_entries.iter_get(index)
-            if entry.alive && same_object(entry.owner, map) && same_object(entry.key, key) {
-                entry.alive = false
-                let _ = self.weak_entries.set(index, entry)
+            let entry = self.weak_entries.iter_get(index)
+            if same_object(entry.owner, map) && same_object(entry.key, key) {
+                let _ = self.weak_entries.remove(index)
                 return true
             }
             index += 1
@@ -591,7 +578,7 @@ impl WeakLiveness {
         let mut index = 0
         while index < self.weak_entries.len() {
             let entry = self.weak_entries.iter_get(index)
-            if entry.alive && same_object(entry.owner, set) && same_object(entry.key, key) {
+            if same_object(entry.owner, set) && same_object(entry.key, key) {
                 return true
             }
             index += 1
@@ -600,7 +587,6 @@ impl WeakLiveness {
             owner: set,
             key: key,
             value: None,
-            alive: true,
         })
         return true
     }
@@ -615,7 +601,7 @@ impl WeakLiveness {
         let mut index = 0
         while index < self.weak_entries.len() {
             let entry = self.weak_entries.iter_get(index)
-            if entry.alive && same_object(entry.owner, set) && same_object(entry.key, key) {
+            if same_object(entry.owner, set) && same_object(entry.key, key) {
                 return true
             }
             index += 1
@@ -629,10 +615,9 @@ impl WeakLiveness {
         }
         let mut index = 0
         while index < self.weak_entries.len() {
-            let mut entry = self.weak_entries.iter_get(index)
-            if entry.alive && same_object(entry.owner, set) && same_object(entry.key, key) {
-                entry.alive = false
-                let _ = self.weak_entries.set(index, entry)
+            let entry = self.weak_entries.iter_get(index)
+            if same_object(entry.owner, set) && same_object(entry.key, key) {
+                let _ = self.weak_entries.remove(index)
                 return true
             }
             index += 1
@@ -669,6 +654,9 @@ impl WeakLiveness {
         }
         if let Some(held) = held_object {
             if !self.is_alive(held) {
+                return false
+            }
+            if same_object(held, target) {
                 return false
             }
         }
@@ -854,7 +842,7 @@ impl WeakLiveness {
         let mut index = 0
         while index < self.strong_edges.len() {
             let edge = self.strong_edges.iter_get(index)
-            if edge.alive && same_object(edge.from, from) {
+            if same_object(edge.from, from) {
                 let _ = self.mark(work, edge.to)
             }
             index += 1
@@ -870,7 +858,7 @@ impl WeakLiveness {
         let mut index = 0
         while index < self.weak_entries.len() {
             let entry = self.weak_entries.iter_get(index)
-            if entry.alive && self.is_marked(entry.owner) && self.is_marked(entry.key) {
+            if self.is_marked(entry.owner) && self.is_marked(entry.key) {
                 if let Some(value) = entry.value {
                     if self.mark(work, value) {
                         changed = true
@@ -948,14 +936,28 @@ impl WeakLiveness {
         let mut pruned = 0
         let mut index = 0
         while index < self.weak_entries.len() {
-            let mut entry = self.weak_entries.iter_get(index)
-            if entry.alive &&
-            (!self.is_marked(entry.owner) || !self.is_marked(entry.key)) {
-                entry.alive = false
-                let _ = self.weak_entries.set(index, entry)
+            let entry = self.weak_entries.iter_get(index)
+            if !self.is_marked(entry.owner) || !self.is_marked(entry.key) {
+                let _ = self.weak_entries.remove(index)
+                pruned += 1
+            } else {
+                index += 1
+            }
+        }
+        return pruned
+    }
+
+    fn prune_strong_edges(self) -> i64 {
+        let mut pruned = 0
+        let mut index = 0
+        while index < self.strong_edges.len() {
+            let edge = self.strong_edges.iter_get(index)
+            if self.is_alive(edge.from) && self.is_alive(edge.to) {
+                index += 1
+            } else {
+                let _ = self.strong_edges.remove(index)
                 pruned += 1
             }
-            index += 1
         }
         return pruned
     }
@@ -1025,6 +1027,7 @@ impl WeakLiveness {
         let weak_entries_pruned = self.prune_weak_entries()
         let cleanup = self.schedule_cleanup_cells()
         let reclaimed = self.sweep()
+        let _ = self.prune_strong_edges()
 
         let _ = self.counters.set(C_GC_RUNS, self.gc_runs() + 1)
         let _ = self.counters.set(

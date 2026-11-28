@@ -56,6 +56,36 @@ test "deref keeps a target alive until the explicit job boundary" {
     assert_eq(heap.live_object_count(), 0)
 }
 
+test "weak ref construction keeps its target through the current job" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+
+    let target = heap.new_object()
+    let weak_ref = heap.new_weak_ref(target)
+    assert_msg(weak_ref.is_valid(), "weak ref allocation")
+    assert_msg(heap.pin_root(weak_ref), "pin weak ref")
+    assert_eq(heap.kept_object_count(), 1)
+
+    let during_job = heap.collect_garbage()
+    assert_eq(during_job.reclaimed, 0)
+    assert_msg(heap.is_alive(target), "constructed weak ref target survives GC")
+    assert_msg(
+        same_object(unwrap_id(heap.deref(weak_ref)), target),
+        "first deref sees the constructed target",
+    )
+
+    assert_eq(heap.end_job(), 1)
+    let after_job = heap.collect_garbage()
+    assert_eq(after_job.reclaimed, 1)
+    assert_eq(after_job.weak_refs_cleared, 1)
+    assert_msg(!heap.is_alive(target), "target reclaimed after the job boundary")
+    assert_msg(!valid(heap.deref(weak_ref)), "cleared weak ref returns None")
+
+    assert_msg(heap.unpin_root(weak_ref), "unpin weak ref")
+    assert_eq(heap.collect_garbage().reclaimed, 1)
+    assert_eq(heap.live_object_count(), 0)
+}
+
 test "root pinning and strong graph cycles are reclaimed precisely" {
     let heap = WeakLiveness.new()
     defer heap.destroy()
@@ -142,6 +172,39 @@ test "weak sets do not retain keys" {
     assert_msg(!heap.weak_set_has(set, key), "stale membership is removed")
 }
 
+test "dead edge and weak entry records are reclaimed" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+
+    let set = heap.new_weak_set()
+    assert_msg(heap.pin_root(set), "pin weak set")
+
+    let mut iteration = 0
+    while iteration < 64 {
+        let from = heap.new_object()
+        let to = heap.new_object()
+        assert_msg(heap.add_strong_edge(from, to), "temporary strong edge")
+        assert_msg(heap.weak_set_add(set, from), "temporary weak-set key")
+
+        let report = heap.collect_garbage()
+        assert_eq(report.reclaimed, 2)
+        assert_eq(report.weak_entries_pruned, 1)
+        assert_eq(heap.strong_edge_count(), 0)
+        assert_eq(heap.weak_entry_count(), 0)
+        assert_eq(heap.strong_edge_slot_count(), 0)
+        assert_eq(heap.weak_entry_slot_count(), 0)
+        iteration += 1
+    }
+
+    assert_eq(heap.object_slot_count(), 3)
+    assert_eq(heap.total_weak_entries_pruned(), 64)
+    assert_eq(heap.total_reclaimed(), 128)
+
+    assert_msg(heap.unpin_root(set), "unpin weak set")
+    assert_eq(heap.collect_garbage().reclaimed, 1)
+    assert_eq(heap.live_object_count(), 0)
+}
+
 test "generational slots reject stale handles" {
     let heap = WeakLiveness.new()
     defer heap.destroy()
@@ -213,6 +276,33 @@ test "unregister suppresses pending and queued cleanup cells" {
     assert_eq(heap.delivered_cleanup_count(), 1)
     assert_msg(true, "cleanup delivered exactly once")
     return
+}
+
+test "registration rejects a target used as its own held value" {
+    let heap = WeakLiveness.new()
+    defer heap.destroy()
+    let registry = heap.new_finalization_registry(
+        |_heap: WeakLiveness, _record: CleanupRecord| -> void {},
+    )
+    assert_msg(heap.pin_root(registry), "pin registry")
+
+    let target = heap.new_object()
+    assert_msg(
+        !heap.register_with_object(registry, target, 9, Some(target), None),
+        "self-held registration must be rejected",
+    )
+    assert_eq(heap.cleanup_cell_count(), 0)
+    assert_eq(heap.pending_cleanup_count(), 0)
+
+    let report = heap.collect_garbage()
+    assert_eq(report.reclaimed, 1)
+    assert_eq(report.cleanup_cells_queued, 0)
+    assert_msg(!heap.is_alive(target), "rejected registration keeps no target root")
+    assert_eq(heap.cleanup_some(registry, -1), 0)
+
+    assert_msg(heap.unpin_root(registry), "unpin registry")
+    assert_eq(heap.collect_garbage().reclaimed, 1)
+    assert_eq(heap.live_object_count(), 0)
 }
 
 test "cleanup callbacks can unregister and re-register safely" {
