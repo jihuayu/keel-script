@@ -39,11 +39,34 @@ echo "==> Checking formatting"
 echo "==> Checking weak-liveness module"
 "$compiler" check tests/dwu/115/weak_liveness_test.keel
 
+run_suite() {
+    local label="$1"
+    shift
+    local output
+    if ! output="$("$@" 2>&1)"; then
+        printf '%s\n' "$output" >&2
+        return 1
+    fi
+    printf '%s\n' "$output"
+
+    local passed
+    local skipped
+    passed="$(printf '%s\n' "$output" | grep -c '^\[PASS\]' || true)"
+    skipped="$(printf '%s\n' "$output" | grep -c '\[SKIP\]' || true)"
+    if [[ "$passed" -eq 0 || "$skipped" -ne 0 ]]; then
+        printf 'error: %s suite reported %s passed and %s skipped\n' \
+            "$label" "$passed" "$skipped" >&2
+        return 1
+    fi
+    printf '==> %s: %s passed, 0 skipped\n' "$label" "$passed"
+}
+
 echo "==> Running weak-liveness tests"
-"$compiler" test tests/dwu/115/weak_liveness_test.keel
+run_suite normal "$compiler" test tests/dwu/115/weak_liveness_test.keel
 
 echo "==> Running weak-liveness tests (--sanitize=mem)"
-"$compiler" test --sanitize=mem tests/dwu/115/weak_liveness_test.keel
+run_suite sanitized "$compiler" test --sanitize=mem \
+    tests/dwu/115/weak_liveness_test.keel
 
 echo "==> Checking whitespace"
 git diff --check -- src/vm/weak_liveness tests/dwu/115
