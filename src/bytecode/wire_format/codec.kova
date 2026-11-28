@@ -1,0 +1,1201 @@
+//! Canonical KBC1 encoder and fail-closed decoder.
+
+package bytecode.wire_format
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
+import std.text.{byte_at, byte_len}
+
+struct SectionEntry {
+    kind: u16,
+    offset: i64,
+    size: i64,
+}
+
+struct WireLayout {
+    file_size: i64,
+    sections: Vec[SectionEntry],
+}
+
+struct EncodedFunctions {
+    descriptors: ByteBuffer,
+    code: ByteBuffer,
+}
+
+struct WireReader {
+    input: ByteBuffer,
+    position: i64,
+    end: i64,
+}
+
+impl WireReader {
+    fn open(input: ByteBuffer, start: i64, end: i64) -> Result[WireReader, WireError] {
+        if start < 0 || end < start || end > input.len() {
+            return Err(WireError.SectionOutOfBounds)
+        }
+        return Ok(WireReader { input: input, position: start, end: end })
+    }
+
+    fn remaining(self) -> i64 {
+        return self.end - self.position
+    }
+
+    fn read_u8(mut self) -> Result[u8, WireError] {
+        if self.position >= self.end {
+            return Err(WireError.Truncated)
+        }
+        let value = self.input.at(self.position) orelse { return Err(WireError.Truncated) }
+        self.position += 1
+        return Ok(value)
+    }
+
+    fn read_u16(mut self) -> Result[u16, WireError] {
+        let low = try self.read_u8()
+        let high = try self.read_u8()
+        return Ok((low as u16) | ((high as u16) << 8))
+    }
+
+    fn read_u32(mut self) -> Result[u32, WireError] {
+        let b0 = try self.read_u8()
+        let b1 = try self.read_u8()
+        let b2 = try self.read_u8()
+        let b3 = try self.read_u8()
+        return Ok((b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24))
+    }
+
+    fn read_u64(mut self) -> Result[u64, WireError] {
+        let low = try self.read_u32()
+        let high = try self.read_u32()
+        return Ok((low as u64) | ((high as u64) << 32))
+    }
+
+    fn read_i64(mut self) -> Result[i64, WireError] {
+        return Ok((try self.read_u64()) as i64)
+    }
+
+    fn read_string(mut self, length: i64, maximum: i64) -> Result[String, WireError] {
+        if length < 0 {
+            return Err(WireError.InvalidHeader)
+        }
+        if length > maximum {
+            return Err(WireError.LimitExceeded)
+        }
+        if length > self.remaining() {
+            return Err(WireError.Truncated)
+        }
+        let start = self.position
+        let bytes = self.input.slice(
+            start,
+            start + length,
+        ) catch |_| { return Err(WireError.OutOfMemory) }
+        defer bytes.destroy()
+        let mut index = 0
+        while index < length {
+            let value = bytes.at(index) orelse { return Err(WireError.Truncated) }
+            if value == 0 {
+                return Err(WireError.InvalidUtf8)
+            }
+            index += 1
+        }
+        let text = bytes.to_str() catch |_| { return Err(WireError.InvalidUtf8) }
+        self.position = start + length
+        return Ok(text)
+    }
+
+    fn read_digest_hex(mut self) -> Result[String, WireError] {
+        if self.remaining() < SOURCE_DIGEST_SIZE {
+            return Err(WireError.Truncated)
+        }
+        let start = self.position
+        let digest = self.input.slice(start, start + SOURCE_DIGEST_SIZE) catch |_| {
+            return Err(WireError.OutOfMemory)
+        }
+        defer digest.destroy()
+        self.position = start + SOURCE_DIGEST_SIZE
+        return Ok(hex_encode_bytes(ByteString.from_bytes(digest)))
+    }
+}
+
+fn new_buffer(capacity: i64) -> Result[ByteBuffer, WireError] {
+    let buffer = ByteBuffer.with_capacity(capacity) catch |_| { return Err(WireError.OutOfMemory) }
+    return Ok(buffer)
+}
+
+fn put_u8(output: ByteBuffer, value: u8) -> Result[void, WireError] {
+    output.push_byte(value) catch |_| { return Err(WireError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn put_u16(output: ByteBuffer, value: u16) -> Result[void, WireError] {
+    let mut index = 0
+    while index < 2 {
+        try put_u8(output, ((value >> ((index * 8) as u16)) & 255) as u8)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn put_u32(output: ByteBuffer, value: u32) -> Result[void, WireError] {
+    let mut index = 0
+    while index < 4 {
+        try put_u8(output, ((value >> ((index * 8) as u32)) & 255) as u8)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn put_u64(output: ByteBuffer, value: u64) -> Result[void, WireError] {
+    let mut index = 0
+    while index < 8 {
+        try put_u8(output, ((value >> ((index * 8) as u64)) & 255) as u8)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn put_i64(output: ByteBuffer, value: i64) -> Result[void, WireError] {
+    return put_u64(output, value as u64)
+}
+
+fn put_bytes(output: ByteBuffer, source: ByteBuffer) -> Result[void, WireError] {
+    output.append_bytes(source) catch |_| { return Err(WireError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn put_string(output: ByteBuffer, text: String) -> Result[void, WireError] {
+    output.append_str(text) catch |_| { return Err(WireError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn put_zeroes(output: ByteBuffer, count: i64) -> Result[void, WireError] {
+    if count < 0 {
+        return Err(WireError.IntegerOverflow)
+    }
+    let mut index = 0
+    while index < count {
+        try put_u8(output, 0)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn pad_to(output: ByteBuffer, target: i64) -> Result[void, WireError] {
+    if target < output.len() {
+        return Err(WireError.IntegerOverflow)
+    }
+    return put_zeroes(output, target - output.len())
+}
+
+fn align8(value: i64) -> Result[i64, WireError] {
+    if value < 0 {
+        return Err(WireError.IntegerOverflow)
+    }
+    let remainder = value % SECTION_ALIGNMENT
+    let padding = if remainder == 0 { 0 } else { SECTION_ALIGNMENT - remainder }
+    if value > 9223372036854775807 - padding {
+        return Err(WireError.IntegerOverflow)
+    }
+    return Ok(value + padding)
+}
+
+fn checked_u32(value: i64) -> Result[u32, WireError] {
+    if value < 0 || value > 4294967295 {
+        return Err(WireError.IntegerOverflow)
+    }
+    return Ok(value as u32)
+}
+
+fn valid_name(name: String) -> bool {
+    let length = byte_len(name)
+    if length == 0 || length > MAX_NAME_BYTES {
+        return false
+    }
+    let mut index = 0
+    while index < length {
+        let ch = byte_at(name, index)
+        if ch == 0 || ch < 32 {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn valid_constant_text(text: String, maximum: i64) -> bool {
+    let length = byte_len(text)
+    if length > maximum {
+        return false
+    }
+    let mut index = 0
+    while index < length {
+        if byte_at(text, index) == 0 {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn total_instructions(functions: Vec[WireFunction]) -> Result[i64, WireError] {
+    let mut total: i64 = 0
+    let mut index = 0
+    while index < functions.len() {
+        let count = functions.iter_get(index).code.len()
+        if count > 4294967295 || total > 9223372036854775807 - count {
+            return Err(WireError.IntegerOverflow)
+        }
+        total += count
+        index += 1
+    }
+    return Ok(total)
+}
+
+fn validate_module(module: BytecodeModule) -> Result[void, WireError] {
+    try module.limits.validate()
+    if !valid_uri(module.source.uri) {
+        return Err(WireError.InvalidUri)
+    }
+    if !valid_sha256_hex(module.source.sha256_hex) {
+        return Err(WireError.InvalidHeader)
+    }
+    if module.source.source_length > MAX_SOURCE_LENGTH {
+        return Err(WireError.LimitExceeded)
+    }
+    if module.constants.len() > HARD_MAX_CONSTANTS ||
+    module.constants.len() > module.limits.max_constants as i64 {
+        return Err(WireError.LimitExceeded)
+    }
+    if module.functions.len() > HARD_MAX_FUNCTIONS {
+        return Err(WireError.LimitExceeded)
+    }
+    let instructions = try total_instructions(module.functions)
+    if instructions > HARD_MAX_INSTRUCTIONS ||
+    instructions > module.limits.max_instructions as i64 {
+        return Err(WireError.LimitExceeded)
+    }
+
+    let mut index = 0
+    while index < module.constants.len() {
+        match module.constants.iter_get(index) {
+            Constant.Text(text) => {
+                if !valid_constant_text(text, MAX_CONSTANT_STRING_BYTES) {
+                    return Err(WireError.InvalidConstant)
+                }
+            },
+            _ => {},
+        }
+        index += 1
+    }
+
+    index = 0
+    while index < module.functions.len() {
+        let function = module.functions.iter_get(index)
+        if !valid_name(function.name) {
+            return Err(WireError.InvalidFunction)
+        }
+        if function.max_stack > module.limits.max_stack as u32 {
+            return Err(WireError.LimitExceeded)
+        }
+        if function.local_count > module.limits.max_locals {
+            return Err(WireError.LimitExceeded)
+        }
+        if function.code.len() > 4294967295 {
+            return Err(WireError.IntegerOverflow)
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn write_digest(output: ByteBuffer, digest_hex: String) -> Result[void, WireError] {
+    let mut index = 0
+    while index < SOURCE_DIGEST_SIZE {
+        let high = digest_nibble(byte_at(digest_hex, index * 2))
+        let low = digest_nibble(byte_at(digest_hex, index * 2 + 1))
+        if high < 0 || low < 0 {
+            return Err(WireError.InvalidHeader)
+        }
+        try put_u8(output, ((high << 4) | low) as u8)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn digest_nibble(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48
+    }
+    if ch >= 97 && ch <= 102 {
+        return ch - 87
+    }
+    return -1
+}
+
+fn fill_source(output: ByteBuffer, source: SourceIdentity) -> Result[void, WireError] {
+    try put_u32(output, try checked_u32(byte_len(source.uri)))
+    try put_string(output, source.uri)
+    try write_digest(output, source.sha256_hex)
+    try put_u64(output, source.source_length)
+    return Ok(void)
+}
+
+fn fill_limits(output: ByteBuffer, limits: ResourceLimits) -> Result[void, WireError] {
+    try put_u32(output, limits.max_stack)
+    try put_u32(output, limits.max_locals)
+    try put_u32(output, limits.max_constants)
+    try put_u32(output, limits.max_instructions)
+    try put_u32(output, limits.max_recursion)
+    try put_u32(output, 0)
+    try put_u64(output, limits.max_memory_bytes)
+    return Ok(void)
+}
+
+fn fill_constants(output: ByteBuffer, constants: Vec[Constant]) -> Result[void, WireError] {
+    try put_u32(output, try checked_u32(constants.len()))
+    let mut index = 0
+    while index < constants.len() {
+        match constants.iter_get(index) {
+            Constant.Undefined => try put_u8(output, CONST_UNDEFINED),
+            Constant.Null => try put_u8(output, CONST_NULL),
+            Constant.Bool(value) => try put_u8(
+                output,
+                if value { CONST_TRUE } else { CONST_FALSE },
+            ),
+            Constant.Int(value) => {
+                try put_u8(output, CONST_INT)
+                try put_i64(output, value)
+            },
+            Constant.Float(value) => {
+                try put_u8(output, CONST_FLOAT)
+                try put_u64(output, f64_to_bits(value))
+            },
+            Constant.Text(text) => {
+                try put_u8(output, CONST_STRING)
+                try put_u32(output, try checked_u32(byte_len(text)))
+                try put_string(output, text)
+            },
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn fill_functions(
+    descriptors: ByteBuffer,
+    code: ByteBuffer,
+    functions: Vec[WireFunction],
+) -> Result[void, WireError] {
+    try put_u32(descriptors, try checked_u32(functions.len()))
+    let mut index = 0
+    while index < functions.len() {
+        let function = functions.iter_get(index)
+        let code_offset = try checked_u32(code.len())
+        let instruction_count = try checked_u32(function.code.len())
+        try put_u32(descriptors, try checked_u32(byte_len(function.name)))
+        try put_string(descriptors, function.name)
+        try put_u16(descriptors, function.flags)
+        try put_u16(descriptors, 0)
+        try put_u32(descriptors, function.param_count)
+        try put_u32(descriptors, function.local_count)
+        try put_u32(descriptors, function.max_stack)
+        try put_u32(descriptors, code_offset)
+        try put_u32(descriptors, instruction_count)
+
+        let mut instruction_index = 0
+        while instruction_index < function.code.len() {
+            let instruction = function.code.iter_get(instruction_index)
+            try put_u8(code, instruction.opcode)
+            try put_u8(code, instruction.flags)
+            try put_u16(code, instruction.a)
+            try put_u16(code, instruction.b)
+            try put_u16(code, instruction.c)
+            try put_i64(code, instruction.imm)
+            instruction_index += 1
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn destroy_functions(functions: Vec[WireFunction]) -> void {
+    let mut index = 0
+    while index < functions.len() {
+        functions.iter_get(index).destroy()
+        index += 1
+    }
+    functions.destroy()
+}
+
+fn append_directory_entry(
+    output: ByteBuffer,
+    kind: u16,
+    offset: i64,
+    size: i64,
+) -> Result[void, WireError] {
+    try put_u16(output, kind)
+    try put_u16(output, 0)
+    try put_u32(output, try checked_u32(offset))
+    try put_u32(output, try checked_u32(size))
+    try put_u32(output, 0)
+    try put_u64(output, 0)
+    return Ok(void)
+}
+
+pub fn encode_bytecode(module: BytecodeModule) -> Result[ByteBuffer, WireError] {
+    try validate_module(module)
+
+    let source_section = new_buffer(4 + byte_len(module.source.uri) + SOURCE_DIGEST_SIZE + 8) catch |error| {
+        return Err(error)
+    }
+    let limits_section = new_buffer(32) catch |error| {
+        source_section.destroy()
+        return Err(error)
+    }
+    let constants_section = new_buffer(4 + module.constants.len() * 9) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        return Err(error)
+    }
+    let instruction_total = total_instructions(module.functions) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        return Err(error)
+    }
+    let functions_section = new_buffer(4 + module.functions.len() * 25 + instruction_total * INSTRUCTION_WIRE_SIZE) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        return Err(error)
+    }
+    let code_section = new_buffer(instruction_total * INSTRUCTION_WIRE_SIZE) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        return Err(error)
+    }
+
+    fill_source(source_section, module.source) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        return Err(error)
+    }
+    fill_limits(limits_section, module.limits) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        return Err(error)
+    }
+    fill_constants(constants_section, module.constants) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        return Err(error)
+    }
+    fill_functions(functions_section, code_section, module.functions) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        return Err(error)
+    }
+
+    let source_offset = PAYLOAD_OFFSET
+    let limits_offset = align8(source_offset + source_section.len()) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        return Err(error)
+    }
+    let constants_offset = align8(limits_offset + limits_section.len()) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        return Err(error)
+    }
+    let functions_offset = align8(constants_offset + constants_section.len()) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        return Err(error)
+    }
+    let code_offset = align8(functions_offset + functions_section.len()) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        return Err(error)
+    }
+    let file_size = align8(code_offset + code_section.len()) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        return Err(error)
+    }
+    if file_size > HARD_MAX_FILE_BYTES {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        return Err(WireError.LimitExceeded)
+    }
+
+    let output = new_buffer(file_size) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        return Err(error)
+    }
+    let file_size_u32 = checked_u32(file_size) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        output.destroy()
+        return Err(error)
+    }
+
+    write_header(output, file_size_u32) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        output.destroy()
+        return Err(error)
+    }
+    append_directory_entry(
+        output,
+        SECTION_SOURCE,
+        source_offset,
+        source_section.len(),
+    ) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        output.destroy()
+        return Err(error)
+    }
+    append_directory_entry(
+        output,
+        SECTION_LIMITS,
+        limits_offset,
+        limits_section.len(),
+    ) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        output.destroy()
+        return Err(error)
+    }
+    append_directory_entry(
+        output,
+        SECTION_CONSTANTS,
+        constants_offset,
+        constants_section.len(),
+    ) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        output.destroy()
+        return Err(error)
+    }
+    append_directory_entry(
+        output,
+        SECTION_FUNCTIONS,
+        functions_offset,
+        functions_section.len(),
+    ) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        output.destroy()
+        return Err(error)
+    }
+    append_directory_entry(output, SECTION_CODE, code_offset, code_section.len()) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        output.destroy()
+        return Err(error)
+    }
+
+    append_payload(
+        output,
+        source_section,
+        limits_section,
+        constants_section,
+        functions_section,
+        code_section,
+        source_offset,
+        limits_offset,
+        constants_offset,
+        functions_offset,
+        code_offset,
+        file_size,
+    ) catch |error| {
+        source_section.destroy()
+        limits_section.destroy()
+        constants_section.destroy()
+        functions_section.destroy()
+        code_section.destroy()
+        output.destroy()
+        return Err(error)
+    }
+
+    source_section.destroy()
+    limits_section.destroy()
+    constants_section.destroy()
+    functions_section.destroy()
+    code_section.destroy()
+    return Ok(output)
+}
+
+fn write_header(output: ByteBuffer, file_size: u32) -> Result[void, WireError] {
+    try put_u8(output, MAGIC_BYTE_0)
+    try put_u8(output, MAGIC_BYTE_1)
+    try put_u8(output, MAGIC_BYTE_2)
+    try put_u8(output, MAGIC_BYTE_3)
+    try put_u16(output, FORMAT_MAJOR)
+    try put_u16(output, FORMAT_MINOR)
+    try put_u32(output, 0)
+    try put_u16(output, SECTION_COUNT as u16)
+    try put_u16(output, DIRECTORY_ENTRY_SIZE as u16)
+    try put_u32(output, file_size)
+    try put_u32(output, DIRECTORY_OFFSET as u32)
+    try put_u32(output, PAYLOAD_OFFSET as u32)
+    try put_u32(output, 0)
+    return Ok(void)
+}
+
+fn append_payload(
+    output: ByteBuffer,
+    source: ByteBuffer,
+    limits: ByteBuffer,
+    constants: ByteBuffer,
+    functions: ByteBuffer,
+    code: ByteBuffer,
+    source_offset: i64,
+    limits_offset: i64,
+    constants_offset: i64,
+    functions_offset: i64,
+    code_offset: i64,
+    file_size: i64,
+) -> Result[void, WireError] {
+    try pad_to(output, source_offset)
+    try put_bytes(output, source)
+    try pad_to(output, limits_offset)
+    try put_bytes(output, limits)
+    try pad_to(output, constants_offset)
+    try put_bytes(output, constants)
+    try pad_to(output, functions_offset)
+    try put_bytes(output, functions)
+    try pad_to(output, code_offset)
+    try put_bytes(output, code)
+    try pad_to(output, file_size)
+    if output.len() != file_size {
+        return Err(WireError.InvalidHeader)
+    }
+    return Ok(void)
+}
+
+fn ensure_zero(input: ByteBuffer, start: i64, end: i64) -> Result[void, WireError] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(WireError.SectionOutOfBounds)
+    }
+    let mut index = start
+    while index < end {
+        let value = input.at(index) orelse { return Err(WireError.Truncated) }
+        if value != 0 {
+            return Err(WireError.InvalidPadding)
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn read_layout(input: ByteBuffer, policy: DecodePolicy) -> Result[WireLayout, WireError] {
+    let actual_size = input.len()
+    if actual_size < HEADER_SIZE {
+        return Err(WireError.Truncated)
+    }
+    if actual_size > policy.max_file_bytes {
+        return Err(WireError.LimitExceeded)
+    }
+    let mut reader = try WireReader.open(input, 0, actual_size)
+    if (try reader.read_u8()) != MAGIC_BYTE_0 ||
+    (try reader.read_u8()) != MAGIC_BYTE_1 ||
+    (try reader.read_u8()) != MAGIC_BYTE_2 ||
+    (try reader.read_u8()) != MAGIC_BYTE_3 {
+        return Err(WireError.BadMagic)
+    }
+    if (try reader.read_u16()) != FORMAT_MAJOR || (try reader.read_u16()) != FORMAT_MINOR {
+        return Err(WireError.UnsupportedVersion)
+    }
+    if (try reader.read_u32()) != 0 {
+        return Err(WireError.InvalidHeader)
+    }
+    if (try reader.read_u16()) as i64 != SECTION_COUNT {
+        return Err(WireError.InvalidHeader)
+    }
+    if (try reader.read_u16()) as i64 != DIRECTORY_ENTRY_SIZE {
+        return Err(WireError.InvalidHeader)
+    }
+    let file_size = (try reader.read_u32()) as i64
+    if file_size > policy.max_file_bytes {
+        return Err(WireError.LimitExceeded)
+    }
+    if file_size < actual_size {
+        return Err(WireError.TrailingGarbage)
+    }
+    if file_size > actual_size {
+        return Err(WireError.Truncated)
+    }
+    if (try reader.read_u32()) as i64 != DIRECTORY_OFFSET ||
+    (try reader.read_u32()) as i64 != PAYLOAD_OFFSET ||
+    (try reader.read_u32()) != 0 {
+        return Err(WireError.InvalidHeader)
+    }
+
+    let sections = Vec[SectionEntry].with_capacity(SECTION_COUNT)
+    let mut previous_end = PAYLOAD_OFFSET
+    let mut index = 0
+    while index < SECTION_COUNT {
+        let kind = try reader.read_u16()
+        let flags = try reader.read_u16()
+        let offset = (try reader.read_u32()) as i64
+        let size = (try reader.read_u32()) as i64
+        let reserved32 = try reader.read_u32()
+        let reserved = try reader.read_u64()
+        if kind != (index + 1) as u16 || flags != 0 || reserved32 != 0 || reserved != 0 {
+            sections.destroy()
+            return Err(WireError.InvalidDirectory)
+        }
+        if offset % SECTION_ALIGNMENT != 0 {
+            sections.destroy()
+            return Err(WireError.SectionMisaligned)
+        }
+        if offset < PAYLOAD_OFFSET || offset > file_size || size > file_size - offset {
+            sections.destroy()
+            return Err(WireError.SectionOutOfBounds)
+        }
+        if offset < previous_end {
+            sections.destroy()
+            return Err(WireError.SectionOverlap)
+        }
+        let expected = align8(previous_end) catch |error| {
+            sections.destroy()
+            return Err(error)
+        }
+        if offset != expected {
+            sections.destroy()
+            return Err(WireError.InvalidDirectory)
+        }
+        ensure_zero(input, previous_end, expected) catch |error| {
+            sections.destroy()
+            return Err(error)
+        }
+        sections.push(SectionEntry { kind: kind, offset: offset, size: size })
+        previous_end = offset + size
+        index += 1
+    }
+    if reader.position != PAYLOAD_OFFSET {
+        sections.destroy()
+        return Err(WireError.InvalidDirectory)
+    }
+    let final_size = align8(previous_end) catch |error| {
+        sections.destroy()
+        return Err(error)
+    }
+    if final_size > file_size {
+        sections.destroy()
+        return Err(WireError.SectionOutOfBounds)
+    }
+    if final_size < file_size {
+        sections.destroy()
+        return Err(WireError.TrailingGarbage)
+    }
+    ensure_zero(input, previous_end, final_size) catch |error| {
+        sections.destroy()
+        return Err(error)
+    }
+    return Ok(WireLayout { file_size: file_size, sections: sections })
+}
+
+fn decode_source(input: ByteBuffer, entry: SectionEntry) -> Result[SourceIdentity, WireError] {
+    if entry.size < SOURCE_DIGEST_SIZE + 12 {
+        return Err(WireError.InvalidHeader)
+    }
+    let mut reader = try WireReader.open(input, entry.offset, entry.offset + entry.size)
+    let uri_length = (try reader.read_u32()) as i64
+    if uri_length > MAX_URI_BYTES {
+        return Err(WireError.LimitExceeded)
+    }
+    let expected = 4 + uri_length + SOURCE_DIGEST_SIZE + 8
+    if expected != entry.size {
+        return Err(WireError.InvalidHeader)
+    }
+    if uri_length == 0 {
+        return Err(WireError.InvalidUri)
+    }
+    let uri = try reader.read_string(uri_length, MAX_URI_BYTES)
+    if !valid_uri(uri) {
+        return Err(WireError.InvalidUri)
+    }
+    let digest = try reader.read_digest_hex()
+    let source_length = try reader.read_u64()
+    if source_length > MAX_SOURCE_LENGTH {
+        return Err(WireError.LimitExceeded)
+    }
+    if reader.remaining() != 0 {
+        return Err(WireError.InvalidHeader)
+    }
+    return Ok(SourceIdentity { uri: uri, sha256_hex: digest, source_length: source_length })
+}
+
+fn decode_limits(input: ByteBuffer, entry: SectionEntry) -> Result[ResourceLimits, WireError] {
+    if entry.size != LIMITS_WIRE_SIZE {
+        return Err(WireError.InvalidLimits)
+    }
+    let mut reader = try WireReader.open(input, entry.offset, entry.offset + entry.size)
+    let limits = ResourceLimits {
+        max_stack: try reader.read_u32(),
+        max_locals: try reader.read_u32(),
+        max_constants: try reader.read_u32(),
+        max_instructions: try reader.read_u32(),
+        max_recursion: try reader.read_u32(),
+        max_memory_bytes: 0,
+    }
+    if (try reader.read_u32()) != 0 {
+        return Err(WireError.InvalidLimits)
+    }
+    let memory = try reader.read_u64()
+    let complete = ResourceLimits {
+        max_stack: limits.max_stack,
+        max_locals: limits.max_locals,
+        max_constants: limits.max_constants,
+        max_instructions: limits.max_instructions,
+        max_recursion: limits.max_recursion,
+        max_memory_bytes: memory,
+    }
+    try complete.validate()
+    if reader.remaining() != 0 {
+        return Err(WireError.InvalidLimits)
+    }
+    return Ok(complete)
+}
+
+const LIMITS_WIRE_SIZE: i64 = 32
+
+fn decode_constants(
+    input: ByteBuffer,
+    entry: SectionEntry,
+    limits: ResourceLimits,
+    policy: DecodePolicy,
+) -> Result[Vec[Constant], WireError] {
+    if entry.size < 4 {
+        return Err(WireError.InvalidConstant)
+    }
+    let mut reader = try WireReader.open(input, entry.offset, entry.offset + entry.size)
+    let count = (try reader.read_u32()) as i64
+    if count > limits.max_constants as i64 || count > policy.max_constants {
+        return Err(WireError.LimitExceeded)
+    }
+    if count > reader.remaining() {
+        return Err(WireError.Truncated)
+    }
+    let constants = Vec[Constant].with_capacity(count)
+    let mut index = 0
+    while index < count {
+        let tag = try reader.read_u8()
+        if tag == CONST_UNDEFINED {
+            constants.push(Constant.Undefined)
+        } else if tag == CONST_NULL {
+            constants.push(Constant.Null)
+        } else if tag == CONST_FALSE {
+            constants.push(Constant.Bool(false))
+        } else if tag == CONST_TRUE {
+            constants.push(Constant.Bool(true))
+        } else if tag == CONST_INT {
+            constants.push(Constant.Int(try reader.read_i64()))
+        } else if tag == CONST_FLOAT {
+            let bits = try reader.read_u64()
+            let exponent = bits & 0x7ff0000000000000
+            let mantissa = bits & 0x000fffffffffffff
+            if exponent == 0x7ff0000000000000 && mantissa != 0 && bits != CANONICAL_NAN_BITS {
+                constants.destroy()
+                return Err(WireError.InvalidFloat)
+            }
+            constants.push(Constant.Float(bits_to_f64(bits)))
+        } else if tag == CONST_STRING {
+            let length = (try reader.read_u32()) as i64
+            if length > policy.max_string_bytes || length > MAX_CONSTANT_STRING_BYTES {
+                constants.destroy()
+                return Err(WireError.LimitExceeded)
+            }
+            let text = reader.read_string(length, length) catch |error| {
+                constants.destroy()
+                return Err(error)
+            }
+            constants.push(Constant.Text(text))
+        } else {
+            constants.destroy()
+            return Err(WireError.InvalidConstant)
+        }
+        index += 1
+    }
+    if reader.remaining() != 0 {
+        constants.destroy()
+        return Err(WireError.InvalidConstant)
+    }
+    return Ok(constants)
+}
+
+fn decode_functions(
+    input: ByteBuffer,
+    function_entry: SectionEntry,
+    code_entry: SectionEntry,
+    limits: ResourceLimits,
+    policy: DecodePolicy,
+) -> Result[Vec[WireFunction], WireError] {
+    if function_entry.size < 4 {
+        return Err(WireError.InvalidFunction)
+    }
+    if code_entry.size % INSTRUCTION_WIRE_SIZE != 0 {
+        return Err(WireError.InvalidCode)
+    }
+    let total_code_instructions = code_entry.size / INSTRUCTION_WIRE_SIZE
+    if total_code_instructions > policy.max_instructions ||
+    total_code_instructions > limits.max_instructions as i64 {
+        return Err(WireError.LimitExceeded)
+    }
+
+    let mut descriptors = try WireReader.open(
+        input,
+        function_entry.offset,
+        function_entry.offset + function_entry.size,
+    )
+    let mut code_reader = try WireReader.open(
+        input,
+        code_entry.offset,
+        code_entry.offset + code_entry.size,
+    )
+    let count = (try descriptors.read_u32()) as i64
+    if count > policy.max_functions {
+        return Err(WireError.LimitExceeded)
+    }
+    if count > descriptors.remaining() / 25 {
+        return Err(WireError.Truncated)
+    }
+
+    let functions = Vec[WireFunction].with_capacity(count)
+    let mut function_index = 0
+    while function_index < count {
+        let name_length = (try descriptors.read_u32()) as i64
+        if name_length == 0 {
+            destroy_functions(functions)
+            return Err(WireError.InvalidFunction)
+        }
+        if name_length > MAX_NAME_BYTES || name_length > policy.max_string_bytes {
+            destroy_functions(functions)
+            return Err(WireError.LimitExceeded)
+        }
+        let name = descriptors.read_string(name_length, name_length) catch |error| {
+            destroy_functions(functions)
+            return Err(error)
+        }
+        if !valid_name(name) {
+            destroy_functions(functions)
+            return Err(WireError.InvalidFunction)
+        }
+        let flags = try descriptors.read_u16()
+        if (try descriptors.read_u16()) != 0 {
+            destroy_functions(functions)
+            return Err(WireError.InvalidFunction)
+        }
+        let param_count = try descriptors.read_u32()
+        let local_count = try descriptors.read_u32()
+        let max_stack = try descriptors.read_u32()
+        let code_offset = (try descriptors.read_u32()) as i64
+        let instruction_count = (try descriptors.read_u32()) as i64
+
+        if max_stack > limits.max_stack || local_count > limits.max_locals {
+            destroy_functions(functions)
+            return Err(WireError.LimitExceeded)
+        }
+        if instruction_count > policy.max_instructions ||
+        instruction_count > limits.max_instructions as i64 {
+            destroy_functions(functions)
+            return Err(WireError.LimitExceeded)
+        }
+        if code_offset % INSTRUCTION_WIRE_SIZE != 0 ||
+        code_reader.position - code_entry.offset != code_offset ||
+        instruction_count > code_reader.remaining() / INSTRUCTION_WIRE_SIZE {
+            destroy_functions(functions)
+            return Err(WireError.InvalidCode)
+        }
+
+        let instructions = Vec[Instruction].with_capacity(instruction_count)
+        let mut instruction_index = 0
+        while instruction_index < instruction_count {
+            let opcode = code_reader.read_u8() catch |error| {
+                instructions.destroy()
+                destroy_functions(functions)
+                return Err(error)
+            }
+            let instruction_flags = code_reader.read_u8() catch |error| {
+                instructions.destroy()
+                destroy_functions(functions)
+                return Err(error)
+            }
+            let a = code_reader.read_u16() catch |error| {
+                instructions.destroy()
+                destroy_functions(functions)
+                return Err(error)
+            }
+            let b = code_reader.read_u16() catch |error| {
+                instructions.destroy()
+                destroy_functions(functions)
+                return Err(error)
+            }
+            let c = code_reader.read_u16() catch |error| {
+                instructions.destroy()
+                destroy_functions(functions)
+                return Err(error)
+            }
+            let imm = code_reader.read_i64() catch |error| {
+                instructions.destroy()
+                destroy_functions(functions)
+                return Err(error)
+            }
+            instructions.push(Instruction {
+                opcode: opcode,
+                flags: instruction_flags,
+                a: a,
+                b: b,
+                c: c,
+                imm: imm,
+            })
+            instruction_index += 1
+        }
+        functions.push(WireFunction {
+            name: name,
+            flags: flags,
+            param_count: param_count,
+            local_count: local_count,
+            max_stack: max_stack,
+            code: instructions,
+        })
+        function_index += 1
+    }
+    if descriptors.remaining() != 0 {
+        destroy_functions(functions)
+        return Err(WireError.InvalidFunction)
+    }
+    if code_reader.remaining() != 0 {
+        destroy_functions(functions)
+        return Err(WireError.InvalidCode)
+    }
+    return Ok(functions)
+}
+
+fn validate_policy(policy: DecodePolicy) -> Result[void, WireError] {
+    if policy.max_file_bytes <= 0 || policy.max_file_bytes > HARD_MAX_FILE_BYTES ||
+    policy.max_constants < 0 || policy.max_constants > HARD_MAX_CONSTANTS ||
+    policy.max_functions < 0 || policy.max_functions > HARD_MAX_FUNCTIONS ||
+    policy.max_instructions < 0 || policy.max_instructions > HARD_MAX_INSTRUCTIONS ||
+    policy.max_string_bytes < 0 || policy.max_string_bytes > MAX_CONSTANT_STRING_BYTES {
+        return Err(WireError.LimitExceeded)
+    }
+    return Ok(void)
+}
+
+pub fn decode_bytecode(input: ByteBuffer) -> Result[BytecodeModule, WireError] {
+    return decode_bytecode_with_policy(input, DecodePolicy.canonical())
+}
+
+pub fn decode_bytecode_with_policy(
+    input: ByteBuffer,
+    policy: DecodePolicy,
+) -> Result[BytecodeModule, WireError] {
+    try validate_policy(policy)
+    let layout = try read_layout(input, policy)
+    defer layout.sections.destroy()
+
+    let source = decode_source(input, layout.sections.iter_get(0)) catch |error| {
+        return Err(error)
+    }
+    let limits = decode_limits(input, layout.sections.iter_get(1)) catch |error| {
+        return Err(error)
+    }
+    let constants = decode_constants(
+        input,
+        layout.sections.iter_get(2),
+        limits,
+        policy,
+    ) catch |error| {
+        return Err(error)
+    }
+    let functions = decode_functions(
+        input,
+        layout.sections.iter_get(3),
+        layout.sections.iter_get(4),
+        limits,
+        policy,
+    ) catch |error| {
+        constants.destroy()
+        return Err(error)
+    }
+    return Ok(BytecodeModule {
+        source: source,
+        limits: limits,
+        constants: constants,
+        functions: functions,
+    })
+}
+
+pub fn encode_bytecode_hex(module: BytecodeModule) -> Result[String, WireError] {
+    let bytes = try encode_bytecode(module)
+    defer bytes.destroy()
+    return Ok(hex_encode_bytes(ByteString.from_bytes(bytes)))
+}
+
+pub fn decode_bytecode_hex(text: String) -> Result[BytecodeModule, WireError] {
+    let encoded = hex_decode(text) catch |_| { return Err(WireError.InvalidHeader) }
+    let bytes = encoded.to_bytes() catch |_| { return Err(WireError.OutOfMemory) }
+    defer bytes.destroy()
+    return decode_bytecode(bytes)
+}

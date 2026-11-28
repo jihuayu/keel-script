@@ -30,7 +30,8 @@ ascending section order:
 | 2 | 2 | Flags (must be zero) |
 | 4 | 4 | Section offset |
 | 8 | 4 | Section payload length |
-| 12 | 8 | Reserved (must be zero) |
+| 12 | 4 | Reserved (must be zero) |
+| 16 | 8 | Reserved (must be zero) |
 
 Section offsets are eight-byte aligned and strictly follow the previous
 payload after zero padding. The final padded section end is the exact file
