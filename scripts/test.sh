@@ -16,3 +16,9 @@ echo "==> Running x.script & x.script.ts acceptance suite"
 
 echo "==> Running x.script & x.script.ts acceptance suite (--sanitize=mem)"
 "$KEELC" run --sanitize=mem tests/fixtures/x_script_demo.keel
+
+echo "==> Running Test262 runner unit tests"
+node --test scripts/test262_runner.test.mjs
+
+echo "==> Running focused conformance and runtime leak checks (--sanitize=mem)"
+"$KEELC" run --sanitize=mem tests/fixtures/x_script_conformance_test.keel
