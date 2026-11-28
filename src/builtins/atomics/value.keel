@@ -3,10 +3,12 @@
 package builtins.atomics
 
 import std.math.{abs_f64, is_inf, is_nan}
+import std.text.{byte_at, byte_len, byte_slice}
 
 import errors.{AtomicsError}
 
 extern "c" fn strtod(text: String, endptr: usize) -> f64
+extern "c" fn ldexp(value: f64, exponent: i32) -> f64
 extern "c" fn trunc(value: f64) -> f64
 extern "c" fn fmod(numerator: f64, denominator: f64) -> f64
 
@@ -130,36 +132,130 @@ impl AtomicsValue {
     }
 }
 
-fn is_js_space(ch: i64) -> bool {
-    return ch == 9 || ch == 10 || ch == 11 || ch == 12 || ch == 13 || ch == 32 ||
-    ch == 160 || ch == 0x2028 || ch == 0x2029 || ch == 0xfeff
+fn whitespace_width(value: String, start: i64, end: i64) -> i64 {
+    let first = byte_at(value, start)
+    if (first >= 9 && first <= 13) || first == 32 {
+        return 1
+    }
+    if end - start >= 2 && first == 0xc2 && byte_at(value, start + 1) == 0xa0 {
+        return 2
+    }
+    if end - start < 3 || first < 0xe0 || first > 0xef {
+        return 0
+    }
+    let second = byte_at(value, start + 1)
+    let third = byte_at(value, start + 2)
+    if (second & 0xc0) != 0x80 || (third & 0xc0) != 0x80 {
+        return 0
+    }
+    let ch = ((first & 0x0f) << 12) | ((second & 0x3f) << 6) | (third & 0x3f)
+    if ch == 0x1680 || (ch >= 0x2000 && ch <= 0x200a) || ch == 0x2028 ||
+    ch == 0x2029 || ch == 0x202f || ch == 0x205f || ch == 0x3000 || ch == 0xfeff {
+        return 3
+    }
+    return 0
+}
+
+fn trim_numeric_string(value: String) -> (i64, i64) {
+    let mut start = 0
+    let mut end = byte_len(value)
+    while start < end {
+        let width = whitespace_width(value, start, end)
+        if width == 0 { break }
+        start += width
+    }
+    while end > start {
+        let mut last = end - 1
+        while last > start && (byte_at(value, last) & 0xc0) == 0x80 {
+            last -= 1
+        }
+        if whitespace_width(value, last, end) != end - last { break }
+        end = last
+    }
+    return (start, end)
+}
+
+fn radix_bits(value: String, start: i64, end: i64) -> i64 {
+    if end - start < 2 || byte_at(value, start) != 48 {
+        return 0
+    }
+    return match byte_at(value, start + 1) | 32 {
+        98 => 1,
+        111 => 3,
+        120 => 4,
+        _ => 0,
+    }
+}
+
+fn digit_value(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    let lower = ch | 32
+    if lower >= 97 && lower <= 102 { return lower - 87 }
+    return 16
+}
+
+fn decimal_end(value: String, start: i64, end: i64) -> i64 {
+    let mut cursor = start
+    while cursor < end && digit_value(byte_at(value, cursor)) < 10 {
+        cursor += 1
+    }
+    return cursor
+}
+
+fn parse_radix_number(value: String, start: i64, end: i64, bits: i64) -> f64 {
+    if start == end { return 0.0 / 0.0 }
+    let mut prefix: i64 = 0
+    let mut shift = 0
+    let mut sticky = false
+    for index in start..end {
+        let digit = digit_value(byte_at(value, index))
+        if digit >= (1 << bits) { return 0.0 / 0.0 }
+        if prefix < (1 << 53) {
+            prefix = (prefix << bits) | digit
+        } else {
+            shift = shift.saturating_add(bits)
+            sticky = sticky || digit != 0
+        }
+    }
+    if shift > 1024 { return 1.0 / 0.0 }
+    // Retain the rounding direction if digits beyond the prefix were nonzero.
+    // A spare bit below the rounding bit makes the f64 cast round ties correctly.
+    let significant = (prefix << 1) | (if sticky { 1 } else { 0 })
+    return unsafe { ldexp(significant as f64, (shift - 1) as i32) }
 }
 
 fn parse_number_string(value: String) -> f64 {
-    let length = unsafe { keel_str_byte_len(value) }
-    let mut start = 0
-    while start < length && is_js_space(unsafe { keel_str_byte_at(value, start) }) {
-        start += 1
+    let (start, end) = trim_numeric_string(value)
+    if start == end { return 0.0 }
+
+    let bits = radix_bits(value, start, end)
+    if bits != 0 { return parse_radix_number(value, start + 2, end, bits) }
+
+    let first = byte_at(value, start)
+    let sign_end = if first == 43 || first == 45 { start + 1 } else { start }
+    if end - sign_end == 8 && byte_slice(value, sign_end, end) == "Infinity" {
+        return if first == 45 { -1.0 / 0.0 } else { 1.0 / 0.0 }
     }
-    let mut end = length
-    while end > start && is_js_space(unsafe { keel_str_byte_at(value, end - 1) }) {
-        end -= 1
+    let mut cursor = decimal_end(value, sign_end, end)
+    let mut has_digits = cursor != sign_end
+    if cursor < end && byte_at(value, cursor) == 46 {
+        let fraction_start = cursor + 1
+        cursor = decimal_end(value, fraction_start, end)
+        has_digits = has_digits || cursor != fraction_start
     }
-    if start == end {
-        return 0.0
+    if !has_digits { return 0.0 / 0.0 }
+    if cursor < end && (byte_at(value, cursor) | 32) == 101 {
+        cursor += 1
+        if cursor < end {
+            let sign = byte_at(value, cursor)
+            if sign == 43 || sign == 45 { cursor += 1 }
+        }
+        let exponent_start = cursor
+        cursor = decimal_end(value, exponent_start, end)
+        if cursor == exponent_start { return 0.0 / 0.0 }
     }
-    let first = unsafe { keel_str_byte_at(value, start) }
-    let numeric_start = first == 43 || first == 45 || first == 46 ||
-    (first >= 48 && first <= 57) || first == 73 || first == 78
-    if !numeric_start {
-        return 0.0 / 0.0
-    }
-    let text = if start == 0 && end == length {
-        value
-    } else {
-        unsafe { keel_str_slice_cstr(value, start, end) }
-    }
-    return unsafe { strtod(text, 0) }
+    if cursor != end { return 0.0 / 0.0 }
+    return unsafe { strtod(byte_slice(value, start, end), 0) }
 }
 
 /// ECMA-262 `ToInt32` on an already-coerced Number.

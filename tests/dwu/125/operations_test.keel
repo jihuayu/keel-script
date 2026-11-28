@@ -231,6 +231,31 @@ test "Number operands wrap at element width and store returns the coerced Number
     }
 }
 
+test "invalid numeric strings select index zero" {
+    let view = exclusive_view(TypedArrayKind.Int32, 2)
+    defer view.destroy()
+
+    for index in ["1junk", "1e+", "1 0", "1\0junk", "+0x1", "0x1p0", "1_0"] {
+        match Atomics.store(view, AtomicsValue.string(index), AtomicsValue.integer(7)) {
+            Ok(_) => {},
+            Err(error) => assert_msg(false, error.format()),
+        }
+        assert_eq(load(view, 0), 7)
+        assert_eq(load(view, 1), 0)
+        let _ = store(view, 0, 0)
+    }
+
+    for index in ["+0.1e1", "0b1", "0o1", "0X1", "　1 "] {
+        match Atomics.store(view, AtomicsValue.string(index), AtomicsValue.integer(9)) {
+            Ok(_) => {},
+            Err(error) => assert_msg(false, error.format()),
+        }
+        assert_eq(load(view, 0), 0)
+        assert_eq(load(view, 1), 9)
+        let _ = store(view, 1, 0)
+    }
+}
+
 test "compareExchange, exchange, and fetch operations" {
     let view = exclusive_view(TypedArrayKind.Int32, 2)
     defer view.destroy()
