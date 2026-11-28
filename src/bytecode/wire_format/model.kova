@@ -1,0 +1,475 @@
+//! Canonical KBC1 bytecode model, versions, resource bounds, and errors.
+
+package bytecode.wire_format
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.crypto.{sha256_hex_bytes_buf}
+import std.math.{abs_f64, is_inf, is_nan}
+import std.text.{byte_at, byte_len}
+
+extern "c" fn ilogb(value: f64) -> i32
+extern "c" fn scalbn(value: f64, exponent: i32) -> f64
+extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
+
+pub const MAGIC_BYTE_0: u8 = 0x4b
+pub const MAGIC_BYTE_1: u8 = 0x42
+pub const MAGIC_BYTE_2: u8 = 0x43
+pub const MAGIC_BYTE_3: u8 = 0x31
+pub const FORMAT_MAJOR: u16 = 1
+pub const FORMAT_MINOR: u16 = 0
+
+pub const HEADER_SIZE: i64 = 32
+pub const DIRECTORY_OFFSET: i64 = 32
+pub const DIRECTORY_ENTRY_SIZE: i64 = 24
+pub const SECTION_COUNT: i64 = 5
+pub const SECTION_ALIGNMENT: i64 = 8
+pub const PAYLOAD_OFFSET: i64 = HEADER_SIZE + SECTION_COUNT * DIRECTORY_ENTRY_SIZE
+pub const INSTRUCTION_WIRE_SIZE: i64 = 16
+pub const SOURCE_DIGEST_SIZE: i64 = 32
+
+pub const SECTION_SOURCE: u16 = 1
+pub const SECTION_LIMITS: u16 = 2
+pub const SECTION_CONSTANTS: u16 = 3
+pub const SECTION_FUNCTIONS: u16 = 4
+pub const SECTION_CODE: u16 = 5
+
+pub const CONST_UNDEFINED: u8 = 0
+pub const CONST_NULL: u8 = 1
+pub const CONST_FALSE: u8 = 2
+pub const CONST_TRUE: u8 = 3
+pub const CONST_INT: u8 = 4
+pub const CONST_FLOAT: u8 = 5
+pub const CONST_STRING: u8 = 6
+
+pub const CANONICAL_NAN_BITS: u64 = 0x7ff8000000000000
+pub const MAX_URI_BYTES: i64 = 4096
+pub const MAX_NAME_BYTES: i64 = 4096
+pub const MAX_CONSTANT_STRING_BYTES: i64 = 4 * 1024 * 1024
+pub const MAX_SOURCE_LENGTH: u64 = 1024 * 1024 * 1024 * 1024
+pub const MAX_MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024 * 1024
+pub const MAX_STACK_LIMIT: u32 = 1000000
+pub const MAX_LOCALS_LIMIT: u32 = 1000000
+pub const MAX_RECURSION_LIMIT: u32 = 1000000
+pub const HARD_MAX_FILE_BYTES: i64 = 64 * 1024 * 1024
+pub const HARD_MAX_CONSTANTS: i64 = 1000000
+pub const HARD_MAX_FUNCTIONS: i64 = 65535
+pub const HARD_MAX_INSTRUCTIONS: i64 = 8000000
+
+pub enum WireError {
+    BadMagic,
+    UnsupportedVersion,
+    InvalidHeader,
+    InvalidDirectory,
+    SectionOutOfBounds,
+    SectionOverlap,
+    SectionMisaligned,
+    InvalidPadding,
+    TrailingGarbage,
+    Truncated,
+    IntegerOverflow,
+    InvalidUtf8,
+    InvalidUri,
+    InvalidConstant,
+    InvalidFloat,
+    InvalidFunction,
+    InvalidLimits,
+    LimitExceeded,
+    InvalidCode,
+    OutOfMemory,
+}
+
+impl WireError {
+    pub fn code(self) -> String {
+        return match self {
+            WireError.BadMagic => "bad_magic",
+            WireError.UnsupportedVersion => "unsupported_version",
+            WireError.InvalidHeader => "invalid_header",
+            WireError.InvalidDirectory => "invalid_directory",
+            WireError.SectionOutOfBounds => "section_out_of_bounds",
+            WireError.SectionOverlap => "section_overlap",
+            WireError.SectionMisaligned => "section_misaligned",
+            WireError.InvalidPadding => "invalid_padding",
+            WireError.TrailingGarbage => "trailing_garbage",
+            WireError.Truncated => "truncated",
+            WireError.IntegerOverflow => "integer_overflow",
+            WireError.InvalidUtf8 => "invalid_utf8",
+            WireError.InvalidUri => "invalid_uri",
+            WireError.InvalidConstant => "invalid_constant",
+            WireError.InvalidFloat => "invalid_float",
+            WireError.InvalidFunction => "invalid_function",
+            WireError.InvalidLimits => "invalid_limits",
+            WireError.LimitExceeded => "limit_exceeded",
+            WireError.InvalidCode => "invalid_code",
+            WireError.OutOfMemory => "out_of_memory",
+        }
+    }
+}
+
+pub struct DecodePolicy {
+    pub max_file_bytes: i64,
+    pub max_constants: i64,
+    pub max_functions: i64,
+    pub max_instructions: i64,
+    pub max_string_bytes: i64,
+}
+
+impl DecodePolicy {
+    pub fn canonical() -> DecodePolicy {
+        return DecodePolicy {
+            max_file_bytes: HARD_MAX_FILE_BYTES,
+            max_constants: HARD_MAX_CONSTANTS,
+            max_functions: HARD_MAX_FUNCTIONS,
+            max_instructions: HARD_MAX_INSTRUCTIONS,
+            max_string_bytes: MAX_CONSTANT_STRING_BYTES,
+        }
+    }
+}
+
+pub struct SourceIdentity {
+    pub uri: String,
+    pub sha256_hex: String,
+    pub source_length: u64,
+}
+
+impl SourceIdentity {
+    pub fn from_source(uri: String, source: ByteBuffer) -> Result[SourceIdentity, WireError] {
+        if !valid_uri(uri) {
+            return Err(WireError.InvalidUri)
+        }
+        let digest = sha256_hex_bytes_buf(source)
+        let length = source.len() as u64
+        if length > MAX_SOURCE_LENGTH {
+            return Err(WireError.LimitExceeded)
+        }
+        return Ok(SourceIdentity { uri: uri, sha256_hex: digest, source_length: length })
+    }
+
+    pub fn from_text(uri: String, source: String) -> Result[SourceIdentity, WireError] {
+        let bytes = ByteBuffer.from_str(source) catch |_| { return Err(WireError.OutOfMemory) }
+        defer bytes.destroy()
+        return SourceIdentity.from_source(uri, bytes)
+    }
+
+    pub fn from_digest(
+        uri: String,
+        sha256_hex: String,
+        source_length: u64,
+    ) -> Result[SourceIdentity, WireError] {
+        if !valid_uri(uri) {
+            return Err(WireError.InvalidUri)
+        }
+        if !valid_sha256_hex(sha256_hex) {
+            return Err(WireError.InvalidHeader)
+        }
+        if source_length > MAX_SOURCE_LENGTH {
+            return Err(WireError.LimitExceeded)
+        }
+        return Ok(SourceIdentity { uri: uri, sha256_hex: sha256_hex, source_length: source_length })
+    }
+
+    pub fn matches(self, source: ByteBuffer) -> bool {
+        if source.len() as u64 != self.source_length {
+            return false
+        }
+        return sha256_hex_bytes_buf(source) == self.sha256_hex
+    }
+}
+
+pub struct ResourceLimits {
+    pub max_stack: u32,
+    pub max_locals: u32,
+    pub max_constants: u32,
+    pub max_instructions: u32,
+    pub max_recursion: u32,
+    pub max_memory_bytes: u64,
+}
+
+impl ResourceLimits {
+    pub fn canonical() -> ResourceLimits {
+        return ResourceLimits {
+            max_stack: 256,
+            max_locals: 256,
+            max_constants: 65535,
+            max_instructions: 1000000,
+            max_recursion: 1024,
+            max_memory_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    pub fn validate(self) -> Result[void, WireError] {
+        if self.max_stack == 0 || self.max_stack > MAX_STACK_LIMIT {
+            return Err(WireError.InvalidLimits)
+        }
+        if self.max_locals > MAX_LOCALS_LIMIT {
+            return Err(WireError.InvalidLimits)
+        }
+        if self.max_constants as i64 > HARD_MAX_CONSTANTS {
+            return Err(WireError.InvalidLimits)
+        }
+        if self.max_instructions as i64 > HARD_MAX_INSTRUCTIONS {
+            return Err(WireError.InvalidLimits)
+        }
+        if self.max_recursion == 0 || self.max_recursion > MAX_RECURSION_LIMIT {
+            return Err(WireError.InvalidLimits)
+        }
+        if self.max_memory_bytes == 0 || self.max_memory_bytes > MAX_MEMORY_LIMIT_BYTES {
+            return Err(WireError.InvalidLimits)
+        }
+        return Ok(void)
+    }
+}
+
+pub enum Constant {
+    Undefined,
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+impl Constant {
+    pub fn same_as(self, other: Constant) -> bool {
+        return match self {
+            Constant.Undefined => match other {
+                Constant.Undefined => true,
+                _ => false,
+            },
+            Constant.Null => match other {
+                Constant.Null => true,
+                _ => false,
+            },
+            Constant.Bool(left) => match other {
+                Constant.Bool(right) => left == right,
+                _ => false,
+            },
+            Constant.Int(left) => match other {
+                Constant.Int(right) => left == right,
+                _ => false,
+            },
+            Constant.Float(left) => match other {
+                Constant.Float(right) => f64_to_bits(left) == f64_to_bits(right),
+                _ => false,
+            },
+            Constant.Text(left) => match other {
+                Constant.Text(right) => left == right,
+                _ => false,
+            },
+        }
+    }
+}
+
+pub struct Instruction {
+    pub opcode: u8,
+    pub flags: u8,
+    pub a: u16,
+    pub b: u16,
+    pub c: u16,
+    pub imm: i64,
+}
+
+impl Instruction {
+    pub fn make(opcode: u8, a: u16, b: u16, c: u16, imm: i64) -> Instruction {
+        return Instruction { opcode: opcode, flags: 0, a: a, b: b, c: c, imm: imm }
+    }
+
+    pub fn same_as(self, other: Instruction) -> bool {
+        return self.opcode == other.opcode && self.flags == other.flags &&
+        self.a == other.a && self.b == other.b && self.c == other.c && self.imm == other.imm
+    }
+}
+
+pub struct WireFunction {
+    pub name: String,
+    pub flags: u16,
+    pub param_count: u32,
+    pub local_count: u32,
+    pub max_stack: u32,
+    pub code: Vec[Instruction],
+}
+
+impl WireFunction {
+    pub fn create(
+        name: String,
+        param_count: u32,
+        local_count: u32,
+        max_stack: u32,
+        code: Vec[Instruction],
+    ) -> WireFunction {
+        return WireFunction {
+            name: name,
+            flags: 0,
+            param_count: param_count,
+            local_count: local_count,
+            max_stack: max_stack,
+            code: code,
+        }
+    }
+
+    pub fn same_as(self, other: WireFunction) -> bool {
+        if self.name != other.name || self.flags != other.flags ||
+        self.param_count != other.param_count || self.local_count != other.local_count ||
+        self.max_stack != other.max_stack || self.code.len() != other.code.len() {
+            return false
+        }
+        let mut index = 0
+        while index < self.code.len() {
+            if !self.code.iter_get(index).same_as(other.code.iter_get(index)) {
+                return false
+            }
+            index += 1
+        }
+        return true
+    }
+
+    pub fn destroy(self) -> void {
+        self.code.destroy()
+    }
+}
+
+pub struct BytecodeModule {
+    pub source: SourceIdentity,
+    pub limits: ResourceLimits,
+    pub constants: Vec[Constant],
+    pub functions: Vec[WireFunction],
+}
+
+impl BytecodeModule {
+    pub fn create(
+        source: SourceIdentity,
+        limits: ResourceLimits,
+        constants: Vec[Constant],
+        functions: Vec[WireFunction],
+    ) -> BytecodeModule {
+        return BytecodeModule {
+            source: source,
+            limits: limits,
+            constants: constants,
+            functions: functions,
+        }
+    }
+
+    pub fn same_as(self, other: BytecodeModule) -> bool {
+        if self.source.uri != other.source.uri ||
+        self.source.sha256_hex != other.source.sha256_hex ||
+        self.source.source_length != other.source.source_length {
+            return false
+        }
+        if self.limits.max_stack != other.limits.max_stack ||
+        self.limits.max_locals != other.limits.max_locals ||
+        self.limits.max_constants != other.limits.max_constants ||
+        self.limits.max_instructions != other.limits.max_instructions ||
+        self.limits.max_recursion != other.limits.max_recursion ||
+        self.limits.max_memory_bytes != other.limits.max_memory_bytes {
+            return false
+        }
+        if self.constants.len() != other.constants.len() || self.functions.len() != other.functions.len() {
+            return false
+        }
+        let mut index = 0
+        while index < self.constants.len() {
+            if !self.constants.iter_get(index).same_as(other.constants.iter_get(index)) {
+                return false
+            }
+            index += 1
+        }
+        index = 0
+        while index < self.functions.len() {
+            if !self.functions.iter_get(index).same_as(other.functions.iter_get(index)) {
+                return false
+            }
+            index += 1
+        }
+        return true
+    }
+
+    pub fn destroy(self) -> void {
+        let functions = self.functions
+        let constants = self.constants
+        let mut index = 0
+        while index < functions.len() {
+            functions.iter_get(index).destroy()
+            index += 1
+        }
+        functions.destroy()
+        constants.destroy()
+    }
+}
+
+pub fn valid_uri(uri: String) -> bool {
+    let length = byte_len(uri)
+    if length == 0 || length > MAX_URI_BYTES {
+        return false
+    }
+    let mut index = 0
+    while index < length {
+        let ch = byte_at(uri, index)
+        if ch <= 32 || ch >= 127 {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+pub fn valid_sha256_hex(text: String) -> bool {
+    if byte_len(text) != SOURCE_DIGEST_SIZE * 2 {
+        return false
+    }
+    let mut index = 0
+    while index < byte_len(text) {
+        let ch = byte_at(text, index)
+        if ! ((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+pub fn f64_to_bits(value: f64) -> u64 {
+    if is_nan(value) {
+        return CANONICAL_NAN_BITS
+    }
+    let negative = unsafe { copysign(1.0, value) } < 0.0
+    let sign_bit: u64 = if negative { (1 as u64) << 63 } else { 0 }
+    if value == 0.0 {
+        return sign_bit
+    }
+    if is_inf(value) {
+        return sign_bit | (0x7ff0000000000000 as u64)
+    }
+    let magnitude = abs_f64(value)
+    let exponent = unsafe { ilogb(magnitude) }
+    if exponent < -1022 {
+        let subnormal = (unsafe { scalbn(magnitude, 1074) }) as u64
+        return sign_bit | (subnormal & 0x000fffffffffffff)
+    }
+    let scaled = unsafe { scalbn(magnitude, 52 - exponent) }
+    let mantissa = (scaled as u64) & 0x000fffffffffffff
+    let exponent_bits = ((exponent + 1023) as u64) & 0x7ff
+    return sign_bit | (exponent_bits << 52) | mantissa
+}
+
+pub fn bits_to_f64(bits: u64) -> f64 {
+    let sign = if (bits >> 63) != 0 { -1.0 } else { 1.0 }
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32
+    let mantissa = bits & 0x000fffffffffffff
+    if exponent_bits == 0x7ff {
+        if mantissa != 0 {
+            return 0.0 / 0.0
+        }
+        return unsafe { copysign(1.0 / 0.0, sign) }
+    }
+    if exponent_bits == 0 {
+        if mantissa == 0 {
+            return unsafe { copysign(0.0, sign) }
+        }
+        let magnitude = unsafe { scalbn(mantissa as f64, -1074) }
+        return unsafe { copysign(magnitude, sign) }
+    }
+    let full_mantissa = mantissa | ((1 as u64) << 52)
+    let magnitude = unsafe { scalbn(full_mantissa as f64, exponent_bits - 1075) }
+    return unsafe { copysign(magnitude, sign) }
+}
