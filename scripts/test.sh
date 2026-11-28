@@ -11,11 +11,22 @@ fi
 
 cd "$ROOT_DIR"
 
+RUN_FILES=(
+  tests/fixtures/x_script_demo.keel
+  tests/fixtures/x_script_conformance_test.keel
+  tests/fixtures/x_script_security_stress.keel
+  examples/rule_engine_host/main.keel
+)
+
 echo "==> Running x.script & x.script.ts acceptance suite"
-"$KEELC" run tests/fixtures/x_script_demo.keel
+for file in "${RUN_FILES[@]}"; do
+  "$KEELC" run "$file"
+done
 
 echo "==> Running x.script & x.script.ts acceptance suite (--sanitize=mem)"
-"$KEELC" run --sanitize=mem tests/fixtures/x_script_demo.keel
+for file in "${RUN_FILES[@]}"; do
+  "$KEELC" run --sanitize=mem "$file"
+done
 
 echo "==> Running Test262 runner unit tests"
 node --test scripts/test262_runner.test.mjs
@@ -33,5 +44,5 @@ if [[ "$strict_first_line" != '"use strict";' ]]; then
   exit 1
 fi
 
-echo "==> Running focused conformance and runtime leak checks (--sanitize=mem)"
-"$KEELC" run --sanitize=mem tests/fixtures/x_script_conformance_test.keel
+echo "==> Running strict Test262 conformance suite"
+node scripts/test262_runner.mjs --strict

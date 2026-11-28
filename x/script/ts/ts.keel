@@ -50,10 +50,11 @@ impl TsRuntime {
         let arena = ArenaMgr.create(arena_budget_bytes)
         errdefer arena.destroy()
         let runtime = with (mem: arena) {
-            let realm = Realm.create(limits)
+            let mut realm = Realm.create(limits)
             errdefer realm.destroy()
             let installed = install_ts_intrinsics(realm)
             try arena.evacuate(installed)
+            realm.configure_arena_budget(arena, arena_budget_bytes)
             let lang: dyn LangSemantics = TsSemantics { dummy: 0 }
             let vm = RegisterVm.create(realm, lang)
             TsRuntime { string_arena: arena, realm: realm, vm: vm }

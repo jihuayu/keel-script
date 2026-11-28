@@ -50,6 +50,7 @@ pub fn alloc_map_like(vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: Scr
     if !init_arg.is_nullish() {
         let iter_v = try vm.lang.get_iterator(vm, init_arg, false)
         while true {
+            try vm.realm.consume_fuel(1)
             let step = try vm.lang.iter_next(vm, iter_v)
             if step.done { break }
             if is_set {
@@ -614,6 +615,8 @@ pub fn alloc_array_buffer(vm: RegisterVm, byte_len: i64, max_len: i64, resizable
     if byte_len < 0 || (resizable && max_len < byte_len) {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid ArrayBuffer length"))
     }
+    try vm.realm.reserve_arena_bytes(byte_len)
+    try vm.realm.consume_fuel(1 + byte_len / 4096)
     let bidx = vm.realm.buffers.len() as u32
     let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)
     let bytes = Vec[u8].with_capacity(byte_len)
