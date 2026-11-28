@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Keel toolchain
+        run: |
+          if command -v keelc >/dev/null 2>&1; then
+            keelc --version
+          else
+            curl -fsSL https://raw.githubusercontent.com/jihuayu/keel/main/scripts/install.sh | sh
+            echo "$HOME/.keel/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Run x.script acceptance suite
+        run: ./scripts/test.sh
