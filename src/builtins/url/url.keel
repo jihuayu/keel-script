@@ -76,7 +76,7 @@ pub struct Url {
     opaque_path: bool,
     raw_query: String,
     params: URLSearchParams,
-    query_baseline: String,
+    params_revision: i64,
 }
 
 pub type URL = Url
@@ -191,6 +191,9 @@ fn parse_authority(
     if reject_port && port_text != None {
         return Err(make_error(UrlErrorKind.InvalidPort, "file URLs cannot contain a port"))
     }
+    if host_raw == "" && at >= 0 {
+        return Err(make_error(UrlErrorKind.InvalidHost, "empty host cannot carry credentials"))
+    }
     if special && host_raw == "" {
         return Err(make_error(UrlErrorKind.InvalidHost, "special URL requires a host"))
     }
@@ -255,6 +258,7 @@ fn normalize_path(
     raw: String,
     ensure_leading_slash: bool,
     backslashes_are_slashes: bool,
+    file_path: bool,
 ) -> String {
     let mut path = if backslashes_are_slashes { replace_backslashes(raw) } else { raw }
     if path == "" && ensure_leading_slash {
@@ -291,7 +295,10 @@ fn normalize_path(
             }
         } else if is_double_dot_segment(piece) {
             if output.len() > 0 {
-                let _ = output.pop()
+                if !file_path || output.len() > 1 ||
+                !is_windows_drive_segment(output.iter_get(0)) {
+                    let _ = output.pop()
+                }
             }
             if index + 1 == pieces.len() {
                 output.push("")
@@ -366,6 +373,13 @@ fn encode_fragment(fragment: String) -> String {
     return percent_encode(fragment, EncodeSet.Fragment)
 }
 
+fn serialized_hierarchical_path(path: String, has_authority: bool, opaque: bool) -> String {
+    if !has_authority && !opaque && prefix_at(path, 0, "//") {
+        return "/." ++ path
+    }
+    return path
+}
+
 fn url_from_parts(
     scheme: String,
     special: bool,
@@ -376,14 +390,13 @@ fn url_from_parts(
 ) -> Url {
     let mut path = encode_path(tail.path, special, opaque_path)
     if special {
-        path = normalize_path(path, true, true)
+        path = normalize_path(path, true, true, scheme == "file")
     } else if !opaque_path && prefix_at(path, 0, "/") {
-        path = normalize_path(path, true, false)
+        path = normalize_path(path, true, false, false)
     }
     let query = tail.query orelse ""
     let encoded_query = encode_query(query, special)
-    let params = URLSearchParams.parse(encoded_query)
-    let baseline = params.to_string()
+    let params = URLSearchParams.parse_raw(encoded_query)
     return Url {
         scheme: scheme,
         username: authority.username,
@@ -401,8 +414,8 @@ fn url_from_parts(
         has_query: tail.query != None,
         opaque_path: opaque_path,
         raw_query: encoded_query,
+        params_revision: params.revision(),
         params: params,
-        query_baseline: baseline,
     }
 }
 
@@ -459,6 +472,11 @@ fn is_windows_drive_path(path: String) -> bool {
     (text_byte(path, 2) == 58 || text_byte(path, 2) == 124)
 }
 
+fn is_windows_drive_segment(segment: String) -> bool {
+    return text_len(segment) == 2 && is_alpha_byte(text_byte(segment, 0)) &&
+    text_byte(segment, 1) == 58
+}
+
 fn parse_file_url(text: String, colon: i64) -> Result[Url, UrlError] {
     let mut run_start = colon + 1
     while run_start < text_len(text) &&
@@ -497,10 +515,10 @@ fn parse_file_url(text: String, colon: i64) -> Result[Url, UrlError] {
     }
     let tail = split_tail(text, path_start)
     let fixed_path = file_path_fix(encode_path(tail.path, true, false))
-    let normalized = normalize_path(fixed_path, true, true)
+    let normalized = normalize_path(fixed_path, true, true, true)
     let query = tail.query orelse ""
     let encoded_query = encode_query(query, true)
-    let params = URLSearchParams.parse(encoded_query)
+    let params = URLSearchParams.parse_raw(encoded_query)
     return Ok(Url {
         scheme: "file",
         username: "",
@@ -518,8 +536,8 @@ fn parse_file_url(text: String, colon: i64) -> Result[Url, UrlError] {
         has_query: tail.query != None,
         opaque_path: false,
         raw_query: encoded_query,
+        params_revision: params.revision(),
         params: params,
-        query_baseline: params.to_string(),
     })
 }
 
@@ -555,11 +573,11 @@ fn parse_absolute(text: String) -> Result[Url, UrlError] {
     let opaque = !prefix_at(tail.path, 0, "/")
     let mut path = encode_path(tail.path, false, opaque)
     if !opaque {
-        path = normalize_path(path, true, false)
+        path = normalize_path(path, true, false, false)
     }
     let query = tail.query orelse ""
     let encoded_query = encode_query(query, false)
-    let params = URLSearchParams.parse(encoded_query)
+    let params = URLSearchParams.parse_raw(encoded_query)
     return Ok(Url {
         scheme: scheme,
         username: "",
@@ -577,8 +595,8 @@ fn parse_absolute(text: String) -> Result[Url, UrlError] {
         has_query: tail.query != None,
         opaque_path: opaque,
         raw_query: encoded_query,
+        params_revision: params.revision(),
         params: params,
-        query_baseline: params.to_string(),
     })
 }
 
@@ -589,28 +607,52 @@ fn authority_prefix(url: Url) -> String {
     return "//" ++ url.authority()
 }
 
+fn append_tail(path: String, tail: UrlTail) -> String {
+    let mut output = path
+    match tail.query {
+        Some(query) => {
+            output = output ++ "?" ++ query
+        },
+        None => {},
+    }
+    match tail.fragment {
+        Some(fragment) => {
+            output = output ++ "#" ++ fragment
+        },
+        None => {},
+    }
+    return output
+}
+
 fn without_fragment(url: Url) -> String {
-    return url.scheme ++ ":" ++ authority_prefix(url) ++ url.path ++ url.search_serialized()
+    return url.scheme ++ ":" ++ authority_prefix(url) ++
+    serialized_hierarchical_path(url.path, url.has_authority, url.opaque_path) ++
+    url.search_serialized()
 }
 
 fn merge_relative_path(base: Url, reference: String) -> String {
-    let mut relative = reference
+    let tail = split_tail(reference, 0)
+    let mut relative = tail.path
     if base.special {
         relative = replace_backslashes(relative)
     }
+    let mut output = ""
     if prefix_at(relative, 0, "/") {
-        return base.scheme ++ ":" ++ authority_prefix(base) ++ relative
-    }
-    let mut prefix = "/"
-    if base.path != "" {
-        let slash = find_last_byte(base.path, 47, 0, text_len(base.path))
-        prefix = if slash >= 0 {
-            byte_slice(base.path, 0, slash + 1)
-        } else {
-            "/"
+        output = base.scheme ++ ":" ++ authority_prefix(base) ++ relative
+    } else {
+        let mut prefix = "/"
+        if base.path != "" {
+            let slash = find_last_byte(base.path, 47, 0, text_len(base.path))
+            prefix = if slash >= 0 {
+                byte_slice(base.path, 0, slash + 1)
+            } else {
+                "/"
+            }
         }
+        output = base.scheme ++ ":" ++ authority_prefix(base) ++
+        serialized_hierarchical_path(prefix, base.has_authority, base.opaque_path) ++ relative
     }
-    return base.scheme ++ ":" ++ authority_prefix(base) ++ prefix ++ relative
+    return append_tail(output, tail)
 }
 
 fn resolve_relative(reference: String, base: Url) -> Result[Url, UrlError] {
@@ -630,7 +672,11 @@ fn resolve_relative(reference: String, base: Url) -> Result[Url, UrlError] {
         return parse_absolute(without_fragment(base) ++ reference)
     }
     if prefix_at(reference, 0, "?") {
-        return parse_absolute(base.scheme ++ ":" ++ authority_prefix(base) ++ base.path ++ reference)
+        return parse_absolute(
+            base.scheme ++ ":" ++ authority_prefix(base) ++
+            serialized_hierarchical_path(base.path, base.has_authority, base.opaque_path) ++
+            reference,
+        )
     }
     if prefix_at(reference, 0, "//") ||
     (base.special && prefix_at(reference, 0, "\\\\")) {
@@ -697,8 +743,8 @@ impl Url {
     }
 
     pub fn search(self) -> String {
-        let current = self.params.to_string()
-        if current != self.query_baseline {
+        if self.params.revision() != self.params_revision {
+            let current = self.params.to_string()
             if current == "" {
                 return ""
             }
@@ -711,8 +757,8 @@ impl Url {
     }
 
     fn search_serialized(self) -> String {
-        let current = self.params.to_string()
-        if current != self.query_baseline {
+        if self.params.revision() != self.params_revision {
+            let current = self.params.to_string()
             if current == "" {
                 return ""
             }
@@ -778,7 +824,10 @@ impl Url {
             push_text(buffer, "//")
             push_text(buffer, self.authority())
         }
-        push_text(buffer, self.path)
+        push_text(
+            buffer,
+            serialized_hierarchical_path(self.path, self.has_authority, self.opaque_path),
+        )
         push_text(buffer, self.search_serialized())
         push_text(buffer, self.hash_serialized())
         return snapshot(buffer)
@@ -837,7 +886,10 @@ impl Url {
     }
 
     pub fn has_query_flag(self) -> bool {
-        return self.has_query || self.params.to_string() != self.query_baseline
+        if self.params.revision() != self.params_revision {
+            return self.params.to_string() != ""
+        }
+        return self.has_query
     }
 
     pub fn set_href(mut self, value: String) -> bool {
@@ -899,7 +951,7 @@ impl Url {
     }
 
     pub fn set_username(mut self, value: String) -> bool {
-        if !self.has_authority || self.scheme == "file" {
+        if !self.has_authority || self.host == "" || self.scheme == "file" {
             return false
         }
         self.username = percent_encode(value, EncodeSet.Userinfo)
@@ -907,7 +959,7 @@ impl Url {
     }
 
     pub fn set_password(mut self, value: String) -> bool {
-        if !self.has_authority || self.scheme == "file" {
+        if !self.has_authority || self.host == "" || self.scheme == "file" {
             return false
         }
         if value == "" {
@@ -929,6 +981,9 @@ impl Url {
         let parts = split_host_port(value)
         let port_text = parts.1 orelse ""
         if parts.0 == "" && self.port != None {
+            return false
+        }
+        if parts.0 == "" && (self.username != "" || self.has_password) {
             return false
         }
         if parts.0 == "" && parts.1 != None {
@@ -978,6 +1033,9 @@ impl Url {
         if value == "" && self.port != None {
             return false
         }
+        if value == "" && (self.username != "" || self.has_password) {
+            return false
+        }
         if find_byte(value, 58, 0) >= 0 && ! (text_byte(value, 0) == 91) {
             return false
         }
@@ -1002,7 +1060,7 @@ impl Url {
     }
 
     pub fn set_port(mut self, value: String) -> bool {
-        if !self.has_authority || self.scheme == "file" {
+        if !self.has_authority || self.host == "" || self.scheme == "file" {
             return false
         }
         if value == "" {
@@ -1029,7 +1087,7 @@ impl Url {
             self.path = ""
             return true
         }
-        self.path = normalize_path(encoded, true, self.special)
+        self.path = normalize_path(encoded, true, self.special, self.scheme == "file")
         if self.path == "" {
             self.path = "/"
         }
@@ -1043,18 +1101,12 @@ impl Url {
         } else {
             value
         }
-        if raw == "" && !had_question {
-            self.has_query = false
-            self.raw_query = ""
-            self.params = URLSearchParams.create()
-            self.query_baseline = ""
-            return true
-        }
         let encoded = encode_query(raw, self.special)
-        self.has_query = true
+        let next = URLSearchParams.parse_raw(encoded)
+        self.params.replace_with(next)
+        self.params_revision = self.params.revision()
+        self.has_query = had_question || raw != ""
         self.raw_query = encoded
-        self.params = URLSearchParams.parse(encoded)
-        self.query_baseline = self.params.to_string()
         return true
     }
 
@@ -1070,10 +1122,10 @@ impl Url {
     }
 
     pub fn set_search_params(mut self, params: URLSearchParams) -> void {
-        self.params = params
-        self.query_baseline = params.to_string()
-        self.has_query = self.query_baseline != ""
-        self.raw_query = self.query_baseline
+        self.params.replace_with(params)
+        self.params_revision = self.params.revision()
+        self.raw_query = self.params.to_string()
+        self.has_query = self.raw_query != ""
     }
 
     fn copy_from(mut self, other: Url) -> void {
@@ -1090,7 +1142,7 @@ impl Url {
         self.has_query = other.has_query
         self.opaque_path = other.opaque_path
         self.raw_query = other.raw_query
-        self.params = other.params
-        self.query_baseline = other.query_baseline
+        self.params.replace_with(other.params)
+        self.params_revision = self.params.revision()
     }
 }

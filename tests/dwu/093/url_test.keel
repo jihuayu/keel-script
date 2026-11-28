@@ -521,3 +521,127 @@ test "non-special and file setters preserve URL record invariants" {
     assert_eq(drive.set_protocol("http"), false)
     assert_eq(drive.href(), "file:///C:/a")
 }
+
+test "authority-free paths cannot become hostnames on reparse" {
+    check_parse("foo:/a/..//b", "foo:/.//b")
+    let url = URL.parse("foo:/a/..//b") catch |_| {
+        assert_msg(false, "authority-free dot path parse")
+        return
+    }
+    assert_eq(url.pathname(), "//b")
+    check_parse(url.href(), "foo:/.//b")
+}
+
+test "relative resolution preserves query and fragment backslashes" {
+    let slash = "\\"
+    check_base(
+        "next?q=" ++ slash,
+        "https://example.com/a/b",
+        "https://example.com/a/next?q=" ++ slash,
+    )
+    check_base(
+        "next#f" ++ slash,
+        "https://example.com/a/b",
+        "https://example.com/a/next#f" ++ slash,
+    )
+}
+
+test "file paths preserve a sole Windows drive root" {
+    check_parse("file:///C:/..", "file:///C:/")
+    check_parse("file:///C:/a/..", "file:///C:/")
+    check_parse("file:///C:/../x", "file:///C:/x")
+    check_parse("file:///C:/a/../../x", "file:///C:/x")
+}
+
+test "empty hosts cannot gain credentials or ports" {
+    let mut empty = URL.parse("foo:///x") catch |_| {
+        assert_msg(false, "empty host parse")
+        return
+    }
+    assert_eq(empty.set_port("90"), false)
+    assert_eq(empty.set_username("user"), false)
+    assert_eq(empty.set_password("pass"), false)
+    assert_eq(empty.href(), "foo:///x")
+
+    let mut credentials = URL.parse("foo://user:pass@host/x") catch |_| {
+        assert_msg(false, "credential host parse")
+        return
+    }
+    assert_eq(credentials.set_host(""), false)
+    assert_eq(credentials.set_hostname(""), false)
+    assert_eq(credentials.href(), "foo://user:pass@host/x")
+    check_error("foo://user@/x", UrlErrorKind.InvalidHost)
+}
+
+test "canonically equivalent Unicode hosts share an ASCII form" {
+    check_parse("https://é.com/", "https://xn--9ca.com/")
+    check_parse("https://é.com/", "https://xn--9ca.com/")
+    let composed = URL.parse("https://é.com/") catch |_| {
+        assert_msg(false, "composed host parse")
+        return
+    }
+    let decomposed = URL.parse("https://é.com/") catch |_| {
+        assert_msg(false, "decomposed host parse")
+        return
+    }
+    assert_eq(composed.origin(), decomposed.origin())
+    check_error("https://́a.com/", UrlErrorKind.InvalidHost)
+}
+
+test "IPv4-in-IPv6 must terminate the full address without leading zeros" {
+    check_parse("http://[::1.2.3.4]/", "http://[::102:304]/")
+    check_parse("http://[1:2:3:4:5:6:1.2.3.4]/", "http://[1:2:3:4:5:6:102:304]/")
+    check_error("http://[1.2.3.4::]/", UrlErrorKind.InvalidIpv6)
+    check_error("http://[::01.2.3.4]/", UrlErrorKind.InvalidIpv6)
+}
+
+test "sorting live params commits the form encoding even when unchanged" {
+    let url = URL.parse("http://example.com/?a=b%20c&x=y") catch |_| {
+        assert_msg(false, "sorted query parse")
+        return
+    }
+    let params = url.search_params()
+    params.sort()
+    assert_eq(url.search(), "?a=b+c&x=y")
+    assert_eq(url.href(), "http://example.com/?a=b+c&x=y")
+    params.set("a", "b c")
+    assert_eq(url.search(), "?a=b+c&x=y")
+}
+
+test "URL setters retain existing live parameter views" {
+    let mut url = URL.parse("http://example.com/?a=1") catch |_| {
+        assert_msg(false, "live view parse")
+        return
+    }
+    let saved = url.search_params()
+    assert_eq(url.set_search("?b=2"), true)
+    assert_eq(saved.get("b"), Some("2"))
+    assert_eq(saved.has("a"), false)
+    saved.append("c", "3")
+    assert_eq(url.href(), "http://example.com/?b=2&c=3")
+
+    assert_eq(url.set_href("http://other.example/?z=9"), true)
+    assert_eq(saved.get("z"), Some("9"))
+    saved.set("z", "10")
+    assert_eq(url.href(), "http://other.example/?z=10")
+}
+
+test "query data keeps leading question marks and invalid UTF-8 boundaries" {
+    check_parse("http://x/??a=1", "http://x/??a=1")
+    let url = URL.parse("http://x/??a=1") catch |_| {
+        assert_msg(false, "leading query mark parse")
+        return
+    }
+    assert_eq(url.search_params().get("?a"), Some("1"))
+    assert_eq(url.search_params().has("a"), false)
+    url.search_params().append("b", "2")
+    assert_eq(url.href(), "http://x/?%3Fa=1&b=2")
+
+    let standalone = URLSearchParams.parse("??a=1")
+    assert_eq(standalone.get("?a"), Some("1"))
+    let malformed = URLSearchParams.parse("x=%E0%80")
+    assert_eq(malformed.get("x"), Some("��"))
+    assert_eq(malformed.to_string(), "x=%EF%BF%BD%EF%BF%BD")
+    let valid_prefix = URLSearchParams.parse("x=%E0%A0")
+    assert_eq(valid_prefix.to_string(), "x=%EF%BF%BD")
+}

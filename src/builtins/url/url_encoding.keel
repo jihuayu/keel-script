@@ -367,61 +367,74 @@ pub fn scalar_at(text: String, index: i64) -> ScalarStep {
     return ScalarStep { code: code, width: need + 1, valid: true }
 }
 
-// WHATWG UTF-8 decode with replacement. Invalid bytes produce U+FFFD and are
-// consumed according to the prefix that formed the invalid candidate.
+// WHATWG UTF-8 decode with replacement. Lead-byte-specific continuation
+// boundaries and byte reconsuption are required for exact error handling.
 pub fn utf8_decode_replacement(text: String) -> String {
     let buffer = new_buffer()
     defer free_buffer(buffer)
     let size = text_len(text)
     let mut index = 0
+    let mut code = 0
+    let mut seen = 0
+    let mut needed = 0
+    let mut lower = 0x80
+    let mut upper = 0xbf
     while index < size {
-        let first = text_byte(text, index)
-        if first < 0x80 {
-            push_byte(buffer, first)
-            index += 1
-            continue
-        }
-        let need = if first >= 0xc2 && first <= 0xdf {
-            1
-        } else if first >= 0xe0 && first <= 0xef {
-            2
-        } else if first >= 0xf0 && first <= 0xf4 {
-            3
-        } else {
-            push_scalar(buffer, UTF8_REPLACEMENT)
-            index += 1
-            continue
-        }
-        let mut offset = 1
-        let mut valid = true
-        while offset <= need && index + offset < size {
-            if !is_continuation(text_byte(text, index + offset)) {
-                valid = false
-                break
-            }
-            offset += 1
-        }
-        if !valid || index + offset <= index + need && index + offset >= size {
-            push_scalar(buffer, UTF8_REPLACEMENT)
-            if offset <= 1 {
+        let byte = text_byte(text, index)
+        if needed == 0 {
+            if byte < 0x80 {
+                push_byte(buffer, byte)
                 index += 1
-            } else {
-                index += offset
+                continue
             }
+            if byte >= 0xc2 && byte <= 0xdf {
+                needed = 1
+                code = byte & 0x1f
+            } else if byte >= 0xe0 && byte <= 0xef {
+                needed = 2
+                code = byte & 0x0f
+                if byte == 0xe0 {
+                    lower = 0xa0
+                } else if byte == 0xed {
+                    upper = 0x9f
+                }
+            } else if byte >= 0xf0 && byte <= 0xf4 {
+                needed = 3
+                code = byte & 0x07
+                if byte == 0xf0 {
+                    lower = 0x90
+                } else if byte == 0xf4 {
+                    upper = 0x8f
+                }
+            } else {
+                push_scalar(buffer, UTF8_REPLACEMENT)
+            }
+            index += 1
             continue
         }
-        let step = scalar_at(text, index)
-        if step.valid {
-            let mut cursor = 0
-            while cursor < step.width {
-                push_byte(buffer, text_byte(text, index + cursor))
-                cursor += 1
-            }
-            index += step.width
-        } else {
+        if byte < lower || byte > upper {
+            code = 0
+            seen = 0
+            needed = 0
+            lower = 0x80
+            upper = 0xbf
             push_scalar(buffer, UTF8_REPLACEMENT)
-            index += 1
+            continue
         }
+        lower = 0x80
+        upper = 0xbf
+        code = (code << 6) | (byte & 0x3f)
+        seen += 1
+        index += 1
+        if seen == needed {
+            push_scalar(buffer, code)
+            code = 0
+            seen = 0
+            needed = 0
+        }
+    }
+    if needed != 0 {
+        push_scalar(buffer, UTF8_REPLACEMENT)
     }
     return snapshot(buffer)
 }
@@ -496,7 +509,7 @@ pub fn utf16_less(left: String, right: String) -> bool {
     return left_units.len() < right_units.len()
 }
 
-fn lower_scalar(code: i64) -> i64 {
+pub fn lower_scalar(code: i64) -> i64 {
     if code >= 65 && code <= 90 {
         return code + 32
     }

@@ -16,22 +16,36 @@ pub struct SearchParam {
 
 pub struct URLSearchParams {
     entries: Vec[SearchParam],
+    revision: Vec[i64],
 }
 
 pub type UrlSearchParams = URLSearchParams
 
+fn new_revision() -> Vec[i64] {
+    let revision = Vec[i64].with_capacity(1)
+    revision.push(0)
+    return revision
+}
+
 impl URLSearchParams {
     pub fn create() -> URLSearchParams {
-        return URLSearchParams { entries: Vec[SearchParam].create() }
+        return URLSearchParams {
+            entries: Vec[SearchParam].create(),
+            revision: new_revision(),
+        }
     }
 
     pub fn parse(input: String) -> URLSearchParams {
-        let params = URLSearchParams.create()
         let source = if text_len(input) > 0 && text_byte(input, 0) == 63 {
             byte_slice(input, 1, text_len(input))
         } else {
             input
         }
+        return URLSearchParams.parse_raw(source)
+    }
+
+    pub fn parse_raw(source: String) -> URLSearchParams {
+        let params = URLSearchParams.create()
         let size = text_len(source)
         let mut start = 0
         while start <= size {
@@ -57,7 +71,10 @@ impl URLSearchParams {
     }
 
     pub fn from_pairs(pairs: Vec[SearchParam]) -> URLSearchParams {
-        return URLSearchParams { entries: pairs }
+        return URLSearchParams {
+            entries: pairs,
+            revision: new_revision(),
+        }
     }
 
     pub fn from_records(records: Vec[SearchParam]) -> URLSearchParams {
@@ -84,8 +101,26 @@ impl URLSearchParams {
         return self.entries.clone()
     }
 
+    pub fn revision(self) -> i64 {
+        return self.revision.iter_get(0)
+    }
+
+    fn mark_mutated(self) -> void {
+        let revision = self.revision.iter_get(0)
+        let _ = self.revision.set(0, revision + 1)
+    }
+
+    pub fn replace_with(self, other: URLSearchParams) -> void {
+        let incoming = other.entries.clone()
+        defer incoming.destroy()
+        self.entries.clear()
+        self.entries.extend(incoming)
+        self.mark_mutated()
+    }
+
     pub fn append(self, name: String, value: String) -> void {
         self.entries.push(SearchParam { name: name, value: value })
+        self.mark_mutated()
     }
 
     pub fn delete(self, name: String) -> void {
@@ -98,6 +133,7 @@ impl URLSearchParams {
                 index += 1
             }
         }
+        self.mark_mutated()
     }
 
     pub fn delete_value(self, name: String, value: String) -> void {
@@ -110,6 +146,7 @@ impl URLSearchParams {
                 index += 1
             }
         }
+        self.mark_mutated()
     }
 
     pub fn get(self, name: String) -> Option[String] {
@@ -177,6 +214,7 @@ impl URLSearchParams {
         if !found {
             self.entries.push(SearchParam { name: name, value: value })
         }
+        self.mark_mutated()
     }
 
     // Stable UTF-16 code-unit ordering, matching ECMAScript's default sort.
@@ -196,6 +234,7 @@ impl URLSearchParams {
             let _ = self.entries.set(cursor, item)
             index += 1
         }
+        self.mark_mutated()
     }
 
     pub fn to_string(self) -> String {
