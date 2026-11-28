@@ -188,8 +188,8 @@ export class Islands {
 
 export class CapabilityBroker {
     #resources = new Map();
-    #tokens = new WeakMap();
-    #grants = new Map();
+    #tokenStates = new WeakMap();
+    #realms = new Map();
 
     register(slot, kind, operations) {
         const generation = (this.#resources.get(slot)?.generation ?? 0n) + 1n;
@@ -202,40 +202,51 @@ export class CapabilityBroker {
     }
 
     setGrant(realm, kind, operations) {
-        if (!this.#grants.has(realm)) this.#grants.set(realm, new Map());
-        this.#grants.get(realm).set(kind, new Set(operations));
+        if (!this.#realms.has(realm)) {
+            this.#realms.set(realm, { grants: new Map(), bindings: new WeakMap() });
+        }
+        this.#realms.get(realm).grants.set(kind, new Set(operations));
     }
 
     teardownRealm(realm) {
-        this.#grants.delete(realm);
+        const state = this.#realms.get(realm);
+        if (!state) return;
+        this.#realms.delete(realm);
+        // The revocation index can outlive this Realm through surviving tokens.
+        state.grants = null;
+        state.bindings = null;
     }
 
-    #authorization(realm, resource, operation) {
+    #authorization(state, resource, operation) {
         if (!resource?.live || !resource.operations.has(operation)) return undefined;
-        const grant = this.#grants.get(realm)?.get(resource.kind);
+        const grant = state?.grants.get(resource.kind);
         return grant?.has(operation) ? grant : undefined;
     }
 
     issue(realm, slot, operation) {
+        const state = this.#realms.get(realm);
         const resource = this.#resources.get(slot);
-        const grant = this.#authorization(realm, resource, operation);
+        const grant = this.#authorization(state, resource, operation);
         requireRule(grant, 'capability denied');
         const token = Object.freeze({});
-        this.#tokens.set(token, { realm, slot, generation: resource.generation, operation, grant });
+        state.bindings.set(token, { slot, generation: resource.generation, operation, grant });
+        this.#tokenStates.set(token, state);
         return token;
     }
 
     use(token, realm, kind, operation) {
-        const binding = this.#tokens.get(token);
-        requireRule(binding && binding.realm === realm && binding.operation === operation, 'capability denied');
+        const state = this.#realms.get(realm);
+        const binding = state?.bindings.get(token);
+        requireRule(binding && binding.operation === operation, 'capability denied');
         const resource = this.#resources.get(binding.slot);
         requireRule(resource?.kind === kind && resource.generation === binding.generation
-            && this.#authorization(realm, resource, operation) === binding.grant, 'capability denied');
+            && this.#authorization(state, resource, operation) === binding.grant, 'capability denied');
         // Represents dispatch to the pre-registered operation in the fixture.
         return operation;
     }
 
     revokeToken(token) {
-        this.#tokens.delete(token);
+        this.#tokenStates.get(token)?.bindings?.delete(token);
+        this.#tokenStates.delete(token);
     }
 }

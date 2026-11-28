@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { CapabilityBroker, copySnapshot, Islands } from './island.mjs';
 
@@ -241,4 +242,53 @@ test('reset grants, revoked tokens, teardown and slot reuse cannot restore stale
     broker.setGrant(realm, kind, ['read']);
     assert.throws(() => read(oldRealm), /capability denied/);
     assert.equal(read(issue()), 'read');
+});
+
+test('Realm teardown releases the Realm and its grants while tokens survive', () => {
+    const result = spawnSync(process.execPath, ['--expose-gc', '--input-type=module', '--eval', `
+        import assert from 'node:assert/strict';
+        import { setImmediate as nextTurn } from 'node:timers/promises';
+        import { CapabilityBroker } from ${JSON.stringify(new URL('./island.mjs', import.meta.url).href)};
+
+        const broker = new CapabilityBroker();
+        broker.register(6, 'records', ['read']);
+        broker.setGrant('other realm', 'records', ['read']);
+        const otherToken = broker.issue('other realm', 6, 'read');
+
+        function teardownWithLiveTokens() {
+            const realm = {};
+            const priorGrantMarker = {};
+            const finalGrantMarker = {};
+            broker.setGrant(realm, 'records', ['read', priorGrantMarker]);
+            const priorToken = broker.issue(realm, 6, 'read');
+            broker.setGrant(realm, 'records', ['read', finalGrantMarker]);
+            const finalToken = broker.issue(realm, 6, 'read');
+            broker.teardownRealm(realm);
+            return {
+                tokens: [priorToken, finalToken],
+                references: new Map([
+                    ['Realm', new WeakRef(realm)],
+                    ['prior grant marker', new WeakRef(priorGrantMarker)],
+                    ['final grant marker', new WeakRef(finalGrantMarker)],
+                ]),
+            };
+        }
+
+        const { tokens, references } = teardownWithLiveTokens();
+        for (let attempt = 0; attempt < 8 && references.size > 0; attempt += 1) {
+            await nextTurn();
+            globalThis.gc();
+            for (const [label, reference] of references) {
+                if (reference.deref() === undefined) references.delete(label);
+            }
+        }
+        assert.deepEqual([...references.keys()], []);
+        for (const token of tokens) {
+            assert.throws(() => broker.use(token, 'other realm', 'records', 'read'), /capability denied/);
+            broker.revokeToken(token);
+        }
+        assert.equal(broker.use(otherToken, 'other realm', 'records', 'read'), 'read');
+    `], { encoding: 'utf8', timeout: 10_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
 });
