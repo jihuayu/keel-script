@@ -226,6 +226,28 @@ fn test_zoned_round() -> void {
     )
 }
 
+fn test_zoned_day_rounding() -> void {
+    let spring = ZonedDateTime.from_string("2024-03-10T12:15[America/New_York]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let rounded_spring = spring.round_with("day", RoundingMode.HalfExpand) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(rounded_spring.to_string(), "2024-03-10T00:00:00-05:00[America/New_York]")
+
+    let fall = ZonedDateTime.from_string("2024-11-03T11:45[America/New_York]") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let rounded_fall = fall.round_with("day", RoundingMode.HalfExpand) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_eq(rounded_fall.to_string(), "2024-11-04T00:00:00-05:00[America/New_York]")
+}
+
 fn test_zoned_fraction_and_range() -> void {
     let constructed = match ZonedDateTime.from_fields(
         2024, 1, 1, 0, 0, 0, 123, 456, 789, "UTC",
@@ -540,6 +562,8 @@ fn main() -> i64 {
     println("fall total ok")
     test_zoned_round()
     println("zoned round ok")
+    test_zoned_day_rounding()
+    println("zoned day rounding ok")
     test_zoned_fraction_and_range()
     println("zoned fraction and range ok")
     test_zoned_offset_and_fold_rounding()
@@ -554,6 +578,6 @@ fn main() -> i64 {
     println("negative zoned calendar fraction ok")
     test_exact_zoned_calendar_at_pin_end()
     println("exact zoned calendar at pin end ok")
-    println("DWU 116 zoned arithmetic: 16 groups passed, 0 skipped")
+    println("DWU 116 zoned arithmetic: 17 groups passed, 0 skipped")
     return 0
 }

@@ -3409,6 +3409,17 @@ impl ZonedDateTime {
         mode: RoundingMode,
     ) -> Result[ZonedDateTime, TemporalError] {
         let unit = try parse_duration_unit(smallest_unit)
+        if unit == DurationUnit.Day {
+            let start = try self.start_of_day()
+            let elapsed = self.epoch_nanoseconds - start.epoch_nanoseconds
+            if elapsed == 0 || mode == RoundingMode.Floor || mode == RoundingMode.Trunc {
+                return Ok(start)
+            }
+            let next = try shift_zoned_calendar_units(start, DurationUnit.Day, 1)
+            let length = next.epoch_nanoseconds - start.epoch_nanoseconds
+            let rounded = try round_i128(elapsed, length, mode)
+            return Ok(if rounded == 0 { start } else { next })
+        }
         let rounded_local = try self.to_plain_date_time().round_with(
             smallest_unit, mode,
         )
