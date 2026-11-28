@@ -3,7 +3,6 @@
 package builtins.temporal
 
 import std.collections.{Vec}
-import std.fmt.{fmt_i64}
 
 import date_math.{
     MAX_EPOCH_DAYS, MAX_ISO_YEAR, MIN_ISO_YEAR, MIN_PLAIN_DATE_DAYS,
@@ -1079,8 +1078,11 @@ fn largest_subday_unit(duration: Duration) -> DurationUnit {
     return DurationUnit.Nanosecond
 }
 
+const MIN_DURATION_FIELD: i128 = -9223372036854775808
+const MAX_DURATION_FIELD: i128 = 9223372036854775807
+
 fn checked_duration_field(value: i128) -> Result[i64, TemporalError] {
-    if value < -9223372036854775808 || value > 9223372036854775807 {
+    if value < MIN_DURATION_FIELD || value > MAX_DURATION_FIELD {
         return Err(temporal_error(TemporalErrorKind.OutOfRange,
             "duration field is outside the supported range",
         ))
@@ -1206,7 +1208,15 @@ fn parse_duration(text: String) -> Result[Duration, TemporalError] {
             continue
         }
         let number_start = position
+        let mut signed_component: i128 = 0
         while position < size && is_digit(text_byte(text, position)) {
+            let digit = text_byte(text, position) - 48
+            signed_component = signed_component * 10 + (digit * sign) as i128
+            if signed_component < MIN_DURATION_FIELD || signed_component > MAX_DURATION_FIELD {
+                return Err(temporal_error(TemporalErrorKind.InvalidDuration,
+                    "duration component is out of range",
+                ))
+            }
             position += 1
         }
         if position == number_start {
@@ -1214,12 +1224,7 @@ fn parse_duration(text: String) -> Result[Duration, TemporalError] {
                 "duration component must start with digits",
             ))
         }
-        let component = read_digits(text, number_start, position - number_start)
-        if component < 0 {
-            return Err(temporal_error(TemporalErrorKind.InvalidDuration,
-                "duration component is out of range",
-            ))
-        }
+        let component = signed_component as i64
         let mut fraction = 0
         let mut has_fraction = false
         if position < size &&
@@ -1274,16 +1279,16 @@ fn parse_duration(text: String) -> Result[Duration, TemporalError] {
                         "fractional hours are not supported",
                     ))
                 }
-                hours = component * sign
+                hours = component
             } else if designator == 77 || designator == 109 {
                 if has_fraction {
                     return Err(temporal_error(TemporalErrorKind.InvalidDuration,
                         "fractional minutes are not supported",
                     ))
                 }
-                minutes = component * sign
+                minutes = component
             } else if designator == 83 || designator == 115 {
-                seconds = component * sign
+                seconds = component
                 nanoseconds = fraction * sign
             }
             time_components += 1
@@ -1313,13 +1318,13 @@ fn parse_duration(text: String) -> Result[Duration, TemporalError] {
             }
             last_date_code = date_code
             if designator == 89 || designator == 121 {
-                years = component * sign
+                years = component
             } else if designator == 77 || designator == 109 {
-                months = component * sign
+                months = component
             } else if designator == 87 || designator == 119 {
-                weeks = component * sign
+                weeks = component
             } else if designator == 68 || designator == 100 {
-                days = component * sign
+                days = component
             }
         }
         components += 1
@@ -1339,14 +1344,19 @@ fn parse_duration(text: String) -> Result[Duration, TemporalError] {
     ))
 }
 
+fn duration_field_magnitude(field: i64) -> i128 {
+    let wide = field as i128
+    return if wide < 0 { -wide } else { wide }
+}
+
 fn duration_string(duration: Duration) -> String {
     let negative = duration.sign() < 0
-    let years = if duration.years < 0 { -duration.years } else { duration.years }
-    let months = if duration.months < 0 { -duration.months } else { duration.months }
-    let weeks = if duration.weeks < 0 { -duration.weeks } else { duration.weeks }
-    let days = if duration.days < 0 { -duration.days } else { duration.days }
-    let hours = if duration.hours < 0 { -duration.hours } else { duration.hours }
-    let minutes = if duration.minutes < 0 { -duration.minutes } else { duration.minutes }
+    let years = duration_field_magnitude(duration.years)
+    let months = duration_field_magnitude(duration.months)
+    let weeks = duration_field_magnitude(duration.weeks)
+    let days = duration_field_magnitude(duration.days)
+    let hours = duration_field_magnitude(duration.hours)
+    let minutes = duration_field_magnitude(duration.minutes)
     let second_nanoseconds = (duration.seconds as i128) * NANOS_PER_SECOND +
     (duration.milliseconds as i128) * NANOS_PER_MILLISECOND +
     (duration.microseconds as i128) * NANOS_PER_MICROSECOND +
@@ -1356,25 +1366,25 @@ fn duration_string(duration: Duration) -> String {
     let subsecond = (magnitude % NANOS_PER_SECOND) as i64
     let mut output = if negative { "-P" } else { "P" }
     if years != 0 {
-        output = output ++ fmt_i64(years) ++ "Y"
+        output = output ++ i128_text(years) ++ "Y"
     }
     if months != 0 {
-        output = output ++ fmt_i64(months) ++ "M"
+        output = output ++ i128_text(months) ++ "M"
     }
     if weeks != 0 {
-        output = output ++ fmt_i64(weeks) ++ "W"
+        output = output ++ i128_text(weeks) ++ "W"
     }
     if days != 0 {
-        output = output ++ fmt_i64(days) ++ "D"
+        output = output ++ i128_text(days) ++ "D"
     }
     let has_time = hours != 0 || minutes != 0 || seconds != 0 || subsecond != 0
     if has_time {
         output = output ++ "T"
         if hours != 0 {
-            output = output ++ fmt_i64(hours) ++ "H"
+            output = output ++ i128_text(hours) ++ "H"
         }
         if minutes != 0 {
-            output = output ++ fmt_i64(minutes) ++ "M"
+            output = output ++ i128_text(minutes) ++ "M"
         }
         if seconds != 0 || subsecond != 0 {
             output = output ++ i128_text(seconds) ++ format_frac(subsecond) ++ "S"

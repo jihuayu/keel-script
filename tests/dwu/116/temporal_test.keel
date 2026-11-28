@@ -638,6 +638,34 @@ fn test_duration_arithmetic() -> void {
     }
     assert_eq(longer_day.to_string(), "P2DT1H")
 
+    let large_negative = Duration.from_string("-P9223372036854775807D") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let negative_hours = Duration.from_string("-PT24H") catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    let minimum_days = large_negative.add(negative_hours) catch |err| {
+        assert_msg(false, "balance to the minimum day field: " ++ err.format())
+        return
+    }
+    assert_eq(minimum_days.days, -9223372036854775808)
+    assert_eq(minimum_days.format(), "-P9223372036854775808D")
+    let reparsed = Duration.from_string(minimum_days.to_string()) catch |err| {
+        assert_msg(false, err.format())
+        return
+    }
+    assert_msg(reparsed.equals(minimum_days), "minimum day field round-trips")
+    match minimum_days.add(negative_hours) {
+        Ok(_) => assert_msg(false, "a day field below the minimum must overflow"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.OutOfRange, err.format()),
+    }
+    match large_negative.abs().subtract(negative_hours) {
+        Ok(_) => assert_msg(false, "a day field above the maximum must overflow"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.OutOfRange, err.format()),
+    }
+
     let month = Duration.new(0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
     match month.add(hour) {
         Ok(_) => assert_msg(false, "adding a month requires a relative date"),
@@ -772,6 +800,18 @@ fn test_duration_grammar() -> void {
     }
     match Duration.from_string("P1DT") {
         Ok(_) => assert_msg(false, "a trailing T must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.InvalidDuration),
+    }
+    match Duration.from_string("P9223372036854775808D") {
+        Ok(_) => assert_msg(false, "a component above i64::MAX must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.InvalidDuration),
+    }
+    match Duration.from_string("-P9223372036854775809D") {
+        Ok(_) => assert_msg(false, "a component below i64::MIN must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.InvalidDuration),
+    }
+    match Duration.from_string("PT18446744073709551616H") {
+        Ok(_) => assert_msg(false, "a component that would wrap to zero must reject"),
         Err(err) => assert_eq(err.kind, TemporalErrorKind.InvalidDuration),
     }
 }
