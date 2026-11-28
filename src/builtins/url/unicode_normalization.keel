@@ -1,0 +1,176 @@
+//! Canonical Unicode normalization for domain names (UAX #15).
+
+package builtins.url
+
+import std.collections.{Vec}
+
+import unicode_normalization_data.{
+    canonical_combining_class, canonical_composition, canonical_decomposition,
+}
+import url_encoding.{free_buffer, new_buffer, push_scalar, scalar_at, snapshot, text_byte, text_len}
+
+const HANGUL_L_BASE: i64 = 0x1100
+const HANGUL_V_BASE: i64 = 0x1161
+const HANGUL_T_BASE: i64 = 0x11a7
+const HANGUL_S_BASE: i64 = 0xac00
+const HANGUL_L_COUNT: i64 = 19
+const HANGUL_V_COUNT: i64 = 21
+const HANGUL_T_COUNT: i64 = 28
+const HANGUL_N_COUNT: i64 = HANGUL_V_COUNT * HANGUL_T_COUNT
+const HANGUL_S_COUNT: i64 = HANGUL_L_COUNT * HANGUL_N_COUNT
+
+fn decompose_scalar(code: i64, scalars: Vec[i64]) -> void {
+    if code >= HANGUL_S_BASE && code < HANGUL_S_BASE + HANGUL_S_COUNT {
+        let syllable = code - HANGUL_S_BASE
+        let trailing = syllable % HANGUL_T_COUNT
+        scalars.push(HANGUL_L_BASE + syllable / HANGUL_N_COUNT)
+        scalars.push(HANGUL_V_BASE + (syllable % HANGUL_N_COUNT) / HANGUL_T_COUNT)
+        if trailing != 0 {
+            scalars.push(HANGUL_T_BASE + trailing)
+        }
+        return
+    }
+    let parts = canonical_decomposition(code)
+    if parts[0] == 0 {
+        scalars.push(code)
+        return
+    }
+    decompose_scalar(parts[0] as i64, scalars)
+    if parts[1] != 0 {
+        decompose_scalar(parts[1] as i64, scalars)
+    }
+}
+
+struct CombiningMark {
+    code: i64,
+    ccc: i64,
+    index: i64,
+}
+
+fn combining_mark_less(left: CombiningMark, right: CombiningMark) -> bool {
+    // Equal classes retain their original order.
+    return left.ccc < right.ccc || (left.ccc == right.ccc && left.index < right.index)
+}
+
+fn reorder_marks(scalars: Vec[i64], start: i64, end: i64) -> void {
+    let marks = Vec[CombiningMark].with_capacity(end - start)
+    defer marks.destroy()
+    let mut index = start
+    while index < end {
+        let code = scalars.iter_get(index)
+        marks.push(CombiningMark { code: code, ccc: canonical_combining_class(code), index: index })
+        index += 1
+    }
+    marks.sort_by(combining_mark_less)
+    index = start
+    while index < end {
+        let _ = scalars.set(index, marks.iter_get(index - start).code)
+        index += 1
+    }
+}
+
+fn canonical_order(scalars: Vec[i64]) -> void {
+    let mut start = 0
+    let mut previous = 0
+    let mut ordered = true
+    let mut index = 0
+    while index < scalars.len() {
+        let ccc = canonical_combining_class(scalars.iter_get(index))
+        if ccc == 0 {
+            if !ordered {
+                reorder_marks(scalars, start, index)
+            }
+            start = index + 1
+            ordered = true
+        } else if ccc < previous {
+            ordered = false
+        }
+        previous = ccc
+        index += 1
+    }
+    if !ordered {
+        reorder_marks(scalars, start, index)
+    }
+}
+
+fn compose_pair(left: i64, right: i64) -> i64 {
+    let leading = left - HANGUL_L_BASE
+    let vowel = right - HANGUL_V_BASE
+    if leading >= 0 && leading < HANGUL_L_COUNT && vowel >= 0 && vowel < HANGUL_V_COUNT {
+        return HANGUL_S_BASE + leading * HANGUL_N_COUNT + vowel * HANGUL_T_COUNT
+    }
+    let syllable = left - HANGUL_S_BASE
+    let trailing = right - HANGUL_T_BASE
+    if syllable >= 0 && syllable < HANGUL_S_COUNT && syllable % HANGUL_T_COUNT == 0 &&
+    trailing > 0 && trailing < HANGUL_T_COUNT {
+        return left + trailing
+    }
+    return canonical_composition(left, right)
+}
+
+fn recompose(scalars: Vec[i64]) -> i64 {
+    let mut starter = -1
+    let mut previous = 0
+    let mut written = 0
+    let mut index = 0
+    while index < scalars.len() {
+        let code = scalars.iter_get(index)
+        let ccc = canonical_combining_class(code)
+        // An intervening equal or higher class blocks composition with the starter.
+        if starter >= 0 && (previous == 0 || previous < ccc) {
+            let composite = compose_pair(scalars.iter_get(starter), code)
+            if composite != 0 {
+                let _ = scalars.set(starter, composite)
+                index += 1
+                continue
+            }
+        }
+        if ccc == 0 {
+            starter = written
+        }
+        let _ = scalars.set(written, code)
+        written += 1
+        previous = ccc
+        index += 1
+    }
+    return written
+}
+
+fn normalize(text: String, compose: bool) -> String {
+    let size = text_len(text)
+    let mut ascii = 0
+    while ascii < size && text_byte(text, ascii) < 0x80 {
+        ascii += 1
+    }
+    if ascii == size {
+        return text
+    }
+
+    let scalars = Vec[i64].create()
+    defer scalars.destroy()
+    let mut index = 0
+    while index < size {
+        let step = scalar_at(text, index)
+        decompose_scalar(step.code, scalars)
+        index += step.width
+    }
+    canonical_order(scalars)
+    let length = if compose { recompose(scalars) } else { scalars.len() }
+
+    let buffer = new_buffer()
+    defer free_buffer(buffer)
+    index = 0
+    while index < length {
+        push_scalar(buffer, scalars.iter_get(index))
+        index += 1
+    }
+    return snapshot(buffer)
+}
+
+pub fn normalize_nfd(text: String) -> String {
+    return normalize(text, false)
+}
+
+pub fn normalize_nfc(text: String) -> String {
+    return normalize(text, true)
+}
