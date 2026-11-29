@@ -48,7 +48,7 @@ fn direct_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
         "head[key] = 42; head[key];", ScriptValue.from_i64(42))
     try expect_value(rt,
         "let key = 'item'; let holder = []; let link = { get item() { return this.next[key]; }, set item(v) { this.next[key] = v; } }; " ++
-        "let end = { item: 0 }; let head = end; for (let i = 0; i < 550; i++) { let current = {}; Object.setPrototypeOf(current, link); " ++
+        "let end = []; end.item = 0; let head = end; for (let i = 0; i < 550; i++) { let current = []; Object.setPrototypeOf(current, link); " ++
         "current.next = head; head = current; } " ++
         "Object.setPrototypeOf(holder, head); holder[key] = 42; holder[key];", ScriptValue.from_i64(42))
     try expect_value(rt,
