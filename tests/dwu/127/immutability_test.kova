@@ -6,10 +6,13 @@ import std.fmt.{fmt_i64}
 
 import bytecode.precompile.precompile.{
     compile_frozen_source,
+    compile_frozen_source_with_limits,
     load_frozen_artifact,
 }
+import bytecode.verifier.verifier.{VerifierLimits}
 import test_support
 import x.script.ts.{TsRuntime}
+import x.script.{ScriptModule}
 
 fn immutable_source() -> String {
     return "const values = [20, 22]; values[0] + values[1];"
@@ -81,6 +84,27 @@ fn test_single_call_source_pipeline() -> void {
     println("single-call source-to-island pipeline ok")
 }
 
+fn test_line_map_under_instruction_limit() -> void {
+    let mut limits = VerifierLimits.canonical()
+    limits.max_instructions = 16
+    limits.max_function_instructions = 16
+    let frozen = compile_frozen_source_with_limits(
+        "<dwu-127-blank-lines>",
+        "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n40 + 2;",
+        TEST_ISLAND_BUDGET,
+        limits,
+    ) catch |error| {
+        assert_msg(false, "compile source with blank lines: " ++ error.format())
+        return
+    }
+    defer frozen.destroy()
+    frozen.with_ref(|module: ref ScriptModule| -> void {
+        assert_eq(module.line_map.line_starts.len(), 17)
+        assert_eq(module.line_map.locate(16).line, 17)
+    })
+    expect_value(read_frozen(frozen.retain()), "42", "blank lines under instruction cap")
+}
+
 fn test_repeated_cross_runtime_execution() -> void {
     let artifact = artifact_for("<dwu-127-reuse>", immutable_source()) catch |error| {
         assert_msg(false, "compile reuse fixture: " ++ error)
@@ -124,5 +148,6 @@ fn test_repeated_cross_runtime_execution() -> void {
 pub fn run_immutability_tests() -> void {
     test_artifact_mutation_after_load()
     test_single_call_source_pipeline()
+    test_line_map_under_instruction_limit()
     test_repeated_cross_runtime_execution()
 }

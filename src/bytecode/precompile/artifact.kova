@@ -933,10 +933,11 @@ fn decode_module(
             reader.position - 4,
         ))
     }
-    if line_count > limits.max_instructions {
+    // Line starts describe source layout and are independent of instruction counts.
+    if line_count > reader.remaining() / 8 {
         return Err(artifact_error(
-            ArtifactErrorKind.LimitExceeded,
-            "artifact line-map count exceeds the limit",
+            ArtifactErrorKind.Truncated,
+            "artifact line-map count exceeds the remaining section bytes",
             reader.position - 4,
         ))
     }

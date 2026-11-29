@@ -495,7 +495,13 @@ fn test_module_rejection() -> void {
     reject_code(
         with_u32(bytes, module_line_count_offset(bytes), 4294967295),
         "oversized line map",
-        "limit_exceeded",
+        "truncated",
+    )
+    let line_count_offset = module_line_count_offset(bytes)
+    reject_code(
+        with_u32(bytes, line_count_offset, read_u32_at(bytes, line_count_offset) + 1),
+        "line count exceeds section by one entry",
+        "truncated",
     )
     reject_code(
         with_i64(bytes, module_line_count_offset(bytes) + 4, 1),
