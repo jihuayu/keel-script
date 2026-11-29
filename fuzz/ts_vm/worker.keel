@@ -7,7 +7,7 @@ import std.fmt.{fmt_i64}
 import std.fs.{FsErr, OsFs, path_basename, path_dirname}
 import std.json.{JsonBuilder}
 import std.os.{args}
-import std.text.{parse_i64}
+import std.text.{byte_at, byte_len, byte_slice, parse_i64}
 
 import x.script.ts.{TsRuntime, compile_ts_module, tokenize_ts}
 import x.script.{LineMap, SandboxLimits, ScriptErrKind, ScriptError}
@@ -20,6 +20,7 @@ extern "c" fn keel_rt_audit_live_handles() -> i64
 
 const RESULT_SCHEMA: String = "ts-vm-fuzz-worker-v1"
 const SOURCE_NAME: String = "<fuzz-parser>"
+const DETAIL_BYTES: i64 = 8 * 1024
 
 struct Outcome {
     status: String,
@@ -41,7 +42,7 @@ fn empty_outcome(status: String, code: String, detail: String, input_bytes: i64)
     return Outcome {
         status: status,
         code: code,
-        detail: detail,
+        detail: bounded_detail(detail),
         input_bytes: input_bytes,
         tokens: 0,
         functions: 0,
@@ -53,6 +54,17 @@ fn empty_outcome(status: String, code: String, detail: String, input_bytes: i64)
         live_bytes_delta: 0,
         live_handles_delta: 0,
     }
+}
+
+fn bounded_detail(detail: String) -> String {
+    if byte_len(detail) <= DETAIL_BYTES {
+        return detail
+    }
+    let mut end = DETAIL_BYTES
+    while end > 0 && (byte_at(detail, end) & 0xc0) == 0x80 {
+        end -= 1
+    }
+    return byte_slice(detail, 0, end) ++ "...<truncated>"
 }
 
 fn fs_error_name(error: FsErr) -> String {

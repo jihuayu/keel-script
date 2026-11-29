@@ -759,13 +759,16 @@ function executeCase(entry, options, inputPath, runRoot) {
     maxBuffer: 1024 * 1024,
   });
   const elapsedMs = Number((process.hrtime.bigint() - started) / 1_000_000n);
-  const stdout = boundedText(completed.stdout);
-  const stderr = normalizePath(boundedText(completed.stderr), runRoot);
+  const rawStdout = typeof completed.stdout === "string" ? completed.stdout : "";
+  const rawStderr = typeof completed.stderr === "string" ? completed.stderr : "";
+  const stdout = boundedText(rawStdout);
+  const stderr = normalizePath(boundedText(rawStderr), runRoot);
+  const stderrFull = normalizePath(rawStderr, runRoot);
   let outcome = null;
   let parseError = "";
-  if (completed.status === 0 && !completed.error && stdout.trim() !== "") {
+  if (completed.status === 0 && !completed.error && rawStdout.trim() !== "") {
     try {
-      outcome = JSON.parse(stdout.trim());
+      outcome = JSON.parse(rawStdout.trim());
     } catch (error) {
       parseError = error.message;
     }
@@ -779,6 +782,7 @@ function executeCase(entry, options, inputPath, runRoot) {
     errorMessage: completed.error?.message ?? "",
     stdout,
     stderr,
+    stderrFull,
     elapsedMs,
   };
 }
@@ -871,15 +875,16 @@ function classifyFailure(entry, execution, options) {
       detail: `worker leak audit changed: bytes=${execution.outcome.metrics?.liveBytesDelta} handles=${execution.outcome.metrics?.liveHandlesDelta}`,
     };
   }
+  const sanitizerText = execution.stderrFull ?? execution.stderr;
   if (
     /\b(AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|runtime error:)\b/.test(
-      execution.stderr,
+      sanitizerText,
     )
   ) {
     return {
       class: "sanitizer",
-      signature: sha256(`sanitizer|${entry.target}|${execution.stderr}`),
-      detail: execution.stderr,
+      signature: sha256(`sanitizer|${entry.target}|${sanitizerText}`),
+      detail: sanitizerText,
     };
   }
   if (entry.expected !== null && execution.outcome.status !== entry.expected) {
@@ -958,7 +963,10 @@ function writeFailure(entry, options, input, failure, execution, identity, repo)
     expected: entry.expected,
     expectedCode: entry.expectedCode,
     actual: execution.outcome ? normalizedOutcome(execution) : null,
-    failure,
+    failure: {
+      ...failure,
+      detail: boundedText(failure.detail, 16 * 1024),
+    },
     syntheticFault: options.injection,
     worker: {
       mode: options.workerSource === "" ? "binary" : "source",
