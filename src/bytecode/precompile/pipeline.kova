@@ -42,6 +42,7 @@ import x.script.{
     ScriptValue,
     UpvalDesc,
     freeze_module,
+    module_fits_island_budget,
 }
 
 fn compile_failure(error: ScriptError) -> PrecompileError {
@@ -386,14 +387,15 @@ fn publish_verified_module(
     limits: VerifierLimits,
 ) -> Result[FrozenIsland[ScriptModule], PrecompileError] {
     let _ = try verify_runtime_module_with_limits(module, limits)
-    // The island primitives and arena-backed collections trap on allocation
-    // failure. Isolation unwinds the mutable island before returning the error.
-    let frozen = isolate(|| -> FrozenIsland[ScriptModule] {
-        return freeze_module(island_budget, module)
+    let result = isolate(|| -> Result[FrozenIsland[ScriptModule], PrecompileError] {
+        if !module_fits_island_budget(island_budget, module) {
+            return Err(PrecompileError.OutOfMemory("publishing verified module"))
+        }
+        return Ok(freeze_module(island_budget, module))
     }) catch |_| {
         return Err(PrecompileError.OutOfMemory("publishing verified module"))
     }
-    return Ok(move frozen)
+    return move result
 }
 
 pub fn verify_artifact_with_limits(

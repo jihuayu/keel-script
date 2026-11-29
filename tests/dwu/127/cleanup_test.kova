@@ -3,7 +3,9 @@
 package dwu.precompile_test
 
 import std.bytes.{ByteBuffer}
+import std.err.{ErrorManager, StrictErrMgr}
 import std.fmt.{fmt_i64}
+import std.mem.{free, malloc}
 
 import bytecode.precompile.precompile.{
     PrecompiledArtifact,
@@ -13,6 +15,10 @@ import bytecode.precompile.precompile.{
 }
 import test_support
 import x.script.{ScriptModule}
+
+extern "c" fn keel_rwlock_init(lock: i64) -> void
+extern "c" fn keel_rwlock_write_lock(lock: i64) -> bool
+extern "c" fn keel_rwlock_write_unlock(lock: i64) -> void
 
 const CLEANUP_SOURCE: String = "const values = [1, 2, 3]; values.reduce((a: number, b: number) => a + b, 0);"
 
@@ -37,6 +43,31 @@ fn expect_publication_oom(bytes: ByteBuffer, budget: i64) -> void {
     assert_msg(false, "undersized budget published an island")
 }
 
+fn check_budget_with_write_lock(bytes: ByteBuffer, budget: i64, lock: i64) -> void {
+    assert_msg(unsafe { keel_rwlock_write_lock(lock) }, "acquire shared write lock")
+    expect_publication_oom(bytes, budget)
+    unsafe { keel_rwlock_write_unlock(lock) }
+}
+
+fn test_publication_budget_under_strict_policy(bytes: ByteBuffer, partial_budget: i64) -> void {
+    let policy = StrictErrMgr.create()
+    defer policy.destroy()
+    // Native keel_rwlock_t contains an atomic state and a cleanup node.
+    let lock = unsafe { malloc(64) }
+    assert_msg(lock != 0, "allocate shared write lock")
+    defer { unsafe { free(lock) } }
+    unsafe { keel_rwlock_init(lock) }
+
+    with (err: policy) {
+        expect_publication_oom(bytes, 1)
+        expect_publication_oom(bytes, partial_budget)
+        check_budget_with_write_lock(bytes, 1, lock)
+        check_budget_with_write_lock(bytes, partial_budget, lock)
+        assert_msg(unsafe { keel_rwlock_write_lock(lock) }, "reacquire shared write lock")
+        unsafe { keel_rwlock_write_unlock(lock) }
+    }
+}
+
 fn test_publication_budget_cleanup() -> void {
     let artifact = cleanup_artifact() catch |error| {
         assert_msg(false, "compile publication fixture: " ++ error)
@@ -52,6 +83,7 @@ fn test_publication_budget_cleanup() -> void {
     let audit = LeakAudit.read()
     expect_publication_oom(bytes, 1)
     expect_publication_oom(bytes, partial_budget)
+    test_publication_budget_under_strict_policy(bytes, partial_budget)
     warm_artifact(bytes)
     audit.unchanged("undersized island budget cleanup")
 }
