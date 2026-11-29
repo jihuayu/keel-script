@@ -8,6 +8,7 @@ import heap
 import host
 import opcode
 import vm_dispatch
+import vm_proxy
 import shape
 import value
 import std.collections.{Vec}
@@ -54,6 +55,7 @@ enum CallStart {
     Value(ScriptValue),
     Frame(ExecFrame),
     Native(NativeCallback, dyn NativeContinuation),
+    Pending(FrameOperation, Option[ProxyContinuation]),
 }
 
 enum FrameOutcome {
@@ -66,23 +68,30 @@ enum FrameStep {
     Invoke(ExecFrame, FrameCall),
 }
 
+enum FrameOperation {
+    Call(ScriptValue, ScriptValue, Vec[ScriptValue]),
+    Construct(ScriptValue, ScriptValue, Vec[ScriptValue]),
+    Get(ScriptValue, u32, i64),
+    Set(ScriptValue, u32, ScriptValue, i64),
+    Delete(ScriptValue, u32),
+    Has(ScriptValue, u32),
+}
+
 struct FrameCall {
-    target: ScriptValue,
-    receiver: ScriptValue,
-    args: Vec[ScriptValue],
+    operation: FrameOperation,
     destination: i64,
-    construct: bool,
 }
 
 enum CallContinuation {
     Script(i64),
     Native(dyn NativeContinuation, i64),
+    Proxy(ProxyContinuation, i64),
 }
 
 enum ExecutionAction {
     Enter(ExecFrame),
     Run(ExecFrame, Option[ScriptError], Option[DisposeWork]),
-    Invoke(FrameCall),
+    Invoke(FrameOperation),
     Finish(FrameOutcome),
 }
 
@@ -512,29 +521,8 @@ impl RegisterVm {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid callable handle"))
         }
         if obj.exotic_kind == EXOTIC_PROXY {
-            let px = self.realm.proxies.iter_get(obj.exotic_idx as i64)
-            if px.revoked {
-                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot perform 'apply' on a proxy that has been revoked"))
-            }
-            let apply_atom = self.realm.atoms.intern("apply")
-            let trap = try self.get_prop_fast_or_slow(px.handler, apply_atom, -1)
-            if !trap.is_undefined() && !trap.is_null() {
-                let arr_id = try self.realm.alloc_array(args.len())
-                let mut arr_obj = self.realm.objects.iter_get(arr_id as i64)
-                let mut ai = 0
-                while ai < args.len() {
-                    arr_obj.elements.push(args.iter_get(ai))
-                    ai += 1
-                }
-                self.realm.update_object(arr_id, arr_obj)
-                let targs = Vec[ScriptValue].with_capacity(3)
-                defer targs.destroy()
-                targs.push(px.target)
-                targs.push(this_val)
-                targs.push(ScriptValue.from_object(arr_id))
-                return self.prepare_call(trap, px.handler, targs)
-            }
-            return self.prepare_call(px.target, this_val, args)
+            let proxy = self.realm.proxies.iter_get(obj.exotic_idx as i64)
+            return self.prepare_proxy(proxy, FrameOperation.Call(callee, this_val, args.clone()), "apply")
         }
         if obj.exotic_kind == EXOTIC_NATIVE_FN {
             let nf = self.realm.native_fns.iter_get(obj.exotic_idx as i64)
@@ -586,29 +574,8 @@ impl RegisterVm {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid constructor handle"))
         }
         if obj.exotic_kind == EXOTIC_PROXY {
-            let px = self.realm.proxies.iter_get(obj.exotic_idx as i64)
-            if px.revoked {
-                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot perform 'construct' on a proxy that has been revoked"))
-            }
-            let construct_atom = self.realm.atoms.intern("construct")
-            let trap = try self.get_prop_fast_or_slow(px.handler, construct_atom, -1)
-            if !trap.is_undefined() && !trap.is_null() {
-                let arr_id = try self.realm.alloc_array(args.len())
-                let mut arr_obj = self.realm.objects.iter_get(arr_id as i64)
-                arr_obj.elements.extend(args)
-                self.realm.update_object(arr_id, arr_obj)
-                let targs = Vec[ScriptValue].with_capacity(3)
-                defer targs.destroy()
-                targs.push(px.target)
-                targs.push(ScriptValue.from_object(arr_id))
-                targs.push(new_target)
-                let out = try self.call_value(trap, px.handler, targs)
-                if !out.is_object() {
-                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "'construct' on proxy: trap returned non-object"))
-                }
-                return Ok(CallStart.Value(out))
-            }
-            return self.prepare_construct(px.target, args, new_target)
+            let proxy = self.realm.proxies.iter_get(obj.exotic_idx as i64)
+            return self.prepare_proxy(proxy, FrameOperation.Construct(ctor, new_target, args.clone()), "construct")
         }
         if obj.exotic_kind == EXOTIC_NATIVE_FN {
             let nf = self.realm.native_fns.iter_get(obj.exotic_idx as i64)
@@ -623,13 +590,8 @@ impl RegisterVm {
         if fn_meta.is_arrow || fn_meta.is_generator || fn_meta.is_async {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "function is not a constructor"))
         }
-        let proto_val = try self.get_prop_fast_or_slow(new_target, ATOM_PROTOTYPE, -1)
-        let proto_id = if proto_val.is_object() { proto_val.obj_id() as i64 } else { self.realm.counter(CNT_PROTO_OBJECT) }
-        let inst_id = try self.realm.alloc_object_with_proto(proto_id, EXOTIC_ORDINARY, 0)
-        let inst_val = ScriptValue.from_object(inst_id)
-        let mut frame = try self.make_sync_frame(cl.mod_idx, cl.func_idx, inst_val, args, cl.upvals)
-        frame.return_instance = Some(inst_val)
-        return Ok(CallStart.Frame(frame))
+        let request = FrameOperation.Get(new_target, ATOM_PROTOTYPE, -1)
+        return Ok(CallStart.Pending(request, Some(ProxyContinuation.Constructor(ctor, new_target, args.clone()))))
     }
 
     pub fn run_native(self, start: NativeStart) -> Result[ScriptValue, ScriptError] {
@@ -1056,6 +1018,7 @@ impl RegisterVm {
     }
 
     fn finish_call(self, call: CallStart) -> Result[ScriptValue, ScriptError] {
+        if let CallStart.Value(value) = call { return Ok(value) }
         let boundary = self.continuations.len()
         let action = self.start_call(call)
         return Ok(RegisterVm.call_result(try self.drive(boundary, action)))
@@ -1445,53 +1408,90 @@ impl RegisterVm {
     }
 
     pub fn get_prop_fast_or_slow(self, recv: ScriptValue, key: u32, ic_slot: i64) -> Result[ScriptValue, ScriptError] {
+        return self.finish_call(try self.prepare_get_prop(recv, key, ic_slot))
+    }
+
+    fn prepare_get_prop(self, recv: ScriptValue, key: u32, ic_slot: i64) -> Result[CallStart, ScriptError] {
         if recv.is_object() {
             let oid = recv.obj_id()
             let obj = self.realm.objects.iter_get(oid as i64)
             if obj.exotic_kind == EXOTIC_MODULE_NAMESPACE {
-                return self.namespace_value(obj.exotic_idx, key)
+                return Ok(CallStart.Value(try self.namespace_value(obj.exotic_idx, key)))
             }
-            if obj.exotic_kind != EXOTIC_PROXY {
-                if ic_slot >= 0 {
-                    let ic = self.realm.ics.iter_get(ic_slot)
-                    if ic.shape_id == (obj.shape_id as i64) && ic.slot >= 0 {
-                        self.realm.set_counter(CNT_IC_HITS, self.realm.counter(CNT_IC_HITS) + 1)
-                        return Ok(obj.slots.iter_get(ic.slot))
-                    }
+            if obj.exotic_kind == EXOTIC_PROXY {
+                let proxy = self.realm.proxies.iter_get(obj.exotic_idx as i64)
+                return self.prepare_proxy(proxy, FrameOperation.Get(recv, key, ic_slot), "get")
+            }
+            if ic_slot >= 0 {
+                let ic = self.realm.ics.iter_get(ic_slot)
+                if ic.shape_id == (obj.shape_id as i64) && ic.slot >= 0 {
+                    self.realm.set_counter(CNT_IC_HITS, self.realm.counter(CNT_IC_HITS) + 1)
+                    return Ok(CallStart.Value(obj.slots.iter_get(ic.slot)))
                 }
-                if let Some(prop) = self.realm.shapes.find_prop(obj.shape_id, key) {
-                    if (prop.attrs & PROP_ACCESSOR) == 0 {
-                        if ic_slot >= 0 {
-                            self.realm.set_counter(CNT_IC_MISSES, self.realm.counter(CNT_IC_MISSES) + 1)
-                            let _ = self.realm.ics.set(ic_slot, InlineCache { shape_id: obj.shape_id as i64, slot: prop.slot as i64 })
-                        }
-                        return Ok(obj.slots.iter_get(prop.slot as i64))
+            }
+            if let Some(prop) = self.realm.shapes.find_prop(obj.shape_id, key) {
+                if (prop.attrs & PROP_ACCESSOR) == 0 {
+                    if ic_slot >= 0 {
+                        self.realm.set_counter(CNT_IC_MISSES, self.realm.counter(CNT_IC_MISSES) + 1)
+                        let _ = self.realm.ics.set(ic_slot, InlineCache { shape_id: obj.shape_id as i64, slot: prop.slot as i64 })
                     }
-                    let acc_idx = obj.slots.iter_get(prop.slot as i64).payload
-                    let acc = obj.accessors.iter_get(acc_idx)
-                    if acc.getter.is_undefined() {
-                        return Ok(ScriptValue.undefined())
-                    }
-                    let empty = Vec[ScriptValue].new()
-                    defer empty.destroy()
-                    return self.call_value(acc.getter, recv, empty)
+                    return Ok(CallStart.Value(obj.slots.iter_get(prop.slot as i64)))
                 }
+                let acc_idx = obj.slots.iter_get(prop.slot as i64).payload
+                let acc = obj.accessors.iter_get(acc_idx)
+                if acc.getter.is_undefined() {
+                    return Ok(CallStart.Value(ScriptValue.undefined()))
+                }
+                return Ok(CallStart.Pending(FrameOperation.Call(acc.getter, recv, Vec[ScriptValue].new()), None))
+            }
+            if obj.exotic_kind == EXOTIC_ORDINARY {
+                let inherited = self.prepare_proto_get(self.realm.shapes.get_proto(obj.shape_id), recv, key)
+                if let CallStart.Pending(_, _) = inherited { return Ok(inherited) }
             }
         }
-        return self.lang.get_prop_slow(self, recv, key)
+        return Ok(CallStart.Value(try self.lang.get_prop_slow(self, recv, key)))
+    }
+
+    fn prepare_proto_get(self, start: i64, recv: ScriptValue, key: u32) -> CallStart {
+        let mut current = start
+        while current >= 0 {
+            let obj = self.realm.objects.iter_get(current)
+            if let Some(prop) = self.realm.shapes.find_prop(obj.shape_id, key) {
+                let value = obj.slots.iter_get(prop.slot as i64)
+                if (prop.attrs & PROP_ACCESSOR) == 0 { return CallStart.Value(value) }
+                let getter = obj.accessors.iter_get(value.payload).getter
+                if getter.is_undefined() { return CallStart.Value(ScriptValue.undefined()) }
+                return CallStart.Pending(FrameOperation.Call(getter, recv, Vec[ScriptValue].new()), None)
+            }
+            current = self.realm.shapes.get_proto(obj.shape_id)
+        }
+        return CallStart.Value(ScriptValue.undefined())
+    }
+
+    pub fn get_proto_property(self, start: i64, recv: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError] {
+        return self.finish_call(self.prepare_proto_get(start, recv, key))
     }
 
     pub fn set_prop_fast_or_slow(self, recv: ScriptValue, key: u32, val: ScriptValue, ic_slot: i64) -> Result[void, ScriptError] {
+        let _ = try self.finish_call(try self.prepare_set_prop(recv, key, val, ic_slot))
+        return Ok(void)
+    }
+
+    fn prepare_set_prop(self, recv: ScriptValue, key: u32, val: ScriptValue, ic_slot: i64) -> Result[CallStart, ScriptError] {
         if recv.is_object() {
             let oid = recv.obj_id()
             let obj = self.realm.objects.iter_get(oid as i64)
+            if obj.exotic_kind == EXOTIC_PROXY {
+                let proxy = self.realm.proxies.iter_get(obj.exotic_idx as i64)
+                return self.prepare_proxy(proxy, FrameOperation.Set(recv, key, val, ic_slot), "set")
+            }
             if obj.exotic_kind == EXOTIC_ORDINARY {
                 if ic_slot >= 0 {
                     let ic = self.realm.ics.iter_get(ic_slot)
                     if ic.shape_id == (obj.shape_id as i64) && ic.slot >= 0 {
                         self.realm.set_counter(CNT_IC_HITS, self.realm.counter(CNT_IC_HITS) + 1)
                         let _ = obj.slots.set(ic.slot, val)
-                        return Ok(void)
+                        return Ok(CallStart.Value(ScriptValue.undefined()))
                     }
                 }
                 if let Some(prop) = self.realm.shapes.find_prop(obj.shape_id, key) {
@@ -1501,12 +1501,78 @@ impl RegisterVm {
                             let _ = self.realm.ics.set(ic_slot, InlineCache { shape_id: obj.shape_id as i64, slot: prop.slot as i64 })
                         }
                         let _ = obj.slots.set(prop.slot as i64, val)
-                        return Ok(void)
+                        return Ok(CallStart.Value(ScriptValue.undefined()))
                     }
+                }
+                if let Some(setter) = self.find_setter(oid, key) {
+                    if setter.is_undefined() {
+                        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot set property which has only a getter"))
+                    }
+                    let args = Vec[ScriptValue].with_capacity(1)
+                    args.push(val)
+                    return Ok(CallStart.Pending(FrameOperation.Call(setter, recv, args), None))
                 }
             }
         }
-        return self.lang.set_prop_slow(self, recv, key, val)
+        try self.lang.set_prop_slow(self, recv, key, val)
+        return Ok(CallStart.Value(ScriptValue.undefined()))
+    }
+
+    fn find_setter(self, oid: u32, key: u32) -> Option[ScriptValue] {
+        let mut current = oid as i64
+        while current >= 0 {
+            let obj = self.realm.objects.iter_get(current)
+            if let Some(prop) = self.realm.shapes.find_prop(obj.shape_id, key) {
+                if (prop.attrs & PROP_ACCESSOR) == 0 { return None }
+                return Some(obj.accessors.iter_get(obj.slots.iter_get(prop.slot as i64).payload).setter)
+            }
+            current = self.realm.shapes.get_proto(obj.shape_id)
+        }
+        return None
+    }
+
+    pub fn has_property(self, recv: ScriptValue, key: u32) -> Result[bool, ScriptError] {
+        let result = try self.finish_call(try self.prepare_has_prop(recv, key))
+        return Ok(result.payload != 0)
+    }
+
+    fn prepare_has_prop(self, recv: ScriptValue, key: u32) -> Result[CallStart, ScriptError] {
+        let obj = self.realm.objects.iter_get(recv.obj_id() as i64)
+        if obj.exotic_kind == EXOTIC_PROXY {
+            let proxy = self.realm.proxies.iter_get(obj.exotic_idx as i64)
+            return self.prepare_proxy(proxy, FrameOperation.Has(recv, key), "has")
+        }
+        if obj.exotic_kind == EXOTIC_ARRAY {
+            if key == ATOM_LENGTH { return Ok(CallStart.Value(ScriptValue.from_bool(true))) }
+            if !is_symbol_prop_key(key) {
+                let index = parse_array_index(self.realm.atoms.resolve(key))
+                if index >= 0 && index < obj.elements.len() { return Ok(CallStart.Value(ScriptValue.from_bool(true))) }
+            }
+        }
+        let mut current = recv.obj_id() as i64
+        while current >= 0 {
+            let obj = self.realm.objects.iter_get(current)
+            if let Some(_) = self.realm.shapes.find_prop(obj.shape_id, key) {
+                return Ok(CallStart.Value(ScriptValue.from_bool(true)))
+            }
+            current = self.realm.shapes.get_proto(obj.shape_id)
+        }
+        return Ok(CallStart.Value(ScriptValue.from_bool(false)))
+    }
+
+    pub fn delete_property(self, recv: ScriptValue, key: u32) -> Result[bool, ScriptError] {
+        return Ok(self.lang.is_truthy(self.realm, try self.finish_call(try self.prepare_delete_prop(recv, key))))
+    }
+
+    fn prepare_delete_prop(self, recv: ScriptValue, key: u32) -> Result[CallStart, ScriptError] {
+        if recv.is_object() {
+            let obj = self.realm.objects.iter_get(recv.obj_id() as i64)
+            if obj.exotic_kind == EXOTIC_PROXY {
+                let proxy = self.realm.proxies.iter_get(obj.exotic_idx as i64)
+                return self.prepare_proxy(proxy, FrameOperation.Delete(recv, key), "deleteProperty")
+            }
+        }
+        return Ok(CallStart.Value(ScriptValue.from_bool(try self.lang.delete_prop(self, recv, key))))
     }
 
     fn lookup_name(self, mod_idx: u32, atom: u32) -> Option[ScriptValue] {
@@ -1615,10 +1681,7 @@ impl RegisterVm {
     }
 
     fn callback_action(callback: NativeCallback) -> ExecutionAction {
-        return ExecutionAction.Invoke(FrameCall {
-            target: callback.callee, receiver: callback.receiver, args: callback.args,
-            destination: -1, construct: false,
-        })
+        return ExecutionAction.Invoke(FrameOperation.Call(callback.callee, callback.receiver, callback.args))
     }
 
     fn start_call(self, start: CallStart) -> ExecutionAction {
@@ -1632,16 +1695,27 @@ impl RegisterVm {
                 self.continuations.push(CallContinuation.Native(continuation, base))
                 RegisterVm.callback_action(callback)
             },
+            CallStart.Pending(operation, continuation) => {
+                if let Some(pending) = continuation { self.park_proxy(pending) }
+                ExecutionAction.Invoke(operation)
+            },
         }
     }
 
-    fn invoke(self, request: FrameCall) -> ExecutionAction {
-        let args = request.args
-        defer args.destroy()
-        let started = if request.construct {
-            self.prepare_construct(request.target, args, request.receiver)
-        } else {
-            self.prepare_call(request.target, request.receiver, args)
+    fn invoke(self, operation: FrameOperation) -> ExecutionAction {
+        let started = match operation {
+            FrameOperation.Call(callee, receiver, args) => {
+                defer args.destroy()
+                self.prepare_call(callee, receiver, args)
+            },
+            FrameOperation.Construct(ctor, new_target, args) => {
+                defer args.destroy()
+                self.prepare_construct(ctor, args, new_target)
+            },
+            FrameOperation.Get(recv, key, ic) => self.prepare_get_prop(recv, key, ic),
+            FrameOperation.Set(recv, key, value, ic) => self.prepare_set_prop(recv, key, value, ic),
+            FrameOperation.Delete(recv, key) => self.prepare_delete_prop(recv, key),
+            FrameOperation.Has(recv, key) => self.prepare_has_prop(recv, key),
         }
         return match started {
             Ok(start) => self.start_call(start),
@@ -1687,7 +1761,7 @@ impl RegisterVm {
             Ok(FrameStep.Invoke(caller, request)) => {
                 self.frames.push(caller)
                 self.continuations.push(CallContinuation.Script(request.destination))
-                ExecutionAction.Invoke(request)
+                ExecutionAction.Invoke(request.operation)
             },
             Ok(FrameStep.Complete(signal)) => ExecutionAction.Finish(self.finish_frame(frame, FrameOutcome.Success(signal))),
             Err(err) => ExecutionAction.Finish(self.finish_frame(frame, FrameOutcome.Failure(err))),
@@ -1710,29 +1784,43 @@ impl RegisterVm {
     fn drive(self, boundary: i64, initial: ExecutionAction) -> Result[StepSignal, ScriptError] {
         let mut action = initial
         while true {
-            action = match action {
-                ExecutionAction.Enter(frame) => match self.push_frame(frame) {
-                    Ok(_) => ExecutionAction.Run(frame, None, None),
-                    Err(err) => ExecutionAction.Finish(self.finish_frame_result(frame, FrameOutcome.Failure(err))),
-                },
-                ExecutionAction.Run(frame, error, disposal) => self.drive_script(frame, error, disposal),
-                ExecutionAction.Invoke(request) => self.invoke(request),
-                ExecutionAction.Finish(result) => {
-                    if self.continuations.len() == boundary {
-                        return match result {
-                            FrameOutcome.Success(signal) => Ok(signal),
-                            FrameOutcome.Failure(err) => Err(err),
-                        }
+            if self.continuations.len() == boundary {
+                if let ExecutionAction.Finish(result) = action {
+                    return match result {
+                        FrameOutcome.Success(signal) => Ok(signal),
+                        FrameOutcome.Failure(err) => Err(err),
                     }
-                    match self.continuations.pop() {
-                        Some(CallContinuation.Script(destination)) => self.resume_caller(destination, result),
-                        Some(CallContinuation.Native(continuation, base)) => self.resume_native(continuation, base, result),
-                        None => { return Err(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing VM continuation")) },
-                    }
-                },
+                }
             }
+            action = self.advance(action)
         }
         return Ok(StepSignal.ReturnVal(ScriptValue.undefined()))
+    }
+
+    fn advance(self, action: ExecutionAction) -> ExecutionAction {
+        return match action {
+            ExecutionAction.Enter(frame) => self.enter_frame(frame),
+            ExecutionAction.Run(frame, error, disposal) => self.drive_script(frame, error, disposal),
+            ExecutionAction.Invoke(operation) => self.invoke(operation),
+            ExecutionAction.Finish(result) => self.resume_continuation(result),
+        }
+    }
+
+    fn enter_frame(self, frame: ExecFrame) -> ExecutionAction {
+        if let Err(err) = self.push_frame(frame) {
+            return ExecutionAction.Finish(self.finish_frame_result(frame, FrameOutcome.Failure(err)))
+        }
+        return ExecutionAction.Run(frame, None, None)
+    }
+
+    fn resume_continuation(self, result: FrameOutcome) -> ExecutionAction {
+        return match self.continuations.pop() {
+            Some(CallContinuation.Script(destination)) => self.resume_caller(destination, result),
+            Some(CallContinuation.Native(continuation, base)) => self.resume_native(continuation, base, result),
+            Some(CallContinuation.Proxy(continuation, base)) => self.resume_proxy(continuation, base, result),
+            None => ExecutionAction.Finish(FrameOutcome.Failure(
+                ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing VM continuation"))),
+        }
     }
 
     fn unwind_completion(self, frame: ExecFrame, completion: FrameCompletion) -> InstructionEffect {
@@ -1872,6 +1960,9 @@ impl RegisterVm {
                 pending_err = None
                 effect = self.unwind_error(frame, code, err, annotated)
             } else if frame.pc >= code.len() {
+                if frame.try_stack.is_empty() && frame.dispose_stack.is_empty() {
+                    return Ok(FrameStep.Complete(StepSignal.ReturnVal(ScriptValue.undefined())))
+                }
                 effect = InstructionEffect.Dispose(self.dispose_before_completion(frame, FrameCompletion.Return(ScriptValue.undefined())))
             } else {
                 try self.check_dispatch_tick()

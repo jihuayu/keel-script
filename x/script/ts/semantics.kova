@@ -36,7 +36,7 @@ import x.script.{
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
     ClosureCell, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
-    is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
+    is_symbol_prop_key, parse_array_index, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
     utf16_prefix_byte_len, utf16_slice, utf16_to_well_formed,
 }
@@ -53,22 +53,6 @@ pub struct TsSemantics {
 
 fn arg_at(args: Vec[ScriptValue], idx: i64) -> ScriptValue {
     return args.get(idx) orelse ScriptValue.undefined()
-}
-
-fn parse_array_index(name: String) -> i64 {
-    let n = unsafe { kovar_str_byte_len(name) }
-    if n == 0 || n > 10 { return -1 }
-    if n > 1 && unsafe { kovar_str_byte_at(name, 0) } == 48 { return -1 }
-    let mut acc: i64 = 0
-    let mut i = 0
-    while i < n {
-        let ch = unsafe { kovar_str_byte_at(name, i) }
-        if ch < 48 || ch > 57 { return -1 }
-        acc = acc * 10 + (ch - 48)
-        i += 1
-    }
-    if acc > 2147483647 { return -1 }
-    return acc
 }
 
 pub fn normalize_module_path(path: String) -> String {
@@ -171,16 +155,14 @@ pub fn js_to_number(vm: RegisterVm, val: ScriptValue) -> Result[f64, ScriptError
     return js_to_number(vm, prim)
 }
 
-fn is_callable_obj(realm: Realm, val: ScriptValue) -> bool {
-    if !val.is_object() { return false }
-    if let Some(obj) = realm.get_object(val.obj_id()) {
-        if obj.exotic_kind == EXOTIC_CLOSURE || obj.exotic_kind == EXOTIC_NATIVE_FN {
-            return true
+fn is_callable_obj(realm: Realm, value: ScriptValue) -> bool {
+    let mut current = value
+    while current.is_object() {
+        let obj = realm.get_object(current.obj_id()) orelse { return false }
+        if obj.exotic_kind != EXOTIC_PROXY {
+            return obj.exotic_kind == EXOTIC_CLOSURE || obj.exotic_kind == EXOTIC_NATIVE_FN
         }
-        if obj.exotic_kind == EXOTIC_PROXY {
-            let px = realm.proxies.iter_get(obj.exotic_idx as i64)
-            return is_callable_obj(realm, px.target)
-        }
+        current = realm.proxies.iter_get(obj.exotic_idx as i64).target
     }
     return false
 }
@@ -445,25 +427,7 @@ impl LangSemantics for TsSemantics {
         let oid = recv.obj_id()
         let obj = vm.realm.objects.iter_get(oid as i64)
 
-        // Proxy `get` trap!
-        if obj.exotic_kind == EXOTIC_PROXY {
-            let px = vm.realm.proxies.iter_get(obj.exotic_idx as i64)
-            if px.revoked {
-                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot perform 'get' on a proxy that has been revoked"))
-            }
-            let get_atom = vm.realm.atoms.intern("get")
-            let trap = try vm.get_prop_fast_or_slow(px.handler, get_atom, -1)
-            if !trap.is_nullish() {
-                let key_val = if is_symbol_prop_key(key) { ScriptValue.from_symbol(key & 0x7fffffff) } else { ScriptValue.from_atom(key) }
-                let targs = Vec[ScriptValue].with_capacity(3)
-                defer targs.destroy()
-                targs.push(px.target)
-                targs.push(key_val)
-                targs.push(recv)
-                return vm.call_value(trap, px.handler, targs)
-            }
-            return vm.get_prop_fast_or_slow(px.target, key, -1)
-        }
+        if obj.exotic_kind == EXOTIC_PROXY { return vm.get_prop_fast_or_slow(recv, key, -1) }
 
         // Exotic virtual properties (`Array.length`, `Map/Set.size`, `ArrayBuffer.byteLength/detached/maxByteLength`, `TypedArray.length/byteLength/buffer`)
         if obj.exotic_kind == EXOTIC_ARRAY && key == ATOM_LENGTH {
@@ -535,29 +499,7 @@ impl LangSemantics for TsSemantics {
         let oid = recv.obj_id()
         let mut obj = vm.realm.objects.iter_get(oid as i64)
 
-        if obj.exotic_kind == EXOTIC_PROXY {
-            let px = vm.realm.proxies.iter_get(obj.exotic_idx as i64)
-            if px.revoked {
-                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot perform 'set' on a proxy that has been revoked"))
-            }
-            let set_atom = vm.realm.atoms.intern("set")
-            let trap = try vm.get_prop_fast_or_slow(px.handler, set_atom, -1)
-            if !trap.is_nullish() {
-                let key_val = if is_symbol_prop_key(key) { ScriptValue.from_symbol(key & 0x7fffffff) } else { ScriptValue.from_atom(key) }
-                let targs = Vec[ScriptValue].with_capacity(4)
-                defer targs.destroy()
-                targs.push(px.target)
-                targs.push(key_val)
-                targs.push(val)
-                targs.push(recv)
-                let ok = try vm.call_value(trap, px.handler, targs)
-                if !self.is_truthy(vm.realm, ok) {
-                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "'set' on proxy: trap returned falsish"))
-                }
-                return Ok(void)
-            }
-            return vm.set_prop_fast_or_slow(px.target, key, val, -1)
-        }
+        if obj.exotic_kind == EXOTIC_PROXY { return vm.set_prop_fast_or_slow(recv, key, val, -1) }
 
         if obj.exotic_kind == EXOTIC_ARRAY && key == ATOM_LENGTH {
             try require_array_writable(obj.flags)
@@ -697,20 +639,7 @@ impl LangSemantics for TsSemantics {
         if !recv.is_object() { return Ok(true) }
         let oid = recv.obj_id()
         let mut obj = vm.realm.objects.iter_get(oid as i64)
-        if obj.exotic_kind == EXOTIC_PROXY {
-            let px = vm.realm.proxies.iter_get(obj.exotic_idx as i64)
-            let del_atom = vm.realm.atoms.intern("deleteProperty")
-            let trap = try vm.get_prop_fast_or_slow(px.handler, del_atom, -1)
-            if !trap.is_nullish() {
-                let targs = Vec[ScriptValue].with_capacity(2)
-                defer targs.destroy()
-                targs.push(px.target)
-                targs.push(if is_symbol_prop_key(key) { ScriptValue.from_symbol(key & 0x7fffffff) } else { ScriptValue.from_atom(key) })
-                let r = try vm.call_value(trap, px.handler, targs)
-                return Ok(self.is_truthy(vm.realm, r))
-            }
-            return self.delete_prop(vm, px.target, key)
-        }
+        if obj.exotic_kind == EXOTIC_PROXY { return vm.delete_property(recv, key) }
         if let Some(prop) = vm.realm.shapes.find_prop(obj.shape_id, key) {
             if (prop.attrs & PROP_CONFIGURABLE) == 0 || (obj.flags & OBJ_SEALED) != 0 {
                 return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot delete non-configurable property"))
@@ -919,17 +848,7 @@ impl LangSemantics for TsSemantics {
             try vm.realm.define_own_prop(roid, vm.realm.atoms.intern("lastIndex"), ScriptValue.from_i64(0), PROP_WRITABLE)
             return Ok(ScriptValue.from_object(roid))
         }
-        if builtin_id == BI_PROXY_CTOR {
-            let target = arg_at(args, 0)
-            let handler = arg_at(args, 1)
-            if !target.is_object() || !handler.is_object() {
-                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot create proxy with a non-object as target or handler"))
-            }
-            let pidx = vm.realm.proxies.len() as u32
-            vm.realm.proxies.push(ProxyCell { target: target, handler: handler, revoked: false })
-            let poid = try vm.realm.alloc_object_with_proto(-1, EXOTIC_PROXY, pidx)
-            return Ok(ScriptValue.from_object(poid))
-        }
+        if builtin_id == BI_PROXY_CTOR { return construct_proxy(vm, args) }
         return self.call_builtin(vm, builtin_id, ScriptValue.undefined(), args, nf_cell)
     }
 
@@ -1194,44 +1113,20 @@ fn loose_eq(vm: RegisterVm, a: ScriptValue, b: ScriptValue) -> Result[bool, Scri
     return Ok(false)
 }
 
+fn construct_proxy(vm: RegisterVm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let target = arg_at(args, 0)
+    let handler = arg_at(args, 1)
+    if !target.is_object() || !handler.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot create proxy with a non-object as target or handler"))
+    }
+    let pidx = vm.realm.proxies.len() as u32
+    vm.realm.proxies.push(ProxyCell { target: target, handler: handler, revoked: false })
+    let poid = try vm.realm.alloc_object_with_proto(-1, EXOTIC_PROXY, pidx)
+    return Ok(ScriptValue.from_object(poid))
+}
+
 fn has_property_js(vm: RegisterVm, oid: u32, key: u32) -> Result[bool, ScriptError] {
-    let obj = vm.realm.objects.iter_get(oid as i64)
-    if obj.exotic_kind == EXOTIC_PROXY {
-        let px = vm.realm.proxies.iter_get(obj.exotic_idx as i64)
-        if px.revoked {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot perform 'has' on a proxy that has been revoked"))
-        }
-        let has_atom = vm.realm.atoms.intern("has")
-        let trap = try vm.get_prop_fast_or_slow(px.handler, has_atom, -1)
-        if !trap.is_nullish() {
-            let targs = Vec[ScriptValue].with_capacity(2)
-            defer targs.destroy()
-            targs.push(px.target)
-            targs.push(if is_symbol_prop_key(key) { ScriptValue.from_symbol(key & 0x7fffffff) } else { ScriptValue.from_atom(key) })
-            let r = try vm.call_value(trap, px.handler, targs)
-            return Ok(vm.lang.is_truthy(vm.realm, r))
-        }
-        if px.target.is_object() {
-            return has_property_js(vm, px.target.obj_id(), key)
-        }
-        return Ok(false)
-    }
-    if obj.exotic_kind == EXOTIC_ARRAY {
-        if key == ATOM_LENGTH { return Ok(true) }
-        if !is_symbol_prop_key(key) {
-            let idx = parse_array_index(vm.realm.atoms.resolve(key))
-            if idx >= 0 && idx < obj.elements.len() { return Ok(true) }
-        }
-    }
-    let mut cur: i64 = oid as i64
-    while cur >= 0 {
-        let cobj = vm.realm.objects.iter_get(cur)
-        if let Some(_) = vm.realm.shapes.find_prop(cobj.shape_id, key) {
-            return Ok(true)
-        }
-        cur = vm.realm.shapes.get_proto(cobj.shape_id)
-    }
-    return Ok(false)
+    return vm.has_property(ScriptValue.from_object(oid), key)
 }
 
 fn exec_instanceof(vm: RegisterVm, lhs: ScriptValue, rhs: ScriptValue) -> Result[ScriptValue, ScriptError] {
@@ -1265,24 +1160,7 @@ fn exec_instanceof(vm: RegisterVm, lhs: ScriptValue, rhs: ScriptValue) -> Result
 }
 
 fn lookup_proto_chain(vm: RegisterVm, start_proto: i64, orig_recv: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError] {
-    let mut cur = start_proto
-    while cur >= 0 {
-        let pobj = vm.realm.objects.iter_get(cur)
-        // Check virtual getters defined as accessors on prototypes!
-        if let Some(prop) = vm.realm.shapes.find_prop(pobj.shape_id, key) {
-            if (prop.attrs & PROP_ACCESSOR) != 0 {
-                let acc_idx = pobj.slots.iter_get(prop.slot as i64).payload
-                let acc = pobj.accessors.iter_get(acc_idx)
-                if acc.getter.is_undefined() { return Ok(ScriptValue.undefined()) }
-                let empty = Vec[ScriptValue].new()
-                defer empty.destroy()
-                return vm.call_value(acc.getter, orig_recv, empty)
-            }
-            return Ok(pobj.slots.iter_get(prop.slot as i64))
-        }
-        cur = vm.realm.shapes.get_proto(pobj.shape_id)
-    }
-    return Ok(ScriptValue.undefined())
+    return vm.get_proto_property(start_proto, orig_recv, key)
 }
 
 fn exec_parse_int(s: String, mut radix: i64) -> ScriptValue {

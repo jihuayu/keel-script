@@ -239,6 +239,9 @@ fn start_promise_callback(vm: RegisterVm, bid: i64, aux: ScriptValue, args: Vec[
 
 pub fn ts_native_continuation(vm: RegisterVm, nf: NativeFnCell, recv: ScriptValue, args: Vec[ScriptValue], construct: bool) -> Result[Option[NativeStart], ScriptError] {
     let bid = nf.builtin_id
+    if construct && bid == BI_PROXY_CTOR {
+        return Ok(Some(NativeStart.Done(try construct_proxy(vm, args))))
+    }
     if bid == BI_PROMISE_CTOR || (!construct && (bid == BI_PROMISE_TRY || bid == BI_PROMISE_THENABLE_JOB ||
         bid == BI_PROMISE_FINALLY_OK_FN || bid == BI_PROMISE_FINALLY_ERR_FN)) {
         return Ok(Some(try start_promise_callback(vm, bid, nf.aux_val, args)))

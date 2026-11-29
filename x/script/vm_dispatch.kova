@@ -292,19 +292,13 @@ impl RegisterVm {
             let recv = self.reg_stack.iter_get(rb)
             let key = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
             let ic_idx = if ins.c == 65535 { -1 } else { ic_base + (ins.c as i64) }
-            match self.get_prop_fast_or_slow(recv, key, ic_idx) {
-                Ok(v) => { let _ = self.reg_stack.set(ra, v) },
-                Err(e) => { return InstructionEffect.Throw(e, false) },
-            }
+            return InstructionEffect.Invoke(FrameCall { operation: FrameOperation.Get(recv, key, ic_idx), destination: ra })
         } else if op == OP_SET_PROP_IC {
             let recv = self.reg_stack.iter_get(ra)
             let val = self.reg_stack.iter_get(rb)
             let key = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
             let ic_idx = if ins.c == 65535 { -1 } else { ic_base + (ins.c as i64) }
-            match self.set_prop_fast_or_slow(recv, key, val, ic_idx) {
-                Ok(_) => {},
-                Err(e) => { return InstructionEffect.Throw(e, false) },
-            }
+            return InstructionEffect.Invoke(FrameCall { operation: FrameOperation.Set(recv, key, val, ic_idx), destination: -1 })
         } else if op == OP_DEFINE_PROP {
             let recv = self.reg_stack.iter_get(ra)
             let key_v = self.reg_stack.iter_get(rb)
@@ -349,6 +343,10 @@ impl RegisterVm {
         if op == OP_GET_ELEM {
             let recv = self.reg_stack.iter_get(rb)
             let idx_v = self.reg_stack.iter_get(rc)
+            if self.is_proxy(recv) {
+                let key = self.lang.to_prop_key(self, idx_v) catch |err| { return InstructionEffect.Throw(err, false) }
+                return InstructionEffect.Invoke(FrameCall { operation: FrameOperation.Get(recv, key, -1), destination: ra })
+            }
             match self.lang.get_elem(self, recv, idx_v) {
                 Ok(v) => { let _ = self.reg_stack.set(ra, v) },
                 Err(e) => { return InstructionEffect.Throw(e, false) },
@@ -357,6 +355,10 @@ impl RegisterVm {
             let recv = self.reg_stack.iter_get(ra)
             let idx_v = self.reg_stack.iter_get(rb)
             let val = self.reg_stack.iter_get(rc)
+            if self.is_proxy(recv) {
+                let key = self.lang.to_prop_key(self, idx_v) catch |err| { return InstructionEffect.Throw(err, false) }
+                return InstructionEffect.Invoke(FrameCall { operation: FrameOperation.Set(recv, key, val, -1), destination: -1 })
+            }
             match self.lang.set_elem(self, recv, idx_v, val) {
                 Ok(_) => {},
                 Err(e) => { return InstructionEffect.Throw(e, false) },
@@ -364,13 +366,14 @@ impl RegisterVm {
         } else if op == OP_DELETE_PROP {
             let recv = self.reg_stack.iter_get(rb)
             let key = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
-            match self.lang.delete_prop(self, recv, key) {
-                Ok(ok) => { let _ = self.reg_stack.set(ra, ScriptValue.from_bool(ok)) },
-                Err(e) => { return InstructionEffect.Throw(e, false) },
-            }
+            return InstructionEffect.Invoke(FrameCall { operation: FrameOperation.Delete(recv, key), destination: ra })
         } else if op == OP_DELETE_ELEM {
             let recv = self.reg_stack.iter_get(rb)
             let idx_v = self.reg_stack.iter_get(rc)
+            if self.is_proxy(recv) {
+                let key = self.lang.to_prop_key(self, idx_v) catch |err| { return InstructionEffect.Throw(err, false) }
+                return InstructionEffect.Invoke(FrameCall { operation: FrameOperation.Delete(recv, key), destination: ra })
+            }
             match self.lang.delete_elem(self, recv, idx_v) {
                 Ok(ok) => { let _ = self.reg_stack.set(ra, ScriptValue.from_bool(ok)) },
                 Err(e) => { return InstructionEffect.Throw(e, false) },
@@ -636,7 +639,7 @@ impl RegisterVm {
                 ai += 1
             }
             return InstructionEffect.Invoke(FrameCall {
-                target: callee, receiver: ScriptValue.undefined(), args: args, destination: ra, construct: false,
+                operation: FrameOperation.Call(callee, ScriptValue.undefined(), args), destination: ra,
             })
         } else if op == OP_CALL_METHOD {
             // `rb` holds receiver (`this`), `rb + 1` holds callee, `rb + 2 ..` hold arguments (`ins.c` count).
@@ -650,7 +653,7 @@ impl RegisterVm {
                 ai += 1
             }
             return InstructionEffect.Invoke(FrameCall {
-                target: callee, receiver: recv, args: args, destination: ra, construct: false,
+                operation: FrameOperation.Call(callee, recv, args), destination: ra,
             })
         } else if op == OP_CALL_SPREAD {
             // `rb`: receiver, `rb + 1`: callee, `rc`: args array
@@ -662,7 +665,7 @@ impl RegisterVm {
                 args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
             }
             return InstructionEffect.Invoke(FrameCall {
-                target: callee, receiver: recv, args: args, destination: ra, construct: false,
+                operation: FrameOperation.Call(callee, recv, args), destination: ra,
             })
         } else if op == OP_CONSTRUCT {
             let ctor = self.reg_stack.iter_get(rb)
@@ -674,7 +677,7 @@ impl RegisterVm {
                 ai += 1
             }
             return InstructionEffect.Invoke(FrameCall {
-                target: ctor, receiver: ctor, args: args, destination: ra, construct: true,
+                operation: FrameOperation.Construct(ctor, ctor, args), destination: ra,
             })
         } else if op == OP_CONSTRUCT_SPREAD {
             let ctor = self.reg_stack.iter_get(rb)
@@ -684,7 +687,7 @@ impl RegisterVm {
                 args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
             }
             return InstructionEffect.Invoke(FrameCall {
-                target: ctor, receiver: ctor, args: args, destination: ra, construct: true,
+                operation: FrameOperation.Construct(ctor, ctor, args), destination: ra,
             })
         }
         return InstructionEffect.Next
@@ -715,6 +718,10 @@ impl RegisterVm {
             } else if bop == BIN_LT && lhs.is_int() && rhs.is_int() {
                 let _ = self.reg_stack.set(ra, ScriptValue.from_bool(lhs.payload < rhs.payload))
                 return InstructionEffect.Next
+            }
+            if bop == BIN_IN && self.is_proxy(rhs) {
+                let key = self.lang.to_prop_key(self, lhs) catch |err| { return InstructionEffect.Throw(err, false) }
+                return InstructionEffect.Invoke(FrameCall { operation: FrameOperation.Has(rhs, key), destination: ra })
             }
             match self.lang.binary_op(self, bop, lhs, rhs) {
                 Ok(v) => { let _ = self.reg_stack.set(ra, v) },
@@ -795,7 +802,11 @@ impl RegisterVm {
             let thrown_val = self.reg_stack.iter_get(ra)
             return InstructionEffect.Throw(self.error_from_js_val(thrown_val), false)
         } else if op == OP_RETURN {
-            return InstructionEffect.Dispose(self.dispose_before_completion(frame, FrameCompletion.Return(self.reg_stack.iter_get(ra))))
+            let value = self.reg_stack.iter_get(ra)
+            if frame.try_stack.is_empty() && frame.dispose_stack.is_empty() {
+                return InstructionEffect.Complete(StepSignal.ReturnVal(value))
+            }
+            return InstructionEffect.Dispose(self.dispose_before_completion(frame, FrameCompletion.Return(value)))
         }
         return InstructionEffect.Next
     }

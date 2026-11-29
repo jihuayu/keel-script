@@ -1,0 +1,203 @@
+//! VM continuations for Proxy trap lookup, invocation, and return validation.
+
+package x.script
+
+import atom
+import diagnostic
+import heap
+import value
+import vm
+import std.collections.{Vec}
+
+enum ProxyContinuation {
+    Lookup(ProxyCell, FrameOperation),
+    Constructor(ScriptValue, ScriptValue, Vec[ScriptValue]),
+    ConstructTrap,
+    SetTrap,
+    BooleanTrap,
+}
+
+impl RegisterVm {
+    fn is_proxy(self, value: ScriptValue) -> bool {
+        return value.is_object() && self.realm.objects.iter_get(value.obj_id() as i64).exotic_kind == EXOTIC_PROXY
+    }
+
+    fn prepare_proxy(self, proxy: ProxyCell, operation: FrameOperation, trap_name: String) -> Result[CallStart, ScriptError] {
+        if proxy.revoked {
+            RegisterVm.release_operation(operation)
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError",
+                "Cannot perform '" ++ trap_name ++ "' on a proxy that has been revoked"))
+        }
+        if let Err(err) = self.realm.charge_work(1) {
+            RegisterVm.release_operation(operation)
+            return Err(err)
+        }
+        let trap_key = self.realm.atoms.intern(trap_name)
+        return Ok(CallStart.Pending(FrameOperation.Get(proxy.handler, trap_key, -1),
+            Some(ProxyContinuation.Lookup(proxy, operation))))
+    }
+
+    fn release_operation(operation: FrameOperation) -> void {
+        match operation {
+            FrameOperation.Call(_, _, args) => { args.destroy() },
+            FrameOperation.Construct(_, _, args) => { args.destroy() },
+            _ => {},
+        }
+    }
+
+    fn pin_operation(operation: FrameOperation, roots: Vec[ScriptValue]) -> void {
+        match operation {
+            FrameOperation.Call(target, recv, args) => {
+                roots.push(target)
+                roots.push(recv)
+                roots.extend(args)
+            },
+            FrameOperation.Construct(target, new_target, args) => {
+                roots.push(target)
+                roots.push(new_target)
+                roots.extend(args)
+            },
+            FrameOperation.Get(recv, _, _) => { roots.push(recv) },
+            FrameOperation.Set(recv, _, value, _) => {
+                roots.push(recv)
+                roots.push(value)
+            },
+            FrameOperation.Delete(recv, _) => { roots.push(recv) },
+            FrameOperation.Has(recv, _) => { roots.push(recv) },
+        }
+    }
+
+    fn park_proxy(self, continuation: ProxyContinuation) -> void {
+        let roots = self.realm.pinned_roots
+        let base = roots.len()
+        match continuation {
+            ProxyContinuation.Lookup(proxy, operation) => {
+                roots.push(proxy.target)
+                roots.push(proxy.handler)
+                RegisterVm.pin_operation(operation, roots)
+            },
+            ProxyContinuation.Constructor(ctor, new_target, args) => {
+                roots.push(ctor)
+                roots.push(new_target)
+                roots.extend(args)
+            },
+            _ => {},
+        }
+        self.continuations.push(CallContinuation.Proxy(continuation, base))
+    }
+
+    fn resume_proxy(self, continuation: ProxyContinuation, base: i64, outcome: FrameOutcome) -> ExecutionAction {
+        let roots = self.realm.pinned_roots
+        let next: Result[CallStart, ScriptError] = match outcome {
+            FrameOutcome.Failure(err) => {
+                match continuation {
+                    ProxyContinuation.Lookup(_, operation) => { RegisterVm.release_operation(operation) },
+                    ProxyContinuation.Constructor(_, _, args) => { args.destroy() },
+                    _ => {},
+                }
+                Err(err)
+            },
+            FrameOutcome.Success(signal) => self.finish_proxy(continuation, RegisterVm.call_result(signal)),
+        }
+        while roots.len() > base { let _ = roots.pop() }
+        return match next {
+            Ok(start) => self.start_call(start),
+            Err(err) => ExecutionAction.Finish(FrameOutcome.Failure(err)),
+        }
+    }
+
+    fn finish_proxy(self, continuation: ProxyContinuation, value: ScriptValue) -> Result[CallStart, ScriptError] {
+        return match continuation {
+            ProxyContinuation.Lookup(proxy, operation) => self.call_proxy_trap(proxy, operation, value),
+            ProxyContinuation.Constructor(ctor, _, args) => self.construct_with_prototype(ctor, args, value),
+            ProxyContinuation.ConstructTrap => {
+                if !value.is_object() {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "'construct' on proxy: trap returned non-object"))
+                }
+                Ok(CallStart.Value(value))
+            },
+            ProxyContinuation.SetTrap => {
+                if !self.lang.is_truthy(self.realm, value) {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "'set' on proxy: trap returned falsish"))
+                }
+                Ok(CallStart.Value(ScriptValue.undefined()))
+            },
+            ProxyContinuation.BooleanTrap => Ok(CallStart.Value(ScriptValue.from_bool(self.lang.is_truthy(self.realm, value)))),
+        }
+    }
+
+    fn construct_with_prototype(self, ctor: ScriptValue, args: Vec[ScriptValue], proto: ScriptValue) -> Result[CallStart, ScriptError] {
+        defer args.destroy()
+        let obj = self.realm.objects.iter_get(ctor.obj_id() as i64)
+        let closure = self.realm.closures.iter_get(obj.exotic_idx as i64)
+        let proto_id = if proto.is_object() { proto.obj_id() as i64 } else { self.realm.counter(CNT_PROTO_OBJECT) }
+        let inst_id = try self.realm.alloc_object_with_proto(proto_id, EXOTIC_ORDINARY, 0)
+        let instance = ScriptValue.from_object(inst_id)
+        let mut frame = try self.make_sync_frame(closure.mod_idx, closure.func_idx, instance, args, closure.upvals)
+        frame.return_instance = Some(instance)
+        return Ok(CallStart.Frame(frame))
+    }
+
+    fn trap_key_value(key: u32) -> ScriptValue {
+        if is_symbol_prop_key(key) { return ScriptValue.from_symbol(key & 0x7fffffff) }
+        return ScriptValue.from_atom(key)
+    }
+
+    fn proxy_fallback(target: ScriptValue, operation: FrameOperation) -> FrameOperation {
+        return match operation {
+            FrameOperation.Call(_, recv, args) => FrameOperation.Call(target, recv, args),
+            FrameOperation.Construct(_, new_target, args) => FrameOperation.Construct(target, new_target, args),
+            FrameOperation.Get(_, key, _) => FrameOperation.Get(target, key, -1),
+            FrameOperation.Set(_, key, value, _) => FrameOperation.Set(target, key, value, -1),
+            FrameOperation.Delete(_, key) => FrameOperation.Delete(target, key),
+            FrameOperation.Has(_, key) => FrameOperation.Has(target, key),
+        }
+    }
+
+    fn proxy_argument_array(self, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+        let id = try self.realm.alloc_array(args.len())
+        self.realm.objects.iter_get(id as i64).elements.extend(args)
+        return Ok(ScriptValue.from_object(id))
+    }
+
+    fn call_proxy_trap(self, proxy: ProxyCell, operation: FrameOperation, trap: ScriptValue) -> Result[CallStart, ScriptError] {
+        if trap.is_nullish() {
+            return Ok(CallStart.Pending(RegisterVm.proxy_fallback(proxy.target, operation), None))
+        }
+        defer RegisterVm.release_operation(operation)
+        let args = Vec[ScriptValue].with_capacity(4)
+        errdefer args.destroy()
+        args.push(proxy.target)
+        let mut continuation: Option[ProxyContinuation] = None
+        match operation {
+            FrameOperation.Call(_, recv, call_args) => {
+                args.push(recv)
+                args.push(try self.proxy_argument_array(call_args))
+            },
+            FrameOperation.Construct(_, new_target, call_args) => {
+                args.push(try self.proxy_argument_array(call_args))
+                args.push(new_target)
+                continuation = Some(ProxyContinuation.ConstructTrap)
+            },
+            FrameOperation.Get(recv, key, _) => {
+                args.push(RegisterVm.trap_key_value(key))
+                args.push(recv)
+            },
+            FrameOperation.Set(recv, key, value, _) => {
+                args.push(RegisterVm.trap_key_value(key))
+                args.push(value)
+                args.push(recv)
+                continuation = Some(ProxyContinuation.SetTrap)
+            },
+            FrameOperation.Delete(_, key) => {
+                args.push(RegisterVm.trap_key_value(key))
+                continuation = Some(ProxyContinuation.BooleanTrap)
+            },
+            FrameOperation.Has(_, key) => {
+                args.push(RegisterVm.trap_key_value(key))
+                continuation = Some(ProxyContinuation.BooleanTrap)
+            },
+        }
+        return Ok(CallStart.Pending(FrameOperation.Call(trap, proxy.handler, args), continuation))
+    }
+}
