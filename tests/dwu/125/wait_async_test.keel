@@ -580,6 +580,35 @@ test "destroying a pending waitAsync promise wakes suspended observers safely" {
     assert_eq(queue.len(), 0)
 }
 
+test "pending and settled waitAsync promises outlive their queue" {
+    let block = must_block(4)
+    defer { let _ = block.release(1) }
+    let buffer = block.buffer(1)
+    let view = view_on_buffer(buffer, 1)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    let zero = AtomicsValue.integer(0)
+    let settled = must_promise(
+        wait_async(view, 0, zero, AtomicsValue.undefined(), queue), "settled promise",
+    )
+    match buffer.notify(0, 1) {
+        Ok(woken) => assert_eq(woken, 1),
+        Err(error) => assert_msg(false, error.format()),
+    }
+    expect_fulfilled(settled.await_result(), WaitAsyncValue.Ok, "before queue destroy")
+    let pending = must_promise(
+        wait_async(view, 0, zero, AtomicsValue.undefined(), queue), "pending promise",
+    )
+    assert_eq(block.waiter_count(), 1)
+
+    queue.destroy()
+    assert_eq(block.waiter_count(), 0)
+    assert_eq(block.ref_count(), 1)
+    assert_msg(pending.await_result() == WaitAsyncStatus.Abandoned, "queue cancels pending work")
+    pending.destroy()
+    expect_fulfilled(settled.poll(), WaitAsyncValue.Ok, "after queue destroy")
+    settled.destroy()
+}
+
 test "waitAsync handles sticky task cancellation and keeps it set" {
     let block = must_block(4)
     defer { let _ = block.release(1) }
