@@ -28,9 +28,11 @@ import x.script.{
     OP_UNARY, OP_YIELD,
     PROP_DEFAULT, PROP_METHOD,
     ScriptErrKind, ScriptError, ScriptModule, ScriptValue, UpvalDesc,
+    utf16_column_at_byte_column, utf16_offset_at_byte, utf8_next,
 }
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
+import std.internal.rt.{kovar_str_byte_len}
 import std.mem.{ArenaMgr}
 
 struct LocalVar {
@@ -2833,47 +2835,94 @@ fn evacuate_compiled_module(raw: ScriptModule) -> ScriptModule {
     }
 }
 
+// Lexer tokens carry UTF-8 byte offsets. Diagnostics and source maps use
+// UTF-16 code-unit offsets, so convert them once at the compiler boundary.
+fn rewrite_token_offsets(source: String, tokens: Vec[Token]) -> void {
+    let length = unsafe { kovar_str_byte_len(source) }
+    let mut byte_pos = 0
+    let mut unit_pos = 0
+    let mut index = 0
+    while index < tokens.len() {
+        let mut token = tokens.iter_get(index)
+        let target = token.offset as i64
+        if target < byte_pos || target > length {
+            token.offset = utf16_offset_at_byte(source, target) as i32
+        } else {
+            while byte_pos < target {
+                let step = utf8_next(source, byte_pos, length)
+                byte_pos += step.width
+                unit_pos += if step.code > 0xffff { 2 } else { 1 }
+            }
+            token.offset = unit_pos as i32
+        }
+        let _ = tokens.set(index, token)
+        index += 1
+    }
+}
+
+fn relocate_lexer_error(source: String, err: ScriptError) -> ScriptError {
+    if err.line <= 0 {
+        return err
+    }
+    let col = utf16_column_at_byte_column(source, err.line, err.col)
+    if col == err.col {
+        return err
+    }
+    let mut fixed = err
+    fixed.col = col
+    fixed.stack = "phase:parse\n" ++ fixed.file ++ ":" ++
+        fmt_i64(fixed.line) ++ ":" ++ fmt_i64(fixed.col)
+    return fixed
+}
+
 pub fn compile_ts_module(file: String, source: String) -> Result[ScriptModule, ScriptError] {
     let parse_arena = ArenaMgr.create(8 * 1024 * 1024)
     defer parse_arena.destroy()
 
     let scratch_res: Result[ScriptModule, ScriptError] = with (mem: parse_arena) {
         let lmap = LineMap.build(source)
-        let toks = try tokenize_ts(file, source, lmap)
-        let cur = TokenCursor.create(file, toks, lmap)
-        let ast = AstArena.create()
-        let parser = TsParser.create(cur, ast)
-        try parser.parse_program()
+        let lex_lmap = LineMap.build_bytes(source)
+        let token_res = tokenize_ts(file, source, lex_lmap)
+        match token_res {
+            Err(err) => Err(relocate_lexer_error(source, err)),
+            Ok(toks) => {
+                rewrite_token_offsets(source, toks)
+                let cur = TokenCursor.create(file, toks, lmap)
+                let ast = AstArena.create()
+                let parser = TsParser.create(cur, ast)
+                try parser.parse_program()
 
-        let ctrs = Vec[i64].with_capacity(2)
-        ctrs.push(0)
-        ctrs.push(0)
-        let mc = ModuleCompiler {
-            file: file,
-            ast: ast,
-            atoms: AtomTable.create(),
-            constants: Vec[ScriptValue].with_capacity(32),
-            funcs: Vec[CompiledFunc].with_capacity(8),
-            imports: Vec[ImportBinding].new(),
-            exports: Vec[ExportBinding].new(),
-            active_frames: Vec[FuncState].with_capacity(4),
-            priv_scopes: Vec[Vec[PrivEntry]].new(),
-            counters: ctrs,
+                let ctrs = Vec[i64].with_capacity(2)
+                ctrs.push(0)
+                ctrs.push(0)
+                let mc = ModuleCompiler {
+                    file: file,
+                    ast: ast,
+                    atoms: AtomTable.create(),
+                    constants: Vec[ScriptValue].with_capacity(32),
+                    funcs: Vec[CompiledFunc].with_capacity(8),
+                    imports: Vec[ImportBinding].new(),
+                    exports: Vec[ExportBinding].new(),
+                    active_frames: Vec[FuncState].with_capacity(4),
+                    priv_scopes: Vec[Vec[PrivEntry]].new(),
+                    counters: ctrs,
+                }
+                let entries = try mc.compile_program()
+                Ok(ScriptModule {
+                    name: file,
+                    atoms: mc.atoms,
+                    constants: mc.constants,
+                    funcs: mc.funcs,
+                    imports: mc.imports,
+                    exports: mc.exports,
+                    is_module: ast.is_module.iter_get(0) != 0,
+                    line_map: lmap,
+                    instantiate_func: Some(entries.instantiate),
+                    entry_func: entries.body,
+                    total_ic_slots: mc.counters.iter_get(0) as u32,
+                })
+            },
         }
-        let entries = try mc.compile_program()
-        Ok(ScriptModule {
-            name: file,
-            atoms: mc.atoms,
-            constants: mc.constants,
-            funcs: mc.funcs,
-            imports: mc.imports,
-            exports: mc.exports,
-            is_module: ast.is_module.iter_get(0) != 0,
-            line_map: lmap,
-            instantiate_func: Some(entries.instantiate),
-            entry_func: entries.body,
-            total_ic_slots: mc.counters.iter_get(0) as u32,
-        })
     }
 
     match scratch_res {

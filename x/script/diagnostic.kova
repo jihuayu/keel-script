@@ -55,6 +55,23 @@ impl LineMap {
         return LineMap { line_starts: starts }
     }
 
+    // Lexer diagnostics use UTF-8 byte offsets. Compiler boundaries convert
+    // those columns through `utf16_column_at_byte_column` before reporting.
+    pub fn build_bytes(source: String) -> LineMap {
+        let starts = Vec[i64].with_capacity(32)
+        starts.push(0)
+        let n = unsafe { kovar_str_byte_len(source) }
+        let mut pos = 0
+        while pos < n {
+            let step = utf8_next(source, pos, n)
+            pos += step.width
+            if step.code == 10 {
+                starts.push(pos)
+            }
+        }
+        return LineMap { line_starts: starts }
+    }
+
     pub fn locate(self, utf16_offset: i64) -> SourceLoc {
         let count = self.line_starts.len()
         if count == 0 {
@@ -111,6 +128,36 @@ pub fn utf16_offset_at_byte(text: String, byte_offset: i64) -> i64 {
         pos += step.width
     }
     return units
+}
+
+// Converts a one-based byte column reported against `LineMap.build_bytes`
+// into the corresponding one-based UTF-16 code-unit column.
+pub fn utf16_column_at_byte_column(
+    text: String,
+    line: i64,
+    byte_column: i64,
+) -> i64 {
+    let n = unsafe { kovar_str_byte_len(text) }
+    let target_line = if line < 1 { 1 } else { line }
+    let mut pos = 0
+    let mut units = 0
+    let mut current_line = 1
+    while current_line < target_line && pos < n {
+        let step = utf8_next(text, pos, n)
+        if step.code == 10 {
+            current_line += 1
+            units += 1
+        } else {
+            units += if step.code > 0xffff { 2 } else { 1 }
+        }
+        pos += step.width
+    }
+    let line_start_units = units
+    let byte_delta = if byte_column < 1 { 0 } else { byte_column - 1 }
+    let mut target = pos + byte_delta
+    if target > n { target = n }
+    let absolute = utf16_offset_at_byte(text, target)
+    return (absolute - line_start_units) + 1
 }
 
 pub struct ScriptError {

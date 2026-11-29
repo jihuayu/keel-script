@@ -262,6 +262,34 @@ fn test_compile_diagnostics() -> void {
     )
 }
 
+fn lexer_error_outcome(name: String, source: String) -> LocationOutcome {
+    let direct = direct_error(name, source) catch |error| {
+        assert_msg(false, "lexer direct: " ++ error)
+        return LocationOutcome {
+            format: "", file: "", name: "", message: "", line: 0, col: 0, stack: "",
+        }
+    }
+    let compiled = compile_error(name, source) catch |error| {
+        assert_msg(false, "lexer artifact: " ++ error)
+        return LocationOutcome {
+            format: "", file: "", name: "", message: "", line: 0, col: 0, stack: "",
+        }
+    }
+    compare_outcomes("lexer diagnostic", direct, compiled)
+    return direct
+}
+
+fn test_lexer_diagnostics() -> void {
+    let source = "const 名称 = \"😀\"; \\"
+    let direct = lexer_error_outcome("<lexer.ts>", source)
+    assert_msg(direct.line == 1, "lexer diagnostic line")
+    assert_msg(direct.col == 18, "lexer diagnostic UTF-16 column")
+    assert_msg(
+        contains(direct.format, "<lexer.ts>:1:18"),
+        "lexer diagnostic format: " ++ direct.format,
+    )
+}
+
 fn direct_multi_error(
     name: String,
     dependency_name: String,
@@ -345,6 +373,7 @@ fn test_multifile_stacks() -> void {
 fn main() -> i64 {
     test_runtime_locations()
     test_erased_type_locations()
+    test_lexer_diagnostics()
     test_compile_diagnostics()
     test_multifile_stacks()
     println("dwu-128 TypeScript location parity ok")

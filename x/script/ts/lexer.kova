@@ -2,14 +2,7 @@
 
 package x.script.ts
 
-import x.script.{
-    LineMap,
-    ScriptError,
-    parse_f64_str,
-    push_utf8_codepoint,
-    utf16_offset_at_byte,
-    utf8_next,
-}
+import x.script.{ScriptError, LineMap, parse_f64_str, push_utf8_codepoint}
 import std.collections.{Vec}
 import std.internal.rt.{byte_slice_raw, kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_str_byte_at, kovar_str_byte_len}
 
@@ -179,7 +172,7 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
                     pos += 1
                 }
                 if !closed {
-                    let loc = line_map.locate(utf16_offset_at_byte(source, pos))
+                    let loc = line_map.locate(pos)
                     tokens.destroy()
                     return Err(ScriptError.syntax(file, loc.line, loc.col, "Unterminated multi-line comment"))
                 }
@@ -275,7 +268,7 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
         if ch == 35 {
             pos += 1
             if pos >= len || !is_ident_start(unsafe { kovar_str_byte_at(source, pos) }) {
-                let loc = line_map.locate(utf16_offset_at_byte(source, start))
+                let loc = line_map.locate(start)
                 tokens.destroy()
                 return Err(ScriptError.syntax(file, loc.line, loc.col, "Invalid private identifier"))
             }
@@ -428,7 +421,7 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
             else if c1 == 61 { kind = TK_GE; width = 2 }
             else { kind = TK_GT }
         } else {
-            let loc = line_map.locate(utf16_offset_at_byte(source, start))
+            let loc = line_map.locate(start)
             tokens.destroy()
             return Err(ScriptError.syntax(file, loc.line, loc.col, "Unexpected character in TypeScript source"))
         }
@@ -449,31 +442,7 @@ pub fn tokenize_ts(file: String, source: String, line_map: LineMap) -> Result[Ve
         })
     }
 
-    rewrite_token_offsets(source, tokens)
     return Ok(tokens)
-}
-
-fn rewrite_token_offsets(source: String, tokens: Vec[Token]) -> void {
-    let length = unsafe { kovar_str_byte_len(source) }
-    let mut byte_pos = 0
-    let mut unit_pos = 0
-    let mut index = 0
-    while index < tokens.len() {
-        let mut token = tokens.iter_get(index)
-        let target = token.offset as i64
-        if target < byte_pos || target > length {
-            token.offset = utf16_offset_at_byte(source, target) as i32
-        } else {
-            while byte_pos < target {
-                let step = utf8_next(source, byte_pos, length)
-                byte_pos += step.width
-                unit_pos += if step.code > 0xffff { 2 } else { 1 }
-            }
-            token.offset = unit_pos as i32
-        }
-        let _ = tokens.set(index, token)
-        index += 1
-    }
 }
 
 struct StrScanRes {
@@ -549,7 +518,7 @@ fn scan_string_literal(file: String, source: String, len: i64, quote_pos: i64, q
             pos += 1
         }
     }
-    let loc = line_map.locate(utf16_offset_at_byte(source, quote_pos))
+    let loc = line_map.locate(quote_pos)
     return Err(ScriptError.syntax(file, loc.line, loc.col, "Unterminated string literal"))
 }
 
@@ -593,7 +562,7 @@ fn scan_template_chunk(file: String, source: String, len: i64, start_pos: i64, i
             pos += 1
         }
     }
-    let loc = line_map.locate(utf16_offset_at_byte(source, start_pos))
+    let loc = line_map.locate(start_pos)
     return Err(ScriptError.syntax(file, loc.line, loc.col, "Unterminated template literal"))
 }
 
@@ -625,7 +594,7 @@ fn scan_number_literal(file: String, source: String, len: i64, start: i64, saw_n
             pos += 1
         }
         if digits == 0 {
-            let loc = line_map.locate(utf16_offset_at_byte(source, start))
+            let loc = line_map.locate(start)
             return Err(ScriptError.syntax(file, loc.line, loc.col, "Invalid radix numeric literal"))
         }
         if pos < len && unsafe { kovar_str_byte_at(source, pos) } == 110 {
@@ -773,6 +742,6 @@ fn scan_regexp_literal(file: String, source: String, len: i64, start: i64, saw_n
         }
         pos += 1
     }
-    let loc = line_map.locate(utf16_offset_at_byte(source, start))
+    let loc = line_map.locate(start)
     return Err(ScriptError.syntax(file, loc.line, loc.col, "Unterminated regular expression literal"))
 }
