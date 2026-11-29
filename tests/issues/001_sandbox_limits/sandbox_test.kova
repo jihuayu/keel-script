@@ -36,6 +36,9 @@ fn direct_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
         ScriptValue.from_i64(550))
     expect_error(rt, "descend(700);", ScriptErrKind.RangeError, "Maximum call stack size exceeded")
     try expect_value(rt, "descend(3);", ScriptValue.from_i64(3))
+    try expect_value(rt,
+        "let calls = 550; function forwarded() { if (!--calls) return 42; return forwarded.call(null); } forwarded();",
+        ScriptValue.from_i64(42))
     return Ok(void)
 }
 
@@ -74,16 +77,16 @@ fn promise_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
 
 fn proxy_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
     try expect_value(rt,
-        "function readDepth(t,k) { return t[k]; } let proxy = { answer: 42 }; let handler = { get: readDepth }; " ++
+        "function readDepth(t,k) { return Reflect.get(t,k); } let proxy = { answer: 42 }; let handler = { get: readDepth }; " ++
         "for (let i = 0; i < 550; i++) { proxy = new Proxy(proxy, handler); } proxy.answer;",
         ScriptValue.from_i64(42))
     try expect_value(rt,
-        "function writeDepth(t,k,v) { t[k] = v; return true; } let target = { answer: 0 }; let chain = target; " ++
+        "function writeDepth(t,k,v) { return Reflect.set(t,k,v); } let target = { answer: 0 }; let chain = target; " ++
         "let writer = { set: writeDepth }; for (let i = 0; i < 550; i++) { chain = new Proxy(chain, writer); } " ++
         "chain.answer = 42; target.answer;",
         ScriptValue.from_i64(42))
     try expect_value(rt,
-        "function applyDepth(t,r,a) { return t(); } let wrapped = function() { return 42; }; " ++
+        "function applyDepth(t,r,a) { return Reflect.apply(t,r,a); } let wrapped = function() { return 42; }; " ++
         "let handlerApply = { apply: applyDepth }; for (let i = 0; i < 550; i++) { wrapped = new Proxy(wrapped, handlerApply); } wrapped();",
         ScriptValue.from_i64(42))
     return Ok(void)
@@ -133,6 +136,7 @@ fn byte_caps() -> Result[void, ScriptError] {
     expect_error(rt, "'x'.repeat(1 << 30);", ScriptErrKind.MemoryQuotaExceeded, "budget")
     expect_error(rt, "new ArrayBuffer(1 << 30);", ScriptErrKind.MemoryQuotaExceeded, "ArrayBuffer byte limit")
     expect_error(rt, "new Uint8Array(1 << 30);", ScriptErrKind.MemoryQuotaExceeded, "ArrayBuffer byte limit")
+    expect_error(rt, "new Uint8Array({ length: 1 << 30 });", ScriptErrKind.MemoryQuotaExceeded, "ArrayBuffer byte limit")
     expect_error(rt, "let sparse = []; sparse[1 << 30] = 1;", ScriptErrKind.MemoryQuotaExceeded, "Array element storage")
     rt.realm.set_byte_limits(256, 64)
     expect_error(rt, "'世界'.repeat(43);", ScriptErrKind.MemoryQuotaExceeded, "string byte length")
@@ -256,14 +260,14 @@ fn run_fiber_cases() -> void {
     assert(mgr.join(0))
 }
 
-fn run_external_interrupt() -> void {
+fn run_external_interrupt(isolated: bool) -> void {
     let token = InterruptHandle.create()
     defer token.destroy()
     let ready = Completion.create()
     defer ready.destroy()
     let finished = Completion.create()
     defer finished.destroy()
-    let mgr = TaskMgr.local(2)
+    let mgr = if isolated { TaskMgr.isolated(2, 2) } else { TaskMgr.local(2) }
     defer mgr.destroy()
     match mgr.spawn(move || {
         with (INTERRUPT: token, READY: ready, FINISHED: finished) {
@@ -302,7 +306,8 @@ fn run_budget_cases() -> void {
 fn main() -> i64 {
     run_fiber_cases()
     println("heap frames, native continuations, and iterative JSON passed on fibers")
-    run_external_interrupt()
+    run_external_interrupt(false)
+    run_external_interrupt(true)
     println("task cancellation and the external interrupt passed")
     run_budget_cases()
     println("builtin byte caps and fuel passed")
