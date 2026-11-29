@@ -893,9 +893,12 @@ function buildSourceWorker(options) {
   const projectRoot = findWorkerProjectRoot(sourceDirectory);
   const buildDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-vm-worker-"));
   const binary = path.join(buildDir, "worker");
+  const args = ["build", options.workerSource, "-o", binary];
+  // Mach-O debug symbols embed the temporary object path and change the binary digest.
+  if (process.platform === "darwin") args.push("--link-lib=-S");
   const completed = spawnSync(
     options.engine,
-    ["build", options.workerSource, "-o", binary],
+    args,
     {
       cwd: projectRoot || sourceDirectory,
       env: {
