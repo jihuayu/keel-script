@@ -359,21 +359,45 @@ function readBoundedRegularFile(file, maximum, label) {
 
 function sourceProjectFingerprint(projectRoot) {
   const hash = crypto.createHash("sha256");
-  const visit = (directory) => {
+  const visitedDirectories = new Set();
+  const pendingRoots = [{ directory: projectRoot, prefix: "" }];
+  const visit = (directory, prefix) => {
+    let realDirectory;
+    try {
+      realDirectory = fs.realpathSync(directory);
+    } catch {
+      return;
+    }
+    if (visitedDirectories.has(realDirectory)) return;
+    visitedDirectories.add(realDirectory);
     const entries = fs.readdirSync(directory, { withFileTypes: true });
     entries.sort((left, right) => left.name.localeCompare(right.name));
     for (const entry of entries) {
       const full = path.join(directory, entry.name);
-      if (entry.isDirectory()) {
-        visit(full);
+      const relative = path
+        .join(prefix, entry.name)
+        .split(path.sep)
+        .join("/");
+      let stat;
+      try {
+        stat = fs.statSync(full);
+      } catch {
         continue;
       }
-      if (!entry.isFile()) continue;
-      const relative = path.relative(projectRoot, full).split(path.sep).join("/");
+      if (stat.isDirectory()) {
+        visit(full, relative);
+        continue;
+      }
+      if (!stat.isFile()) continue;
       if (
         relative !== "keel.mod" &&
         relative !== "kovar.mod" &&
-        !relative.endsWith(".keel")
+        relative !== "keel.lock" &&
+        !relative.endsWith("/keel.mod") &&
+        !relative.endsWith("/kovar.mod") &&
+        !relative.endsWith("/keel.lock") &&
+        !relative.endsWith(".keel") &&
+        !relative.endsWith(".bmeta")
       ) {
         continue;
       }
@@ -381,9 +405,28 @@ function sourceProjectFingerprint(projectRoot) {
       hash.update(`${relative}\0${content.length}\0`);
       hash.update(content);
       hash.update("\0");
+      if (
+        path.basename(relative) === "keel.mod" ||
+        path.basename(relative) === "kovar.mod"
+      ) {
+        const pattern = /["']?path["']?\s*:\s*["']([^"']+)["']/g;
+        for (const match of content.toString("utf8").matchAll(pattern)) {
+          pendingRoots.push({
+            directory: path.resolve(path.dirname(full), match[1]),
+            prefix: "",
+          });
+        }
+      }
     }
   };
-  visit(projectRoot);
+  while (pendingRoots.length > 0) {
+    const root = pendingRoots.shift();
+    const prefix =
+      root.directory === projectRoot
+        ? ""
+        : path.relative(projectRoot, root.directory).split(path.sep).join("/");
+    visit(root.directory, prefix);
+  }
   return hash.digest("hex");
 }
 
@@ -1447,13 +1490,12 @@ function workerMismatches(saved, current) {
   ) {
     mismatches.push("worker binary digest: saved manifest is invalid");
   }
-  if (current.mode === "binary") {
-    if (saved.sha256 !== current.sha256) {
-      mismatches.push(
-        `worker binary: saved=${saved.sha256} current=${current.sha256}`,
-      );
-    }
-  } else if (current.mode === "source") {
+  if (saved.sha256 !== current.sha256) {
+    mismatches.push(
+      `worker binary: saved=${saved.sha256} current=${current.sha256}`,
+    );
+  }
+  if (current.mode === "source") {
     if (
       typeof saved.sourceFingerprint !== "string" ||
       !/^[0-9a-f]{64}$/.test(saved.sourceFingerprint)
@@ -1464,7 +1506,7 @@ function workerMismatches(saved, current) {
         `worker source: saved=${saved.sourceFingerprint} current=${current.sourceFingerprint}`,
       );
     }
-  } else {
+  } else if (current.mode !== "binary") {
     mismatches.push(`worker mode: unsupported saved mode ${saved.mode}`);
   }
   return mismatches;

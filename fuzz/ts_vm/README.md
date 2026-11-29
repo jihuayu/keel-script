@@ -52,10 +52,11 @@ wall-clock limits.
 
 Every failure is written as a directory containing `input.bin` and
 `manifest.json`. The manifest records the exact seed, target, case index,
-limits, failure class/signature, worker mode plus binary SHA-256 or
-source-project fingerprint, compiler version/commit, effective host target
-triple, sanitizer mode, and the separate repository commit. Source-mode runs
-build the worker once and supervise that binary directly.
+limits, failure class/signature, worker mode plus binary SHA-256, compiler
+version/commit, effective host target triple, sanitizer mode, and the separate
+repository commit. Source-mode runs build the worker once and supervise that
+binary directly; they also record a source fingerprint that follows symlinked
+files and reachable path dependencies.
 
 ```bash
 KEEL_BIN=/path/to/keelc node fuzz/ts_vm/run.mjs \
