@@ -206,21 +206,30 @@ function parseArgs(argv) {
   return options;
 }
 
+function isExecutableFile(candidate) {
+  try {
+    if (!fs.statSync(candidate).isFile()) return false;
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function resolveExecutable(candidate) {
   if (candidate.includes(path.sep)) {
     const resolved = path.resolve(candidate);
-    if (!fs.existsSync(resolved)) {
-      fail(`executable does not exist: ${candidate}`);
+    if (!isExecutableFile(resolved)) {
+      fail(`executable does not exist or is not executable: ${candidate}`);
     }
     return resolved;
   }
-  const result = spawnSync("sh", ["-c", `command -v -- ${JSON.stringify(candidate)}`], {
-    encoding: "utf8",
-  });
-  if (result.status !== 0) {
-    fail(`cannot resolve executable: ${candidate}`);
+  for (const directory of (process.env.PATH ?? "").split(path.delimiter)) {
+    if (directory === "") continue;
+    const resolved = path.resolve(directory, candidate);
+    if (isExecutableFile(resolved)) return resolved;
   }
-  return result.stdout.trim();
+  fail(`cannot resolve executable: ${candidate}`);
 }
 
 function commandText(command, args) {
