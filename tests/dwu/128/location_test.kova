@@ -241,6 +241,23 @@ fn test_erased_type_locations() -> void {
     check_error_location("<types-throw.ts>", failure, 9, 1)
 }
 
+fn test_finally_locations() -> void {
+    let source =
+    "function fail() {\n" ++
+    "  try {\n" ++
+    "    throw new Error(\"finally-boom\");\n" ++
+    "  } finally {\n" ++
+    "    const cleanup = 1;\n" ++
+    "  }\n" ++
+    "}\n" ++
+    "fail();\n"
+    let outcome = check_error_location("<finally.ts>", source, 3, 5)
+    assert_msg(
+        contains(outcome.stack, "<finally.ts>:3:5"),
+        "finally stack location: " ++ outcome.stack,
+    )
+}
+
 fn test_compile_diagnostics() -> void {
     let source =
     "const café = \"ok\";\n" ++
@@ -373,6 +390,7 @@ fn test_multifile_stacks() -> void {
 fn main() -> i64 {
     test_runtime_locations()
     test_erased_type_locations()
+    test_finally_locations()
     test_lexer_diagnostics()
     test_compile_diagnostics()
     test_multifile_stacks()

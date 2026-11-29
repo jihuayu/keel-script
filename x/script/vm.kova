@@ -1448,6 +1448,7 @@ impl RegisterVm {
         let ic_base = lm.ic_base
 
         let mut pending_err: Option[ScriptError] = None
+        let mut pending_err_annotated = false
         let mut disposal = resumed_disposal
         if let Some(work) = resumed_disposal {
             match self.resume_disposal_work(work, resume_val, resume_mode == 2) {
@@ -1480,10 +1481,14 @@ impl RegisterVm {
                     }
                 }
                 match work.after {
-                    DisposeAfter.Continue => { pending_err = work.error },
+                    DisposeAfter.Continue => {
+                        pending_err = work.error
+                        pending_err_annotated = false
+                    },
                     DisposeAfter.Complete(completion) => {
                         if let Some(err) = work.error {
                             pending_err = Some(err)
+                            pending_err_annotated = false
                         } else {
                             let try_depth = match completion { FrameCompletion.Jump(jump) => jump.try_depth, _ => 0 }
                             if frame.try_stack.len() > try_depth {
@@ -1495,7 +1500,11 @@ impl RegisterVm {
                                             return Ok(self.suspend_iterator_close(frame, cur_depth, completion, awaited))
                                         },
                                         Ok(None) => {},
-                                        Err(err) => { pending_err = Some(err); continue },
+                                        Err(err) => {
+                                            pending_err = Some(err)
+                                            pending_err_annotated = false
+                                            continue
+                                        },
                                     }
                                 }
                                 if handler.finally_pc >= 0 {
@@ -1517,7 +1526,7 @@ impl RegisterVm {
                         }
                     },
                     DisposeAfter.Handle(handler) => {
-                        if let Some(err) = work.error {
+                        if let Some(mut err) = work.error {
                             if handler.iterator_reg != 65535 {
                                 let completion = FrameCompletion.Throw(err)
                                 match self.close_iterator_on_unwind(frame, handler, completion) {
@@ -1525,7 +1534,11 @@ impl RegisterVm {
                                         return Ok(self.suspend_iterator_close(frame, cur_depth, completion, awaited))
                                     },
                                     Ok(None) => {},
-                                    Err(close_err) => { pending_err = Some(close_err); continue },
+                                    Err(close_err) => {
+                                        pending_err = Some(close_err)
+                                        pending_err_annotated = false
+                                        continue
+                                    },
                                 }
                             }
                             if handler.catch_pc >= 0 {
@@ -1551,17 +1564,23 @@ impl RegisterVm {
                                 let _ = self.reg_stack.set(base + (handler.catch_reg as i64), js_val)
                                 frame.pc = handler.catch_pc
                             } else if handler.finally_pc >= 0 {
+                                if err.line == 0 {
+                                    err = self.annotate_runtime_error(err, frame, code)
+                                }
                                 frame.pc = self.enter_finally(frame.try_stack, handler, FrameCompletion.Throw(err))
                             } else {
                                 pending_err = Some(err)
+                                pending_err_annotated = err.line != 0
                             }
                         }
                     },
                     DisposeAfter.CloseIterator(completion) => {
                         if let Some(err) = work.error {
                             pending_err = Some(err)
+                            pending_err_annotated = false
                         } else if let FrameCompletion.Throw(err) = completion {
                             pending_err = Some(err)
+                            pending_err_annotated = err.line != 0
                         } else {
                             disposal = Some(self.dispose_before_completion(frame, completion))
                             continue
@@ -1573,7 +1592,9 @@ impl RegisterVm {
                             self.cleanup_frame_stack(base, frame)
                             return Err(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing exception during disposal"))
                         }
-                        final_err = self.annotate_runtime_error(final_err, frame, code)
+                        if final_err.line == 0 {
+                            final_err = self.annotate_runtime_error(final_err, frame, code)
+                        }
                         self.set_depth(cur_depth)
                         self.cleanup_frame_stack(base, frame)
                         return Err(final_err)
@@ -1581,12 +1602,17 @@ impl RegisterVm {
                 }
             }
 
-            if let Some(err) = pending_err {
+            if let Some(mut err) = pending_err {
                 pending_err = None
+                let already_annotated = pending_err_annotated
+                pending_err_annotated = false
                 if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
                     self.set_depth(cur_depth)
                     self.cleanup_frame_stack(base, frame)
                     return Err(err)
+                }
+                if !already_annotated {
+                    err = self.annotate_runtime_error(err, frame, code)
                 }
                 if let Some(handler) = frame.try_stack.pop() {
                     disposal = Some(DisposeWork {
@@ -2207,6 +2233,7 @@ impl RegisterVm {
                     if let Some(completion) = handler.pending {
                         if let FrameCompletion.Throw(err) = completion {
                             pending_err = Some(err)
+                            pending_err_annotated = true
                         } else {
                             disposal = Some(self.dispose_before_completion(frame, completion))
                         }
