@@ -20,11 +20,12 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 export KEEL_BIN="$tool"
-artifacts="${TS_VM_ARTIFACTS_DIR:-$here/failures/$(date -u +%Y%m%dT%H%M%SZ)-$$}"
-if [[ "$artifacts" != /* ]]; then
-  artifacts="$(pwd -P)/$artifacts"
+artifact_root="${TS_VM_ARTIFACTS_DIR:-$here/failures}"
+if [[ "$artifact_root" != /* ]]; then
+  artifact_root="$(pwd -P)/$artifact_root"
 fi
-mkdir -p "$artifacts"
+mkdir -p "$artifact_root"
+artifacts="$(mktemp -d "$artifact_root/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/ts-vm-fuzz.XXXXXXXX")"
 cleanup() {

@@ -9,9 +9,10 @@ verifier, precompiler artifact decoder, and bounded JavaScript/TypeScript VM.
 KEEL_BIN=/Users/jihuayu/code/keel/build/keelc bash fuzz/ts_vm/run_tests.sh
 ```
 
-Acceptance logs and failure bundles persist under
-`fuzz/ts_vm/failures/<timestamp>-<pid>/`; set `TS_VM_ARTIFACTS_DIR` to keep
-them elsewhere. The script prints each captured log before returning.
+Each acceptance run keeps its logs and failure bundles in a unique
+`<timestamp>-<id>/` subdirectory of `fuzz/ts_vm/failures/`. Set
+`TS_VM_ARTIFACTS_DIR` to choose a different parent directory. The script
+prints each captured log before returning.
 
 The TypeScript runtime is stored as legacy multi-file `.kova` packages. The
 test script uses `prepare_project.py` to fold those packages into an isolated
