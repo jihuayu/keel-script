@@ -693,6 +693,44 @@ test "queue teardown reclaims discarded waitAsync results safely" {
     // `discarded` deliberately remains undestroyed across queue teardown.
 }
 
+test "concurrent queue destroys release a pending waitAsync waiter once" {
+    let block = must_block(4)
+    defer { let _ = block.release(1) }
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let start = Completion.create()
+    defer start.destroy()
+
+    let bytes_before = unsafe { keel_rt_audit_live_bytes() }
+    let handles_before = unsafe { keel_rt_audit_live_handles() }
+    let queue = WaitAsyncMicrotaskQueue.create()
+    let view = view_on_buffer(block.buffer(1), 1)
+    let promise = must_promise(
+        wait_async(view, 0, AtomicsValue.integer(0), AtomicsValue.undefined(), queue),
+        "concurrent teardown promise",
+    )
+    assert_eq(block.waiter_count(), 1)
+    let deadline = monotonic_now_ns() + 5000000000
+    for _ in 0..2 {
+        let alias = queue
+        match manager.spawn(move || {
+            assert_msg(start.wait_until(deadline) == Ok(void), "teardown start")
+            alias.destroy()
+        }) {
+            Ok(_) => {},
+            Err(_) => assert_msg(false, "teardown spawn"),
+        }
+    }
+    start.complete()
+    assert_msg(manager.join(deadline), "both queue destroys returned")
+    assert_eq(block.waiter_count(), 0)
+    assert_eq(block.ref_count(), 1)
+    assert_eq(promise.status(), WaitAsyncStatus.Abandoned)
+    queue.destroy()
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes_before)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before)
+}
+
 test "last promise destruction is safe while queue teardown waits for an observer" {
     let block = must_block(4)
     defer { let _ = block.release(1) }
