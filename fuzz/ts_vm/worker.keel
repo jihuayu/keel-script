@@ -12,6 +12,9 @@ import std.text.{parse_i64}
 import x.script.ts.{compile_ts_module, tokenize_ts}
 import x.script.{LineMap, ScriptErrKind, ScriptError}
 
+import bytecode.precompile.precompile.{verify_artifact_with_limits}
+import bytecode.verifier.verifier.{VerifierLimits, verify_bytes_with_limits}
+
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 extern "c" fn keel_rt_audit_live_handles() -> i64
 
@@ -136,6 +139,38 @@ fn run_parser(source: String, input_bytes: i64) -> Outcome {
     return result
 }
 
+fn bounded_verifier_limits(max_bytes: i64) -> VerifierLimits {
+    let mut limits = VerifierLimits.canonical()
+    if max_bytes < limits.max_file_bytes {
+        limits.max_file_bytes = max_bytes
+    }
+    return limits
+}
+
+fn run_verifier(bytes: ByteBuffer, max_bytes: i64) -> Outcome {
+    let limits = bounded_verifier_limits(max_bytes)
+    let report = verify_bytes_with_limits(bytes, limits) catch |error| {
+        return empty_outcome("reject", error.code(), error.format(), bytes.len())
+    }
+    let mut result = empty_outcome("accept", "ok", "", bytes.len())
+    result.functions = report.functions
+    result.constants = report.constants
+    result.instructions = report.instructions
+    return result
+}
+
+fn run_precompile(bytes: ByteBuffer, max_bytes: i64) -> Outcome {
+    let limits = bounded_verifier_limits(max_bytes)
+    let report = verify_artifact_with_limits(bytes, limits) catch |error| {
+        return empty_outcome("reject", error.code(), error.format(), bytes.len())
+    }
+    let mut result = empty_outcome("accept", "ok", "", bytes.len())
+    result.functions = report.functions
+    result.constants = report.constants
+    result.instructions = report.instructions
+    return result
+}
+
 fn execute(
     target: String,
     path: String,
@@ -152,6 +187,10 @@ fn execute(
             return Ok(empty_outcome("reject", error, "", bytes.len()))
         }
         result = run_parser(source, bytes.len())
+    } else if target == "verifier" {
+        result = run_verifier(bytes, max_bytes)
+    } else if target == "precompile" {
+        result = run_precompile(bytes, max_bytes)
     }
     let after_bytes = unsafe { keel_rt_audit_live_bytes() }
     let after_handles = unsafe { keel_rt_audit_live_handles() }

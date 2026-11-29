@@ -12,7 +12,7 @@ const HARNESS_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HARNESS_ROOT, "../..");
 const CASE_SCHEMA = "ts-vm-fuzz-case-v1";
 const CORPUS_SCHEMA = "ts-vm-fuzz-corpus-v1";
-const TARGETS = ["parser"];
+const TARGETS = ["parser", "verifier", "precompile"];
 const HARD_LIMITS = {
   iterations: 10_000,
   maxBytes: 64 * 1024,
@@ -444,6 +444,109 @@ function parserCase(seed, iteration, rng, corpus, maximum) {
   return mutateText(rng, base, maximum);
 }
 
+function writeLeInteger(rng, buffer, offset, width) {
+  if (offset < 0 || offset + width > buffer.length) return;
+  const values = [
+    0n,
+    1n,
+    0x7fn,
+    0xffn,
+    0x7fffn,
+    0xffffn,
+    0x7fffffffn,
+    0xffffffffn,
+    BigInt(buffer.length),
+    BigInt(Math.max(0, buffer.length - 1)),
+    BigInt(buffer.length + 1),
+  ];
+  const value = rng.pick(values) & ((1n << BigInt(width * 8)) - 1n);
+  for (let index = 0; index < width; index += 1) {
+    buffer[offset + index] = Number((value >> BigInt(index * 8)) & 0xffn);
+  }
+}
+
+function mutateBinary(rng, base, maximum, structural) {
+  let data = Buffer.from(base);
+  if (data.length === 0) {
+    return trimToBytes(Buffer.from([0, 1, 2, 3]), maximum);
+  }
+  const mode = rng.int(structural ? 8 : 10);
+  if (mode === 0) {
+    const offset = rng.int(data.length);
+    data[offset] ^= 1 << rng.int(8);
+  } else if (mode === 1) {
+    const width = rng.pick([1, 2, 4, 8]);
+    const offset = rng.int(Math.max(1, data.length - width + 1));
+    writeLeInteger(rng, data, offset, width);
+  } else if (mode === 2) {
+    data = data.subarray(0, rng.int(data.length));
+  } else if (mode === 3) {
+    const extra = Buffer.alloc(1 + rng.int(Math.min(32, maximum)));
+    for (let index = 0; index < extra.length; index += 1) {
+      extra[index] = rng.int(256);
+    }
+    data = Buffer.concat([data, extra]);
+  } else if (mode === 4) {
+    const start = rng.int(data.length);
+    const end = start + rng.int(Math.max(1, data.length - start));
+    const at = rng.int(data.length + 1);
+    data = Buffer.concat([
+      data.subarray(0, at),
+      data.subarray(start, end),
+      data.subarray(at),
+    ]);
+  } else if (mode === 5) {
+    const start = rng.int(data.length);
+    const end = start + rng.int(Math.max(1, data.length - start));
+    data.fill(rng.int(256), start, end);
+  } else if (mode === 6) {
+    writeLeInteger(
+      rng,
+      data,
+      rng.int(data.length),
+      rng.pick([1, 2, 4, 8]),
+    );
+  } else if (mode === 7) {
+    data = Buffer.concat([Buffer.alloc(rng.int(8)), data]);
+  } else if (mode === 8) {
+    const offset = rng.int(Math.min(data.length, 32));
+    data[offset] = rng.pick([0, 1, 2, 0x4b, 0x80, 0xff]);
+  } else {
+    const offset = 32 + rng.int(Math.min(Math.max(1, data.length - 32), 120));
+    data[offset] = rng.pick([0, 1, 2, 3, 4, 5, 0x10, 0x7f, 0xff]);
+  }
+  return trimToBytes(data, maximum);
+}
+
+function verifierCase(seed, iteration, rng, corpus, maximum) {
+  const data = Buffer.from(corpus[rng.int(corpus.length)]);
+  if (iteration === 0 && data.length > 32) {
+    const entry = 32 + rng.int(5) * 24;
+    if (entry + 8 < data.length) {
+      writeLeInteger(rng, data, entry + 4, 4);
+    }
+    return trimToBytes(data, maximum);
+  }
+  return mutateBinary(rng, data, maximum, true);
+}
+
+function precompileCase(seed, iteration, rng, corpus, maximum) {
+  const data = Buffer.from(corpus[rng.int(corpus.length)]);
+  if (iteration === 0 && data.length > 104) {
+    const entry = 32 + rng.int(6) * 12;
+    const offset = rng.pick([
+      entry,
+      entry + 2,
+      entry + 4,
+      entry + 8,
+      rng.int(Math.min(data.length, 104)),
+    ]);
+    data[offset] = rng.pick([0, 1, 2, 4, 8, 0x10, 0x7f, 0xff]);
+    return trimToBytes(data, maximum);
+  }
+  return mutateBinary(rng, data, maximum, true);
+}
+
 function parseCaseExtra() {
   return { seedText: "", iteration: 0, expected: null, expectedCode: null, origin: "" };
 }
@@ -451,6 +554,14 @@ function parseCaseExtra() {
 const TARGET_IMPL = {
   parser: {
     generator: parserCase,
+    extra: parseCaseExtra,
+  },
+  verifier: {
+    generator: verifierCase,
+    extra: parseCaseExtra,
+  },
+  precompile: {
+    generator: precompileCase,
     extra: parseCaseExtra,
   },
 };
