@@ -1,0 +1,352 @@
+//! Source-versus-precompiled TypeScript location parity.
+
+package dwu.location_test
+
+import std.fmt.{fmt_i64}
+import std.text.{contains}
+
+import bytecode.precompile.precompile.{
+    PrecompiledArtifact,
+    compile_artifact,
+    load_frozen_artifact,
+}
+import x.script.ts.{TsRuntime}
+import x.script.{ScriptError}
+
+const ISLAND_BUDGET: i64 = 1024 * 1024
+
+struct LocationOutcome {
+    format: String,
+    file: String,
+    name: String,
+    message: String,
+    line: i64,
+    col: i64,
+    stack: String,
+}
+
+fn capture(error: ScriptError) -> LocationOutcome {
+    return LocationOutcome {
+        format: "" ++ error.format(),
+        file: "" ++ error.file,
+        name: "" ++ error.name,
+        message: "" ++ error.message,
+        line: error.line,
+        col: error.col,
+        stack: "" ++ error.stack,
+    }
+}
+
+fn direct_error(name: String, source: String) -> Result[LocationOutcome, String] {
+    let runtime = TsRuntime.create() catch |error| {
+        return Err(error.format())
+    }
+    defer runtime.destroy()
+    return match runtime.eval_named(name, source) {
+        Ok(_) => Err("source completed successfully"),
+        Err(error) => Ok(capture(error)),
+    }
+}
+
+fn frozen_error(name: String, source: String) -> Result[LocationOutcome, String] {
+    let artifact = compile_artifact(name, source) catch |error| {
+        return Err("artifact compilation: " ++ error.format())
+    }
+    defer artifact.destroy()
+    let frozen = load_frozen_artifact(artifact.bytes, ISLAND_BUDGET) catch |error| {
+        return Err("artifact publication: " ++ error.format())
+    }
+    defer frozen.destroy()
+    let runtime = TsRuntime.create() catch |error| {
+        return Err("runtime creation: " ++ error.format())
+    }
+    defer runtime.destroy()
+    return match runtime.eval_frozen_module(frozen.retain()) {
+        Ok(_) => Err("precompiled source completed successfully"),
+        Err(error) => Ok(capture(error)),
+    }
+}
+
+fn direct_value(name: String, source: String) -> Result[String, String] {
+    let runtime = TsRuntime.create() catch |error| {
+        return Err(error.format())
+    }
+    defer runtime.destroy()
+    let value = runtime.eval_named(name, source) catch |error| {
+        return Err(error.format())
+    }
+    let text = runtime.vm.lang.to_string_val(runtime.vm, value) catch |error| {
+        return Err(error.format())
+    }
+    return Ok("" ++ text)
+}
+
+fn frozen_value(name: String, source: String) -> Result[String, String] {
+    let artifact = compile_artifact(name, source) catch |error| {
+        return Err("artifact compilation: " ++ error.format())
+    }
+    defer artifact.destroy()
+    let frozen = load_frozen_artifact(artifact.bytes, ISLAND_BUDGET) catch |error| {
+        return Err("artifact publication: " ++ error.format())
+    }
+    defer frozen.destroy()
+    let runtime = TsRuntime.create() catch |error| {
+        return Err("runtime creation: " ++ error.format())
+    }
+    defer runtime.destroy()
+    let value = runtime.eval_frozen_module(frozen.retain()) catch |error| {
+        return Err("precompiled execution: " ++ error.format())
+    }
+    let text = runtime.vm.lang.to_string_val(runtime.vm, value) catch |error| {
+        return Err("value conversion: " ++ error.format())
+    }
+    return Ok("" ++ text)
+}
+
+fn compile_error(name: String, source: String) -> Result[LocationOutcome, String] {
+    let artifact = compile_artifact(name, source) catch |error| {
+        return match error.script_error() {
+            Some(script_error) => Ok(capture(script_error)),
+            None => Err("non-compile artifact error: " ++ error.code()),
+        }
+    }
+    artifact.destroy()
+    return Err("invalid source compiled")
+}
+
+fn compare_outcomes(
+    label: String,
+    direct: LocationOutcome,
+    frozen: LocationOutcome,
+) -> void {
+    assert_msg(direct.format == frozen.format, label ++ ": format mismatch")
+    assert_msg(direct.file == frozen.file, label ++ ": file mismatch")
+    assert_msg(direct.name == frozen.name, label ++ ": name mismatch")
+    assert_msg(direct.message == frozen.message, label ++ ": message mismatch")
+    assert_msg(direct.line == frozen.line, label ++ ": line mismatch")
+    assert_msg(direct.col == frozen.col, label ++ ": column mismatch")
+    assert_msg(direct.stack == frozen.stack, label ++ ": stack mismatch")
+}
+
+fn check_error_location(
+    name: String,
+    source: String,
+    expected_line: i64,
+    expected_col: i64,
+) -> LocationOutcome {
+    let direct = direct_error(name, source) catch |error| {
+        assert_msg(false, name ++ ": direct: " ++ error)
+        return LocationOutcome {
+            format: "", file: "", name: "", message: "", line: 0, col: 0, stack: "",
+        }
+    }
+    let frozen = frozen_error(name, source) catch |error| {
+        assert_msg(false, name ++ ": precompiled: " ++ error)
+        return LocationOutcome {
+            format: "", file: "", name: "", message: "", line: 0, col: 0, stack: "",
+        }
+    }
+    compare_outcomes(name, direct, frozen)
+    assert_msg(
+        direct.file == name,
+        name ++ ": file was " ++ direct.file,
+    )
+    assert_msg(
+        direct.line == expected_line,
+        name ++ ": line was " ++ fmt_i64(direct.line) ++
+        ", expected " ++ fmt_i64(expected_line),
+    )
+    assert_msg(
+        direct.col == expected_col,
+        name ++ ": column was " ++ fmt_i64(direct.col) ++
+        ", expected " ++ fmt_i64(expected_col),
+    )
+    assert_msg(
+        contains(direct.stack, name ++ ":" ++ fmt_i64(expected_line) ++
+            ":" ++ fmt_i64(expected_col),
+        ),
+        name ++ ": stack lacks exact throw location: " ++ direct.stack,
+    )
+    return direct
+}
+
+fn test_runtime_locations() -> void {
+    let lf_source =
+    "const café = \"ok\";\n" ++
+    "const 名称 = \"😀\";\n" ++
+    "function inner() {\n" ++
+    "  throw new Error(\"boom\");\n" ++
+    "}\n" ++
+    "inner();\n"
+    let lf = check_error_location("<lf.ts>", lf_source, 4, 3)
+    assert_msg(
+        contains(lf.stack, "<lf.ts>:4:3"),
+        "LF stack location",
+    )
+
+    let crlf_source =
+    "const 名称 = \"😀\";\r\n" ++
+    "function fail() {\r\n" ++
+    "  throw new Error(\"crlf\");\r\n" ++
+    "}\r\n" ++
+    "fail();\r\n"
+    let crlf = check_error_location("<crlf.ts>", crlf_source, 3, 3)
+    assert_msg(
+        contains(crlf.stack, "<crlf.ts>:3:3"),
+        "CRLF stack location",
+    )
+
+    let same_line =
+    "const value = \"café😀皮\"; throw new Error(\"same-line\");"
+    let same = check_error_location("<same-line.ts>", same_line, 1, 26)
+    assert_msg(
+        contains(same.format, "<same-line.ts>:1:26"),
+        "astral/UTF-16 same-line column",
+    )
+}
+
+fn test_erased_type_locations() -> void {
+    let success =
+    "interface Box<T> { value: T; }\n" ++
+    "type Pair<U> = { left: U; right: U };\n" ++
+    "class Holder {\n" ++
+    "  constructor(public value: number) { this.value = value; }\n" ++
+    "  read(): number { return this.value; }\n" ++
+    "}\n" ++
+    "const box = { value: 41 } as Box<number>;\n" ++
+    "const pair: Pair<number> = { left: box.value, right: 1 };\n" ++
+    "const holder = new Holder(pair.left + pair.right);\n" ++
+    "holder.read();"
+    let direct = direct_value("<types-value.ts>", success) catch |error| {
+        assert_msg(false, "erased types direct: " ++ error)
+        return
+    }
+    let frozen = frozen_value("<types-value.ts>", success) catch |error| {
+        assert_msg(false, "erased types precompiled: " ++ error)
+        return
+    }
+    assert_msg(direct == "42", "erased types direct value: " ++ direct)
+    assert_msg(frozen == direct, "erased types value parity")
+
+    let failure =
+    "interface Erased<T> { value: T; }\n" ++
+    "type Alias<U> = { left: U; right: U };\n" ++
+    "class ValueHolder {\n" ++
+    "  constructor(public value: number) { this.value = value; }\n" ++
+    "  read(): number { return this.value; }\n" ++
+    "}\n" ++
+    "const box = { value: 41 } as Erased<number>;\n" ++
+    "const pair: Alias<number> = { left: box.value, right: 1 };\n" ++
+    "throw new Error(\"after-types\");\n"
+    check_error_location("<types-throw.ts>", failure, 9, 1)
+}
+
+fn test_compile_diagnostics() -> void {
+    let source =
+    "const café = \"ok\";\n" ++
+    "const 名称 = \"😀\"; const bad: = 2;\n"
+    let direct = direct_error("<diagnostic.ts>", source) catch |error| {
+        assert_msg(false, "diagnostic direct: " ++ error)
+        return
+    }
+    let compiled = compile_error("<diagnostic.ts>", source) catch |error| {
+        assert_msg(false, "diagnostic artifact: " ++ error)
+        return
+    }
+    compare_outcomes("compile diagnostic", direct, compiled)
+    assert_msg(direct.line == 2, "diagnostic line")
+    assert_msg(direct.col == 29, "diagnostic UTF-16 column")
+    assert_msg(
+        contains(direct.format, "<diagnostic.ts>:2:29"),
+        "diagnostic format: " ++ direct.format,
+    )
+}
+
+fn direct_multi_error(
+    name: String,
+    dependency_name: String,
+    dependency_source: String,
+    source: String,
+) -> Result[LocationOutcome, String] {
+    let runtime = TsRuntime.create() catch |error| {
+        return Err(error.format())
+    }
+    defer runtime.destroy()
+    runtime.add_module(dependency_name, dependency_source)
+    return match runtime.eval_named(name, source) {
+        Ok(_) => Err("source completed successfully"),
+        Err(error) => Ok(capture(error)),
+    }
+}
+
+fn frozen_multi_error(
+    name: String,
+    dependency_name: String,
+    dependency_source: String,
+    source: String,
+) -> Result[LocationOutcome, String] {
+    let artifact = compile_artifact(name, source) catch |error| {
+        return Err("artifact compilation: " ++ error.format())
+    }
+    defer artifact.destroy()
+    let frozen = load_frozen_artifact(artifact.bytes, ISLAND_BUDGET) catch |error| {
+        return Err("artifact publication: " ++ error.format())
+    }
+    defer frozen.destroy()
+    let runtime = TsRuntime.create() catch |error| {
+        return Err("runtime creation: " ++ error.format())
+    }
+    defer runtime.destroy()
+    runtime.add_module(dependency_name, dependency_source)
+    return match runtime.eval_frozen_module(frozen.retain()) {
+        Ok(_) => Err("precompiled source completed successfully"),
+        Err(error) => Ok(capture(error)),
+    }
+}
+
+fn test_multifile_stacks() -> void {
+    let dependency =
+    "export function fail() {\n" ++
+    "  throw new Error(\"dep boom\");\n" ++
+    "}\n"
+    let source =
+    "import { fail } from \"./dep.ts\";\n" ++
+    "fail();\n"
+    let direct = direct_multi_error(
+        "<main.ts>",
+        "./dep.ts",
+        dependency,
+        source,
+    ) catch |error| {
+        assert_msg(false, "multi-file direct: " ++ error)
+        return
+    }
+    let frozen = frozen_multi_error(
+        "<main.ts>",
+        "./dep.ts",
+        dependency,
+        source,
+    ) catch |error| {
+        assert_msg(false, "multi-file precompiled: " ++ error)
+        return
+    }
+    compare_outcomes("multi-file", direct, frozen)
+    assert_msg(direct.line == 2 && direct.col == 3, "multi-file throw location")
+    assert_msg(
+        contains(direct.stack, "dep.ts:2:3"),
+        "multi-file dependency frame: " ++ direct.stack,
+    )
+    assert_msg(
+        contains(direct.stack, "<main.ts>:2:5"),
+        "multi-file caller frame: " ++ direct.stack,
+    )
+}
+
+fn main() -> i64 {
+    test_runtime_locations()
+    test_erased_type_locations()
+    test_compile_diagnostics()
+    test_multifile_stacks()
+    println("dwu-128 TypeScript location parity ok")
+    return 0
+}
