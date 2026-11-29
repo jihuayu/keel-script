@@ -13,7 +13,7 @@ import host
 import vm
 
 import std.collections.{HashMap, Vec}
-import std.mem.{ArenaMgr, ArenaRef, FrozenIsland, MutIsland}
+import std.mem.{FrozenIsland, MutIsland}
 
 // Copy every buffer into the active manager. Bytecode uses numeric atom IDs,
 // so preserve the exact ordering of the source table, including symbols.
@@ -81,27 +81,6 @@ pub fn freeze_module(budget_bytes: i64, module: ScriptModule) -> FrozenIsland[Sc
         *root = copy_module(module)
     })
     return freeze(move island)
-}
-
-pub fn module_fits_island_budget(budget_bytes: i64, module: ScriptModule) -> bool {
-    // Match the runtime's default island budget for nonpositive arguments.
-    let budget = if budget_bytes > 0 { budget_bytes } else { 64 * 1024 }
-    if budget < sizeof[ScriptModule]() {
-        return false
-    }
-
-    // The root and the copy use the same chunk allocator as freeze_module.
-    // Collection constructors trap at the quota, so measure in a scratch arena.
-    let arena = ArenaMgr.try_create(9223372036854775807) orelse { return false }
-    defer arena.destroy()
-    let _ = ArenaRef[ScriptModule].try_alloc(arena) orelse { return false }
-    if arena.used() > budget {
-        return false
-    }
-    with (mem: arena) {
-        let _ = copy_module(module)
-    }
-    return arena.used() <= budget
 }
 
 fn copy_into(slot: Vec[ScriptModule], source: ScriptModule) -> void {

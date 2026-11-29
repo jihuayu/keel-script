@@ -42,7 +42,6 @@ import x.script.{
     ScriptValue,
     UpvalDesc,
     freeze_module,
-    module_fits_island_budget,
 }
 
 fn compile_failure(error: ScriptError) -> PrecompileError {
@@ -376,21 +375,480 @@ pub fn compile_verified_module(
     )
 }
 
+const ISLAND_DEFAULT_BUDGET: i64 = 64 * 1024
+const ISLAND_ARENA_START: i64 = 64
+const ISLAND_CHUNK_BYTES: i64 = 64 * 1024
+const ISLAND_LARGE_THRESHOLD: i64 = 60 * 1024
+const ISLAND_TYPED_BUFFER_HEADER: i64 = 64
+const ISLAND_MAP_HEADER: i64 = 40
+const ISLAND_MAP_BUCKET: i64 = 8
+const ISLAND_STRING_INLINE_CAP: i64 = 23
+
+struct IslandArenaUsage {
+    used: i64,
+    chunk_used: i64,
+}
+
+struct IslandHashMapUsage {
+    arena: IslandArenaUsage,
+    buckets: i64,
+    entries_capacity: i64,
+    used_slots: i64,
+}
+
+fn island_checked_add(left: i64, right: i64) -> Option[i64] {
+    if left < 0 || right < 0 {
+        return None
+    }
+    let limit: i64 = 9223372036854775807
+    if left > limit - right {
+        return None
+    }
+    return Some(left + right)
+}
+
+fn island_checked_mul(left: i64, right: i64) -> Option[i64] {
+    if left < 0 || right < 0 {
+        return None
+    }
+    if left == 0 || right == 0 {
+        return Some(0)
+    }
+    let limit: i64 = 9223372036854775807
+    if left > limit / right {
+        return None
+    }
+    return Some(left * right)
+}
+
+fn island_round_up(value: i64, alignment: i64) -> Option[i64] {
+    if value < 0 || alignment <= 0 {
+        return None
+    }
+    let expanded = island_checked_add(value, alignment - 1) orelse { return None }
+    return Some((expanded / alignment) * alignment)
+}
+
+// Mirrors keel_chunk_mgr_alloc_aligned's request before it reaches the arena.
+fn island_allocation_request(size: i64, alignment: i64) -> Option[i64] {
+    let mut request = if size > 0 { size } else { 8 }
+    let requested_alignment = if alignment > 0 { alignment } else { 16 }
+    if requested_alignment > 16 {
+        request = island_checked_add(request, requested_alignment - 16) orelse { return None }
+    }
+    return Some(request)
+}
+
+fn account_island_allocation(
+    usage: IslandArenaUsage,
+    budget: i64,
+    size: i64,
+    alignment: i64,
+) -> Option[IslandArenaUsage] {
+    let request = island_allocation_request(size, alignment) orelse { return None }
+    let aligned = island_round_up(request, 16) orelse { return None }
+    let start = island_round_up(usage.chunk_used, 16) orelse { return None }
+    let oversized = request > ISLAND_LARGE_THRESHOLD
+    let grow = oversized || start > ISLAND_CHUNK_BYTES - aligned
+    let gap = if grow {
+        ISLAND_ARENA_START
+    } else {
+        start - usage.chunk_used
+    }
+    let charge = island_checked_add(aligned, gap) orelse { return None }
+    let next_used = island_checked_add(usage.used, charge) orelse { return None }
+    if next_used > budget {
+        return None
+    }
+    let chunk_used = if grow {
+        island_checked_add(ISLAND_ARENA_START, aligned) orelse { return None }
+    } else {
+        island_checked_add(start, aligned) orelse { return None }
+    }
+    return Some(IslandArenaUsage {
+        used: next_used,
+        chunk_used: chunk_used,
+    })
+}
+
+fn account_island_vec(
+    usage: IslandArenaUsage,
+    budget: i64,
+    length: i64,
+    element_size: i64,
+    element_alignment: i64,
+) -> Option[IslandArenaUsage] {
+    if length < 0 {
+        return None
+    }
+    let next = account_island_allocation(
+        usage,
+        budget,
+        ISLAND_TYPED_BUFFER_HEADER,
+        16,
+    ) orelse {
+        return None
+    }
+    if length == 0 {
+        return Some(next)
+    }
+    let stride = island_round_up(element_size, element_alignment) orelse { return None }
+    let payload = island_checked_mul(length, stride) orelse { return None }
+    return account_island_allocation(next, budget, payload, element_alignment)
+}
+
+fn account_island_string(
+    usage: IslandArenaUsage,
+    budget: i64,
+    length: i64,
+) -> Option[IslandArenaUsage] {
+    if length < 0 {
+        return None
+    }
+    if length <= ISLAND_STRING_INLINE_CAP {
+        return Some(usage)
+    }
+    let bytes = island_checked_add(length, 1) orelse { return None }
+    return account_island_allocation(usage, budget, bytes, 16)
+}
+
+fn island_power_of_two_at_least(count: i64, minimum: i64) -> Option[i64] {
+    if count < 0 || minimum <= 0 {
+        return None
+    }
+    let mut value = minimum
+    while value < count {
+        value = island_checked_mul(value, 2) orelse { return None }
+    }
+    return Some(value)
+}
+
+fn account_island_hash_map_create(
+    usage: IslandArenaUsage,
+    budget: i64,
+    count: i64,
+) -> Option[IslandHashMapUsage] {
+    if count < 0 {
+        return None
+    }
+    let mut arena = account_island_allocation(
+        usage,
+        budget,
+        ISLAND_TYPED_BUFFER_HEADER,
+        16,
+    ) orelse {
+        return None
+    }
+    let buckets = island_power_of_two_at_least(count, 8) orelse { return None }
+    arena = account_island_allocation(
+        arena,
+        budget,
+        ISLAND_TYPED_BUFFER_HEADER,
+        16,
+    ) orelse {
+        return None
+    }
+    let slot_bytes = island_checked_mul(buckets, ISLAND_MAP_BUCKET) orelse { return None }
+    arena = account_island_allocation(arena, budget, slot_bytes, 8) orelse { return None }
+    arena = account_island_allocation(
+        arena,
+        budget,
+        ISLAND_TYPED_BUFFER_HEADER,
+        16,
+    ) orelse {
+        return None
+    }
+    arena = account_island_allocation(arena, budget, ISLAND_MAP_HEADER, 8) orelse {
+        return None
+    }
+    return Some(IslandHashMapUsage {
+        arena: arena,
+        buckets: buckets,
+        entries_capacity: 0,
+        used_slots: 0,
+    })
+}
+
+fn account_island_hash_map_insert(
+    state: IslandHashMapUsage,
+    budget: i64,
+    entry_stride: i64,
+    entry_alignment: i64,
+) -> Option[IslandHashMapUsage] {
+    let mut arena = state.arena
+    let mut buckets = state.buckets
+    let mut entries_capacity = state.entries_capacity
+    let mut used_slots = state.used_slots
+    // HashMap doubles its slot table once the dense entries cross 3/4 load.
+    if used_slots >= buckets - buckets / 4 {
+        buckets = island_checked_mul(buckets, 2) orelse { return None }
+        let bytes = island_checked_mul(buckets, ISLAND_MAP_BUCKET) orelse { return None }
+        arena = account_island_allocation(arena, budget, bytes, 8) orelse { return None }
+    }
+    let needed = island_checked_add(used_slots, 1) orelse { return None }
+    if needed > entries_capacity {
+        entries_capacity = if entries_capacity == 0 {
+            needed
+        } else {
+            island_checked_mul(entries_capacity, 2) orelse { return None }
+        }
+        let bytes = island_checked_mul(entries_capacity, entry_stride) orelse {
+            return None
+        }
+        arena = account_island_allocation(arena, budget, bytes, entry_alignment) orelse {
+            return None
+        }
+    }
+    used_slots = needed
+    return Some(IslandHashMapUsage {
+        arena: arena,
+        buckets: buckets,
+        entries_capacity: entries_capacity,
+        used_slots: used_slots,
+    })
+}
+
+// copy_module allocates the island root, collection headers and payloads, and
+// fresh copies of every non-inline string. Simulate that allocation sequence
+// without allocating or copying anything so an undersized budget is rejected
+// before freeze_module can reach a trapping allocation.
+fn account_island_module_copy(
+    usage: IslandArenaUsage,
+    budget: i64,
+    module: ScriptModule,
+) -> Option[IslandArenaUsage] {
+    let atoms = module.atoms
+    let atom_count = atoms.strings.len()
+    let symbol_count = atoms.sym_descriptions.len()
+    let global_count = atoms.global_sym_map.len()
+    let function_count = module.funcs.len()
+    let constant_count = module.constants.len()
+    let import_count = module.imports.len()
+    let export_count = module.exports.len()
+    let line_count = module.line_map.line_starts.len()
+    if atom_count < 0 || symbol_count < 0 || global_count < 0 ||
+    function_count < 0 || constant_count < 0 || import_count < 0 ||
+    export_count < 0 || line_count < 0 {
+        return None
+    }
+
+    let mut arena = account_island_allocation(
+        usage,
+        budget,
+        sizeof[ScriptModule](),
+        alignof[ScriptModule](),
+    ) orelse {
+        return None
+    }
+    arena = account_island_vec(
+        arena,
+        budget,
+        atom_count,
+        sizeof[String](),
+        alignof[String](),
+    ) orelse {
+        return None
+    }
+    let map_entry_size = sizeof[i64]() + sizeof[String]() + sizeof[i64]()
+    let map_entry_alignment = alignof[String]()
+    let map_entry_stride = island_round_up(map_entry_size, map_entry_alignment) orelse {
+        return None
+    }
+    let names = account_island_hash_map_create(arena, budget, atom_count) orelse {
+        return None
+    }
+    let mut names_state = names
+    let mut index = 0
+    while index < atom_count {
+        names_state.arena = account_island_string(
+            names_state.arena,
+            budget,
+            byte_len(atoms.strings.iter_get(index)),
+        ) orelse {
+            return None
+        }
+        names_state = account_island_hash_map_insert(
+            names_state,
+            budget,
+            map_entry_stride,
+            map_entry_alignment,
+        ) orelse {
+            return None
+        }
+        index += 1
+    }
+    arena = names_state.arena
+
+    arena = account_island_vec(
+        arena,
+        budget,
+        symbol_count,
+        sizeof[String](),
+        alignof[String](),
+    ) orelse {
+        return None
+    }
+    index = 0
+    while index < symbol_count {
+        arena = account_island_string(
+            arena,
+            budget,
+            byte_len(atoms.sym_descriptions.iter_get(index)),
+        ) orelse {
+            return None
+        }
+        index += 1
+    }
+
+    arena = account_island_vec(
+        arena,
+        budget,
+        global_count,
+        sizeof[String](),
+        alignof[String](),
+    ) orelse {
+        return None
+    }
+    let globals = account_island_hash_map_create(arena, budget, global_count) orelse {
+        return None
+    }
+    let mut globals_state = globals
+    index = 0
+    while index < global_count {
+        globals_state.arena = account_island_string(
+            globals_state.arena,
+            budget,
+            byte_len(atoms.global_sym_map.iter_get(index).key),
+        ) orelse {
+            return None
+        }
+        globals_state = account_island_hash_map_insert(
+            globals_state,
+            budget,
+            map_entry_stride,
+            map_entry_alignment,
+        ) orelse {
+            return None
+        }
+        index += 1
+    }
+    arena = globals_state.arena
+
+    arena = account_island_vec(
+        arena,
+        budget,
+        function_count,
+        sizeof[CompiledFunc](),
+        alignof[CompiledFunc](),
+    ) orelse {
+        return None
+    }
+    index = 0
+    while index < function_count {
+        let function = module.funcs.iter_get(index)
+        arena = account_island_vec(
+            arena,
+            budget,
+            function.code.len(),
+            sizeof[Instr](),
+            alignof[Instr](),
+        ) orelse {
+            return None
+        }
+        arena = account_island_vec(
+            arena,
+            budget,
+            function.upvals.len(),
+            sizeof[UpvalDesc](),
+            alignof[UpvalDesc](),
+        ) orelse {
+            return None
+        }
+        index += 1
+    }
+
+    arena = account_island_string(arena, budget, byte_len(module.name)) orelse {
+        return None
+    }
+    arena = account_island_vec(
+        arena,
+        budget,
+        atoms.ascii_flags.len(),
+        sizeof[u8](),
+        alignof[u8](),
+    ) orelse {
+        return None
+    }
+    arena = account_island_vec(
+        arena,
+        budget,
+        constant_count,
+        sizeof[ScriptValue](),
+        alignof[ScriptValue](),
+    ) orelse {
+        return None
+    }
+    arena = account_island_vec(
+        arena,
+        budget,
+        import_count,
+        sizeof[ImportBinding](),
+        alignof[ImportBinding](),
+    ) orelse {
+        return None
+    }
+    arena = account_island_vec(
+        arena,
+        budget,
+        export_count,
+        sizeof[ExportBinding](),
+        alignof[ExportBinding](),
+    ) orelse {
+        return None
+    }
+    arena = account_island_vec(
+        arena,
+        budget,
+        line_count,
+        sizeof[i64](),
+        alignof[i64](),
+    ) orelse {
+        return None
+    }
+    return Some(arena)
+}
+
+fn module_fits_island_budget(budget_bytes: i64, module: ScriptModule) -> bool {
+    let budget = if budget_bytes > 0 {
+        budget_bytes
+    } else {
+        ISLAND_DEFAULT_BUDGET
+    }
+    let usage = IslandArenaUsage {
+        used: ISLAND_ARENA_START,
+        chunk_used: ISLAND_ARENA_START,
+    }
+    return match account_island_module_copy(usage, budget, module) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
 fn publish_verified_module(
     island_budget: i64,
     module: ScriptModule,
     limits: VerifierLimits,
 ) -> Result[FrozenIsland[ScriptModule], PrecompileError] {
     let _ = try verify_runtime_module_with_limits(module, limits)
-    let result = isolate(|| -> Result[FrozenIsland[ScriptModule], PrecompileError] {
-        if !module_fits_island_budget(island_budget, module) {
-            return Err(PrecompileError.OutOfMemory("publishing verified module"))
-        }
-        return Ok(freeze_module(island_budget, module))
+    if !module_fits_island_budget(island_budget, module) {
+        return Err(PrecompileError.OutOfMemory("publishing verified module"))
+    }
+    let frozen = isolate(|| -> FrozenIsland[ScriptModule] {
+        return freeze_module(island_budget, module)
     }) catch |_| {
         return Err(PrecompileError.OutOfMemory("publishing verified module"))
     }
-    return move result
+    return Ok(move frozen)
 }
 
 pub fn verify_artifact_with_limits(

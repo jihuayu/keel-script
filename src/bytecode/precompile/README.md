@@ -13,9 +13,10 @@ module in a canonical KPB1 artifact, verifies it, and publishes a deep-copied
    `verify_script_module_with_limits`.
 4. `encode_artifact` writes the complete module as KPB1.
 5. Loading validates the KPB1 header and directory, decodes every section,
-   verifies the decoded module again, and measures the deep copy in a scratch
-   arena before creating the island. An undersized budget returns
-   `PrecompileError.OutOfMemory` through normal control flow.
+   verifies the decoded module again, and accounts for the island's deep copy
+   from the module tables without allocating or copying. An undersized budget
+   returns `PrecompileError.OutOfMemory` through normal control flow before the
+   island is created.
 
 There is no public module-to-island function. Publication always re-verifies a
 decoded artifact immediately before the freeze operation.
