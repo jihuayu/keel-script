@@ -870,8 +870,8 @@ function normalizePath(text, runRoot) {
   return text.split(runRoot).join("<temp>");
 }
 
-function findWorkerProjectRoot(sourcePath) {
-  let current = path.dirname(sourcePath);
+function findWorkerProjectRoot(sourceDirectory) {
+  let current = sourceDirectory;
   while (true) {
     if (
       fs.existsSync(path.join(current, "keel.mod")) ||
@@ -886,17 +886,18 @@ function findWorkerProjectRoot(sourcePath) {
 }
 
 function buildSourceWorker(options) {
-  const projectRoot = findWorkerProjectRoot(options.workerSource);
-  if (projectRoot === "") {
-    fail(`cannot locate a Keel project for worker source: ${options.workerSource}`);
-  }
+  const sourcePath = fs.realpathSync(options.workerSource);
+  const sourceDirectory = fs.statSync(sourcePath).isDirectory()
+    ? sourcePath
+    : path.dirname(sourcePath);
+  const projectRoot = findWorkerProjectRoot(sourceDirectory);
   const buildDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-vm-worker-"));
   const binary = path.join(buildDir, "worker");
   const completed = spawnSync(
     options.engine,
     ["build", options.workerSource, "-o", binary],
     {
-      cwd: projectRoot,
+      cwd: projectRoot || sourceDirectory,
       env: {
         ...process.env,
         KEEL_SANITIZE_MEM: options.sanitizer === "mem" ? "1" : "",
@@ -935,14 +936,17 @@ function prepareWorkerRuntime(options) {
 }
 
 function workerProvenance(options, runtime) {
+  let sourceFingerprint = null;
+  if (runtime.mode === "source") {
+    sourceFingerprint = runtime.projectRoot
+      ? sourceProjectFingerprint(runtime.projectRoot)
+      : fileSha256(options.workerSource);
+  }
   return {
     mode: runtime.mode,
     sanitizer: options.sanitizer,
     sha256: fileSha256(runtime.path),
-    sourceFingerprint:
-      runtime.mode === "source"
-        ? sourceProjectFingerprint(runtime.projectRoot)
-        : null,
+    sourceFingerprint,
   };
 }
 
