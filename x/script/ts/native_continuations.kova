@@ -11,6 +11,7 @@ import x.script.{
     NativeStep, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
 }
 import std.collections.{Vec}
+import std.internal.rt.{kovar_str_byte_len}
 
 struct ArrayCallbackState {
     index: i64,
@@ -162,6 +163,127 @@ fn start_array_callback(vm: RegisterVm, bid: i64, receiver: ScriptValue, args: V
     }
 }
 
+struct SortCursor {
+    index: i64,
+    scan: i64,
+    key: ScriptValue,
+    transferred: bool,
+}
+
+struct ArraySort {
+    receiver: ScriptValue,
+    comparator: ScriptValue,
+    work: Vec[ScriptValue],
+    cursor: Vec[SortCursor],
+    in_place: bool,
+}
+
+impl ArraySort {
+    fn apply_comparison(self, mut cursor: SortCursor, order: f64) -> SortCursor {
+        if order > 0.0 {
+            let _ = self.work.set(cursor.scan + 1, self.work.iter_get(cursor.scan))
+            cursor.scan -= 1
+        } else {
+            let _ = self.work.set(cursor.scan + 1, cursor.key)
+            cursor.index += 1
+            cursor.scan = cursor.index - 1
+            cursor.key = self.work.get(cursor.index) orelse ScriptValue.undefined()
+        }
+        return cursor
+    }
+
+    fn next(self, vm: RegisterVm, mut cursor: SortCursor) -> Result[NativeStep, ScriptError] {
+        while cursor.index < self.work.len() {
+            try vm.realm.charge_work(1)
+            if cursor.scan < 0 || cursor.key.is_undefined() {
+                cursor = self.apply_comparison(cursor, 0.0)
+                continue
+            }
+            let left = self.work.iter_get(cursor.scan)
+            if left.is_undefined() {
+                cursor = self.apply_comparison(cursor, 1.0)
+                continue
+            }
+            if !self.comparator.is_undefined() {
+                let args = Vec[ScriptValue].with_capacity(2)
+                args.push(left)
+                args.push(cursor.key)
+                let _ = self.cursor.set(0, cursor)
+                return Ok(NativeStep.Invoke(NativeOperation.Call(NativeCallback {
+                    callee: self.comparator, receiver: ScriptValue.undefined(), args: args,
+                })))
+            }
+            let lhs = try vm.lang.to_string_val(vm, left)
+            let rhs = try vm.lang.to_string_val(vm, cursor.key)
+            let left_bytes = unsafe { kovar_str_byte_len(lhs) }
+            let right_bytes = unsafe { kovar_str_byte_len(rhs) }
+            try vm.realm.charge_work(if left_bytes < right_bytes { left_bytes } else { right_bytes })
+            cursor = self.apply_comparison(cursor, compare_strings_lex(lhs, rhs) as f64)
+        }
+        let result = if self.in_place { self.receiver } else { ScriptValue.from_object(try vm.realm.alloc_array(0)) }
+        let mut obj = vm.realm.objects.iter_get(result.obj_id() as i64)
+        try require_array_writable(obj.flags)
+        let previous = obj.elements
+        previous.destroy()
+        obj.elements = self.work
+        vm.realm.update_object(result.obj_id(), obj)
+        cursor.transferred = true
+        let _ = self.cursor.set(0, cursor)
+        return Ok(NativeStep.Done(result))
+    }
+}
+
+impl NativeContinuation for ArraySort {
+    pub fn pin(self, roots: Vec[ScriptValue]) -> void {
+        roots.push(self.receiver)
+        roots.push(self.comparator)
+        roots.extend(self.work)
+    }
+
+    pub fn resume(self, vm: RegisterVm, result: NativeCallbackResult) -> Result[NativeStep, ScriptError] {
+        let saved = self.cursor.iter_get(0)
+        let value = match result {
+            NativeCallbackResult.Value(value) => value,
+            NativeCallbackResult.Error(err) => { return Err(err) },
+        }
+        if saved.scan == saved.index {
+            let mut first = saved
+            first.scan -= 1
+            return self.next(vm, first)
+        }
+        return self.next(vm, self.apply_comparison(saved, try js_to_number(vm, value)))
+    }
+
+    pub fn destroy(self) -> void {
+        let cursor = self.cursor
+        if !cursor.iter_get(0).transferred {
+            let work = self.work
+            work.destroy()
+        }
+        cursor.destroy()
+    }
+}
+
+fn start_array_sort(vm: RegisterVm, bid: i64, receiver: ScriptValue, comparator: ScriptValue) -> Result[NativeStart, ScriptError] {
+    if !receiver.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Array method called on non-object"))
+    }
+    let obj = vm.realm.objects.iter_get(receiver.obj_id() as i64)
+    let in_place = bid == BI_ARR_SORT
+    if in_place { try require_array_writable(obj.flags) }
+    if !comparator.is_undefined() && !is_callable_obj(vm.realm, comparator) {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Array sort comparator must be callable"))
+    }
+    try vm.realm.charge_work(obj.elements.len())
+    let work = obj.elements.clone()
+    let cursor = Vec[SortCursor].with_capacity(1)
+    cursor.push(SortCursor { index: 1, scan: 1, key: work.get(1) orelse ScriptValue.undefined(), transferred: false })
+    let job: dyn NativeContinuation = ArraySort {
+        receiver: receiver, comparator: comparator, work: work, cursor: cursor, in_place: in_place,
+    }
+    return Ok(NativeStart.Begin(job))
+}
+
 struct PromiseCallback {
     bid: i64,
     promise: ScriptValue,
@@ -248,6 +370,9 @@ pub fn ts_native_continuation(vm: RegisterVm, nf: NativeFnCell, recv: ScriptValu
     if bid == BI_PROMISE_CTOR || (!construct && (bid == BI_PROMISE_TRY || bid == BI_PROMISE_THENABLE_JOB ||
         bid == BI_PROMISE_FINALLY_OK_FN || bid == BI_PROMISE_FINALLY_ERR_FN)) {
         return Ok(Some(try start_promise_callback(vm, bid, nf.aux_val, args)))
+    }
+    if !construct && (bid == BI_ARR_SORT || bid == BI_ARR_TO_SORTED) {
+        return Ok(Some(try start_array_sort(vm, bid, recv, arg_at(args, 0))))
     }
     if !construct && ((bid >= BI_ARR_FOR_EACH && bid <= BI_ARR_FIND_LAST_INDEX) || bid == BI_ARR_FLAT_MAP) {
         return Ok(Some(try start_array_callback(vm, bid, recv, args)))

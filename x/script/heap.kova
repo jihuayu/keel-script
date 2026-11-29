@@ -99,6 +99,7 @@ pub const CNT_COUNT: i64 = 32
 
 const DEFAULT_MAX_STRING_BYTES: i64 = 4 * 1024 * 1024
 const DEFAULT_MAX_TOTAL_BUFFER_BYTES: i64 = 8 * 1024 * 1024
+const MAX_ARRAY_ELEMENT_BYTES: i64 = 8 * 1024 * 1024
 
 pub struct ExternalResourceTag {}
 
@@ -593,7 +594,36 @@ impl Realm {
         return self.alloc_object_with_proto(self.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
     }
 
+    pub fn check_array_storage(self, length: i64) -> Result[void, ScriptError] {
+        let bytes = length.checked_mul(sizeof[ScriptValue]()) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid array length"))
+        }
+        if bytes < 0 || bytes > MAX_ARRAY_ELEMENT_BYTES {
+            return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "Array element storage limit exceeded"))
+        }
+        return self.reserve_arena_bytes(bytes)
+    }
+
+    pub fn resize_array_elements(self, elements: Vec[ScriptValue], length: i64) -> Result[void, ScriptError] {
+        let old = elements.len()
+        if length < old {
+            try self.charge_work(1 + (old - length) / 16)
+            while elements.len() > length { let _ = elements.pop() }
+        } else if length > old {
+            try self.check_array_storage(length)
+            try self.charge_work(1 + (length - old) / 16)
+            if length > elements.capacity() {
+                let capacity = if length > elements.capacity() * 2 { length } else { elements.capacity() * 2 }
+                try self.check_array_storage(capacity)
+                elements.reserve(length)
+            }
+            while elements.len() < length { elements.push(ScriptValue.undefined()) }
+        }
+        return Ok(void)
+    }
+
     pub fn alloc_array(self, cap: i64) -> Result[u32, ScriptError] {
+        try self.check_array_storage(cap)
         let id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ARRAY), EXOTIC_ARRAY, 0)
         if cap > 0 {
             self.objects.iter_get(id as i64).elements.reserve(cap)

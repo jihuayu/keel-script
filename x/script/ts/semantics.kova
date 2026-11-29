@@ -36,7 +36,7 @@ import x.script.{
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
     ClosureCell, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, NativeStart, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
-    is_symbol_prop_key, parse_array_index, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
+    byte_at_known, is_symbol_prop_key, parse_array_index, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
     utf16_prefix_byte_len, utf16_slice, utf16_to_well_formed,
 }
@@ -507,12 +507,7 @@ impl LangSemantics for TsSemantics {
             if new_len < 0 {
                 return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid array length"))
             }
-            while obj.elements.len() > new_len {
-                let _ = obj.elements.pop()
-            }
-            while obj.elements.len() < new_len {
-                obj.elements.push(ScriptValue.undefined())
-            }
+            try vm.realm.resize_array_elements(obj.elements, new_len)
             vm.realm.update_object(oid, obj)
             return Ok(void)
         }
@@ -522,9 +517,7 @@ impl LangSemantics for TsSemantics {
             if idx >= 0 {
                 if obj.exotic_kind == EXOTIC_ARRAY {
                     try require_array_writable(obj.flags)
-                    while obj.elements.len() <= idx {
-                        obj.elements.push(ScriptValue.undefined())
-                    }
+                    if obj.elements.len() <= idx { try vm.realm.resize_array_elements(obj.elements, idx + 1) }
                     let _ = obj.elements.set(idx, val)
                     vm.realm.update_object(oid, obj)
                     return Ok(void)
@@ -619,9 +612,7 @@ impl LangSemantics for TsSemantics {
             let i = index.payload
             if obj.exotic_kind == EXOTIC_ARRAY {
                 try require_array_writable(obj.flags)
-                while obj.elements.len() <= i {
-                    obj.elements.push(ScriptValue.undefined())
-                }
+                if obj.elements.len() <= i { try vm.realm.resize_array_elements(obj.elements, i + 1) }
                 let _ = obj.elements.set(i, val)
                 vm.realm.update_object(oid, obj)
                 return Ok(void)
@@ -784,16 +775,8 @@ impl LangSemantics for TsSemantics {
             if args.len() == 1 && arg_at(args, 0).is_number() {
                 let len = arg_at(args, 0).as_f64() as i64
                 if len < 0 { return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid array length")) }
-                let array_bytes = len.checked_mul(16) orelse {
-                    return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid array length"))
-                }
-                try vm.realm.reserve_arena_bytes(array_bytes)
-                try vm.realm.charge_work(1 + len / 64)
                 let aid = try vm.realm.alloc_array(len)
-                let mut aobj = vm.realm.objects.iter_get(aid as i64)
-                let mut i = 0
-                while i < len { aobj.elements.push(ScriptValue.undefined()); i += 1 }
-                vm.realm.update_object(aid, aobj)
+                try vm.realm.resize_array_elements(vm.realm.objects.iter_get(aid as i64).elements, len)
                 return Ok(ScriptValue.from_object(aid))
             }
             let aid = try vm.realm.alloc_array(args.len())
@@ -1063,8 +1046,8 @@ fn compare_strings_lex(a: String, b: String) -> i64 {
     let min_l = if alen < blen { alen } else { blen }
     let mut i = 0
     while i < min_l {
-        let ba = unsafe { kovar_str_byte_at(a, i) }
-        let bb = unsafe { kovar_str_byte_at(b, i) }
+        let ba = byte_at_known(a, alen, i)
+        let bb = byte_at_known(b, blen, i)
         if ba != bb {
             return if ba < bb { -1 } else { 1 }
         }
@@ -1828,67 +1811,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
         return Ok(ScriptValue.from_object(out_id))
     }
     if bid == BI_ARR_SORT || bid == BI_ARR_TO_SORTED {
-        let cmp_fn = arg_at(args, 0)
-        let has_cmp = !cmp_fn.is_undefined()
-        if has_cmp && !is_callable_obj(vm.realm, cmp_fn) {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Array sort comparator must be callable"))
-        }
-        try vm.realm.charge_work(len)
-        let work = obj.elements.clone()
-        errdefer work.destroy()
-        // Insertion sort so custom JS comparator functions can execute VM bytecode and propagate exceptions!
-        let mut i = 1
-        while i < work.len() {
-            let key_v = work.iter_get(i)
-            let mut j = i - 1
-            while j >= 0 {
-                try vm.realm.charge_work(1)
-                let left_v = work.iter_get(j)
-                let order = if key_v.is_undefined() {
-                    0.0
-                } else if left_v.is_undefined() {
-                    1.0
-                } else if has_cmp {
-                    let cargs = Vec[ScriptValue].with_capacity(2)
-                    defer cargs.destroy()
-                    cargs.push(left_v)
-                    cargs.push(key_v)
-                    let value = try vm.call_value(cmp_fn, ScriptValue.undefined(), cargs)
-                    try js_to_number(vm, value)
-                } else {
-                    let ls = try sem.to_string_val(vm, left_v)
-                    let rs = try sem.to_string_val(vm, key_v)
-                    let left_bytes = unsafe { kovar_str_byte_len(ls) }
-                    let right_bytes = unsafe { kovar_str_byte_len(rs) }
-                    try vm.realm.charge_work(if left_bytes < right_bytes { left_bytes } else { right_bytes })
-                    compare_strings_lex(ls, rs) as f64
-                }
-                if order > 0.0 {
-                    let _ = work.set(j + 1, left_v)
-                    j -= 1
-                } else {
-                    break
-                }
-            }
-            let _ = work.set(j + 1, key_v)
-            i += 1
-        }
-        if bid == BI_ARR_SORT {
-            let mut cur_obj = vm.realm.objects.iter_get(oid as i64)
-            try require_array_writable(cur_obj.flags)
-            let old = cur_obj.elements
-            old.destroy()
-            cur_obj.elements = work
-            vm.realm.update_object(oid, cur_obj)
-            return Ok(this_val)
-        }
-        let out_id = try vm.realm.alloc_array(0)
-        let mut o = vm.realm.objects.iter_get(out_id as i64)
-        let eold = o.elements
-        eold.destroy()
-        o.elements = work
-        vm.realm.update_object(out_id, o)
-        return Ok(ScriptValue.from_object(out_id))
+        return vm.run_native(try start_array_sort(vm, bid, this_val, arg_at(args, 0)))
     }
     if bid == BI_ARR_FILL {
         let fill_v = arg_at(args, 0)
