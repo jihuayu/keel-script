@@ -9,6 +9,7 @@ import opcode
 import shape
 import value
 import std.collections.{Handle, HashMap, TaggedSlotMap, Vec}
+import std.internal.rt.{kovar_str_byte_len}
 import std.mem.{ArenaMgr}
 import std.task.{is_canceled}
 
@@ -91,7 +92,13 @@ pub const CNT_PROTO_REGEXP: i64 = 25
 pub const CNT_INTRINSIC_PROMISE_RESOLVE: i64 = 26
 pub const CNT_INTRINSIC_PROMISE_ADOPT: i64 = 27
 pub const CNT_ARENA_BUDGET_BYTES: i64 = 28
-pub const CNT_COUNT: i64 = 29
+const CNT_MAX_STRING_BYTES: i64 = 29
+const CNT_MAX_TOTAL_BUFFER_BYTES: i64 = 30
+const CNT_BUFFER_BYTES: i64 = 31
+pub const CNT_COUNT: i64 = 32
+
+const DEFAULT_MAX_STRING_BYTES: i64 = 4 * 1024 * 1024
+const DEFAULT_MAX_TOTAL_BUFFER_BYTES: i64 = 8 * 1024 * 1024
 
 pub struct ExternalResourceTag {}
 
@@ -414,6 +421,9 @@ impl Realm {
         let _ = counters.set(CNT_MAX_DEPTH, limits.max_call_depth)
         let _ = counters.set(CNT_MAX_OBJECTS, limits.max_objects)
         let _ = counters.set(CNT_ARENA_BUDGET_BYTES, 0)
+        let _ = counters.set(CNT_MAX_STRING_BYTES, DEFAULT_MAX_STRING_BYTES)
+        let _ = counters.set(CNT_MAX_TOTAL_BUFFER_BYTES, DEFAULT_MAX_TOTAL_BUFFER_BYTES)
+        let _ = counters.set(CNT_BUFFER_BYTES, 0)
         return Realm {
             atoms: AtomTable.create(),
             shapes: ShapeTable.create(),
@@ -495,6 +505,30 @@ impl Realm {
     pub fn configure_arena_budget(mut self, arena: ArenaMgr, budget_bytes: i64) -> void {
         self.arena = Some(arena)
         self.set_counter(CNT_ARENA_BUDGET_BYTES, if budget_bytes > 0 { budget_bytes } else { 0 })
+    }
+
+    pub fn set_byte_limits(self, max_string_bytes: i64, max_total_buffer_bytes: i64) -> void {
+        self.set_counter(CNT_MAX_STRING_BYTES, if max_string_bytes < 0 { 0 } else { max_string_bytes })
+        self.set_counter(CNT_MAX_TOTAL_BUFFER_BYTES, if max_total_buffer_bytes < 0 { 0 } else { max_total_buffer_bytes })
+    }
+
+    pub fn reserve_string_bytes(self, bytes: i64) -> Result[void, ScriptError] {
+        try self.reserve_arena_bytes(bytes)
+        if bytes < 0 || bytes > self.counter(CNT_MAX_STRING_BYTES) {
+            return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "maximum string byte length exceeded"))
+        }
+        return Ok(void)
+    }
+
+    pub fn check_buffer_growth(self, added: i64) -> Result[void, ScriptError] {
+        if added > self.counter(CNT_MAX_TOTAL_BUFFER_BYTES) - self.counter(CNT_BUFFER_BYTES) {
+            return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "total ArrayBuffer byte limit exceeded"))
+        }
+        return Ok(void)
+    }
+
+    pub fn account_buffer_bytes(self, delta: i64) -> void {
+        self.set_counter(CNT_BUFFER_BYTES, self.counter(CNT_BUFFER_BYTES) + delta)
     }
 
     // Large builtins reserve their result before allocating. String arena
@@ -728,6 +762,12 @@ impl Realm {
     pub fn register_module_owned(self, module: ScriptModule, owns: bool) -> Result[u32, ScriptError] {
         errdefer { if owns { module.destroy() } }
         let idx = self.modules.len() as u32
+        let mut atom_index = 0
+        while atom_index < module.atoms.strings.len() {
+            let atom_text = module.atoms.strings.iter_get(atom_index)
+            try self.reserve_string_bytes(unsafe { kovar_str_byte_len(atom_text) })
+            atom_index += 1
+        }
         let exports_obj = try self.alloc_object_with_proto(-1, EXOTIC_MODULE_NAMESPACE, idx)
         let remap = Vec[u32].with_capacity(module.atoms.strings.len())
         let mut i = 0
@@ -1026,6 +1066,15 @@ impl Realm {
                     obj.gc_mark = 0
                     let _ = self.objects.set(i, obj)
                 } else {
+                    if obj.exotic_kind == EXOTIC_ARRAY_BUFFER {
+                        let mut buffer = self.buffers.iter_get(obj.exotic_idx as i64)
+                        let old = buffer.bytes
+                        self.account_buffer_bytes(-old.capacity())
+                        old.destroy()
+                        buffer.bytes = Vec[u8].new()
+                        buffer.detached = true
+                        let _ = self.buffers.set(obj.exotic_idx as i64, buffer)
+                    }
                     if obj.exotic_kind == EXOTIC_PROMISE {
                         let mut promise = self.promises.iter_get(obj.exotic_idx as i64)
                         promise.result = ScriptValue.undefined()

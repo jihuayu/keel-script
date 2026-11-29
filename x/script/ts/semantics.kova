@@ -315,7 +315,7 @@ impl LangSemantics for TsSemantics {
                 let ls = try self.to_string_val(vm, lp)
                 let rs = try self.to_string_val(vm, rp)
                 let result_bytes = unsafe { kovar_str_byte_len(ls) + kovar_str_byte_len(rs) }
-                try vm.realm.reserve_arena_bytes(result_bytes)
+                try vm.realm.reserve_string_bytes(result_bytes)
                 try vm.realm.charge_work(1 + result_bytes / 4096)
                 return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ls ++ rs)))
             }
@@ -1961,6 +1961,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
         if has_cmp && !is_callable_obj(vm.realm, cmp_fn) {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Array sort comparator must be callable"))
         }
+        try vm.realm.charge_work(len)
         let work = obj.elements.clone()
         errdefer work.destroy()
         // Insertion sort so custom JS comparator functions can execute VM bytecode and propagate exceptions!
@@ -1969,6 +1970,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
             let key_v = work.iter_get(i)
             let mut j = i - 1
             while j >= 0 {
+                try vm.realm.charge_work(1)
                 let left_v = work.iter_get(j)
                 let order = if key_v.is_undefined() {
                     0.0
@@ -1984,6 +1986,9 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
                 } else {
                     let ls = try sem.to_string_val(vm, left_v)
                     let rs = try sem.to_string_val(vm, key_v)
+                    let left_bytes = unsafe { kovar_str_byte_len(ls) }
+                    let right_bytes = unsafe { kovar_str_byte_len(rs) }
+                    try vm.realm.charge_work(if left_bytes < right_bytes { left_bytes } else { right_bytes })
                     compare_strings_lex(ls, rs) as f64
                 }
                 if order > 0.0 {
@@ -2454,12 +2459,16 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let result_bytes = s_bytes.checked_mul(cnt) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
-        try vm.realm.reserve_arena_bytes(result_bytes)
-        try vm.realm.charge_work(cnt)
+        try vm.realm.reserve_string_bytes(result_bytes)
+        try vm.realm.charge_work(cnt + result_bytes / 16)
         let buf = unsafe { kovar_buf_new() }
         defer { unsafe { kovar_buf_free(buf) } }
         let mut i = 0
-        while i < cnt { unsafe { kovar_buf_push_str(buf, s) }; i += 1 }
+        while i < cnt {
+            if (i & 255) == 0 { try vm.realm.poll_interrupt() }
+            unsafe { kovar_buf_push_str(buf, s) }
+            i += 1
+        }
         return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
     }
     if bid == BI_STR_PAD_START || bid == BI_STR_PAD_END {
@@ -2481,13 +2490,14 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let result_bytes = fill_bytes.checked_add(unsafe { kovar_str_byte_len(s) }) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
-        try vm.realm.reserve_arena_bytes(result_bytes)
+        try vm.realm.reserve_string_bytes(result_bytes)
         try vm.realm.charge_work(1 + result_bytes / 16)
         let buf = unsafe { kovar_buf_new() }
         defer { unsafe { kovar_buf_free(buf) } }
         if bid == BI_STR_PAD_END { unsafe { kovar_buf_push_str(buf, s) } }
         let mut cycle = 0
         while cycle < full_cycles {
+            if (cycle & 255) == 0 { try vm.realm.poll_interrupt() }
             unsafe { kovar_buf_push_str(buf, pad_s) }
             cycle += 1
         }
@@ -2535,37 +2545,7 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
     if bid == BI_STR_REPLACE || bid == BI_STR_REPLACE_ALL {
         let search = try sem.to_string_val(vm, arg_at(args, 0))
         let rep = try sem.to_string_val(vm, arg_at(args, 1))
-        let slen = unsafe { kovar_str_byte_len(s) }
-        let nlen = unsafe { kovar_str_byte_len(search) }
-        if nlen == 0 {
-            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(rep ++ s)))
-        }
-        if bid == BI_STR_REPLACE {
-            if let Some(off) = find_byte_offset(s, search, 0) {
-                let out = byte_slice_raw(s, 0, off) ++ rep ++ byte_slice_raw(s, off + nlen, slen)
-                return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
-            }
-            return Ok(ScriptValue.from_atom(sid))
-        }
-        let buf = unsafe { kovar_buf_new() }
-        defer { unsafe { kovar_buf_free(buf) } }
-        let mut cur = 0
-        while cur <= slen {
-            match find_byte_offset(s, search, cur) {
-                Some(off) => {
-                    unsafe {
-                        kovar_buf_push_str(buf, byte_slice_raw(s, cur, off))
-                        kovar_buf_push_str(buf, rep)
-                    }
-                    cur = off + nlen
-                },
-                None => {
-                    unsafe { kovar_buf_push_str(buf, byte_slice_raw(s, cur, slen)) }
-                    break
-                },
-            }
-        }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
+        return replace_string(vm, sid, s, search, rep, bid == BI_STR_REPLACE_ALL)
     }
     if bid == BI_STR_MATCH {
         let a0 = arg_at(args, 0)
@@ -2578,6 +2558,63 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         return exec_regexp_value(vm, BI_REGEXP_EXEC, ScriptValue.undefined(), RegExpCell { pattern: pattern, flags: "" }, s, false)
     }
     return Ok(ScriptValue.undefined())
+}
+
+fn replace_string(vm: RegisterVm, sid: u32, text: String, needle: String, replacement: String, all: bool) -> Result[ScriptValue, ScriptError] {
+    let length = unsafe { kovar_str_byte_len(text) }
+    let width = unsafe { kovar_str_byte_len(needle) }
+    let replacement_bytes = unsafe { kovar_str_byte_len(replacement) }
+    if width == 0 {
+        try vm.realm.reserve_string_bytes(length + replacement_bytes)
+        try vm.realm.charge_work(1 + length + replacement_bytes)
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(replacement ++ text)))
+    }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
+    let mut copied = 0
+    let mut output_bytes = 0
+    let mut offset = 0
+    let mut scan_work = 0
+    while offset <= length - width {
+        let mut index = 0
+        while index < width {
+            scan_work += 1
+            if scan_work == 256 {
+                try vm.realm.charge_work(scan_work)
+                scan_work = 0
+            }
+            if unsafe { kovar_str_byte_at(text, offset + index) != kovar_str_byte_at(needle, index) } { break }
+            index += 1
+        }
+        if index == width {
+            output_bytes += offset - copied + replacement_bytes
+            try vm.realm.reserve_string_bytes(output_bytes)
+            try vm.realm.charge_work(offset - copied + replacement_bytes)
+            try push_replacement_slice(vm, buf, text, copied, offset)
+            unsafe { kovar_buf_push_str(buf, replacement) }
+            copied = offset + width
+            offset = copied
+            if !all { break }
+        } else {
+            offset += 1
+        }
+    }
+    try vm.realm.charge_work(scan_work)
+    if copied == 0 { return Ok(ScriptValue.from_atom(sid)) }
+    try vm.realm.reserve_string_bytes(output_bytes + length - copied)
+    try vm.realm.charge_work(length - copied)
+    try push_replacement_slice(vm, buf, text, copied, length)
+    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
+}
+
+fn push_replacement_slice(vm: RegisterVm, buf: i64, text: String, start: i64, end: i64) -> Result[void, ScriptError] {
+    let mut index = start
+    while index < end {
+        if (index & 1023) == 0 { try vm.realm.poll_interrupt() }
+        unsafe { kovar_buf_push_byte(buf, kovar_str_byte_at(text, index)) }
+        index += 1
+    }
+    return Ok(void)
 }
 
 fn dispatch_scalar_and_math_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
@@ -3540,19 +3577,14 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
     }
     if bid == BI_AB_RESIZE {
         let new_len = try js_to_index(vm, arg_at(args, 0))
-        let ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
+        let mut ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
         if !ab.resizable || ab.detached {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "ArrayBuffer is not resizable or is detached"))
         }
         if new_len > ab.max_byte_len {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid ArrayBuffer resize length"))
         }
-        if new_len > ab.bytes.len() {
-            try vm.realm.reserve_arena_bytes(new_len - ab.bytes.len())
-            try vm.realm.charge_work(1 + (new_len - ab.bytes.len()) / 4096)
-        }
-        while ab.bytes.len() > new_len { let _ = ab.bytes.pop() }
-        while ab.bytes.len() < new_len { ab.bytes.push(0) }
+        ab.bytes = try resize_buffer_bytes(vm, ab.bytes, new_len)
         let _ = vm.realm.buffers.set(obj.exotic_idx as i64, ab)
         return Ok(ScriptValue.undefined())
     }
@@ -3571,12 +3603,14 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let copy_n = if ab.bytes.len() < target_len { ab.bytes.len() } else { target_len }
         let mut i = 0
         while i < copy_n {
+            if (i & 1023) == 0 { try vm.realm.poll_interrupt() }
             let _ = dst_ab.bytes.set(i, ab.bytes.iter_get(i))
             i += 1
         }
         let previous = ab.bytes
         ab.bytes = Vec[u8].new()
         ab.detached = true
+        vm.realm.account_buffer_bytes(-previous.capacity())
         previous.destroy()
         let _ = vm.realm.buffers.set(obj.exotic_idx as i64, ab)
         return Ok(ScriptValue.from_object(new_buf_id))
@@ -3601,6 +3635,7 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let dst = vm.realm.buffers.iter_get(vm.realm.objects.iter_get(new_id as i64).exotic_idx as i64)
         let mut i = 0
         while i < cnt && s + i < src.bytes.len() {
+            if (i & 1023) == 0 { try vm.realm.poll_interrupt() }
             let _ = dst.bytes.set(i, src.bytes.iter_get(s + i))
             i += 1
         }

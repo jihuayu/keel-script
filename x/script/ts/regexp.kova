@@ -8,7 +8,7 @@ import x.script.{RegisterVm, ScriptErrKind, ScriptError, Utf8Step, byte_slice_ra
 import std.collections.{Vec}
 import std.internal.rt.{kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_str_byte_at, kovar_str_byte_len}
 import std.mem.{ArenaMgr}
-import std.regex.{RegexErr, RxRegex}
+import std.regex.{RegexErr}
 import std.text.{contains}
 
 // The fragment compiler follows std.regex's Thompson construction. ECMAScript
@@ -432,10 +432,6 @@ struct TaggedRegex {
     unicode: bool,
 }
 
-enum PreparedRegex {
-    Standard(RxRegex),
-    Tagged(TaggedRegex),
-}
 
 fn regex_syntax_error() -> ScriptError {
     return ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid or unsupported regular expression")
@@ -504,18 +500,11 @@ fn compile_tagged(source: String, flags: String) -> Result[TaggedRegex, RegexErr
     })
 }
 
-fn prepare_regexp(pattern: String, flags: String, ascii_input: bool) -> Result[PreparedRegex, ScriptError] {
+fn prepare_regexp(pattern: String, flags: String) -> Result[TaggedRegex, ScriptError] {
+    if unsafe { kovar_str_byte_len(pattern) } > RX_MAX_PATTERN_BYTES { return Err(regex_syntax_error()) }
     let backend = try regexp_backend_pattern(pattern)
-    // Use std.regex directly when ECMAScript's additional predicates and
-    // capture bookkeeping do not change its result. Repeated global
-    // searches need the tagged matcher's per-state fuel accounting.
-    if ascii_input && backend != "" && check_is_ascii(backend) && !contains(flags, "g") && !contains(flags, "i") && !contains(flags, "m") && !contains(flags, "s") &&
-        !contains(backend, "(") && !contains(backend, ".") && !contains(backend, "\\s") && !contains(backend, "\\S") &&
-        !contains(backend, "?") && !contains(backend, "[]") {
-        if let Ok(regex) = RxRegex.compile(backend) { return Ok(PreparedRegex.Standard(regex)) }
-    }
     return match compile_tagged(backend, flags) {
-        Ok(regex) => Ok(PreparedRegex.Tagged(regex)),
+        Ok(regex) => Ok(regex),
         Err(_) => Err(regex_syntax_error()),
     }
 }
@@ -523,7 +512,7 @@ fn prepare_regexp(pattern: String, flags: String, ascii_input: bool) -> Result[P
 pub fn validate_regexp_pattern(pattern: String, flags: String) -> Result[void, ScriptError] {
     let scratch = ArenaMgr.create(2 * 1024 * 1024)
     defer scratch.destroy()
-    let checked = with (mem: scratch) { prepare_regexp(pattern, flags, true) }
+    let checked = with (mem: scratch) { prepare_regexp(pattern, flags) }
     return match checked {
         Ok(_) => Ok(void),
         Err(err) => Err(ScriptError.runtime(err.kind, err.name, "" ++ err.message)),
@@ -828,23 +817,11 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
 
 fn find_prepared_regexp(vm: RegisterVm, pattern: String, flags: String, text: String,
     from: i64, sticky: bool, groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
-    let ascii_input = !contains(flags, "g") && check_is_ascii(text)
-    match try prepare_regexp(pattern, flags, ascii_input) {
-        PreparedRegex.Standard(regex) => {
-            defer regex.destroy()
-            if let Some(found) = regex.find_at(text, from >> 1) {
-                if !sticky || (found.start << 1) == from {
-                    return Ok(Some(RegExpMatch { start: found.start << 1, end: found.end << 1, groups: groups }))
-                }
-            }
-            return Ok(None)
-        },
-        PreparedRegex.Tagged(regex) => {
-            let code = regex.code
-            defer code.destroy()
-            return tagged_find(vm, regex, text, from, sticky, groups)
-        },
-    }
+    try vm.realm.charge_work(1 + unsafe { kovar_str_byte_len(pattern) })
+    let regex = try prepare_regexp(pattern, flags)
+    let code = regex.code
+    defer code.destroy()
+    return tagged_find(vm, regex, text, from, sticky, groups)
 }
 
 pub fn exec_regexp_match_first(vm: RegisterVm, pattern: String, flags: String, text: String,

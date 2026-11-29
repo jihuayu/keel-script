@@ -611,20 +611,46 @@ pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[Sc
 // 4. ArrayBuffer, ES2026 Uint8Array (Base64 / Hex), and ES2025 Float16Array
 // ============================================================================
 
+pub fn resize_buffer_bytes(vm: RegisterVm, bytes: Vec[u8], byte_len: i64) -> Result[Vec[u8], ScriptError] {
+    if byte_len == bytes.len() { return Ok(bytes) }
+    if byte_len > bytes.capacity() {
+        try vm.realm.check_buffer_growth(byte_len - bytes.capacity())
+    }
+    try vm.realm.charge_work(1 + byte_len / 16)
+    let out = Vec[u8].try_owned_with_capacity(byte_len) orelse {
+        return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "ArrayBuffer allocation failed"))
+    }
+    errdefer out.destroy()
+    let mut i = 0
+    while i < byte_len {
+        if (i & 1023) == 0 { try vm.realm.poll_interrupt() }
+        out.push(if i < bytes.len() { bytes.iter_get(i) } else { 0 })
+        i += 1
+    }
+    vm.realm.account_buffer_bytes(out.capacity() - bytes.capacity())
+    bytes.destroy()
+    return Ok(out)
+}
+
 pub fn alloc_array_buffer(vm: RegisterVm, byte_len: i64, max_len: i64, resizable: bool) -> Result[u32, ScriptError] {
     if byte_len < 0 || (resizable && max_len < byte_len) {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid ArrayBuffer length"))
     }
-    try vm.realm.reserve_arena_bytes(byte_len)
-    try vm.realm.charge_work(1 + byte_len / 4096)
-    let bidx = vm.realm.buffers.len() as u32
-    let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)
-    let bytes = Vec[u8].with_capacity(byte_len)
+    try vm.realm.check_buffer_growth(byte_len)
+    try vm.realm.charge_work(1 + byte_len / 16)
+    let bytes = Vec[u8].try_owned_with_capacity(byte_len) orelse {
+        return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "ArrayBuffer allocation failed"))
+    }
+    errdefer bytes.destroy()
     let mut i = 0
     while i < byte_len {
+        if (i & 1023) == 0 { try vm.realm.poll_interrupt() }
         bytes.push(0)
         i += 1
     }
+    let bidx = vm.realm.buffers.len() as u32
+    let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)
+    vm.realm.account_buffer_bytes(bytes.capacity())
     vm.realm.buffers.push(ArrayBufferCell {
         bytes: bytes,
         max_byte_len: if resizable { max_len } else { byte_len },
