@@ -63,6 +63,7 @@ struct WaitAsyncState {
 struct WaitAsyncQueueState {
     next_id: i64,
     closing: bool,
+    destroyed: bool,
     refs: i64, // One for the queue owner and one for each live promise.
     active: i64, // Host jobs and suspended observers.
     jobs: Vec[WaitAsyncCompletion],
@@ -86,6 +87,7 @@ impl WaitAsyncMicrotaskQueue {
         state.push(WaitAsyncQueueState {
             next_id: 1,
             closing: false,
+            destroyed: false,
             refs: 1,
             active: 0,
             jobs: Vec[WaitAsyncCompletion].new(),
@@ -103,6 +105,7 @@ impl WaitAsyncMicrotaskQueue {
         with_cancel_shield(CANCEL_SHIELD_MS, || {
             self.gate.lock()
             defer self.gate.unlock()
+            if self.state.index_get(0).destroyed { return }
             self.state.index_get(0).jobs.push(completion)
         },
         )
@@ -112,6 +115,7 @@ impl WaitAsyncMicrotaskQueue {
         return with_cancel_shield(CANCEL_SHIELD_MS, || -> i64 {
             self.gate.lock()
             defer self.gate.unlock()
+            if self.state.index_get(0).destroyed { return 0 }
             return self.state.index_get(0).jobs.len()
         },
         )
@@ -121,6 +125,9 @@ impl WaitAsyncMicrotaskQueue {
         return with_cancel_shield(CANCEL_SHIELD_MS, || -> Vec[WaitAsyncCompletion] {
             self.gate.lock()
             defer self.gate.unlock()
+            if self.state.index_get(0).destroyed {
+                return Vec[WaitAsyncCompletion].new()
+            }
             for index in 0..self.promises.len() {
                 let _ = self.resolve_locked(index)
             }
@@ -137,19 +144,29 @@ impl WaitAsyncMicrotaskQueue {
         with_cancel_shield(CANCEL_SHIELD_MS, || {
             self.gate.lock()
             let mut state = self.state.index_get(0)
+            if state.destroyed {
+                self.gate.unlock()
+                return
+            }
             state.closing = true
+            state.destroyed = true
             let _ = self.state.set(0, state)
             for index in 0..self.promises.len() {
                 let _ = self.abandon_locked(index)
             }
+            let mut state = self.state.index_get(0)
+            let jobs = state.jobs
+            state.jobs = Vec[WaitAsyncCompletion].new()
+            let active = state.active
+            let _ = self.state.set(0, state)
             self.gate.unlock()
 
-            if state.active != 0 {
+            if active != 0 {
                 assert_msg(self.idle.wait_until(0) == Ok(void), "waitAsync queue did not shut down")
             }
             let host = self.host
             host.destroy()
-            state.jobs.destroy()
+            jobs.destroy()
             // A final observer signals idle before releasing the gate.
             self.gate.lock()
             self.release_locked()
@@ -157,12 +174,13 @@ impl WaitAsyncMicrotaskQueue {
         )
     }
 
-    // Consume an owner reference and release the gate. The queue owner
-    // retains its reference until all host jobs and observers have exited.
+    // Consume one shared registry reference and release the gate. The queue
+    // owner retains its reference until all host jobs and observers exit.
     fn release_locked(self) -> void {
         let mut state = self.state.index_get(0)
         state.refs -= 1
         let _ = self.state.set(0, state)
+        let jobs = state.jobs
         self.gate.unlock()
         if state.refs == 0 {
             let idle = self.idle
@@ -171,6 +189,7 @@ impl WaitAsyncMicrotaskQueue {
             let gate = self.gate
             idle.destroy()
             promises.destroy()
+            jobs.destroy()
             state_cell.destroy()
             gate.destroy()
         }

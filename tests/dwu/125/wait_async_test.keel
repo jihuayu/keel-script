@@ -13,6 +13,7 @@ import builtins.atomics.{
     AtomicsValue,
     TypedArrayKind,
     TypedArrayView,
+    WaitAsyncCompletion,
     WaitAsyncMicrotaskQueue,
     WaitAsyncPromise,
     WaitAsyncResult,
@@ -607,6 +608,42 @@ test "pending and settled waitAsync promises outlive their queue" {
     pending.destroy()
     expect_fulfilled(settled.poll(), WaitAsyncValue.Ok, "after queue destroy")
     settled.destroy()
+}
+
+test "queue teardown detaches pending jobs from later drains" {
+    let block = must_block(4)
+    defer { let _ = block.release(1) }
+    let view = view_on_buffer(block.buffer(1), 1)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    let zero = AtomicsValue.integer(0)
+    let promise = must_promise(
+        wait_async(view, 0, zero, AtomicsValue.undefined(), queue), "teardown promise",
+    )
+    queue.enqueue(WaitAsyncCompletion {
+        promise_id: promise.id(),
+        value: WaitAsyncValue.Ok,
+    })
+    assert_eq(queue.len(), 1)
+
+    let drainer = queue
+    queue.destroy()
+    let guard = Vec[WaitAsyncCompletion].with_capacity(8)
+    defer guard.destroy()
+    guard.push(WaitAsyncCompletion {
+        promise_id: -1,
+        value: WaitAsyncValue.NotEqual,
+    })
+    assert_eq(guard.len(), 1)
+    let drained = drainer.drain()
+    defer drained.destroy()
+    assert_eq(drained.len(), 0)
+    assert_eq(drained.capacity(), 0)
+    assert_eq(guard.len(), 1)
+    assert_eq(drainer.len(), 0)
+    assert_msg(promise.await_result() == WaitAsyncStatus.Abandoned, "queue cancels pending work")
+    promise.destroy()
+    assert_eq(block.waiter_count(), 0)
+    assert_eq(block.ref_count(), 1)
 }
 
 test "waitAsync handles sticky task cancellation and keeps it set" {
