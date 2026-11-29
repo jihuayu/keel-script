@@ -57,6 +57,11 @@ struct TraceFrame {
     pc: i64,
 }
 
+struct RejectionDiagnostic {
+    value: ScriptValue,
+    error: ScriptError,
+}
+
 pub struct RegisterVm {
     pub realm: Realm,
     pub lang: dyn LangSemantics,
@@ -64,6 +69,7 @@ pub struct RegisterVm {
     pub open_upvals: Vec[u32],
     pub call_depth: Vec[i64],
     trace_frames: Vec[TraceFrame],
+    rejection_diagnostics: Vec[RejectionDiagnostic],
 }
 
 impl RegisterVm {
@@ -77,6 +83,7 @@ impl RegisterVm {
             open_upvals: Vec[u32].with_capacity(32),
             call_depth: cd,
             trace_frames: Vec[TraceFrame].with_capacity(16),
+            rejection_diagnostics: Vec[RejectionDiagnostic].with_capacity(8),
         }
     }
 
@@ -85,10 +92,12 @@ impl RegisterVm {
         let open_upvals = self.open_upvals
         let call_depth = self.call_depth
         let trace_frames = self.trace_frames
+        let rejection_diagnostics = self.rejection_diagnostics
         reg_stack.destroy()
         open_upvals.destroy()
         call_depth.destroy()
         trace_frames.destroy()
+        rejection_diagnostics.destroy()
     }
 
     fn depth(self) -> i64 {
@@ -270,7 +279,7 @@ impl RegisterVm {
         let evaluation_promise = self.module_dependency_promise(lm)
         if evaluation_promise >= 0 {
             let promise = self.promise_cell(evaluation_promise as u32)
-            if promise.state == PROMISE_REJECTED { return Err(self.error_from_js_val(promise.result)) }
+            if promise.state == PROMISE_REJECTED { return Err(self.error_from_rejection(promise.result)) }
             if promise.state == PROMISE_FULFILLED {
                 return Ok(if lm.cycle_root < 0 || lm.cycle_root == (mod_idx as i64) { promise.result }
                           else { ScriptValue.from_object(lm.exports_obj) })
@@ -387,7 +396,7 @@ impl RegisterVm {
             if evaluation_promise >= 0 {
                 let id = evaluation_promise as u32
                 let promise = self.promise_cell(id)
-                if promise.state == PROMISE_REJECTED { return Err(self.error_from_js_val(promise.result)) }
+                if promise.state == PROMISE_REJECTED { return Err(self.error_from_rejection(promise.result)) }
                 if promise.state == PROMISE_PENDING { pending.push(id) }
             }
             i += 1
@@ -436,7 +445,7 @@ impl RegisterVm {
         let _ = self.realm.modules.set(mod_idx as i64, lm)
         let id = lm.evaluation_promise as u32
         if rejected {
-            self.fail_module(mod_idx, self.error_from_js_val(value))
+            self.fail_module(mod_idx, self.error_from_rejection(value))
             return self.settle_promise(id, false, value)
         }
         if lm.pending_dependencies > 0 { return Ok(void) }
@@ -843,7 +852,9 @@ impl RegisterVm {
                 if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
                     return Err(err)
                 }
+                let remembered = RegisterVm.snapshot_error(err)
                 let js_err = try self.error_to_js_val(err)
+                self.remember_rejection_error(js_err, remembered)
                 try self.settle_promise(promise_id, false, js_err)
             },
         }
@@ -1085,6 +1096,61 @@ impl RegisterVm {
         }
         annotated.stack = prefix ++ "\n" ++ frame_line
         return annotated
+    }
+
+    fn snapshot_error(err: ScriptError) -> ScriptError {
+        return ScriptError {
+            kind: err.kind,
+            name: "" ++ err.name,
+            message: "" ++ err.message,
+            file: "" ++ err.file,
+            line: err.line,
+            col: err.col,
+            stack: "" ++ err.stack,
+            thrown: err.thrown,
+        }
+    }
+
+    fn remember_rejection_error(
+        self,
+        value: ScriptValue,
+        err: ScriptError,
+    ) -> void {
+        let mut index = 0
+        while index < self.rejection_diagnostics.len() {
+            let record = self.rejection_diagnostics.iter_get(index)
+            if record.value.same_value(value) {
+                let _ = self.rejection_diagnostics.set(index, RejectionDiagnostic {
+                    value: value,
+                    error: err,
+                })
+                return
+            }
+            index += 1
+        }
+        self.rejection_diagnostics.push(RejectionDiagnostic {
+            value: value,
+            error: err,
+        })
+    }
+
+    fn rejection_error_for(self, value: ScriptValue) -> Option[ScriptError] {
+        let mut index = self.rejection_diagnostics.len() - 1
+        while index >= 0 {
+            let record = self.rejection_diagnostics.iter_get(index)
+            if record.value.same_value(value) {
+                return Some(record.error)
+            }
+            index -= 1
+        }
+        return None
+    }
+
+    fn error_from_rejection(self, value: ScriptValue) -> ScriptError {
+        if let Some(err) = self.rejection_error_for(value) {
+            return err
+        }
+        return self.error_from_js_val(value)
     }
 
     fn capture_open_upval(self, abs_reg: i64) -> u32 {
@@ -1402,13 +1468,13 @@ impl RegisterVm {
         if let DisposeAfter.CloseIterator(completion) = work.after {
             let preserve_throw = match completion { FrameCompletion.Throw(_) => true, _ => false }
             let checked = if rejected {
-                self.check_iterator_close(Err(self.error_from_js_val(value)), preserve_throw)
+                self.check_iterator_close(Err(self.error_from_rejection(value)), preserve_throw)
             } else {
                 self.check_iterator_close(Ok(Some(value)), preserve_throw)
             }
             if let Err(err) = checked { work.error = Some(err) }
         } else if rejected {
-            work.error = Some(try self.combine_disposal_error(self.error_from_js_val(value), work.error))
+            work.error = Some(try self.combine_disposal_error(self.error_from_rejection(value), work.error))
         }
         return Ok(work)
     }
@@ -1456,7 +1522,7 @@ impl RegisterVm {
                 Err(fatal) => { pending_err = Some(fatal); disposal = None },
             }
         } else if resume_mode == 2 {
-            pending_err = Some(self.error_from_js_val(resume_val))
+            pending_err = Some(self.error_from_rejection(resume_val))
         } else if resume_mode == 1 {
             disposal = Some(self.dispose_before_completion(frame, FrameCompletion.Return(resume_val)))
         }

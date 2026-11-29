@@ -258,6 +258,17 @@ fn test_finally_locations() -> void {
     )
 }
 
+fn test_async_rejection_locations() -> void {
+    let source =
+    "await Promise.resolve(0);\n" ++
+    "throw new Error(\"after-await\");\n"
+    let outcome = check_error_location("<async-module.ts>", source, 2, 1)
+    assert_msg(
+        contains(outcome.stack, "<async-module.ts>:2:1"),
+        "async rejection stack location: " ++ outcome.stack,
+    )
+}
+
 fn test_compile_diagnostics() -> void {
     let source =
     "const café = \"ok\";\n" ++
@@ -391,6 +402,7 @@ fn main() -> i64 {
     test_runtime_locations()
     test_erased_type_locations()
     test_finally_locations()
+    test_async_rejection_locations()
     test_lexer_diagnostics()
     test_compile_diagnostics()
     test_multifile_stacks()
