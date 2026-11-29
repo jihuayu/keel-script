@@ -16,6 +16,7 @@ enum InstructionEffect {
     Jump(i64),
     SetThis(ScriptValue),
     Throw(ScriptError, bool),
+    Fatal(ScriptError),
     Dispose(DisposeWork),
     Invoke(FrameCall),
     Complete(StepSignal),
@@ -30,12 +31,22 @@ impl RegisterVm {
         if (op >= OP_GET_UPVAL && op <= OP_CLOSE_UPVALS) || op == OP_GET_THIS || op == OP_SET_THIS { return self.dispatch_upvars(frame, ins) }
         if op >= OP_NEW_OBJ && op <= OP_ARR_PUSH { return self.dispatch_make_object(frame, ins) }
         if op >= OP_ARR_SPREAD && op <= OP_COPY_DATA_PROPS { return self.dispatch_spread(frame, ins) }
+        return self.dispatch_objects(frame, ins)
+    }
+
+    fn dispatch_objects(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
         if op >= OP_GET_PROP_IC && op <= OP_DEFINE_ACCESSOR { return self.dispatch_properties(frame, ins) }
         if op >= OP_GET_ELEM && op <= OP_DELETE_ELEM { return self.dispatch_elements(frame, ins) }
         if op >= OP_DEF_PRIVATE && op <= OP_HAS_PRIVATE { return self.dispatch_private_slots(frame, ins) }
         if op >= OP_CLOSURE && op <= OP_SET_HOME_OBJ { return self.dispatch_classes(frame, ins) }
         if op >= OP_SUPER_CALL && op <= OP_GET_SUPER_PROP { return self.dispatch_super_ops(frame, ins) }
         if op == OP_REST_ARGS || op == OP_ARR_SLICE_REST { return self.dispatch_rest(frame, ins) }
+        return self.dispatch_extended(frame, ins)
+    }
+
+    fn dispatch_extended(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
         if op >= OP_CALL && op <= OP_CONSTRUCT_SPREAD { return self.dispatch_call(frame, ins) }
         if op == OP_BINARY || op == OP_UNARY { return self.dispatch_operators(frame, ins) }
         if op == OP_PUSH_TRY || op == OP_POP_TRY || (op >= OP_JUMP_UNWIND && op <= OP_PUSH_ITER_CLOSE) { return self.dispatch_try_ops(frame, ins) }

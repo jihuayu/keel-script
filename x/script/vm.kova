@@ -1727,195 +1727,165 @@ impl RegisterVm {
         return Ok(StepSignal.ReturnVal(ScriptValue.undefined()))
     }
 
+    fn unwind_completion(self, frame: ExecFrame, completion: FrameCompletion) -> InstructionEffect {
+        let try_depth = match completion { FrameCompletion.Jump(jump) => jump.try_depth, _ => 0 }
+        if frame.try_stack.len() > try_depth {
+            let handler = frame.try_stack.pop() orelse { return InstructionEffect.Next }
+            if handler.iterator_reg != 65535 {
+                match self.close_iterator_on_unwind(frame, handler, completion) {
+                    Ok(Some(awaited)) => { return InstructionEffect.Complete(self.suspend_iterator_close(frame, completion, awaited)) },
+                    Ok(None) => {},
+                    Err(err) => { return InstructionEffect.Throw(err, false) },
+                }
+            }
+            if handler.finally_pc >= 0 {
+                return InstructionEffect.Jump(self.enter_finally(frame.try_stack, handler, completion))
+            }
+            return InstructionEffect.Dispose(self.dispose_before_completion(frame, completion))
+        }
+        if let FrameCompletion.Jump(jump) = completion {
+            if jump.close_reg != 65535 {
+                self.close_upvals_from(frame.base_reg + (jump.close_reg as i64))
+            }
+            return InstructionEffect.Jump(jump.pc)
+        }
+        if let FrameCompletion.Return(value) = completion {
+            return InstructionEffect.Complete(StepSignal.ReturnVal(value))
+        }
+        return InstructionEffect.Next
+    }
+
+    fn unwind_handler(self, frame: ExecFrame, code: Vec[Instr], handler: TryEntry, mut err: ScriptError) -> InstructionEffect {
+        if handler.iterator_reg != 65535 {
+            let completion = FrameCompletion.Throw(err)
+            match self.close_iterator_on_unwind(frame, handler, completion) {
+                Ok(Some(awaited)) => { return InstructionEffect.Complete(self.suspend_iterator_close(frame, completion, awaited)) },
+                Ok(None) => {},
+                Err(close_err) => { return InstructionEffect.Throw(close_err, false) },
+            }
+        }
+        if handler.catch_pc >= 0 {
+            let value = self.error_to_js_val(err) catch |fatal| { return InstructionEffect.Fatal(fatal) }
+            if handler.finally_pc >= 0 {
+                frame.try_stack.push(TryEntry {
+                    catch_pc: -1,
+                    finally_pc: handler.finally_pc,
+                    catch_reg: 0,
+                    iterator_reg: 65535,
+                    iterator_is_async: false,
+                    dispose_base: handler.dispose_base,
+                    pending: None,
+                })
+            }
+            let _ = self.reg_stack.set(frame.base_reg + (handler.catch_reg as i64), value)
+            return InstructionEffect.Jump(handler.catch_pc)
+        }
+        if handler.finally_pc >= 0 {
+            if err.line == 0 { err = self.annotate_runtime_error(err, frame, code) }
+            return InstructionEffect.Jump(self.enter_finally(frame.try_stack, handler, FrameCompletion.Throw(err)))
+        }
+        return InstructionEffect.Throw(err, err.line != 0)
+    }
+
+    fn unwind_disposal(self, frame: ExecFrame, code: Vec[Instr], mut work: DisposeWork) -> InstructionEffect {
+        if frame.dispose_stack.len() > work.target {
+            let progress = self.dispose_to(frame.dispose_stack, work) catch |fatal| {
+                return InstructionEffect.Fatal(fatal)
+            }
+            work = progress.work
+            if let Some(awaited) = progress.awaited {
+                return InstructionEffect.Complete(self.suspend_frame(frame, SUSP_AWAIT, awaited, Some(work)))
+            }
+        }
+        return match work.after {
+            DisposeAfter.Continue => match work.error {
+                Some(err) => InstructionEffect.Throw(err, false),
+                None => InstructionEffect.Next,
+            },
+            DisposeAfter.Complete(completion) => match work.error {
+                Some(err) => InstructionEffect.Throw(err, false),
+                None => self.unwind_completion(frame, completion),
+            },
+            DisposeAfter.Handle(handler) => match work.error {
+                Some(err) => self.unwind_handler(frame, code, handler, err),
+                None => InstructionEffect.Next,
+            },
+            DisposeAfter.CloseIterator(completion) => {
+                if let Some(err) = work.error { return InstructionEffect.Throw(err, false) }
+                if let FrameCompletion.Throw(err) = completion { return InstructionEffect.Throw(err, err.line != 0) }
+                InstructionEffect.Dispose(self.dispose_before_completion(frame, completion))
+            },
+            DisposeAfter.Propagate => {
+                let mut err = work.error orelse {
+                    return InstructionEffect.Fatal(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing exception during disposal"))
+                }
+                if err.line == 0 { err = self.annotate_runtime_error(err, frame, code) }
+                InstructionEffect.Fatal(err)
+            },
+        }
+    }
+
+    fn unwind_error(self, frame: ExecFrame, code: Vec[Instr], mut err: ScriptError, annotated: bool) -> InstructionEffect {
+        if err.is_fatal() { return InstructionEffect.Fatal(err) }
+        if !annotated { err = self.annotate_runtime_error(err, frame, code) }
+        if let Some(handler) = frame.try_stack.pop() {
+            return InstructionEffect.Dispose(DisposeWork {
+                target: handler.dispose_base, after: DisposeAfter.Handle(handler), error: Some(err), has_awaited: false,
+            })
+        }
+        return InstructionEffect.Dispose(DisposeWork {
+            target: 0, after: DisposeAfter.Propagate, error: Some(err), has_awaited: false,
+        })
+    }
+
+    fn check_dispatch_tick(self) -> Result[void, ScriptError] {
+        let tick = (self.dispatch_ticks.iter_get(0) + 1) & 255
+        let _ = self.dispatch_ticks.set(0, tick)
+        if tick == 0 { return self.realm.poll_interrupt() }
+        return Ok(void)
+    }
+
+    fn update_frame_this(self, value: ScriptValue) -> void {
+        let root_idx = self.realm.active_frames.len() - 1
+        let mut roots = self.realm.active_frames.iter_get(root_idx)
+        roots.this_val = value
+        let _ = self.realm.active_frames.set(root_idx, roots)
+    }
+
     fn step_frame(self, mut frame: ExecFrame, mut pending_err: Option[ScriptError], mut disposal: Option[DisposeWork]) -> Result[FrameStep, ScriptError] {
-        let lm = self.realm.modules.iter_get(frame.mod_idx as i64)
-        let func = lm.module.funcs.iter_get(frame.func_idx as i64)
-        let code = func.code
-        let base = frame.base_reg
-        let mut pending_err_annotated = false
+        let code = self.realm.modules.iter_get(frame.mod_idx as i64).module.funcs.iter_get(frame.func_idx as i64).code
+        let mut annotated = false
         while true {
-            if let Some(saved_work) = disposal {
-                let mut work = saved_work
+            let mut effect = InstructionEffect.Next
+            if let Some(work) = disposal {
                 disposal = None
-                if frame.dispose_stack.len() > work.target {
-                    match self.dispose_to(frame.dispose_stack, work) {
-                        Ok(progress) => {
-                            work = progress.work
-                            if let Some(awaited) = progress.awaited {
-                                return Ok(FrameStep.Complete(self.suspend_frame(frame, SUSP_AWAIT, awaited, Some(work))))
-                            }
-                        },
-                        Err(fatal) => {
-                            return Err(fatal)
-                        },
-                    }
-                }
-                match work.after {
-                    DisposeAfter.Continue => {
-                        pending_err = work.error
-                        pending_err_annotated = false
-                    },
-                    DisposeAfter.Complete(completion) => {
-                        if let Some(err) = work.error {
-                            pending_err = Some(err)
-                            pending_err_annotated = false
-                        } else {
-                            let try_depth = match completion { FrameCompletion.Jump(jump) => jump.try_depth, _ => 0 }
-                            if frame.try_stack.len() > try_depth {
-                                let handler = frame.try_stack.iter_get(frame.try_stack.len() - 1)
-                                let _ = frame.try_stack.pop()
-                                if handler.iterator_reg != 65535 {
-                                    match self.close_iterator_on_unwind(frame, handler, completion) {
-                                        Ok(Some(awaited)) => {
-                                            return Ok(FrameStep.Complete(self.suspend_iterator_close(frame, completion, awaited)))
-                                        },
-                                        Ok(None) => {},
-                                        Err(err) => {
-                                            pending_err = Some(err)
-                                            pending_err_annotated = false
-                                            continue
-                                        },
-                                    }
-                                }
-                                if handler.finally_pc >= 0 {
-                                    frame.pc = self.enter_finally(frame.try_stack, handler, completion)
-                                } else {
-                                    disposal = Some(self.dispose_before_completion(frame, completion))
-                                    continue
-                                }
-                            } else if let FrameCompletion.Jump(jump) = completion {
-                                if jump.close_reg != 65535 {
-                                    self.close_upvals_from(base + (jump.close_reg as i64))
-                                }
-                                frame.pc = jump.pc
-                            } else if let FrameCompletion.Return(value) = completion {
-                                return Ok(FrameStep.Complete(StepSignal.ReturnVal(value)))
-                            }
-                        }
-                    },
-                    DisposeAfter.Handle(handler) => {
-                        if let Some(mut err) = work.error {
-                            if handler.iterator_reg != 65535 {
-                                let completion = FrameCompletion.Throw(err)
-                                match self.close_iterator_on_unwind(frame, handler, completion) {
-                                    Ok(Some(awaited)) => {
-                                        return Ok(FrameStep.Complete(self.suspend_iterator_close(frame, completion, awaited)))
-                                    },
-                                    Ok(None) => {},
-                                    Err(close_err) => {
-                                        pending_err = Some(close_err)
-                                        pending_err_annotated = false
-                                        continue
-                                    },
-                                }
-                            }
-                            if handler.catch_pc >= 0 {
-                                let js_val = match self.error_to_js_val(err) {
-                                    Ok(value) => value,
-                                    Err(fatal) => {
-                                        return Err(fatal)
-                                    },
-                                }
-                                if handler.finally_pc >= 0 {
-                                    frame.try_stack.push(TryEntry {
-                                        catch_pc: -1,
-                                        finally_pc: handler.finally_pc,
-                                        catch_reg: 0,
-                                        iterator_reg: 65535,
-                                        iterator_is_async: false,
-                                        dispose_base: handler.dispose_base,
-                                        pending: None,
-                                    })
-                                }
-                                let _ = self.reg_stack.set(base + (handler.catch_reg as i64), js_val)
-                                frame.pc = handler.catch_pc
-                            } else if handler.finally_pc >= 0 {
-                                if err.line == 0 {
-                                    err = self.annotate_runtime_error(err, frame, code)
-                                }
-                                frame.pc = self.enter_finally(frame.try_stack, handler, FrameCompletion.Throw(err))
-                            } else {
-                                pending_err = Some(err)
-                                pending_err_annotated = err.line != 0
-                            }
-                        }
-                    },
-                    DisposeAfter.CloseIterator(completion) => {
-                        if let Some(err) = work.error {
-                            pending_err = Some(err)
-                            pending_err_annotated = false
-                        } else if let FrameCompletion.Throw(err) = completion {
-                            pending_err = Some(err)
-                            pending_err_annotated = err.line != 0
-                        } else {
-                            disposal = Some(self.dispose_before_completion(frame, completion))
-                            continue
-                        }
-                    },
-                    DisposeAfter.Propagate => {
-                        let mut final_err = work.error orelse {
-                            return Err(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing exception during disposal"))
-                        }
-                        if final_err.line == 0 {
-                            final_err = self.annotate_runtime_error(final_err, frame, code)
-                        }
-                        return Err(final_err)
-                    },
-                }
-            }
-
-            if let Some(mut err) = pending_err {
+                effect = self.unwind_disposal(frame, code, work)
+            } else if let Some(err) = pending_err {
                 pending_err = None
-                let already_annotated = pending_err_annotated
-                pending_err_annotated = false
-                if err.is_fatal() {
-                    return Err(err)
-                }
-                if !already_annotated {
-                    err = self.annotate_runtime_error(err, frame, code)
-                }
-                if let Some(handler) = frame.try_stack.pop() {
-                    disposal = Some(DisposeWork {
-                        target: handler.dispose_base, after: DisposeAfter.Handle(handler), error: Some(err), has_awaited: false,
-                    })
-                } else {
-                    disposal = Some(DisposeWork { target: 0, after: DisposeAfter.Propagate, error: Some(err), has_awaited: false })
-                }
-                continue
+                effect = self.unwind_error(frame, code, err, annotated)
+            } else if frame.pc >= code.len() {
+                effect = InstructionEffect.Dispose(self.dispose_before_completion(frame, FrameCompletion.Return(ScriptValue.undefined())))
+            } else {
+                try self.check_dispatch_tick()
+                let ins = code.iter_get(frame.pc)
+                frame.pc += 1
+                effect = self.dispatch_instruction(frame, ins)
             }
-
-            if frame.pc >= code.len() {
-                disposal = Some(self.dispose_before_completion(frame, FrameCompletion.Return(ScriptValue.undefined())))
-                continue
-            }
-
-            let tick = (self.dispatch_ticks.iter_get(0) + 1) & 255
-            let _ = self.dispatch_ticks.set(0, tick)
-            if tick == 0 {
-                if let Err(err) = self.realm.poll_interrupt() {
-                    pending_err = Some(err)
-                    continue
-                }
-            }
-            let ins = code.iter_get(frame.pc)
-            frame.pc += 1
-            match self.dispatch_instruction(frame, ins) {
+            match effect {
                 InstructionEffect.Next => {},
                 InstructionEffect.Jump(pc) => { frame.pc = pc },
                 InstructionEffect.SetThis(value) => {
                     frame.this_val = value
-                    let root_idx = self.realm.active_frames.len() - 1
-                    let mut roots = self.realm.active_frames.iter_get(root_idx)
-                    roots.this_val = value
-                    let _ = self.realm.active_frames.set(root_idx, roots)
+                    self.update_frame_this(value)
                 },
-                InstructionEffect.Throw(err, annotated) => {
+                InstructionEffect.Throw(err, is_annotated) => {
                     pending_err = Some(err)
-                    pending_err_annotated = annotated
+                    annotated = is_annotated
                 },
                 InstructionEffect.Dispose(work) => { disposal = Some(work) },
                 InstructionEffect.Invoke(request) => { return Ok(FrameStep.Invoke(frame, request)) },
                 InstructionEffect.Complete(signal) => { return Ok(FrameStep.Complete(signal)) },
+                InstructionEffect.Fatal(err) => { return Err(err) },
             }
         }
         return Ok(FrameStep.Complete(StepSignal.ReturnVal(ScriptValue.undefined())))
