@@ -12,6 +12,7 @@ const HARNESS_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HARNESS_ROOT, "../..");
 const CASE_SCHEMA = "ts-vm-fuzz-case-v1";
 const CORPUS_SCHEMA = "ts-vm-fuzz-corpus-v1";
+const MAX_REPLAY_MANIFEST_BYTES = 1024 * 1024;
 const TARGETS = ["parser", "verifier", "precompile", "vm"];
 const HARD_LIMITS = {
   iterations: 10_000,
@@ -306,6 +307,54 @@ function sha256(data) {
 
 function fileSha256(file) {
   return sha256(fs.readFileSync(file));
+}
+
+function readBoundedRegularFile(file, maximum, label) {
+  let stat;
+  try {
+    stat = fs.lstatSync(file);
+  } catch (error) {
+    fail(`${label} is missing: ${file}: ${error.message}`);
+  }
+  if (!stat.isFile()) {
+    fail(`${label} is not a regular file`);
+  }
+  if (stat.size > maximum) {
+    fail(`${label} exceeds ${maximum} bytes`);
+  }
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd;
+  try {
+    fd = fs.openSync(file, flags);
+  } catch (error) {
+    fail(`cannot open ${label}: ${error.message}`);
+  }
+  try {
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.size !== stat.size) {
+      fail(`${label} changed while opening`);
+    }
+    if (opened.size > maximum) {
+      fail(`${label} exceeds ${maximum} bytes`);
+    }
+    const data = Buffer.alloc(opened.size);
+    let offset = 0;
+    while (offset < data.length) {
+      const read = fs.readSync(fd, data, offset, data.length - offset, null);
+      if (read === 0) break;
+      offset += read;
+    }
+    if (offset !== data.length) {
+      fail(`${label} was truncated while reading`);
+    }
+    const extra = Buffer.alloc(1);
+    if (fs.readSync(fd, extra, 0, 1, null) !== 0) {
+      fail(`${label} changed while reading`);
+    }
+    return data;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function sourceProjectFingerprint(projectRoot) {
@@ -1267,8 +1316,8 @@ function validateReplayManifest(manifest, limits) {
   if (!Number.isSafeInteger(input.bytes) || input.bytes < 0) {
     fail("replay input length is invalid");
   }
-  if (input.bytes > limits.maxBytes) {
-    fail("replay input exceeds the validated maxBytes limit");
+  if (input.bytes > HARD_LIMITS.maxBytes) {
+    fail("replay input exceeds the hard maxBytes limit");
   }
   if (
     typeof input.sha256 !== "string" ||
@@ -1278,7 +1327,7 @@ function validateReplayManifest(manifest, limits) {
   }
 }
 
-function readReplayInput(caseDir, manifest, limits) {
+function readReplayInput(caseDir, manifest, maximum) {
   const inputPath = path.join(caseDir, "input.bin");
   let inputStat;
   try {
@@ -1292,8 +1341,8 @@ function readReplayInput(caseDir, manifest, limits) {
   if (inputStat.size !== manifest.input.bytes) {
     fail("replay input bytes do not match the preserved artifact");
   }
-  if (inputStat.size > limits.maxBytes) {
-    fail(`replay input exceeds the validated maxBytes limit`);
+  if (inputStat.size > maximum) {
+    fail(`replay input exceeds ${maximum} bytes`);
   }
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
   let fd;
@@ -1307,8 +1356,8 @@ function readReplayInput(caseDir, manifest, limits) {
     if (!opened.isFile() || opened.size !== manifest.input.bytes) {
       fail("replay input changed while opening");
     }
-    if (opened.size > limits.maxBytes) {
-      fail("replay input exceeds the validated maxBytes limit");
+    if (opened.size > maximum) {
+      fail(`replay input exceeds ${maximum} bytes`);
     }
     const input = Buffer.alloc(opened.size);
     let offset = 0;
@@ -1335,18 +1384,14 @@ function readReplayInput(caseDir, manifest, limits) {
 
 function readReplay(caseDir) {
   const manifestPath = path.join(caseDir, "manifest.json");
-  let manifestStat;
-  try {
-    manifestStat = fs.lstatSync(manifestPath);
-  } catch (error) {
-    fail(`replay case is missing manifest.json: ${caseDir}: ${error.message}`);
-  }
-  if (!manifestStat.isFile()) {
-    fail("replay manifest is not a regular file");
-  }
+  const manifestBytes = readBoundedRegularFile(
+    manifestPath,
+    MAX_REPLAY_MANIFEST_BYTES,
+    "replay manifest",
+  );
   let manifest;
   try {
-    manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    manifest = JSON.parse(manifestBytes.toString("utf8"));
   } catch (error) {
     fail(`invalid replay manifest: ${error.message}`);
   }
@@ -1358,7 +1403,11 @@ function readReplay(caseDir) {
   }
   const limits = replayLimits(manifest.limits);
   validateReplayManifest(manifest, limits);
-  const input = readReplayInput(caseDir, manifest, limits);
+  const input = readReplayInput(
+    caseDir,
+    manifest,
+    Math.max(limits.maxBytes, manifest.input.bytes),
+  );
   return { manifest, input, limits };
 }
 

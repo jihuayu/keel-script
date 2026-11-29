@@ -67,7 +67,9 @@ Replay requires a contained regular `input.bin`, validates the saved limits
 against the hard caps, and verifies worker, toolchain, and repository
 provenance before reporting `REPLAY exact=true`. The worker always runs
 before any recorded synthetic fault is applied, and a synthetic marker is
-only recorded when injection actually occurred.
+only recorded when injection actually occurred. `manifest.json` is read only
+from a bounded regular file, and preserved inputs remain replayable up to the
+hard byte cap even when the saved worker limit is lower.
 
 ## Bounds
 
