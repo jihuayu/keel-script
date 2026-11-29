@@ -659,20 +659,8 @@ impl LangSemantics for TsSemantics {
     }
 
     pub fn get_iterator(self, vm: RegisterVm, iterable: ScriptValue, is_async: bool) -> Result[ScriptValue, ScriptError] {
-        if iterable.is_string() {
-            return alloc_iterator_obj(vm, IteratorCell {
-                kind: ITER_STRING_CHARS, done: false, index: 0, step_count: 0, limit: 0,
-                target: iterable, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
-                sources: Vec[ScriptValue].new(),
-            })
-        }
-        if !iterable.is_object() {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Value is not iterable"))
-        }
-        let oid = iterable.obj_id()
-        let obj = vm.realm.objects.iter_get(oid as i64)
-        if obj.exotic_kind == EXOTIC_ITERATOR {
-            return Ok(iterable)
+        if !iterable.is_object() || vm.realm.objects.iter_get(iterable.obj_id() as i64).exotic_kind == EXOTIC_ITERATOR {
+            return builtin_sync_iterator(vm, iterable)
         }
         if is_async {
             let akey = symbol_to_prop_key(SYM_ASYNC_ITERATOR)
@@ -690,30 +678,7 @@ impl LangSemantics for TsSemantics {
             defer empty.destroy()
             return vm.call_value(ifn, iterable, empty)
         }
-        if obj.exotic_kind == EXOTIC_ARRAY {
-            return alloc_iterator_obj(vm, IteratorCell {
-                kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
-                target: iterable, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
-                sources: Vec[ScriptValue].new(),
-            })
-        }
-        if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
-            let len = typed_array_len(vm, oid)
-            let arr_id = try vm.realm.alloc_array(len)
-            let mut aobj = vm.realm.objects.iter_get(arr_id as i64)
-            let mut i = 0
-            while i < len {
-                aobj.elements.push(typed_array_read(vm, oid, i))
-                i += 1
-            }
-            vm.realm.update_object(arr_id, aobj)
-            return alloc_iterator_obj(vm, IteratorCell {
-                kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
-                target: ScriptValue.from_object(arr_id), fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
-                sources: Vec[ScriptValue].new(),
-            })
-        }
-        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Object is not iterable"))
+        return builtin_sync_iterator(vm, iterable)
     }
 
     pub fn iter_next(self, vm: RegisterVm, iter_val: ScriptValue) -> Result[IterStepResult, ScriptError] {
@@ -949,6 +914,9 @@ impl LangSemantics for TsSemantics {
         }
 
         // 8. Promise & Async helpers
+        if builtin_id >= BI_PROMISE_ALL && builtin_id <= BI_PROMISE_ANY {
+            return vm.run_native(try start_promise_combinator(vm, builtin_id, arg_at(args, 0)))
+        }
         if builtin_id >= BI_PROMISE_CTOR && builtin_id <= BI_PROMISE_ADOPT {
             return dispatch_promise_builtin(self, vm, builtin_id, this_val, args, nf_cell)
         }
@@ -2547,6 +2515,103 @@ fn wrap_ts_promise(vm: RegisterVm, value: ScriptValue) -> Result[u32, ScriptErro
     return Ok(promise)
 }
 
+fn builtin_sync_iterator(vm: RegisterVm, iterable: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    if iterable.is_string() {
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: ITER_STRING_CHARS, done: false, index: 0, step_count: 0, limit: 0,
+            target: iterable, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
+            sources: Vec[ScriptValue].new(),
+        })
+    }
+    if !iterable.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Value is not iterable"))
+    }
+    let oid = iterable.obj_id()
+    let obj = vm.realm.objects.iter_get(oid as i64)
+    if obj.exotic_kind == EXOTIC_ITERATOR {
+        return Ok(iterable)
+    }
+    if obj.exotic_kind == EXOTIC_ARRAY {
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
+            target: iterable, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
+            sources: Vec[ScriptValue].new(),
+        })
+    }
+    if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
+        let len = typed_array_len(vm, oid)
+        let arr_id = try vm.realm.alloc_array(len)
+        let mut aobj = vm.realm.objects.iter_get(arr_id as i64)
+        let mut i = 0
+        while i < len {
+            aobj.elements.push(typed_array_read(vm, oid, i))
+            i += 1
+        }
+        vm.realm.update_object(arr_id, aobj)
+        return alloc_iterator_obj(vm, IteratorCell {
+            kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
+            target: ScriptValue.from_object(arr_id), fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
+            sources: Vec[ScriptValue].new(),
+        })
+    }
+    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Object is not iterable"))
+}
+
+fn combine_promise_items(vm: RegisterVm, pid: u32, bid: i64, items: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if bid == BI_PROMISE_RACE {
+        let mut i = 0
+        while i < items.len() {
+            let sub_p = try wrap_ts_promise(vm, items.iter_get(i))
+            let res_fn = try make_promise_resolve_fn(vm, pid)
+            vm.attach_promise_rejection_forwarder(sub_p, res_fn, pid)
+            i += 1
+        }
+        return Ok(ScriptValue.from_object(pid))
+    }
+
+    if items.len() == 0 {
+        if bid == BI_PROMISE_ANY {
+            let agg_err = try vm.realm.alloc_error("AggregateError", "All promises were rejected", false, ScriptValue.undefined())
+            try vm.settle_promise(pid, false, ScriptValue.from_object(agg_err))
+        } else {
+            let empty_arr = try vm.realm.alloc_array(0)
+            try vm.settle_promise(pid, true, ScriptValue.from_object(empty_arr))
+        }
+        return Ok(ScriptValue.from_object(pid))
+    }
+
+    let res_arr = try vm.realm.alloc_array(items.len())
+    let mut rao = vm.realm.objects.iter_get(res_arr as i64)
+    let mut k = 0
+    while k < items.len() { rao.elements.push(ScriptValue.undefined()); k += 1 }
+    vm.realm.update_object(res_arr, rao)
+
+    let st_oid = try vm.realm.alloc_ordinary()
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("remaining"), ScriptValue.from_i64(items.len()), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("arr"), ScriptValue.from_object(res_arr), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("prom"), ScriptValue.from_object(pid), PROP_DEFAULT)
+    try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("mode"), ScriptValue.from_i64(bid), PROP_DEFAULT)
+
+    k = 0
+    while k < items.len() {
+        let sub_p = try wrap_ts_promise(vm, items.iter_get(k))
+        if bid == BI_PROMISE_ALL {
+            let on_ok = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k, ScriptValue.from_object(st_oid))
+            vm.attach_promise_rejection_forwarder(sub_p, on_ok, pid)
+        } else if bid == BI_PROMISE_ALL_SETTLED {
+            let on_ok = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k * 2, ScriptValue.from_object(st_oid))
+            let on_rej = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k * 2 + 1, ScriptValue.from_object(st_oid))
+            vm.attach_promise_reaction(sub_p, on_ok, on_rej, -1, -1)
+        } else {
+            let on_ok = try make_promise_resolve_fn(vm, pid)
+            let on_rej = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k, ScriptValue.from_object(st_oid))
+            vm.attach_promise_reaction(sub_p, on_ok, on_rej, -1, -1)
+        }
+        k += 1
+    }
+    return Ok(ScriptValue.from_object(pid))
+}
+
 fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {
     if bid == BI_PROMISE_CTOR {
         return sem.construct_builtin(vm, bid, args, nf_cell)
@@ -2616,91 +2681,6 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
     }
     if bid == BI_PROMISE_FINALLY_OK_FN || bid == BI_PROMISE_FINALLY_ERR_FN {
         return vm.run_native(try start_promise_callback(vm, bid, nf_cell.aux_val, args))
-    }
-    if bid == BI_PROMISE_ALL || bid == BI_PROMISE_ALL_SETTLED || bid == BI_PROMISE_RACE || bid == BI_PROMISE_ANY {
-        let pid = try vm.alloc_promise_object()
-        let items = Vec[ScriptValue].new()
-        let iter_res = sem.get_iterator(vm, arg_at(args, 0), false)
-        match iter_res {
-            Ok(it) => {
-                while true {
-                    match sem.iter_next(vm, it) {
-                        Ok(step) => {
-                            if step.done { break }
-                            items.push(step.value)
-                        },
-                        Err(e) => {
-                            items.destroy()
-                            if e.is_fatal() { return Err(e) }
-                            let je = try vm.error_to_js_val(e)
-                            try vm.settle_promise(pid, false, je)
-                            return Ok(ScriptValue.from_object(pid))
-                        },
-                    }
-                }
-            },
-            Err(e) => {
-                items.destroy()
-                if e.is_fatal() { return Err(e) }
-                let je = try vm.error_to_js_val(e)
-                try vm.settle_promise(pid, false, je)
-                return Ok(ScriptValue.from_object(pid))
-            },
-        }
-        defer items.destroy()
-
-        if bid == BI_PROMISE_RACE {
-            let mut i = 0
-            while i < items.len() {
-                let sub_p = try vm.wrap_into_promise(items.iter_get(i))
-                let res_fn = try make_promise_resolve_fn(vm, pid)
-                vm.attach_promise_rejection_forwarder(sub_p, res_fn, pid)
-                i += 1
-            }
-            return Ok(ScriptValue.from_object(pid))
-        }
-
-        if items.len() == 0 {
-            if bid == BI_PROMISE_ANY {
-                let agg_err = try vm.realm.alloc_error("AggregateError", "All promises were rejected", false, ScriptValue.undefined())
-                try vm.settle_promise(pid, false, ScriptValue.from_object(agg_err))
-            } else {
-                let empty_arr = try vm.realm.alloc_array(0)
-                try vm.settle_promise(pid, true, ScriptValue.from_object(empty_arr))
-            }
-            return Ok(ScriptValue.from_object(pid))
-        }
-
-        let res_arr = try vm.realm.alloc_array(items.len())
-        let mut rao = vm.realm.objects.iter_get(res_arr as i64)
-        let mut k = 0
-        while k < items.len() { rao.elements.push(ScriptValue.undefined()); k += 1 }
-        vm.realm.update_object(res_arr, rao)
-
-        let st_oid = try vm.realm.alloc_ordinary()
-        try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("remaining"), ScriptValue.from_i64(items.len()), PROP_DEFAULT)
-        try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("arr"), ScriptValue.from_object(res_arr), PROP_DEFAULT)
-        try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("prom"), ScriptValue.from_object(pid), PROP_DEFAULT)
-        try vm.realm.define_own_prop(st_oid, vm.realm.atoms.intern("mode"), ScriptValue.from_i64(bid), PROP_DEFAULT)
-
-        k = 0
-        while k < items.len() {
-            let sub_p = try vm.wrap_into_promise(items.iter_get(k))
-            if bid == BI_PROMISE_ALL {
-                let on_ok = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k, ScriptValue.from_object(st_oid))
-                vm.attach_promise_rejection_forwarder(sub_p, on_ok, pid)
-            } else if bid == BI_PROMISE_ALL_SETTLED {
-                let on_ok = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k * 2, ScriptValue.from_object(st_oid))
-                let on_rej = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k * 2 + 1, ScriptValue.from_object(st_oid))
-                vm.attach_promise_reaction(sub_p, on_ok, on_rej, -1, -1)
-            } else {
-                let on_ok = try make_promise_resolve_fn(vm, pid)
-                let on_rej = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k, ScriptValue.from_object(st_oid))
-                vm.attach_promise_reaction(sub_p, on_ok, on_rej, -1, -1)
-            }
-            k += 1
-        }
-        return Ok(ScriptValue.from_object(pid))
     }
     if bid == BI_PROMISE_ALL_ELEM_FN {
         let st = nf_cell.aux_val

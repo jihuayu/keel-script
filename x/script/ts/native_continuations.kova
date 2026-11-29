@@ -6,7 +6,8 @@ import builtins_ids
 import builtins_collections
 import semantics
 import x.script.{
-    ATOM_PROMISE, ATOM_THEN, ATOM_VALUE, EXOTIC_ARRAY,
+    ATOM_DONE, ATOM_NEXT, ATOM_PROMISE, ATOM_THEN, ATOM_VALUE, EXOTIC_ARRAY, EXOTIC_ITERATOR,
+    SYM_ITERATOR, symbol_to_prop_key,
     NativeCallback, NativeCallbackResult, NativeContinuation, NativeFnCell, NativeOperation, NativeStart,
     NativeStep, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
 }
@@ -286,6 +287,135 @@ fn start_array_sort(vm: RegisterVm, bid: i64, receiver: ScriptValue, comparator:
     return Ok(NativeStart.Begin(job))
 }
 
+enum PromiseIteratorPhase {
+    Start,
+    Method,
+    Iterator,
+    NextMethod(ScriptValue),
+    Step(ScriptValue),
+    DoneFlag(ScriptValue, ScriptValue),
+    Item(ScriptValue),
+}
+
+struct PromiseCombinator {
+    bid: i64,
+    promise: ScriptValue,
+    iterable: ScriptValue,
+    items: Vec[ScriptValue],
+    phase: Vec[PromiseIteratorPhase],
+    step_root: Vec[i64],
+}
+
+fn start_promise_combinator(vm: RegisterVm, bid: i64, iterable: ScriptValue) -> Result[NativeStart, ScriptError] {
+    let promise = ScriptValue.from_object(try vm.alloc_promise_object())
+    let phase = Vec[PromiseIteratorPhase].with_capacity(1)
+    phase.push(PromiseIteratorPhase.Start)
+    let job: dyn NativeContinuation = PromiseCombinator {
+        bid: bid, promise: promise, iterable: iterable, items: Vec[ScriptValue].new(),
+        phase: phase, step_root: Vec[i64].with_capacity(1),
+    }
+    return Ok(NativeStart.Begin(job))
+}
+
+impl PromiseCombinator {
+    fn request(self, phase: PromiseIteratorPhase, operation: NativeOperation) -> NativeStep {
+        let _ = self.phase.set(0, phase)
+        return NativeStep.Invoke(operation)
+    }
+
+    fn call(self, phase: PromiseIteratorPhase, method: ScriptValue, receiver: ScriptValue) -> NativeStep {
+        return self.request(phase, NativeOperation.Call(NativeCallback {
+            callee: method, receiver: receiver, args: Vec[ScriptValue].new(),
+        }))
+    }
+
+    fn reject(self, vm: RegisterVm, err: ScriptError) -> Result[NativeStep, ScriptError] {
+        try reject_promise_with_error(vm, self.promise.obj_id(), err)
+        return Ok(NativeStep.Done(self.promise))
+    }
+
+    fn finish(self, vm: RegisterVm) -> Result[NativeStep, ScriptError] {
+        return Ok(NativeStep.Done(try combine_promise_items(vm, self.promise.obj_id(), self.bid, self.items)))
+    }
+
+    fn begin_iterator(self, vm: RegisterVm, iter: ScriptValue) -> Result[NativeStep, ScriptError] {
+        if !iter.is_object() {
+            return self.reject(vm, ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator is not an object"))
+        }
+        vm.realm.pinned_roots.push(iter)
+        if vm.realm.objects.iter_get(iter.obj_id() as i64).exotic_kind == EXOTIC_ITERATOR {
+            while true {
+                let step = step_exotic_iterator(vm, iter.obj_id()) catch |err| { return self.reject(vm, err) }
+                if step.done { return self.finish(vm) }
+                self.items.push(step.value)
+                vm.realm.pinned_roots.push(step.value)
+            }
+        }
+        return Ok(self.request(PromiseIteratorPhase.NextMethod(iter), NativeOperation.Get(iter, ATOM_NEXT)))
+    }
+
+    fn builtin_iterator(self, vm: RegisterVm) -> Result[NativeStep, ScriptError] {
+        let iter = builtin_sync_iterator(vm, self.iterable) catch |err| { return self.reject(vm, err) }
+        return self.begin_iterator(vm, iter)
+    }
+}
+
+impl NativeContinuation for PromiseCombinator {
+    pub fn pin(self, roots: Vec[ScriptValue]) -> void {
+        roots.push(self.promise)
+        roots.push(self.iterable)
+        self.step_root.push(roots.len())
+        roots.push(ScriptValue.undefined())
+    }
+
+    pub fn resume(self, vm: RegisterVm, result: NativeCallbackResult) -> Result[NativeStep, ScriptError] {
+        let value = match result {
+            NativeCallbackResult.Value(value) => value,
+            NativeCallbackResult.Error(err) => { return self.reject(vm, err) },
+        }
+        return match self.phase.iter_get(0) {
+            PromiseIteratorPhase.Start => {
+                if !self.iterable.is_object() || vm.realm.objects.iter_get(self.iterable.obj_id() as i64).exotic_kind == EXOTIC_ITERATOR {
+                    return self.builtin_iterator(vm)
+                }
+                Ok(self.request(PromiseIteratorPhase.Method, NativeOperation.Get(self.iterable, symbol_to_prop_key(SYM_ITERATOR))))
+            },
+            PromiseIteratorPhase.Method => {
+                if value.is_nullish() { return self.builtin_iterator(vm) }
+                Ok(self.call(PromiseIteratorPhase.Iterator, value, self.iterable))
+            },
+            PromiseIteratorPhase.Iterator => self.begin_iterator(vm, value),
+            PromiseIteratorPhase.NextMethod(iter) => Ok(self.call(PromiseIteratorPhase.Step(iter), value, iter)),
+            PromiseIteratorPhase.Step(iter) => {
+                if !value.is_object() {
+                    return self.reject(vm, ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Iterator result is not an object"))
+                }
+                let _ = vm.realm.pinned_roots.set(self.step_root.iter_get(0), value)
+                Ok(self.request(PromiseIteratorPhase.DoneFlag(iter, value), NativeOperation.Get(value, ATOM_DONE)))
+            },
+            PromiseIteratorPhase.DoneFlag(iter, step) => {
+                if vm.lang.is_truthy(vm.realm, value) { return self.finish(vm) }
+                Ok(self.request(PromiseIteratorPhase.Item(iter), NativeOperation.Get(step, ATOM_VALUE)))
+            },
+            PromiseIteratorPhase.Item(iter) => {
+                self.items.push(value)
+                vm.realm.pinned_roots.push(value)
+                let _ = vm.realm.pinned_roots.set(self.step_root.iter_get(0), ScriptValue.undefined())
+                Ok(self.request(PromiseIteratorPhase.NextMethod(iter), NativeOperation.Get(iter, ATOM_NEXT)))
+            },
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let items = self.items
+        let phase = self.phase
+        let step_root = self.step_root
+        items.destroy()
+        phase.destroy()
+        step_root.destroy()
+    }
+}
+
 struct PromiseCallback {
     bid: i64,
     promise: ScriptValue,
@@ -436,6 +566,9 @@ pub fn ts_native_continuation(vm: RegisterVm, nf: NativeFnCell, recv: ScriptValu
     }
     if construct && bid == BI_PROXY_CTOR {
         return Ok(Some(NativeStart.Done(try construct_proxy(vm, args))))
+    }
+    if !construct && bid >= BI_PROMISE_ALL && bid <= BI_PROMISE_ANY {
+        return Ok(Some(try start_promise_combinator(vm, bid, arg_at(args, 0))))
     }
     if bid == BI_PROMISE_CTOR || (!construct && (bid == BI_PROMISE_TRY || bid == BI_PROMISE_THENABLE_JOB ||
         bid == BI_PROMISE_FINALLY_OK_FN || bid == BI_PROMISE_FINALLY_ERR_FN)) {

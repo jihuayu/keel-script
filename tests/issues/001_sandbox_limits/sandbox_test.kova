@@ -84,6 +84,10 @@ fn promise_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
         "let toDo = 550; function execute(resolve) { if (!--toDo) { resolve(42); return; } " ++
         "let child = new Promise(execute); resolve(child); } await new Promise(execute);",
         ScriptValue.from_i64(42))
+    return Ok(void)
+}
+
+fn promise_iterators(rt: TsRuntime) -> Result[void, ScriptError] {
     let _ = try rt.register_fn("iteratorQuota", iterator_quota_error)
     let _ = try rt.eval("let noIterator = { [Symbol.iterator]: iteratorQuota }; " ++
         "let noStep = { [Symbol.iterator]() { return this; }, next: iteratorQuota };")
@@ -91,6 +95,13 @@ fn promise_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
     expect_error(rt, "Promise.allSettled(noStep);", ScriptErrKind.MemoryQuotaExceeded, "test iterator quota")
     expect_error(rt, "Promise.any(noIterator);", ScriptErrKind.MemoryQuotaExceeded, "test iterator quota")
     expect_error(rt, "Promise.race(noStep);", ScriptErrKind.MemoryQuotaExceeded, "test iterator quota")
+    let values = try rt.eval(
+        "let sequence = { n: 0, [Symbol.iterator]() { return this; }, " ++
+        "next() { this.n++; return { done: this.n > 2, value: this.n }; } }; " ++
+        "await Promise.all(sequence);")
+    let entries = rt.realm.objects.iter_get(values.obj_id() as i64).elements
+    assert(entries.len() == 2 && entries.iter_get(1).strict_eq(ScriptValue.from_i64(2)))
+    try expect_value(rt, "await Promise.race([42]);", ScriptValue.from_i64(42))
     try expect_value(rt, "await Promise.all(null).catch(() => 42);", ScriptValue.from_i64(42))
     return Ok(void)
 }
@@ -145,7 +156,7 @@ fn fiber_depth_case(entry: i64) -> Result[void, ScriptError] {
     with (mem: results) {
         let result = if entry == 0 { direct_recursion(rt) }
                      else if entry == 1 { array_recursion(rt) }
-                     else if entry == 2 { promise_recursion(rt) }
+                     else if entry == 2 { try promise_recursion(rt); promise_iterators(rt) }
                      else if entry == 3 { proxy_recursion(rt) }
                      else { iterative_json(rt) }
         match result {
