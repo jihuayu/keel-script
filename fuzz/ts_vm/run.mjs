@@ -1056,6 +1056,7 @@ function writeFailure(
   identity,
   repo,
   worker,
+  syntheticFault,
 ) {
   fs.mkdirSync(options.outDir, { recursive: true });
   const baseName = `${String(entry.seedText || options.seed)}-${entry.target}-${entry.iteration}-${failure.class}`;
@@ -1092,7 +1093,7 @@ function writeFailure(
       ...failure,
       detail: boundedText(failure.detail, 16 * 1024),
     },
-    syntheticFault: options.injection,
+    syntheticFault,
     worker,
     toolchain: identity,
     repo,
@@ -1134,12 +1135,14 @@ function runGenerated(options, identity, repo, worker) {
         const execution = executeCase(entry, options, inputPath, runRoot);
         total += 1;
         let failure = classifyFailure(entry, execution, options);
+        let syntheticFault = "";
         if (
           failure === null &&
           options.injection !== "" &&
           entry.iteration === 0 &&
           entry.origin.startsWith("seed:")
         ) {
+          syntheticFault = options.injection;
           failure = syntheticFailure(entry, sha256(entry.data));
         }
         if (failure !== null) {
@@ -1154,6 +1157,7 @@ function runGenerated(options, identity, repo, worker) {
             identity,
             repo,
             worker,
+            syntheticFault,
           );
           console.log(
             `FAIL ${entry.target} ${entry.iteration} ${failure.class} ${failure.signature} ${saved}`,
@@ -1444,23 +1448,23 @@ function runReplay(options, identity, repo, worker) {
     iteration: manifest.caseIndex,
     seedText: manifest.seed,
   };
-  let failure = null;
   let execution = null;
-  if (
-    typeof manifest.syntheticFault === "string" &&
-    manifest.syntheticFault !== ""
-  ) {
+  const replayRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-vm-replay-"));
+  try {
+    const replayInput = path.join(replayRoot, "input.bin");
+    fs.writeFileSync(replayInput, input);
+    execution = executeCase(entry, limits, replayInput, replayRoot);
+  } finally {
+    fs.rmSync(replayRoot, { recursive: true, force: true });
+  }
+  let failure = classifyFailure(entry, execution, limits);
+  console.log(
+    `REPLAY worker executed=true status=${execution.outcome?.status ?? "none"} code=${execution.outcome?.code ?? "none"}`,
+  );
+  const syntheticFault =
+    typeof manifest.syntheticFault === "string" ? manifest.syntheticFault : "";
+  if (syntheticFault !== "" && failure === null) {
     failure = syntheticFailure(entry, sha256(input));
-  } else {
-    const replayRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-vm-replay-"));
-    try {
-      const replayInput = path.join(replayRoot, "input.bin");
-      fs.writeFileSync(replayInput, input);
-      execution = executeCase(entry, limits, replayInput, replayRoot);
-    } finally {
-      fs.rmSync(replayRoot, { recursive: true, force: true });
-    }
-    failure = classifyFailure(entry, execution, limits);
   }
   const savedSignature = manifest.failure.signature;
   const replaySignature = failure?.signature ?? "";

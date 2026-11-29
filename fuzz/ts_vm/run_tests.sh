@@ -185,5 +185,9 @@ if ! grep -q '^REPLAY exact=true ' "$work/replay.log"; then
   echo "error: preserved case did not replay exactly" >&2
   exit 1
 fi
+if ! grep -q '^REPLAY worker executed=true ' "$work/replay.log"; then
+  echo "error: replay did not execute the worker" >&2
+  exit 1
+fi
 
 echo "ts_vm fuzz harness checks passed"

@@ -61,7 +61,9 @@ KEEL_BIN=/path/to/keelc node fuzz/ts_vm/run.mjs \
 
 Replay requires a contained regular `input.bin`, validates the saved limits
 against the hard caps, and verifies worker, toolchain, and repository
-provenance before reporting `REPLAY exact=true`.
+provenance before reporting `REPLAY exact=true`. The worker always runs
+before any recorded synthetic fault is applied, and a synthetic marker is
+only recorded when injection actually occurred.
 
 ## Bounds
 
