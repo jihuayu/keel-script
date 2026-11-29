@@ -227,6 +227,7 @@ pub struct ActiveFrameRoots {
     pub base: i64,
     pub count: i64,
     pub this_val: ScriptValue,
+    pub return_instance: Option[ScriptValue],
     pub upvals: Vec[u32],
     pub try_stack: Vec[TryEntry],
     pub dispose_stack: Vec[DisposeEntry],
@@ -966,6 +967,7 @@ impl Realm {
 
     fn trace_active_frame(self, work: Vec[u32], frame: ActiveFrameRoots) -> void {
         self.push_mark_val(work, frame.this_val)
+        if let Some(value) = frame.return_instance { self.push_mark_val(work, value) }
         if frame.susp_obj >= 0 {
             self.push_mark_val(work, ScriptValue.from_object(frame.susp_obj as u32))
         }
