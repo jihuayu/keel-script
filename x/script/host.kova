@@ -89,6 +89,16 @@ pub enum NativeStart {
 
 pub type NativeCallHook = fn(RegisterVm, NativeFnCell, ScriptValue, Vec[ScriptValue], bool) -> Result[Option[NativeStart], ScriptError]
 
+pub enum ElementRead {
+    Value(ScriptValue),
+    Property(u32),
+}
+
+pub enum ElementWrite {
+    Done,
+    Property(u32),
+}
+
 // Pluggable language semantics hook invoked by RegisterVm on polymorphic / slow-path ops.
 pub trait LangSemantics {
     pub fn lang_name(self) -> String
@@ -100,8 +110,8 @@ pub trait LangSemantics {
     pub fn unary_op(self, vm: RegisterVm, op: u16, operand: ScriptValue) -> Result[ScriptValue, ScriptError]
     pub fn get_prop_slow(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError]
     pub fn set_prop_slow(self, vm: RegisterVm, recv: ScriptValue, key: u32, val: ScriptValue) -> Result[void, ScriptError]
-    pub fn get_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[ScriptValue, ScriptError]
-    pub fn set_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[void, ScriptError]
+    pub fn get_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[ElementRead, ScriptError]
+    pub fn set_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[ElementWrite, ScriptError]
     pub fn delete_prop(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[bool, ScriptError]
     pub fn delete_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[bool, ScriptError]
     pub fn call_builtin(self, vm: RegisterVm, builtin_id: i64, this_val: ScriptValue, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError]

@@ -8,7 +8,7 @@ import std.text.{contains}
 import std.time.{monotonic_now_ns}
 import x.script.{
     CNT_GC_RUNS, CNT_IC_HITS, CNT_LIVE_OBJECTS,
-    HostCallCtx, IterStepResult, LangSemantics, NativeFnCell, Realm, RegisterVm,
+    ElementRead, ElementWrite, HostCallCtx, IterStepResult, LangSemantics, NativeFnCell, Realm, RegisterVm,
     SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
 }
 import x.script.ts.{TsRuntime, compile_frozen_ts, compile_ts_module, eval_ts_sandboxed}
@@ -72,10 +72,10 @@ impl LangSemantics for RuleSemantics {
     pub fn set_prop_slow(self, _vm: RegisterVm, _recv: ScriptValue, _key: u32, _val: ScriptValue) -> Result[void, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn get_elem(self, _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    pub fn get_elem(self, _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue) -> Result[ElementRead, ScriptError] {
         return Err(unsupported_rule_operation())
     }
-    pub fn set_elem(self, _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue, _val: ScriptValue) -> Result[void, ScriptError] {
+    pub fn set_elem(self, _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue, _val: ScriptValue) -> Result[ElementWrite, ScriptError] {
         return Err(unsupported_rule_operation())
     }
     pub fn delete_prop(self, _vm: RegisterVm, _recv: ScriptValue, _key: u32) -> Result[bool, ScriptError] {

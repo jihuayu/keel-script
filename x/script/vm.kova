@@ -1416,6 +1416,22 @@ impl RegisterVm {
         return self.finish_call(try self.prepare_get_prop(recv, key, ic_slot))
     }
 
+    pub fn get_elem_value(self, recv: ScriptValue, index: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        let result = try self.lang.get_elem(self, recv, index)
+        return match result {
+            ElementRead.Value(value) => Ok(value),
+            ElementRead.Property(key) => self.get_prop_fast_or_slow(recv, key, -1),
+        }
+    }
+
+    pub fn set_elem_value(self, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+        let result = try self.lang.set_elem(self, recv, index, val)
+        return match result {
+            ElementWrite.Done => Ok(void),
+            ElementWrite.Property(key) => self.set_prop_fast_or_slow(recv, key, val, -1),
+        }
+    }
+
     fn prepare_get_prop(self, recv: ScriptValue, key: u32, ic_slot: i64) -> Result[CallStart, ScriptError] {
         if recv.is_object() {
             let oid = recv.obj_id()

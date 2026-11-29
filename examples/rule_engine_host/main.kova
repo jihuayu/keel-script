@@ -147,7 +147,7 @@ fn read_decision(rt: TsRuntime, value: ScriptValue) -> Result[PolicyDecision, Sc
     let count = if length_value.is_number() { length_value.as_f64() as i64 } else { 0 }
     let mut index = 0
     while index < count {
-        let item = try rt.vm.lang.get_elem(rt.vm, headers_value, ScriptValue.from_i64(index))
+        let item = try rt.vm.get_elem_value(headers_value, ScriptValue.from_i64(index))
         if !item.is_string() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "headers_to_add must contain strings"))
         }

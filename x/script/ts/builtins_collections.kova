@@ -57,8 +57,8 @@ pub fn alloc_map_like(vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: Scr
             if is_set {
                 try map_cell_put(vm, oid, step.value, step.value)
             } else {
-                let k = try vm.lang.get_elem(vm, step.value, ScriptValue.from_i64(0))
-                let v = try vm.lang.get_elem(vm, step.value, ScriptValue.from_i64(1))
+                let k = try vm.get_elem_value(step.value, ScriptValue.from_i64(0))
+                let v = try vm.get_elem_value(step.value, ScriptValue.from_i64(1))
                 try map_cell_put(vm, oid, k, v)
             }
         }
@@ -1373,7 +1373,7 @@ impl JsonReviver {
                 try vm.realm.define_own_prop(frame.holder.obj_id(), frame.key, value, PROP_DEFAULT)
             }
         } else {
-            try vm.lang.set_elem(vm, frame.holder, ScriptValue.from_i64(parent.index - 1), value)
+            try vm.set_elem_value(frame.holder, ScriptValue.from_i64(parent.index - 1), value)
         }
         return Ok(void)
     }

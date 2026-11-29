@@ -34,7 +34,7 @@ import x.script.{
     TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED,
     TYPED_FLOAT16, TYPED_UINT8,
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
-    ClosureCell, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, NativeStart, ProxyCell,
+    ClosureCell, ElementRead, ElementWrite, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, NativeStart, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
     byte_at_known, is_symbol_prop_key, parse_array_index, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
@@ -575,7 +575,7 @@ impl LangSemantics for TsSemantics {
         return vm.realm.define_own_prop(oid, key, val, PROP_DEFAULT)
     }
 
-    pub fn get_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    pub fn get_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[ElementRead, ScriptError] {
         // Fast path: integer index on Array, TypedArray, or String!
         if index.is_int() && index.payload >= 0 {
             let i = index.payload
@@ -583,12 +583,12 @@ impl LangSemantics for TsSemantics {
                 let obj = vm.realm.objects.iter_get(recv.obj_id() as i64)
                 if obj.exotic_kind == EXOTIC_ARRAY {
                     if i < obj.elements.len() {
-                        return Ok(obj.elements.iter_get(i))
+                        return Ok(ElementRead.Value(obj.elements.iter_get(i)))
                     }
-                    return Ok(ScriptValue.undefined())
+                    return Ok(ElementRead.Value(ScriptValue.undefined()))
                 }
                 if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
-                    return Ok(typed_array_read(vm, recv.obj_id(), i))
+                    return Ok(ElementRead.Value(typed_array_read(vm, recv.obj_id(), i)))
                 }
             } else if recv.is_string() {
                 let s = vm.realm.atoms.resolve(recv.atom_id())
@@ -596,16 +596,16 @@ impl LangSemantics for TsSemantics {
                 let ulen = utf16_len(s, asc)
                 if i < ulen {
                     let ch = utf16_slice(s, asc, i, i + 1)
-                    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ch)))
+                    return Ok(ElementRead.Value(ScriptValue.from_atom(vm.realm.atoms.intern(ch))))
                 }
-                return Ok(ScriptValue.undefined())
+                return Ok(ElementRead.Value(ScriptValue.undefined()))
             }
         }
         let key = try self.to_prop_key(vm, index)
-        return vm.get_prop_fast_or_slow(recv, key, -1)
+        return Ok(ElementRead.Property(key))
     }
 
-    pub fn set_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+    pub fn set_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[ElementWrite, ScriptError] {
         if index.is_int() && index.payload >= 0 && recv.is_object() {
             let oid = recv.obj_id()
             let mut obj = vm.realm.objects.iter_get(oid as i64)
@@ -615,15 +615,16 @@ impl LangSemantics for TsSemantics {
                 if obj.elements.len() <= i { try vm.realm.resize_array_elements(obj.elements, i + 1) }
                 let _ = obj.elements.set(i, val)
                 vm.realm.update_object(oid, obj)
-                return Ok(void)
+                return Ok(ElementWrite.Done)
             }
             if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
                 let num = try js_to_number(vm, val)
-                return typed_array_write(vm, oid, i, num)
+                try typed_array_write(vm, oid, i, num)
+                return Ok(ElementWrite.Done)
             }
         }
         let key = try self.to_prop_key(vm, index)
-        return vm.set_prop_fast_or_slow(recv, key, val, -1)
+        return Ok(ElementWrite.Property(key))
     }
 
     pub fn delete_prop(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[bool, ScriptError] {
@@ -1289,7 +1290,7 @@ fn dispatch_object_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let mut index = 0
         while index < indexed_len {
             let key = ScriptValue.from_atom(vm.realm.atoms.intern(fmt_i64(index)))
-            let value = if bid == BI_OBJECT_KEYS { ScriptValue.undefined() } else { try sem.get_elem(vm, a0, ScriptValue.from_i64(index)) }
+            let value = if bid == BI_OBJECT_KEYS { ScriptValue.undefined() } else { try vm.get_elem_value(a0, ScriptValue.from_i64(index)) }
             try push_kv_mode(vm, out_id, bid, key, value)
             index += 1
         }
@@ -1318,8 +1319,8 @@ fn dispatch_object_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
             if !step.value.is_object() {
                 return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Object.fromEntries requires entry objects"))
             }
-            let k = try sem.get_elem(vm, step.value, ScriptValue.from_i64(0))
-            let v = try sem.get_elem(vm, step.value, ScriptValue.from_i64(1))
+            let k = try vm.get_elem_value(step.value, ScriptValue.from_i64(0))
+            let v = try vm.get_elem_value(step.value, ScriptValue.from_i64(1))
             let pk = try sem.to_prop_key(vm, k)
             try vm.realm.define_own_prop(oid, pk, v, PROP_DEFAULT)
         }
@@ -1337,7 +1338,7 @@ fn dispatch_object_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
             let mut index = 0
             while index < indexed_len {
                 let key = vm.realm.atoms.intern(fmt_i64(index))
-                let value = try sem.get_elem(vm, src, ScriptValue.from_i64(index))
+                let value = try vm.get_elem_value(src, ScriptValue.from_i64(index))
                 try vm.set_prop_fast_or_slow(a0, key, value, -1)
                 index += 1
             }
@@ -1541,7 +1542,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
                 let len = (try js_to_number(vm, len_v)) as i64
                 let mut idx: i64 = 0
                 while idx < len {
-                    let mut item = try sem.get_elem(vm, src, ScriptValue.from_i64(idx))
+                    let mut item = try vm.get_elem_value(src, ScriptValue.from_i64(idx))
                     if has_map {
                         let margs = Vec[ScriptValue].with_capacity(2)
                         margs.push(item)
@@ -1918,7 +1919,7 @@ fn queue_from_async_input(vm: RegisterVm, st: ScriptValue, promise: u32, arr: Sc
     } else {
         let length = (try vm.get_prop_fast_or_slow(st, ATOM_LENGTH, -1)).payload
         if index >= length { return vm.settle_promise(promise, true, arr) }
-        try vm.lang.get_elem(vm, source, ScriptValue.from_i64(index))
+        try vm.get_elem_value(source, ScriptValue.from_i64(index))
     }
     let step = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("step"), -1)
     return await_from_async_value(vm, promise, value, step)
@@ -1991,7 +1992,7 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         defer buf.destroy()
         let mut i: i64 = 0
         while i < rlen {
-            let seg = try sem.to_string_val(vm, try sem.get_elem(vm, raw_arr, ScriptValue.from_i64(i)))
+            let seg = try sem.to_string_val(vm, try vm.get_elem_value(raw_arr, ScriptValue.from_i64(i)))
             try buf.append(vm, seg)
             if i + 1 < rlen && i + 1 < args.len() {
                 let sub = try sem.to_string_val(vm, args.iter_get(i + 1))
@@ -3153,7 +3154,7 @@ fn construct_typed_array(vm: RegisterVm, kind: u8, args: Vec[ScriptValue]) -> Re
         let mut i = 0
         while i < count {
             try vm.realm.charge_work(1)
-            let item = try vm.lang.get_elem(vm, source, ScriptValue.from_i64(i))
+            let item = try vm.get_elem_value(source, ScriptValue.from_i64(i))
             numbers.push(try js_to_number(vm, item))
             i += 1
         }

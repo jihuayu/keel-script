@@ -47,7 +47,7 @@ impl ArrayCallback {
         }
         try vm.realm.charge_work(1)
         let index_value = ScriptValue.from_i64(state.index)
-        state.item = if self.find_last { try vm.lang.get_elem(vm, self.receiver, index_value) }
+        state.item = if self.find_last { try vm.get_elem_value(self.receiver, index_value) }
                      else { self.snapshot.iter_get(state.index) }
         let args = Vec[ScriptValue].with_capacity(if self.reduce { 4 } else { 3 })
         if self.reduce { args.push(state.acc) }

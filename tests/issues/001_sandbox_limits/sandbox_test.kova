@@ -5,8 +5,11 @@ import std.mem.{ArenaMgr}
 import std.sync.{Completion}
 import std.task.{TaskMgr, cancel_current, monotonic_now_ns}
 import std.text.{contains}
-import x.script.{HostCallCtx, InterruptHandle, NativeCallback, NativeOperation, NativeStart, SandboxLimits, ScriptErrKind, ScriptError, ScriptValue}
-import x.script.ts.{TsRuntime}
+import x.script.{
+    ElementRead, ElementWrite, HostCallCtx, InterruptHandle, LangSemantics, NativeCallback, NativeFnCell, NativeOperation,
+    NativeStart, Realm, RegisterVm, SandboxLimits, ScriptErrKind, ScriptError, ScriptValue, IterStepResult,
+}
+import x.script.ts.{TsRuntime, compile_ts_module}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
 
@@ -52,6 +55,99 @@ fn direct_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
         "let replacement = { base: 40 }; class Base { constructor() { return replacement; } } " ++
         "class Derived extends Base { answer = this.base + 2; } let derived = new Derived(); " ++
         "derived === replacement && derived.answer === 42;", ScriptValue.from_bool(true))
+    return Ok(void)
+}
+
+const PROBE_GETS: i64 = 12
+const PROBE_SETS: i64 = 13
+const PROBE_VALUE: i64 = 14
+
+fn probe_unsupported() -> ScriptError {
+    return ScriptError.runtime(ScriptErrKind.HostError, "ProbeError", "operation is outside the probe language")
+}
+
+struct ProbeSemantics {}
+
+impl LangSemantics for ProbeSemantics {
+    pub fn lang_name(self) -> String { return "probe" }
+
+    pub fn is_truthy(self, realm: Realm, value: ScriptValue) -> bool {
+        return !value.is_nullish() && (!value.is_bool() || value.payload != 0)
+    }
+
+    pub fn typeof_str(self, realm: Realm, value: ScriptValue) -> String { return "probe value" }
+
+    pub fn to_string_val(self, vm: RegisterVm, value: ScriptValue) -> Result[String, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn to_prop_key(self, vm: RegisterVm, value: ScriptValue) -> Result[u32, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn binary_op(self, vm: RegisterVm, op: u16, lhs: ScriptValue, rhs: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn unary_op(self, vm: RegisterVm, op: u16, operand: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn get_prop_slow(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn set_prop_slow(self, vm: RegisterVm, recv: ScriptValue, key: u32, val: ScriptValue) -> Result[void, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn get_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[ElementRead, ScriptError] {
+        vm.realm.set_counter(PROBE_GETS, vm.realm.counter(PROBE_GETS) + 1)
+        if index.is_string() { return Ok(ElementRead.Property(index.atom_id())) }
+        if index.is_int() { return Ok(ElementRead.Value(ScriptValue.from_i64(vm.realm.counter(PROBE_VALUE)))) }
+        return Ok(ElementRead.Value(ScriptValue.undefined()))
+    }
+    pub fn set_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[ElementWrite, ScriptError] {
+        vm.realm.set_counter(PROBE_SETS, vm.realm.counter(PROBE_SETS) + 1)
+        if index.is_string() { return Ok(ElementWrite.Property(index.atom_id())) }
+        if val.is_int() { vm.realm.set_counter(PROBE_VALUE, val.payload) }
+        return Ok(ElementWrite.Done)
+    }
+    pub fn delete_prop(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[bool, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn delete_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[bool, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn call_builtin(self, vm: RegisterVm, builtin_id: i64, this_val: ScriptValue, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn construct_builtin(self, vm: RegisterVm, builtin_id: i64, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn get_iterator(self, vm: RegisterVm, iterable: ScriptValue, is_async: bool) -> Result[ScriptValue, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn iter_next(self, vm: RegisterVm, iter_val: ScriptValue) -> Result[IterStepResult, ScriptError] {
+        return Err(probe_unsupported())
+    }
+    pub fn make_runtime_error_val(self, vm: RegisterVm, err: ScriptError) -> Result[ScriptValue, ScriptError] {
+        return Err(err)
+    }
+    pub fn resolve_import(self, vm: RegisterVm, referrer: String, specifier: String, is_json: bool) -> Result[u32, ScriptError] {
+        return Err(probe_unsupported())
+    }
+}
+
+fn element_language_contract() -> Result[void, ScriptError] {
+    let realm = Realm.create(SandboxLimits.default_limits())
+    defer realm.destroy()
+    realm.set_counter(PROBE_GETS, 0)
+    realm.set_counter(PROBE_SETS, 0)
+    realm.set_counter(PROBE_VALUE, 0)
+    let language: dyn LangSemantics = ProbeSemantics {}
+    let vm = RegisterVm.create(realm, language)
+    defer vm.destroy()
+    let module = try compile_ts_module("<probe>", "let values = []; values[0] = 42; values[0];")
+    let id = try realm.register_module_owned(module, true)
+    let value = try vm.eval_module(id)
+    assert(realm.counter(PROBE_GETS) == 1)
+    assert(realm.counter(PROBE_SETS) == 1)
+    assert(value.strict_eq(ScriptValue.from_i64(42)))
     return Ok(void)
 }
 
@@ -431,6 +527,11 @@ fn run_budget_cases() -> void {
 }
 
 fn main() -> i64 {
+    match element_language_contract() {
+        Ok(_) => {},
+        Err(err) => assert_msg(false, err.message),
+    }
+    println("language element hooks passed")
     run_fiber_cases()
     println("heap frames, native continuations, and iterative JSON passed on fibers")
     run_external_interrupt(false, false)
