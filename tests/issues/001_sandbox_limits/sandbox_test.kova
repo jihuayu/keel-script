@@ -215,6 +215,15 @@ fn byte_caps() -> Result[void, ScriptError] {
     return Ok(void)
 }
 
+fn flat_map_growth() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.with_limits(SandboxLimits.default_limits(), 64 * 1024 * 1024)
+    defer rt.destroy()
+    expect_error(rt,
+        "let big = new Array(524288); [0,0].flatMap((v,i) => i ? big : [1]);",
+        ScriptErrKind.MemoryQuotaExceeded, "Array element storage")
+    return Ok(void)
+}
+
 fn check_fuel(rt: TsRuntime, fuel: i64, source: String) -> void {
     rt.realm.set_fuel(fuel)
     expect_error(rt, source, ScriptErrKind.FuelExhausted, "fuel limit")
@@ -398,6 +407,10 @@ fn run_budget_cases() -> void {
     defer results.destroy()
     with (mem: results) {
         match byte_caps() {
+            Ok(_) => {},
+            Err(err) => assert_msg(false, err.message),
+        }
+        match flat_map_growth() {
             Ok(_) => {},
             Err(err) => assert_msg(false, err.message),
         }
