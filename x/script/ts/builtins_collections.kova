@@ -1623,7 +1623,7 @@ struct JsonWriteFrame {
     value: ScriptValue,
     index: i64,
     first: bool,
-    elements: Option[Vec[ScriptValue]],
+    array_length: Option[i64],
     props: Option[Vec[ShapeProp]],
 }
 
@@ -1687,7 +1687,7 @@ impl JsonStringify {
 
     fn write_entry(self, vm: RegisterVm, mut frame: JsonWriteFrame, key: u32, value: ScriptValue) -> Result[void, ScriptError] {
         let omit = json_omits(vm, value)
-        if let Some(_) = frame.elements {
+        if let Some(_) = frame.array_length {
             self.writer.stack.push(frame)
             if omit { return self.writer.buf.append(vm, "null") }
             return self.writer.write_value(vm, value)
@@ -1707,10 +1707,11 @@ impl JsonStringify {
     fn next(self, vm: RegisterVm) -> Result[NativeStep, ScriptError] {
         while let Some(mut frame) = self.writer.stack.pop() {
             try vm.realm.charge_work(1)
-            if let Some(elements) = frame.elements {
-                if frame.index < elements.len() {
+            if let Some(length) = frame.array_length {
+                if frame.index < length {
                     if frame.index > 0 { try self.writer.buf.byte(vm, 44) }
-                    let item = elements.iter_get(frame.index)
+                    let obj = vm.realm.objects.iter_get(frame.value.obj_id() as i64)
+                    let item = obj.elements.get(frame.index) orelse ScriptValue.undefined()
                     let index = frame.index
                     frame.index += 1
                     if self.writer.replacer.is_undefined() {
@@ -1810,7 +1811,7 @@ impl JsonWriter {
         try self.buf.byte(vm, if array { 91 } else { 123 })
         let frame = JsonWriteFrame {
             value: value, index: 0, first: true,
-            elements: if array { Some(obj.elements) } else { None },
+            array_length: if array { Some(obj.elements.len()) } else { None },
             props: if array { None } else { Some(vm.realm.shapes.shapes.iter_get(obj.shape_id as i64).props) },
         }
         vm.realm.pinned_roots.push(value)

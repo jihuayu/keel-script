@@ -105,6 +105,12 @@ fn iterative_json(rt: TsRuntime) -> Result[void, ScriptError] {
         "function replace(k,v) { if (k === 'x') return 42; return v; } " ++
         "JSON.stringify({ x: 1, y: [false, null] }, replace) === '{\"x\":42,\"y\":[false,null]}';",
         ScriptValue.from_bool(true))
+    try expect_value(rt,
+        "let items = [1,2,3]; function change(k,v) { if (k === '0') { items[1] = 4; items.pop(); } return v; } " ++
+        "JSON.stringify(items, change) === '[1,4,null]';", ScriptValue.from_bool(true))
+    try expect_value(rt,
+        "let growing = [1]; function more(k,v) { if (k === '0') growing.push(2); return v; } " ++
+        "JSON.stringify(growing, more) === '[1]';", ScriptValue.from_bool(true))
     expect_error(rt, "let cycle = []; cycle.push(cycle); JSON.stringify(cycle);", ScriptErrKind.TypeError, "cyclic JSON")
     return Ok(void)
 }
