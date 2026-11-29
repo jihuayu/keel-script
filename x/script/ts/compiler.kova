@@ -101,6 +101,7 @@ struct PrivEntry {
 
 pub struct ModuleCompiler {
     pub file: String,
+    pub line_map: LineMap,
     pub ast: AstArena,
     pub atoms: AtomTable,
     pub constants: Vec[ScriptValue],
@@ -1101,7 +1102,8 @@ impl ModuleCompiler {
                 target_idx -= 1
             }
             if target_idx < 0 {
-                return Err(ScriptError.syntax(self.file, 1, 1, "Invalid break/continue target"))
+                let loc = self.line_map.locate(st.offset as i64)
+                return Err(ScriptError.syntax(self.file, loc.line, loc.col, "Invalid break/continue target"))
             }
             let lctx = f.loops.iter_get(target_idx)
             let mut close_reg: u16 = 65535
@@ -2897,6 +2899,7 @@ pub fn compile_ts_module(file: String, source: String) -> Result[ScriptModule, S
                 ctrs.push(0)
                 let mc = ModuleCompiler {
                     file: file,
+                    line_map: lmap.clone(),
                     ast: ast,
                     atoms: AtomTable.create(),
                     constants: Vec[ScriptValue].with_capacity(32),

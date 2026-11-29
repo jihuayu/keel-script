@@ -288,6 +288,25 @@ fn test_compile_diagnostics() -> void {
         contains(direct.format, "<diagnostic.ts>:2:29"),
         "diagnostic format: " ++ direct.format,
     )
+
+    let break_source =
+    "const 名称 = \"😀\";\n" ++
+    "  break;\n"
+    let break_direct = direct_error("<break.ts>", break_source) catch |error| {
+        assert_msg(false, "break diagnostic direct: " ++ error)
+        return
+    }
+    let break_compiled = compile_error("<break.ts>", break_source) catch |error| {
+        assert_msg(false, "break diagnostic artifact: " ++ error)
+        return
+    }
+    compare_outcomes("break diagnostic", break_direct, break_compiled)
+    assert_msg(break_direct.line == 2, "break diagnostic line")
+    assert_msg(break_direct.col == 3, "break diagnostic UTF-16 column")
+    assert_msg(
+        contains(break_direct.format, "<break.ts>:2:3"),
+        "break diagnostic format: " ++ break_direct.format,
+    )
 }
 
 fn lexer_error_outcome(name: String, source: String) -> LocationOutcome {
