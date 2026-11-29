@@ -335,6 +335,12 @@ impl RegisterVm {
         return InstructionEffect.Next
     }
 
+    fn has_indexed_storage(self, recv: ScriptValue, index: ScriptValue) -> bool {
+        if !index.is_int() || index.payload < 0 || !recv.is_object() { return false }
+        let kind = self.realm.objects.iter_get(recv.obj_id() as i64).exotic_kind
+        return kind == EXOTIC_ARRAY || kind == EXOTIC_TYPED_ARRAY
+    }
+
     fn dispatch_elements(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
         let op = ins.op
         let ra = frame.base_reg + (ins.a as i64)
@@ -343,7 +349,7 @@ impl RegisterVm {
         if op == OP_GET_ELEM {
             let recv = self.reg_stack.iter_get(rb)
             let idx_v = self.reg_stack.iter_get(rc)
-            if self.is_proxy(recv) {
+            if !self.has_indexed_storage(recv, idx_v) && !(recv.is_string() && idx_v.is_int() && idx_v.payload >= 0) {
                 let key = self.lang.to_prop_key(self, idx_v) catch |err| { return InstructionEffect.Throw(err, false) }
                 return InstructionEffect.Invoke(FrameCall { operation: FrameOperation.Get(recv, key, -1), destination: ra })
             }
@@ -355,7 +361,7 @@ impl RegisterVm {
             let recv = self.reg_stack.iter_get(ra)
             let idx_v = self.reg_stack.iter_get(rb)
             let val = self.reg_stack.iter_get(rc)
-            if self.is_proxy(recv) {
+            if !self.has_indexed_storage(recv, idx_v) {
                 let key = self.lang.to_prop_key(self, idx_v) catch |err| { return InstructionEffect.Throw(err, false) }
                 return InstructionEffect.Invoke(FrameCall { operation: FrameOperation.Set(recv, key, val, -1), destination: -1 })
             }

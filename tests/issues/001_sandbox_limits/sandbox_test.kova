@@ -39,6 +39,10 @@ fn direct_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
     try expect_value(rt,
         "let calls = 550; function forwarded() { if (!--calls) return 42; return forwarded.call(null); } forwarded();",
         ScriptValue.from_i64(42))
+    try expect_value(rt,
+        "let key = 'item'; class Link { get item() { return this.next[key]; } set item(v) { this.next[key] = v; } } " ++
+        "let end = { item: 0 }; let head = end; for (let i = 0; i < 24; i++) { let link = new Link(); link.next = head; head = link; } " ++
+        "head[key] = 42; head[key];", ScriptValue.from_i64(42))
     return Ok(void)
 }
 
