@@ -38,9 +38,9 @@ function usage() {
   --target <${TARGETS.join("|")}|all>
   --out-dir <dir>           failure artifact directory
   --worker <path>           prebuilt worker executable
-  --worker-source <path>    worker source for sanitized keelc run mode
+  --worker-source <path>    worker source built once and supervised directly
   --engine <path>           keelc executable (or KEEL_BIN)
-  --sanitize=mem            run the worker source with --sanitize=mem
+  --sanitize=mem            build and run the worker source with memory sanitization
   --inject-failure=synthetic-stop
                             test hook: preserve a deterministic synthetic failure
   --replay <case-dir>       replay one preserved case and verify its signature
@@ -740,14 +740,72 @@ function normalizePath(text, runRoot) {
   return text.split(runRoot).join("<temp>");
 }
 
-function workerInvocation(options) {
-  if (options.workerSource !== "") {
-    const args = ["run", options.workerSource];
-    if (options.sanitizer === "mem") args.push("--sanitize=mem");
-    args.push("--");
-    return { command: options.engine, prefix: args };
+function findWorkerProjectRoot(sourcePath) {
+  let current = path.dirname(sourcePath);
+  while (true) {
+    if (
+      fs.existsSync(path.join(current, "keel.mod")) ||
+      fs.existsSync(path.join(current, "kovar.mod"))
+    ) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return "";
+    current = parent;
   }
-  return { command: options.worker, prefix: [] };
+}
+
+function buildSourceWorker(options) {
+  const projectRoot = findWorkerProjectRoot(options.workerSource);
+  if (projectRoot === "") {
+    fail(`cannot locate a Keel project for worker source: ${options.workerSource}`);
+  }
+  const buildDir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-vm-worker-"));
+  const binary = path.join(buildDir, "worker");
+  const completed = spawnSync(
+    options.engine,
+    ["build", options.workerSource, "-o", binary],
+    {
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        KEEL_SANITIZE_MEM: options.sanitizer === "mem" ? "1" : "",
+      },
+      encoding: "utf8",
+      timeout: 300_000,
+      maxBuffer: 4 * 1024 * 1024,
+    },
+  );
+  if (
+    completed.error ||
+    completed.status !== 0 ||
+    !isExecutableFile(binary)
+  ) {
+    fs.rmSync(buildDir, { recursive: true, force: true });
+    const output = `${completed.stdout ?? ""}${completed.stderr ?? ""}`.trim();
+    const reason = completed.error?.code ?? `exit ${completed.status}`;
+    fail(
+      `failed to build worker source (${reason}): ${boundedText(output, 8 * 1024)}`,
+    );
+  }
+  process.on("exit", () => {
+    try {
+      fs.rmSync(buildDir, { recursive: true, force: true });
+    } catch {}
+  });
+  return { binary, projectRoot };
+}
+
+function prepareWorkerRuntime(options) {
+  if (options.workerSource === "") {
+    return { path: options.worker, mode: "binary" };
+  }
+  const built = buildSourceWorker(options);
+  return { path: built.binary, mode: "source", projectRoot: built.projectRoot };
+}
+
+function workerInvocation(options) {
+  return { command: options.workerRuntime.path, prefix: [] };
 }
 
 function executeCase(entry, options, inputPath, runRoot) {
@@ -764,7 +822,7 @@ function executeCase(entry, options, inputPath, runRoot) {
     cwd: runRoot || process.cwd(),
     env: {
       ...process.env,
-      KEEL_SANITIZE: options.sanitizer === "mem" ? "mem" : "",
+      KEEL_SANITIZE_MEM: options.sanitizer === "mem" ? "1" : "",
     },
     encoding: "utf8",
     timeout: options.budgetMs,
@@ -1333,6 +1391,7 @@ function main() {
     process.stdout.write(usage());
     return 0;
   }
+  options.workerRuntime = prepareWorkerRuntime(options);
   const identity = toolchainIdentity(options);
   const repo = repoIdentity();
   if (options.replay !== "") {
