@@ -1,0 +1,88 @@
+//! Worker-facing TypeScript API mirror used only by the direct static check.
+
+package x.script.ts
+
+import std.collections.{Vec}
+
+import x.script.{LineMap, SandboxLimits, ScriptError}
+
+pub struct Token {
+    pub kind: u16,
+}
+
+pub struct Instr {
+    pub op: u8,
+}
+
+pub struct CompiledFunc {
+    pub code: Vec[Instr],
+}
+
+pub struct Constant {
+    pub tag: u8,
+}
+
+pub struct ScriptModule {
+    pub funcs: Vec[CompiledFunc],
+    pub constants: Vec[Constant],
+}
+
+impl ScriptModule {
+    pub fn destroy(self) -> void {
+        let _ = self.funcs
+        let _ = self.constants
+    }
+}
+
+pub struct Realm {
+    pub fuel: i64,
+}
+
+impl Realm {
+    pub fn remaining_fuel(self) -> i64 {
+        return self.fuel
+    }
+}
+
+pub struct TsRuntime {
+    pub realm: Realm,
+}
+
+impl TsRuntime {
+    pub fn with_limits(
+        limits: SandboxLimits,
+        arena_budget_bytes: i64,
+    ) -> Result[TsRuntime, ScriptError] {
+        let _ = arena_budget_bytes
+        return Ok(TsRuntime { realm: Realm { fuel: limits.fuel } })
+    }
+
+    pub fn eval_to_string(self, code: String) -> Result[String, ScriptError] {
+        let _ = code
+        return Ok("")
+    }
+
+    pub fn destroy(self) -> void {
+        let _ = self.realm
+    }
+}
+
+pub fn tokenize_ts(
+    file: String,
+    source: String,
+    line_map: LineMap,
+) -> Result[Vec[Token], ScriptError] {
+    let _ = file
+    let _ = source
+    let _ = line_map
+    return Ok(Vec[Token].new())
+}
+
+pub fn compile_ts_module(file: String, source: String) -> Result[ScriptModule, ScriptError] {
+    let _ = file
+    let _ = source
+    return Ok(ScriptModule {
+        funcs: Vec[CompiledFunc].new(),
+        constants: Vec[Constant].new(),
+    })
+}

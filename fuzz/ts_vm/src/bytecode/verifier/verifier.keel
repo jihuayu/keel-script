@@ -1,0 +1,48 @@
+//! Worker-facing verifier API mirror used only by the direct static check.
+
+package bytecode.verifier.verifier
+
+import std.bytes.{ByteBuffer}
+
+pub struct VerifierLimits {
+    pub max_file_bytes: i64,
+}
+
+impl VerifierLimits {
+    pub fn canonical() -> VerifierLimits {
+        return VerifierLimits { max_file_bytes: 64 * 1024 * 1024 }
+    }
+}
+
+pub struct VerifyError {
+    pub message: String,
+}
+
+impl VerifyError {
+    pub fn code(self) -> String {
+        return "invalid_header"
+    }
+
+    pub fn format(self) -> String {
+        return self.message
+    }
+}
+
+pub struct VerifyReport {
+    pub constants: i64,
+    pub functions: i64,
+    pub instructions: i64,
+}
+
+pub fn verify_bytes_with_limits(
+    input: ByteBuffer,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, VerifyError] {
+    let _ = input
+    let _ = limits
+    return Ok(VerifyReport {
+        constants: 0,
+        functions: 0,
+        instructions: 0,
+    })
+}

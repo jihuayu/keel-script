@@ -1,0 +1,34 @@
+//! Worker-facing precompiler API mirror used only by the direct static check.
+
+package bytecode.precompile.precompile
+
+import std.bytes.{ByteBuffer}
+
+import bytecode.verifier.verifier.{VerifyReport, VerifierLimits}
+
+pub struct PrecompileError {
+    pub message: String,
+}
+
+impl PrecompileError {
+    pub fn code(self) -> String {
+        return "invalid_artifact"
+    }
+
+    pub fn format(self) -> String {
+        return self.message
+    }
+}
+
+pub fn verify_artifact_with_limits(
+    input: ByteBuffer,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, PrecompileError] {
+    let _ = input
+    let _ = limits
+    return Ok(VerifyReport {
+        constants: 0,
+        functions: 0,
+        instructions: 0,
+    })
+}

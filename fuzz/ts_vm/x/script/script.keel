@@ -1,0 +1,45 @@
+//! Worker-facing API mirror used only by the direct single-file static check.
+
+package x.script
+
+pub enum ScriptErrKind {
+    SyntaxError,
+    TypeError,
+    ReferenceError,
+    RangeError,
+    FuelExhausted,
+    MemoryQuotaExceeded,
+    ThrownValue,
+    HostError,
+}
+
+pub struct ScriptError {
+    pub kind: ScriptErrKind,
+    pub message: String,
+}
+
+impl ScriptError {
+    pub fn format(self) -> String {
+        return self.message
+    }
+}
+
+pub struct LineMap {
+    pub marker: i64,
+}
+
+impl LineMap {
+    pub fn build(source: String) -> LineMap {
+        return LineMap { marker: source.len }
+    }
+
+    pub fn destroy(self) -> void {
+        let _ = self.marker
+    }
+}
+
+pub struct SandboxLimits {
+    pub fuel: i64,
+    pub max_call_depth: i64,
+    pub max_objects: i64,
+}

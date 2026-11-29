@@ -265,9 +265,7 @@ function toolchainIdentity(options) {
   let realEngine = options.engine;
   try {
     realEngine = fs.realpathSync(options.engine);
-  } catch {
-    // Keep the supplied path for identity if realpath is unavailable.
-  }
+  } catch {}
   const compilerRoot = findGitRoot(path.dirname(realEngine));
   const compilerCommit =
     process.env.KEEL_GIT_COMMIT ??
@@ -279,6 +277,8 @@ function toolchainIdentity(options) {
     compilerPath: realEngine,
     targetTriple: targetTriple(),
     sanitizer: options.sanitizer,
+    sanitizerFlags:
+      options.sanitizer === "mem" ? ["--sanitize=mem"] : [],
     nodeVersion: process.version,
   };
 }
@@ -785,12 +785,12 @@ function syntheticFailure(entry, inputHash) {
   };
 }
 
-function classifyFailure(entry, execution, runRoot) {
+function classifyFailure(entry, execution, options) {
   if (execution.errorCode === "ETIMEDOUT") {
     return {
       class: "timeout",
-      signature: sha256(`timeout|${entry.target}|${execution.elapsedMs}`),
-      detail: `worker exceeded ${optionsBudget(execution)} ms`,
+      signature: sha256(`timeout|${entry.target}|${options.budgetMs}`),
+      detail: `worker exceeded ${options.budgetMs} ms (elapsed ${execution.elapsedMs} ms)`,
     };
   }
   if (execution.errorCode === "ENOBUFS") {
@@ -897,10 +897,6 @@ function classifyFailure(entry, execution, runRoot) {
   return null;
 }
 
-function optionsBudget(execution) {
-  return execution.elapsedMs;
-}
-
 function normalizedOutcome(execution) {
   const outcome = execution.outcome;
   return {
@@ -998,7 +994,7 @@ function runGenerated(options, identity, repo) {
         fs.writeFileSync(inputPath, entry.data);
         const execution = executeCase(entry, options, inputPath, runRoot);
         total += 1;
-        let failure = classifyFailure(entry, execution, runRoot);
+        let failure = classifyFailure(entry, execution, options);
         if (
           failure === null &&
           options.injection !== "" &&
@@ -1129,7 +1125,7 @@ function runReplay(options, identity, repo) {
     } finally {
       fs.rmSync(replayRoot, { recursive: true, force: true });
     }
-    failure = classifyFailure(entry, execution, "");
+    failure = classifyFailure(entry, execution, limits);
   }
   const savedSignature = manifest.failure.signature;
   const replaySignature = failure?.signature ?? "";
