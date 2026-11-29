@@ -227,11 +227,13 @@ if ! grep -q '^REPLAY worker executed=true ' "$artifacts/replay.log"; then
   exit 1
 fi
 
-echo "==> Capturing and replaying a source worker case with an unreadable directory symlink"
+echo "==> Capturing and replaying a source worker case with unreadable symlink targets"
 mkdir "$unrelated"
 cp "$work/tests/worker.keel" "$unrelated/unused.keel"
+chmod 000 "$unrelated/unused.keel"
 chmod 100 "$unrelated"
 ln -s "$unrelated" "$work/unrelated"
+ln -s "$unrelated/unused.keel" "$work/unused.keel"
 if run_logged "$artifacts/synthetic-source.log" "$node_bin" "$here/run.mjs" \
   --seed 136 \
   --iterations 1 \
