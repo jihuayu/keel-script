@@ -43,6 +43,10 @@ fn direct_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
         "let key = 'item'; class Link { get item() { return this.next[key]; } set item(v) { this.next[key] = v; } } " ++
         "let end = { item: 0 }; let head = end; for (let i = 0; i < 24; i++) { let link = new Link(); link.next = head; head = link; } " ++
         "head[key] = 42; head[key];", ScriptValue.from_i64(42))
+    try expect_value(rt,
+        "let replacement = { base: 40 }; class Base { constructor() { return replacement; } } " ++
+        "class Derived extends Base { answer = this.base + 2; } let derived = new Derived(); " ++
+        "derived === replacement && derived.answer === 42;", ScriptValue.from_bool(true))
     return Ok(void)
 }
 

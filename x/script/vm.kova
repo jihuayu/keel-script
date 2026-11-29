@@ -1818,7 +1818,12 @@ impl RegisterVm {
         }
         return match result {
             FrameOutcome.Success(signal) => {
-                let _ = self.reg_stack.set(destination, RegisterVm.call_result(signal))
+                let value = RegisterVm.call_result(signal)
+                if update_this {
+                    frame.this_val = value
+                    self.update_frame_this(value)
+                }
+                if destination >= 0 { let _ = self.reg_stack.set(destination, value) }
                 ExecutionAction.Run(frame, None, None)
             },
             FrameOutcome.Failure(err) => ExecutionAction.Run(frame, Some(err), None),
