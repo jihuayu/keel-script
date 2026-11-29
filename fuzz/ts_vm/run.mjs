@@ -186,8 +186,8 @@ function parseArgs(argv) {
       fail("set --worker/TS_VM_WORKER or provide --worker-source");
     }
     options.worker = path.resolve(options.worker);
-    if (!fs.existsSync(options.worker)) {
-      fail(`worker does not exist: ${options.worker}`);
+    if (!isExecutableFile(options.worker)) {
+      fail(`worker does not exist or is not executable: ${options.worker}`);
     }
   } else {
     options.workerSource = path.resolve(options.workerSource);
