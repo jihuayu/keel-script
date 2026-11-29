@@ -2222,7 +2222,7 @@ fn exec_string_growth_builtin(vm: RegisterVm, bid: i64, this_val: ScriptValue, a
         let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
         let mut i = 0
         while i < cnt {
-            if (i & 255) == 0 { try vm.realm.poll_interrupt() }
+            if (i & 255) == 0 { try vm.realm.cooperate() }
             unsafe { kovar_buf_push_str(buf, s) }
             i += 1
         }
@@ -2256,7 +2256,7 @@ fn exec_string_growth_builtin(vm: RegisterVm, bid: i64, this_val: ScriptValue, a
         if bid == BI_STR_PAD_END { unsafe { kovar_buf_push_str(buf, s) } }
         let mut cycle = 0
         while cycle < full_cycles {
-            if (cycle & 255) == 0 { try vm.realm.poll_interrupt() }
+            if (cycle & 255) == 0 { try vm.realm.cooperate() }
             unsafe { kovar_buf_push_str(buf, pad_s) }
             cycle += 1
         }

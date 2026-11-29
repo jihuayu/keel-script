@@ -201,7 +201,7 @@ fn expect_interrupt(rt: TsRuntime, source: String) -> void {
     assert(rt.realm.active_frames.is_empty())
 }
 
-fn dispatch_interrupt_case(external: bool) -> Result[void, ScriptError] {
+fn dispatch_interrupt_case(external: bool, native: bool) -> Result[void, ScriptError] {
     let scratch = ArenaMgr.create(1024 * 1024)
     defer scratch.destroy()
     let mut limits = SandboxLimits.default_limits()
@@ -211,7 +211,12 @@ fn dispatch_interrupt_case(external: bool) -> Result[void, ScriptError] {
     defer rt.destroy()
     let _ = try rt.register_fn("mark", if external { mark_ready } else { cancel_inside_task })
     with (mem: scratch) {
-        expect_interrupt(rt, "let caught = 0; try { mark(); while (true) {} } catch { caught = 1; } finally { caught = 2; }")
+        let source = if native {
+            "let caught = 0; try { mark(); 'x'.repeat(900000); } catch { caught = 1; } finally { caught = 2; }"
+        } else {
+            "let caught = 0; try { mark(); while (true) {} } catch { caught = 1; } finally { caught = 2; }"
+        }
+        expect_interrupt(rt, source)
     }
     if external {
         let finished = context.get(FINISHED) orelse { return Err(ScriptError.interrupted()) }
@@ -238,7 +243,7 @@ fn interrupt_from_sibling() -> void {
 }
 
 fn keel_vthread_entry(entry: i64, arg: i64) -> void {
-    let result = if entry < 5 { fiber_depth_case(entry) } else { dispatch_interrupt_case(entry == 6) }
+    let result = if entry < 5 { fiber_depth_case(entry) } else { dispatch_interrupt_case(entry >= 6, entry == 7) }
     match result {
         Ok(_) => {},
         Err(err) => assert_msg(false, err.message),
@@ -260,7 +265,7 @@ fn run_fiber_cases() -> void {
     assert(mgr.join(0))
 }
 
-fn run_external_interrupt(isolated: bool) -> void {
+fn run_external_interrupt(isolated: bool, native: bool) -> void {
     let token = InterruptHandle.create()
     defer token.destroy()
     let ready = Completion.create()
@@ -271,7 +276,7 @@ fn run_external_interrupt(isolated: bool) -> void {
     defer mgr.destroy()
     match mgr.spawn(move || {
         with (INTERRUPT: token, READY: ready, FINISHED: finished) {
-            keel_vthread_entry(6, 0)
+            keel_vthread_entry(if native { 7 } else { 6 }, 0)
         }
     }) {
         Ok(_) => {},
@@ -306,8 +311,9 @@ fn run_budget_cases() -> void {
 fn main() -> i64 {
     run_fiber_cases()
     println("heap frames, native continuations, and iterative JSON passed on fibers")
-    run_external_interrupt(false)
-    run_external_interrupt(true)
+    run_external_interrupt(false, false)
+    run_external_interrupt(true, false)
+    run_external_interrupt(false, true)
     println("task cancellation and the external interrupt passed")
     run_budget_cases()
     println("builtin byte caps and fuel passed")
