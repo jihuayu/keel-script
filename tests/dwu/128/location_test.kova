@@ -326,6 +326,40 @@ fn test_awaited_error_identity() -> void {
     assert_msg(outcome.name == "TypeError", outcome.format)
 }
 
+fn check_awaited_then_range_error(name: String, callback: String, message: String) -> void {
+    let source =
+    "const rejected = Promise.resolve().then(() => { " ++ callback ++ " });\n" ++
+    "let observed;\n" ++
+    "rejected.catch(error => { observed = error; });\n" ++
+    "let handled = '';\n" ++
+    "try {\n" ++
+    "  try { await rejected; } finally { handled += 'finally '; }\n" ++
+    "} catch (error) {\n" ++
+    "  if (error instanceof RangeError && error === observed) handled += error.message;\n" ++
+    "}\n" ++
+    "handled;\n"
+    let direct = direct_value(name, source) catch |error| {
+        assert_msg(false, name ++ ": direct: " ++ error)
+        return
+    }
+    let frozen = frozen_value(name, source) catch |error| {
+        assert_msg(false, name ++ ": precompiled: " ++ error)
+        return
+    }
+    let expected = "finally " ++ message
+    assert_msg(direct == expected, name ++ ": direct handlers: " ++ direct)
+    assert_msg(frozen == expected, name ++ ": precompiled handlers: " ++ frozen)
+}
+
+fn test_awaited_then_range_errors() -> void {
+    check_awaited_then_range_error(
+        "<then-range-error.ts>", "throw new RangeError('callback failure');", "callback failure",
+    )
+    check_awaited_then_range_error(
+        "<then-arena-budget.ts>", "'x'.repeat(32 * 1024 * 1024);", "realm arena budget exceeded",
+    )
+}
+
 fn test_equal_rejection_reasons() -> void {
     let module_rejection =
     "async function unrelated() {\n" ++
@@ -692,6 +726,7 @@ fn main() -> i64 {
     test_async_rejection_locations()
     test_combinator_rejection_locations()
     test_awaited_error_identity()
+    test_awaited_then_range_errors()
     test_equal_rejection_reasons()
     check_recycled_rejection() catch |error| {
         assert_msg(false, error.format())

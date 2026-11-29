@@ -623,7 +623,11 @@ impl RegisterVm {
 
     fn reject_promise_with_error(self, promise_obj_id: u32, err: ScriptError) -> Result[void, ScriptError] {
         let reason = try self.error_to_js_val(err)
-        let rejection = RegisterVm.snapshot_error(err, reason)
+        let mut rejection = RegisterVm.snapshot_error(err, reason)
+        // Once materialized, the quota error is a catchable JS RangeError.
+        if rejection.kind == ScriptErrKind.MemoryQuotaExceeded {
+            rejection.kind = ScriptErrKind.RangeError
+        }
         return self.settle_promise_result(promise_obj_id, false, reason, Some(rejection))
     }
 
