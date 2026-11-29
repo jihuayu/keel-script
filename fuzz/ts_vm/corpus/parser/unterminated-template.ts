@@ -1,0 +1,1 @@
+const broken = `template ${value

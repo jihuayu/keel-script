@@ -1,0 +1,222 @@
+//! One-case worker for the deterministic TypeScript VM fuzz harness.
+
+package fuzz.ts_vm
+
+import std.bytes.{ByteBuffer}
+import std.fmt.{fmt_i64}
+import std.fs.{FsErr, OsFs, path_basename, path_dirname}
+import std.json.{JsonBuilder}
+import std.os.{args}
+import std.text.{parse_i64}
+
+import x.script.ts.{compile_ts_module, tokenize_ts}
+import x.script.{LineMap, ScriptErrKind, ScriptError}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
+const RESULT_SCHEMA: String = "ts-vm-fuzz-worker-v1"
+const SOURCE_NAME: String = "<fuzz-parser>"
+
+struct Outcome {
+    status: String,
+    code: String,
+    detail: String,
+    input_bytes: i64,
+    tokens: i64,
+    functions: i64,
+    constants: i64,
+    instructions: i64,
+    output_bytes: i64,
+    budget_steps: i64,
+    fuel_remaining: i64,
+    live_bytes_delta: i64,
+    live_handles_delta: i64,
+}
+
+fn empty_outcome(status: String, code: String, detail: String, input_bytes: i64) -> Outcome {
+    return Outcome {
+        status: status,
+        code: code,
+        detail: detail,
+        input_bytes: input_bytes,
+        tokens: 0,
+        functions: 0,
+        constants: 0,
+        instructions: 0,
+        output_bytes: 0,
+        budget_steps: 0,
+        fuel_remaining: 0,
+        live_bytes_delta: 0,
+        live_handles_delta: 0,
+    }
+}
+
+fn fs_error_name(error: FsErr) -> String {
+    return match error {
+        FsErr.NotFound => "not_found",
+        FsErr.PermissionDenied => "permission_denied",
+        FsErr.InvalidPath => "invalid_path",
+        FsErr.LimitExceeded => "limit_exceeded",
+        FsErr.ReadOnly => "read_only",
+        FsErr.Other => "io_error",
+    }
+}
+
+fn read_input(path: String, max_bytes: i64) -> Result[ByteBuffer, String] {
+    let directory = path_dirname(path)
+    let name = path_basename(path)
+    let fs = OsFs.open(directory) catch |error| {
+        return Err("open_input:" ++ fs_error_name(error))
+    }
+    defer fs.destroy()
+    return match fs.read_bytes(name, max_bytes) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) => Err("read_input:" ++ fs_error_name(error)),
+    }
+}
+
+fn source_from_bytes(bytes: ByteBuffer) -> Result[String, String] {
+    return match bytes.to_str() {
+        Ok(source) => Ok(source),
+        Err(_) => Err("invalid_utf8"),
+    }
+}
+
+fn error_code(kind: ScriptErrKind) -> String {
+    return match kind {
+        ScriptErrKind.SyntaxError => "syntax_error",
+        ScriptErrKind.TypeError => "type_error",
+        ScriptErrKind.ReferenceError => "reference_error",
+        ScriptErrKind.RangeError => "range_error",
+        ScriptErrKind.FuelExhausted => "fuel_exhausted",
+        ScriptErrKind.MemoryQuotaExceeded => "memory_quota_exceeded",
+        ScriptErrKind.ThrownValue => "thrown_value",
+        ScriptErrKind.HostError => "host_error",
+    }
+}
+
+fn inspect_tokens(source: String) -> Result[i64, ScriptError] {
+    let line_map = LineMap.build(source)
+    defer line_map.destroy()
+    let tokens = tokenize_ts(SOURCE_NAME, source, line_map) catch |error| {
+        return Err(error)
+    }
+    let count = tokens.len()
+    tokens.destroy()
+    return Ok(count)
+}
+
+fn run_parser(source: String, input_bytes: i64) -> Outcome {
+    let token_count = inspect_tokens(source) catch |error| {
+        return empty_outcome("reject", error_code(error.kind), error.format(), input_bytes)
+    }
+    let module = compile_ts_module(SOURCE_NAME, source) catch |error| {
+        let mut result = empty_outcome(
+            "reject",
+            error_code(error.kind),
+            error.format(),
+            input_bytes,
+        )
+        result.tokens = token_count
+        return result
+    }
+    defer module.destroy()
+    let mut instruction_count = 0
+    let mut index = 0
+    while index < module.funcs.len() {
+        instruction_count += module.funcs.iter_get(index).code.len()
+        index += 1
+    }
+    let mut result = empty_outcome("accept", "ok", "", input_bytes)
+    result.tokens = token_count
+    result.functions = module.funcs.len()
+    result.constants = module.constants.len()
+    result.instructions = instruction_count
+    return result
+}
+
+fn execute(
+    target: String,
+    path: String,
+    budget_steps: i64,
+    max_bytes: i64,
+) -> Result[Outcome, String] {
+    let bytes = try read_input(path, max_bytes)
+    defer bytes.destroy()
+    let before_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let before_handles = unsafe { keel_rt_audit_live_handles() }
+    let mut result = empty_outcome("error", "unsupported_target", target, bytes.len())
+    if target == "parser" {
+        let source = source_from_bytes(bytes) catch |error| {
+            return Ok(empty_outcome("reject", error, "", bytes.len()))
+        }
+        result = run_parser(source, bytes.len())
+    }
+    let after_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let after_handles = unsafe { keel_rt_audit_live_handles() }
+    let mut output = result
+    output.live_bytes_delta = after_bytes - before_bytes
+    output.live_handles_delta = after_handles - before_handles
+    output.budget_steps = budget_steps
+    return Ok(output)
+}
+
+fn emit(target: String, outcome: Outcome) -> void {
+    let mut builder = JsonBuilder.create()
+    builder.begin_object()
+    builder.field_str("schema", RESULT_SCHEMA)
+    builder.field_str("target", target)
+    builder.field_str("status", outcome.status)
+    builder.field_str("code", outcome.code)
+    builder.field_str("detail", outcome.detail)
+    builder.begin_field_object("metrics")
+    builder.field_i64("inputBytes", outcome.input_bytes)
+    builder.field_i64("tokens", outcome.tokens)
+    builder.field_i64("functions", outcome.functions)
+    builder.field_i64("constants", outcome.constants)
+    builder.field_i64("instructions", outcome.instructions)
+    builder.field_i64("outputBytes", outcome.output_bytes)
+    builder.field_i64("budgetSteps", outcome.budget_steps)
+    builder.field_i64("fuelRemaining", outcome.fuel_remaining)
+    builder.field_i64("liveBytesDelta", outcome.live_bytes_delta)
+    builder.field_i64("liveHandlesDelta", outcome.live_handles_delta)
+    builder.end_object()
+    builder.end_object()
+    let text = builder.finish()
+    println(text)
+    builder.close()
+}
+
+fn usage() -> void {
+    eprintln("usage: worker <parser> <input-path> <budget-steps> <max-bytes>")
+}
+
+fn main() -> i64 {
+    let argv = args()
+    defer argv.destroy()
+    if argv.len() != 5 {
+        usage()
+        return 2
+    }
+    let target = argv.iter_get(1)
+    let path = argv.iter_get(2)
+    let budget_steps = parse_i64(argv.iter_get(3)) orelse {
+        eprintln("invalid budget steps")
+        return 2
+    }
+    let max_bytes = parse_i64(argv.iter_get(4)) orelse {
+        eprintln("invalid max bytes")
+        return 2
+    }
+    if budget_steps <= 0 || max_bytes <= 0 {
+        eprintln("budget steps and max bytes must be positive")
+        return 2
+    }
+    let outcome = execute(target, path, budget_steps, max_bytes) catch |error| {
+        eprintln(error)
+        return 3
+    }
+    emit(target, outcome)
+    return 0
+}
