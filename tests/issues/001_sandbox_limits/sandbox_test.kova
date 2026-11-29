@@ -349,6 +349,19 @@ fn builtin_fuel() -> Result[void, ScriptError] {
     return Ok(void)
 }
 
+fn array_prototype_limits() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    try expect_value(rt,
+        "let lengthGets = 0; let lengthSets = 0; " ++
+        "let lengthProto = { get length() { lengthGets++; return 99; }, set length(v) { lengthSets++; } }; " ++
+        "let lengthArray = [1, 2, 3]; Object.setPrototypeOf(lengthArray, lengthProto); " ++
+        "let originalLength = lengthArray.length; lengthArray.length = 1; " ++
+        "originalLength === 3 && lengthArray.length === 1 && lengthGets === 0 && lengthSets === 0;",
+        ScriptValue.from_bool(true))
+    return Ok(void)
+}
+
 fn forward_native_call(rt: TsRuntime, callee: ScriptValue, arg: ScriptValue) -> Result[ScriptValue, ScriptError] {
     return with (mem: rt.string_arena) {
         let args = Vec[ScriptValue].new()
@@ -516,6 +529,10 @@ fn run_budget_cases() -> void {
             Err(err) => assert_msg(false, err.message),
         }
         match builtin_fuel() {
+            Ok(_) => {},
+            Err(err) => assert_msg(false, err.message),
+        }
+        match array_prototype_limits() {
             Ok(_) => {},
             Err(err) => assert_msg(false, err.message),
         }

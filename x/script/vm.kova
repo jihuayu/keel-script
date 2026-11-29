@@ -1443,6 +1443,9 @@ impl RegisterVm {
                 let proxy = self.realm.proxies.iter_get(obj.exotic_idx as i64)
                 return self.prepare_proxy(proxy, FrameOperation.Get(recv, key, ic_slot), "get")
             }
+            if obj.exotic_kind == EXOTIC_ARRAY && key == ATOM_LENGTH {
+                return Ok(CallStart.Value(try self.lang.get_prop_slow(self, recv, key)))
+            }
             if ic_slot >= 0 {
                 let ic = self.realm.ics.iter_get(ic_slot)
                 if ic.shape_id == (obj.shape_id as i64) && ic.slot >= 0 {
@@ -1508,6 +1511,10 @@ impl RegisterVm {
             if obj.exotic_kind == EXOTIC_PROXY {
                 let proxy = self.realm.proxies.iter_get(obj.exotic_idx as i64)
                 return self.prepare_proxy(proxy, FrameOperation.Set(recv, key, val, ic_slot), "set")
+            }
+            if obj.exotic_kind == EXOTIC_ARRAY && key == ATOM_LENGTH {
+                try self.lang.set_prop_slow(self, recv, key, val)
+                return Ok(CallStart.Value(ScriptValue.undefined()))
             }
             if obj.exotic_kind != EXOTIC_PROXY {
                 if ic_slot >= 0 {
