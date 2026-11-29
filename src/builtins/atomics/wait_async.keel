@@ -89,15 +89,21 @@ pub struct WaitAsyncMicrotaskQueue {
     promises: Vec[WaitAsyncState],
     lifetime_arena: usize,
     lifetime: ManagedRef,
+    lifetime_pin: usize,
 }
 
 impl WaitAsyncMicrotaskQueue {
     pub fn create() -> WaitAsyncMicrotaskQueue {
-        // The private arena holds only the queue's generation token.
+        // The private arena has a one-chunk budget. Allocate two distinct
+        // borrow slots in that chunk before pinning its borrow metadata.
         let lifetime_arena = unsafe { keel_chunk_mgr_create(0) }
         assert_msg(lifetime_arena != 0, "could not allocate waitAsync queue lifetime arena")
         let lifetime = unsafe { keel_chunk_mgr_alloc(lifetime_arena, 1) }
-        assert_msg(lifetime.address != 0, "could not allocate waitAsync queue lifetime token")
+        let pin = unsafe { keel_chunk_mgr_alloc(lifetime_arena, 1) }
+        if lifetime.address == 0 || !unsafe { keel_borrow_write_begin_ref(pin) } {
+            unsafe { keel_chunk_mgr_dispose(lifetime_arena) }
+            assert_msg(false, "could not initialize waitAsync queue lifetime token")
+        }
         let state = Vec[WaitAsyncQueueState].with_capacity(1)
         state.push(WaitAsyncQueueState {
             next_id: 1,
@@ -113,10 +119,13 @@ impl WaitAsyncMicrotaskQueue {
             promises: Vec[WaitAsyncState].new(),
             lifetime_arena: lifetime_arena,
             lifetime: lifetime,
+            lifetime_pin: pin.address,
         }
     }
 
     fn borrow_live(self) -> bool {
+        // The pin keeps the metadata allocated while the token is live. A
+        // failed borrow on a valid token means another caller holds it.
         while !unsafe { keel_borrow_write_begin_ref(self.lifetime) } {
             if !unsafe { keel_chunk_validate(self.lifetime) } { return false }
             unsafe { keel_coro_yield() }
@@ -177,10 +186,10 @@ impl WaitAsyncMicrotaskQueue {
             // already admitted has locked the gate. Teardown owns the queue
             // resources until all jobs and suspended observers have returned.
             unsafe {
-                // The runtime invalidates the generation and keeps the
-                // borrowed chunk alive until the borrow ends.
+                // Invalidate the generation before releasing the metadata pin.
                 keel_chunk_mgr_dispose(self.lifetime_arena)
                 keel_borrow_write_end(self.lifetime.address)
+                keel_borrow_write_end(self.lifetime_pin)
             }
 
             self.gate.lock()
