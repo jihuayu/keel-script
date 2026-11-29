@@ -304,6 +304,40 @@ function sha256(data) {
   return crypto.createHash("sha256").update(data).digest("hex");
 }
 
+function fileSha256(file) {
+  return sha256(fs.readFileSync(file));
+}
+
+function sourceProjectFingerprint(projectRoot) {
+  const hash = crypto.createHash("sha256");
+  const visit = (directory) => {
+    const entries = fs.readdirSync(directory, { withFileTypes: true });
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        visit(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const relative = path.relative(projectRoot, full).split(path.sep).join("/");
+      if (
+        relative !== "keel.mod" &&
+        relative !== "kovar.mod" &&
+        !relative.endsWith(".keel")
+      ) {
+        continue;
+      }
+      const content = fs.readFileSync(full);
+      hash.update(`${relative}\0${content.length}\0`);
+      hash.update(content);
+      hash.update("\0");
+    }
+  };
+  visit(projectRoot);
+  return hash.digest("hex");
+}
+
 function makeRng(seed) {
   let state = BigInt.asUintN(64, seed + 0x9e3779b97f4a7c15n);
   function nextU64() {
@@ -804,6 +838,18 @@ function prepareWorkerRuntime(options) {
   return { path: built.binary, mode: "source", projectRoot: built.projectRoot };
 }
 
+function workerProvenance(options, runtime) {
+  return {
+    mode: runtime.mode,
+    sanitizer: options.sanitizer,
+    sha256: fileSha256(runtime.path),
+    sourceFingerprint:
+      runtime.mode === "source"
+        ? sourceProjectFingerprint(runtime.projectRoot)
+        : null,
+  };
+}
+
 function workerInvocation(options) {
   return { command: options.workerRuntime.path, prefix: [] };
 }
@@ -1001,7 +1047,16 @@ function normalizedOutcome(execution) {
   };
 }
 
-function writeFailure(entry, options, input, failure, execution, identity, repo) {
+function writeFailure(
+  entry,
+  options,
+  input,
+  failure,
+  execution,
+  identity,
+  repo,
+  worker,
+) {
   fs.mkdirSync(options.outDir, { recursive: true });
   const baseName = `${String(entry.seedText || options.seed)}-${entry.target}-${entry.iteration}-${failure.class}`;
   let caseDir = path.join(options.outDir, baseName);
@@ -1038,10 +1093,7 @@ function writeFailure(entry, options, input, failure, execution, identity, repo)
       detail: boundedText(failure.detail, 16 * 1024),
     },
     syntheticFault: options.injection,
-    worker: {
-      mode: options.workerSource === "" ? "binary" : "source",
-      sanitizer: options.sanitizer,
-    },
+    worker,
     toolchain: identity,
     repo,
   };
@@ -1066,7 +1118,7 @@ function digestLine(hash, entry, execution) {
   }
 }
 
-function runGenerated(options, identity, repo) {
+function runGenerated(options, identity, repo, worker) {
   const runRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ts-vm-fuzz-"));
   const digest = crypto.createHash("sha256");
   let failures = 0;
@@ -1101,6 +1153,7 @@ function runGenerated(options, identity, repo) {
             execution,
             identity,
             repo,
+            worker,
           );
           console.log(
             `FAIL ${entry.target} ${entry.iteration} ${failure.class} ${failure.signature} ${saved}`,
@@ -1321,10 +1374,56 @@ function identityMismatches(saved, current) {
   return mismatches;
 }
 
-function runReplay(options, identity, repo) {
+function workerMismatches(saved, current) {
+  if (saved === null || typeof saved !== "object" || Array.isArray(saved)) {
+    return ["worker provenance: saved manifest has no worker identity"];
+  }
+  const mismatches = [];
+  if (saved.mode !== current.mode) {
+    mismatches.push(`worker mode: saved=${saved.mode} current=${current.mode}`);
+    return mismatches;
+  }
+  if (saved.sanitizer !== current.sanitizer) {
+    mismatches.push(
+      `worker sanitizer: saved=${saved.sanitizer} current=${current.sanitizer}`,
+    );
+  }
+  if (
+    typeof saved.sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(saved.sha256)
+  ) {
+    mismatches.push("worker binary digest: saved manifest is invalid");
+  }
+  if (current.mode === "binary") {
+    if (saved.sha256 !== current.sha256) {
+      mismatches.push(
+        `worker binary: saved=${saved.sha256} current=${current.sha256}`,
+      );
+    }
+  } else if (current.mode === "source") {
+    if (
+      typeof saved.sourceFingerprint !== "string" ||
+      !/^[0-9a-f]{64}$/.test(saved.sourceFingerprint)
+    ) {
+      mismatches.push("worker source fingerprint: saved manifest is invalid");
+    } else if (saved.sourceFingerprint !== current.sourceFingerprint) {
+      mismatches.push(
+        `worker source: saved=${saved.sourceFingerprint} current=${current.sourceFingerprint}`,
+      );
+    }
+  } else {
+    mismatches.push(`worker mode: unsupported saved mode ${saved.mode}`);
+  }
+  return mismatches;
+}
+
+function runReplay(options, identity, repo, worker) {
   const { manifest, input, limits: savedLimits } = readReplay(options.replay);
   const currentRepo = repo;
-  const mismatches = identityMismatches(manifest.toolchain, identity);
+  const mismatches = [
+    ...identityMismatches(manifest.toolchain, identity),
+    ...workerMismatches(manifest.worker, worker),
+  ];
   if (manifest.repo?.commit !== currentRepo.commit) {
     mismatches.push(
       `repository commit: saved=${manifest.repo?.commit} current=${currentRepo.commit}`,
@@ -1392,12 +1491,13 @@ function main() {
     return 0;
   }
   options.workerRuntime = prepareWorkerRuntime(options);
+  const worker = workerProvenance(options, options.workerRuntime);
   const identity = toolchainIdentity(options);
   const repo = repoIdentity();
   if (options.replay !== "") {
-    return runReplay(options, identity, repo);
+    return runReplay(options, identity, repo, worker);
   }
-  return runGenerated(options, identity, repo);
+  return runGenerated(options, identity, repo, worker);
 }
 
 process.exitCode = main();

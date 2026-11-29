@@ -111,12 +111,13 @@ if [[ -z "$case_dir" ]]; then
   exit 1
 fi
 
-"$node_bin" - "$case_dir" <<'NODE'
+"$node_bin" - "$case_dir" "$work/out/worker" <<'NODE'
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
 const caseDir = process.argv[2];
+const workerPath = process.argv[3];
 const manifestPath = path.join(caseDir, "manifest.json");
 const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 const fail = (message) => {
@@ -153,6 +154,18 @@ if (!/^[0-9a-f]{40}$/.test(manifest.repo.commit)) {
 }
 if (!Array.isArray(manifest.toolchain.sanitizerFlags)) {
   fail("sanitizer flags were not recorded");
+}
+if (manifest.worker.mode !== "binary") fail("worker mode was not preserved");
+if (manifest.worker.sanitizer !== "none") fail("worker sanitizer was not preserved");
+if (!/^[0-9a-f]{64}$/.test(manifest.worker.sha256)) {
+  fail("worker digest was not recorded");
+}
+const workerDigest = crypto.createHash("sha256").update(fs.readFileSync(workerPath)).digest("hex");
+if (manifest.worker.sha256 !== workerDigest) {
+  fail("worker digest does not match the preserved worker");
+}
+if (manifest.worker.sourceFingerprint !== null) {
+  fail("binary worker recorded a source fingerprint");
 }
 if (!/^[0-9a-f]{64}$/.test(manifest.failure.signature)) {
   fail("failure signature was not recorded");

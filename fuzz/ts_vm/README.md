@@ -48,8 +48,10 @@ wall-clock limits.
 
 Every failure is written as a directory containing `input.bin` and
 `manifest.json`. The manifest records the exact seed, target, case index,
-limits, failure class/signature, compiler version/commit, effective host
-target triple, sanitizer mode, and the separate repository commit.
+limits, failure class/signature, worker mode plus binary SHA-256 or
+source-project fingerprint, compiler version/commit, effective host target
+triple, sanitizer mode, and the separate repository commit. Source-mode runs
+build the worker once and supervise that binary directly.
 
 ```bash
 KEEL_BIN=/path/to/keelc node fuzz/ts_vm/run.mjs \
@@ -57,8 +59,9 @@ KEEL_BIN=/path/to/keelc node fuzz/ts_vm/run.mjs \
   --worker /path/to/worker
 ```
 
-Replay verifies the preserved bytes and prints any toolchain or repository
-identity mismatch before reporting `REPLAY exact=true`.
+Replay requires a contained regular `input.bin`, validates the saved limits
+against the hard caps, and verifies worker, toolchain, and repository
+provenance before reporting `REPLAY exact=true`.
 
 ## Bounds
 
