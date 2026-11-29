@@ -9,8 +9,8 @@ import std.json.{JsonBuilder}
 import std.os.{args}
 import std.text.{parse_i64}
 
-import x.script.ts.{compile_ts_module, tokenize_ts}
-import x.script.{LineMap, ScriptErrKind, ScriptError}
+import x.script.ts.{TsRuntime, compile_ts_module, tokenize_ts}
+import x.script.{LineMap, SandboxLimits, ScriptErrKind, ScriptError}
 
 import bytecode.precompile.precompile.{verify_artifact_with_limits}
 import bytecode.verifier.verifier.{VerifierLimits, verify_bytes_with_limits}
@@ -171,6 +171,78 @@ fn run_precompile(bytes: ByteBuffer, max_bytes: i64) -> Outcome {
     return result
 }
 
+fn limit_objects(max_bytes: i64) -> i64 {
+    let mut count = max_bytes * 8
+    if count < 512 {
+        count = 512
+    }
+    if count > 3072 {
+        count = 3072
+    }
+    return count
+}
+
+fn error_status(kind: ScriptErrKind) -> String {
+    return match kind {
+        ScriptErrKind.FuelExhausted => "limit",
+        ScriptErrKind.MemoryQuotaExceeded => "limit",
+        ScriptErrKind.SyntaxError => "reject",
+        ScriptErrKind.TypeError => "reject",
+        ScriptErrKind.ReferenceError => "reject",
+        ScriptErrKind.RangeError => "reject",
+        ScriptErrKind.ThrownValue => "reject",
+        ScriptErrKind.HostError => "reject",
+    }
+}
+
+fn run_vm(source: String, budget_steps: i64, max_bytes: i64) -> Outcome {
+    let token_count = inspect_tokens(source) catch |error| {
+        let mut result = empty_outcome(
+            error_status(error.kind),
+            error_code(error.kind),
+            error.format(),
+            source.len,
+        )
+        result.budget_steps = budget_steps
+        return result
+    }
+    let limits = SandboxLimits {
+        fuel: budget_steps,
+        max_call_depth: 64,
+        max_objects: limit_objects(max_bytes),
+    }
+    let runtime = TsRuntime.with_limits(limits, 4 * 1024 * 1024) catch |error| {
+        let mut result = empty_outcome(
+            error_status(error.kind),
+            error_code(error.kind),
+            error.format(),
+            source.len,
+        )
+        result.tokens = token_count
+        result.budget_steps = budget_steps
+        return result
+    }
+    defer runtime.destroy()
+    let output = runtime.eval_to_string(source) catch |error| {
+        let mut result = empty_outcome(
+            error_status(error.kind),
+            error_code(error.kind),
+            error.format(),
+            source.len,
+        )
+        result.tokens = token_count
+        result.budget_steps = budget_steps
+        result.fuel_remaining = runtime.realm.remaining_fuel()
+        return result
+    }
+    let mut result = empty_outcome("accept", "ok", "", source.len)
+    result.tokens = token_count
+    result.output_bytes = output.len
+    result.budget_steps = budget_steps
+    result.fuel_remaining = runtime.realm.remaining_fuel()
+    return result
+}
+
 fn execute(
     target: String,
     path: String,
@@ -191,6 +263,11 @@ fn execute(
         result = run_verifier(bytes, max_bytes)
     } else if target == "precompile" {
         result = run_precompile(bytes, max_bytes)
+    } else if target == "vm" {
+        let source = source_from_bytes(bytes) catch |error| {
+            return Ok(empty_outcome("reject", error, "", bytes.len()))
+        }
+        result = run_vm(source, budget_steps, max_bytes)
     }
     let after_bytes = unsafe { keel_rt_audit_live_bytes() }
     let after_handles = unsafe { keel_rt_audit_live_handles() }

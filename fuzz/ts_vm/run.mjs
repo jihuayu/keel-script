@@ -12,7 +12,7 @@ const HARNESS_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HARNESS_ROOT, "../..");
 const CASE_SCHEMA = "ts-vm-fuzz-case-v1";
 const CORPUS_SCHEMA = "ts-vm-fuzz-corpus-v1";
-const TARGETS = ["parser", "verifier", "precompile"];
+const TARGETS = ["parser", "verifier", "precompile", "vm"];
 const HARD_LIMITS = {
   iterations: 10_000,
   maxBytes: 64 * 1024,
@@ -547,6 +547,57 @@ function precompileCase(seed, iteration, rng, corpus, maximum) {
   return mutateBinary(rng, data, maximum, true);
 }
 
+function vmCase(seed, iteration, rng, corpus, maximum) {
+  const mode = iteration % 7;
+  if (mode === 0) {
+    const limit = 8 + rng.int(80);
+    return textBuffer(
+      `let total: number = 0; for (let index = 0; index < ${limit}; index += 1) { total += index; } total;\n`,
+      maximum,
+    );
+  }
+  if (mode === 1) {
+    const loop = rng.pick([
+      "while (true) {}",
+      "for (;;) {}",
+      "do {} while (true);",
+      "let value = 0; while (true) { value += 1; }",
+    ]);
+    return textBuffer(`${loop}\n`, maximum);
+  }
+  if (mode === 2) {
+    return textBuffer(
+      "const values: object[] = []; while (true) { values.push({ value: values.length }); }\n",
+      maximum,
+    );
+  }
+  if (mode === 3) {
+    return textBuffer(
+      "function descend(value: number): number { return value === 0 ? 0 : descend(value - 1) + 1; } descend(512);\n",
+      maximum,
+    );
+  }
+  if (mode === 4) {
+    return textBuffer(
+      rng.pick([
+        "const broken: number = ;\n",
+        "function broken( { return 1; }\n",
+        "const value = `unterminated ${name\n",
+        "class { constructor( { } }\n",
+      ]),
+      maximum,
+    );
+  }
+  if (mode === 5) {
+    return textBuffer(
+      `interface Box<T> { value: T } const box: Box<number> = { value: ${rng.int(1000)} }; box.value;\n`,
+      maximum,
+    );
+  }
+  const base = corpus[rng.int(corpus.length)];
+  return mutateText(rng, base, maximum);
+}
+
 function parseCaseExtra() {
   return { seedText: "", iteration: 0, expected: null, expectedCode: null, origin: "" };
 }
@@ -562,6 +613,10 @@ const TARGET_IMPL = {
   },
   precompile: {
     generator: precompileCase,
+    extra: parseCaseExtra,
+  },
+  vm: {
+    generator: vmCase,
     extra: parseCaseExtra,
   },
 };
