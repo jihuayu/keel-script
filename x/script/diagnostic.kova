@@ -2,6 +2,7 @@
 
 package x.script
 
+import atom
 import value
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
@@ -39,29 +40,34 @@ impl LineMap {
         let starts = Vec[i64].with_capacity(32)
         starts.push(0)
         let n = unsafe { kovar_str_byte_len(source) }
-        let mut i = 0
-        while i < n {
-            let b = unsafe { kovar_str_byte_at(source, i) }
-            i += 1
-            if b == 10 {
-                starts.push(i)
+        let mut pos = 0
+        let mut units = 0
+        while pos < n {
+            let step = utf8_next(source, pos, n)
+            if step.code == 10 {
+                units += 1
+                starts.push(units)
+            } else {
+                units += if step.code > 0xffff { 2 } else { 1 }
             }
+            pos += step.width
         }
         return LineMap { line_starts: starts }
     }
 
-    pub fn locate(self, byte_offset: i64) -> SourceLoc {
+    pub fn locate(self, utf16_offset: i64) -> SourceLoc {
         let count = self.line_starts.len()
         if count == 0 {
             return SourceLoc { line: 1, col: 1 }
         }
+        let offset = if utf16_offset < 0 { 0 } else { utf16_offset }
         let mut lo = 0
         let mut hi = count - 1
         let mut best = 0
         while lo <= hi {
             let mid = (lo + hi) / 2
             let start = self.line_starts.iter_get(mid)
-            if start <= byte_offset {
+            if start <= offset {
                 best = mid
                 lo = mid + 1
             } else {
@@ -70,7 +76,7 @@ impl LineMap {
             }
         }
         let line_start = self.line_starts.iter_get(best)
-        return SourceLoc { line: best + 1, col: (byte_offset - line_start) + 1 }
+        return SourceLoc { line: best + 1, col: (offset - line_start) + 1 }
     }
 
     pub fn clone(self) -> LineMap {
@@ -80,6 +86,31 @@ impl LineMap {
     pub fn destroy(self) -> void {
         self.line_starts.destroy()
     }
+}
+
+// Converts a UTF-8 byte offset to an absolute UTF-16 code-unit offset.
+// Byte offsets inside a multi-byte scalar resolve to the scalar boundary.
+// Frontends tokenize bytes but diagnostics and source maps use UTF-16 columns.
+pub fn utf16_offset_at_byte(text: String, byte_offset: i64) -> i64 {
+    let n = unsafe { kovar_str_byte_len(text) }
+    let target = if byte_offset < 0 {
+        0
+    } else if byte_offset > n {
+        n
+    } else {
+        byte_offset
+    }
+    let mut pos = 0
+    let mut units = 0
+    while pos < target && pos < n {
+        let step = utf8_next(text, pos, n)
+        if pos + step.width > target {
+            break
+        }
+        units += if step.code > 0xffff { 2 } else { 1 }
+        pos += step.width
+    }
+    return units
 }
 
 pub struct ScriptError {
