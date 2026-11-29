@@ -72,6 +72,8 @@ enum FrameStep {
 enum FrameOperation {
     Call(ScriptValue, ScriptValue, Vec[ScriptValue]),
     Construct(ScriptValue, ScriptValue, Vec[ScriptValue]),
+    SuperCall(ScriptValue, ScriptValue, Vec[ScriptValue]),
+    SuperGet(ScriptValue, ScriptValue, u32),
     Get(ScriptValue, u32, i64),
     Set(ScriptValue, u32, ScriptValue, i64),
     Delete(ScriptValue, u32),
@@ -84,7 +86,7 @@ struct FrameCall {
 }
 
 enum CallContinuation {
-    Script(i64),
+    Script(i64, bool),
     Native(dyn NativeContinuation, i64),
     Proxy(ProxyContinuation, i64),
 }
@@ -1729,6 +1731,11 @@ impl RegisterVm {
                 defer args.destroy()
                 self.prepare_construct(ctor, args, new_target)
             },
+            FrameOperation.SuperCall(ctor, current_this, args) => {
+                defer args.destroy()
+                self.prepare_super_call(ctor, current_this, args)
+            },
+            FrameOperation.SuperGet(method, receiver, key) => self.prepare_super_get(method, receiver, key),
             FrameOperation.Get(recv, key, ic) => self.prepare_get_prop(recv, key, ic),
             FrameOperation.Set(recv, key, value, ic) => self.prepare_set_prop(recv, key, value, ic),
             FrameOperation.Delete(recv, key) => self.prepare_delete_prop(recv, key),
@@ -1778,7 +1785,8 @@ impl RegisterVm {
         return match self.step_frame(frame, error, disposal) {
             Ok(FrameStep.Invoke(caller, request)) => {
                 self.frames.push(caller)
-                self.continuations.push(CallContinuation.Script(request.destination))
+                let update_this = match request.operation { FrameOperation.SuperCall(_, _, _) => true, _ => false }
+                self.continuations.push(CallContinuation.Script(request.destination, update_this))
                 ExecutionAction.Invoke(request.operation)
             },
             Ok(FrameStep.Complete(signal)) => ExecutionAction.Finish(self.finish_frame(frame, FrameOutcome.Success(signal))),
@@ -1786,8 +1794,8 @@ impl RegisterVm {
         }
     }
 
-    fn resume_caller(self, destination: i64, result: FrameOutcome) -> ExecutionAction {
-        let frame = self.frames.pop() orelse {
+    fn resume_caller(self, destination: i64, update_this: bool, result: FrameOutcome) -> ExecutionAction {
+        let mut frame = self.frames.pop() orelse {
             return ExecutionAction.Finish(FrameOutcome.Failure(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing caller frame")))
         }
         return match result {
@@ -1833,7 +1841,7 @@ impl RegisterVm {
 
     fn resume_continuation(self, result: FrameOutcome) -> ExecutionAction {
         return match self.continuations.pop() {
-            Some(CallContinuation.Script(destination)) => self.resume_caller(destination, result),
+            Some(CallContinuation.Script(destination, update_this)) => self.resume_caller(destination, update_this, result),
             Some(CallContinuation.Native(continuation, base)) => self.resume_native(continuation, base, result),
             Some(CallContinuation.Proxy(continuation, base)) => self.resume_proxy(continuation, base, result),
             None => ExecutionAction.Finish(FrameOutcome.Failure(
@@ -2115,7 +2123,7 @@ impl RegisterVm {
         return Ok(void)
     }
 
-    fn exec_super_call(self, ctor_fn_v: ScriptValue, cur_this: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    fn prepare_super_call(self, ctor_fn_v: ScriptValue, cur_this: ScriptValue, args: Vec[ScriptValue]) -> Result[CallStart, ScriptError] {
         if !ctor_fn_v.is_object() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid super call context"))
         }
@@ -2136,30 +2144,33 @@ impl RegisterVm {
             if lm.module.funcs.iter_get(scl.func_idx as i64).is_async {
                 return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "function is not a constructor"))
             }
-            let ret = try self.run_sync_frame(scl.mod_idx, scl.func_idx, cur_this, args, scl.upvals)
-            if ret.is_object() { return Ok(ret) }
-            return Ok(cur_this)
+            let mut frame = try self.make_sync_frame(scl.mod_idx, scl.func_idx, cur_this, args, scl.upvals)
+            frame.return_instance = Some(cur_this)
+            return Ok(CallStart.Frame(frame))
         }
-        let constructed = try self.construct_value(sup_v, args, ctor_fn_v)
+        return Ok(CallStart.Pending(FrameOperation.Construct(sup_v, ctor_fn_v, args.clone()),
+            Some(ProxyContinuation.SuperPrototype(cur_this))))
+    }
+
+    fn adopt_super_prototype(self, cur_this: ScriptValue, constructed: ScriptValue) -> void {
         if constructed.is_object() && cur_this.is_object() {
-            let mut derived_proto = self.realm.shapes.get_proto(self.realm.objects.iter_get(cur_this.obj_id() as i64).shape_id)
+            let derived_proto = self.realm.shapes.get_proto(self.realm.objects.iter_get(cur_this.obj_id() as i64).shape_id)
             let mut built = self.realm.objects.iter_get(constructed.obj_id() as i64)
             built.shape_id = self.realm.shapes.fork_with_proto(built.shape_id, derived_proto)
             self.realm.update_object(constructed.obj_id(), built)
         }
-        return Ok(constructed)
     }
 
-    fn get_super_prop(self, method_fn_v: ScriptValue, this_val: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError] {
+    fn prepare_super_get(self, method_fn_v: ScriptValue, this_val: ScriptValue, key: u32) -> Result[CallStart, ScriptError] {
         if !method_fn_v.is_object() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid super property access"))
         }
         let fobj = self.realm.objects.iter_get(method_fn_v.obj_id() as i64)
         if fobj.exotic_kind != EXOTIC_CLOSURE {
-            return Ok(ScriptValue.undefined())
+            return Ok(CallStart.Value(ScriptValue.undefined()))
         }
         let cl = self.realm.closures.iter_get(fobj.exotic_idx as i64)
-        let mut holder = if cl.home_obj >= 0 {
+        let holder = if cl.home_obj >= 0 {
             self.realm.shapes.get_proto(self.realm.objects.iter_get(cl.home_obj).shape_id)
         } else if this_val.is_object() {
             let p1 = self.realm.shapes.get_proto(self.realm.objects.iter_get(this_val.obj_id() as i64).shape_id)
@@ -2167,21 +2178,6 @@ impl RegisterVm {
         } else {
             -1
         }
-        while holder >= 0 {
-            let hobj = self.realm.objects.iter_get(holder)
-            if let Some(prop) = self.realm.shapes.find_prop(hobj.shape_id, key) {
-                if (prop.attrs & PROP_ACCESSOR) != 0 {
-                    let acc_idx = hobj.slots.iter_get(prop.slot as i64).payload
-                    let acc = hobj.accessors.iter_get(acc_idx)
-                    if acc.getter.is_undefined() { return Ok(ScriptValue.undefined()) }
-                    let empty = Vec[ScriptValue].new()
-                    defer empty.destroy()
-                    return self.call_value(acc.getter, this_val, empty)
-                }
-                return Ok(hobj.slots.iter_get(prop.slot as i64))
-            }
-            holder = self.realm.shapes.get_proto(hobj.shape_id)
-        }
-        return Ok(ScriptValue.undefined())
+        return Ok(self.prepare_proto_get(holder, this_val, key))
     }
 }

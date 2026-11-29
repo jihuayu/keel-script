@@ -552,7 +552,6 @@ impl RegisterVm {
         if op == OP_SUPER_CALL || op == OP_SUPER_CALL_SPREAD {
             let ctor_fn_v = self.reg_stack.iter_get(rb)
             let args = Vec[ScriptValue].new()
-            defer args.destroy()
             if op == OP_SUPER_CALL {
                 let argc = ins.c as i64
                 let mut ai = 0
@@ -566,20 +565,15 @@ impl RegisterVm {
                     args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
                 }
             }
-            match self.exec_super_call(ctor_fn_v, frame.this_val, args) {
-                Ok(new_this) => {
-                    let _ = self.reg_stack.set(ra, new_this)
-                    return InstructionEffect.SetThis(new_this)
-                },
-                Err(e) => { return InstructionEffect.Throw(e, false) },
-            }
+            return InstructionEffect.Invoke(FrameCall {
+                operation: FrameOperation.SuperCall(ctor_fn_v, frame.this_val, args), destination: ra,
+            })
         } else if op == OP_GET_SUPER_PROP {
             let method_fn_v = self.reg_stack.iter_get(rb)
             let key = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
-            match self.get_super_prop(method_fn_v, frame.this_val, key) {
-                Ok(v) => { let _ = self.reg_stack.set(ra, v) },
-                Err(e) => { return InstructionEffect.Throw(e, false) },
-            }
+            return InstructionEffect.Invoke(FrameCall {
+                operation: FrameOperation.SuperGet(method_fn_v, frame.this_val, key), destination: ra,
+            })
         }
         return InstructionEffect.Next
     }

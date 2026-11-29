@@ -13,6 +13,7 @@ enum ProxyContinuation {
     Lookup(ProxyCell, FrameOperation),
     Constructor(ScriptValue, ScriptValue, Vec[ScriptValue]),
     ConstructTrap,
+    SuperPrototype(ScriptValue),
     SetTrap,
     BooleanTrap,
 }
@@ -64,6 +65,7 @@ impl RegisterVm {
             },
             FrameOperation.Delete(recv, _) => { roots.push(recv) },
             FrameOperation.Has(recv, _) => { roots.push(recv) },
+            _ => {},
         }
     }
 
@@ -81,6 +83,7 @@ impl RegisterVm {
                 roots.push(new_target)
                 roots.extend(args)
             },
+            ProxyContinuation.SuperPrototype(value) => { roots.push(value) },
             _ => {},
         }
         self.continuations.push(CallContinuation.Proxy(continuation, base))
@@ -110,6 +113,10 @@ impl RegisterVm {
         return match continuation {
             ProxyContinuation.Lookup(proxy, operation) => self.call_proxy_trap(proxy, operation, value),
             ProxyContinuation.Constructor(ctor, _, args) => self.construct_with_prototype(ctor, args, value),
+            ProxyContinuation.SuperPrototype(receiver) => {
+                self.adopt_super_prototype(receiver, value)
+                Ok(CallStart.Value(value))
+            },
             ProxyContinuation.ConstructTrap => {
                 if !value.is_object() {
                     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "'construct' on proxy: trap returned non-object"))
@@ -151,6 +158,7 @@ impl RegisterVm {
             FrameOperation.Set(_, key, value, _) => FrameOperation.Set(target, key, value, -1),
             FrameOperation.Delete(_, key) => FrameOperation.Delete(target, key),
             FrameOperation.Has(_, key) => FrameOperation.Has(target, key),
+            _ => operation,
         }
     }
 
@@ -197,6 +205,7 @@ impl RegisterVm {
                 args.push(RegisterVm.trap_key_value(key))
                 continuation = Some(ProxyContinuation.BooleanTrap)
             },
+            _ => {},
         }
         return Ok(CallStart.Pending(FrameOperation.Call(trap, proxy.handler, args), continuation))
     }
