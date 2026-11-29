@@ -19,25 +19,60 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
+export KEEL_BIN="$tool"
+artifacts="${TS_VM_ARTIFACTS_DIR:-$here/failures/$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+if [[ "$artifacts" != /* ]]; then
+  artifacts="$(pwd -P)/$artifacts"
+fi
+mkdir -p "$artifacts"
+
 work="$(mktemp -d "${TMPDIR:-/tmp}/ts-vm-fuzz.XXXXXXXX")"
-trap 'rm -rf -- "$work"' EXIT
+cleanup() {
+  local status=$?
+  trap - EXIT
+  if [[ "$status" -ne 0 ]]; then
+    echo "error: acceptance failed; artifacts preserved at $artifacts" >&2
+    local log
+    for log in "$artifacts"/*.log; do
+      [[ -f "$log" ]] || continue
+      echo "==> captured log: $log" >&2
+      tail -n 200 "$log" >&2 || true
+    done
+  fi
+  rm -rf -- "$work"
+  exit "$status"
+}
+trap cleanup EXIT
+
+run_logged() {
+  local log="$1"
+  shift
+  local status=0
+  set +e
+  "$@" >"$log" 2>&1
+  status=$?
+  set -e
+  echo "==> Output: $log"
+  cat "$log"
+  return "$status"
+}
 
 echo "==> Checking the direct worker entrypoint"
-"$tool" check "$here/worker.keel"
+run_logged "$artifacts/direct-check.log" "$tool" check "$here/worker.keel"
 
 python3 "$here/prepare_project.py" "$root" "$work"
 mkdir -p "$work/out"
 cd "$work"
 
 echo "==> Checking and building the isolated worker"
-"$tool" fmt --check tests/worker.keel
-"$tool" check tests/worker.keel
-"$tool" build tests/worker.keel -o out/worker
+run_logged "$artifacts/fmt-check.log" "$tool" fmt --check tests/worker.keel
+run_logged "$artifacts/worker-check.log" "$tool" check tests/worker.keel
+run_logged "$artifacts/worker-build.log" "$tool" build tests/worker.keel -o out/worker
 
 run_normal() {
   local output="$1"
   local failures="$2"
-  KEEL_BIN="$tool" "$node_bin" "$here/run.mjs" \
+  run_logged "$output" "$node_bin" "$here/run.mjs" \
     --seed 136 \
     --iterations 12 \
     --max-bytes 16384 \
@@ -45,30 +80,28 @@ run_normal() {
     --budget-ms 5000 \
     --target all \
     --worker "$work/out/worker" \
-    --out-dir "$failures" >"$output" 2>&1
+    --out-dir "$failures"
 }
 
 echo "==> Running deterministic normal pass 1"
-run_normal "$work/normal-1.log" "$work/failures-normal-1"
-cat "$work/normal-1.log"
+run_normal "$artifacts/normal-1.log" "$artifacts/failures-normal-1"
 
 echo "==> Running deterministic normal pass 2"
-run_normal "$work/normal-2.log" "$work/failures-normal-2"
-cat "$work/normal-2.log"
+run_normal "$artifacts/normal-2.log" "$artifacts/failures-normal-2"
 
-if ! cmp -s "$work/normal-1.log" "$work/normal-2.log"; then
+if ! cmp -s "$artifacts/normal-1.log" "$artifacts/normal-2.log"; then
   echo "error: same-seed normal runs differ byte-for-byte" >&2
-  diff -u "$work/normal-1.log" "$work/normal-2.log" >&2 || true
+  diff -u "$artifacts/normal-1.log" "$artifacts/normal-2.log" >&2 || true
   exit 1
 fi
-if ! grep -q '^RUN_DIGEST sha256:' "$work/normal-1.log"; then
+if ! grep -q '^RUN_DIGEST sha256:' "$artifacts/normal-1.log"; then
   echo "error: normal run did not emit a run digest" >&2
   exit 1
 fi
 echo "==> Deterministic digest verified"
 
 echo "==> Running all curated corpus cases with --sanitize=mem"
-KEEL_BIN="$tool" "$node_bin" "$here/run.mjs" \
+run_logged "$artifacts/sanitized.log" "$node_bin" "$here/run.mjs" \
   --seed 136 \
   --iterations 0 \
   --max-bytes 16384 \
@@ -78,16 +111,14 @@ KEEL_BIN="$tool" "$node_bin" "$here/run.mjs" \
   --worker-source "$work/tests/worker.keel" \
   --engine "$tool" \
   --sanitize=mem \
-  --out-dir "$work/failures-sanitized" >"$work/sanitized.log" 2>&1
-cat "$work/sanitized.log"
-if grep -Eq 'AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|runtime error:' "$work/sanitized.log"; then
+  --out-dir "$artifacts/failures-sanitized"
+if grep -Eq 'AddressSanitizer|LeakSanitizer|UndefinedBehaviorSanitizer|runtime error:' "$artifacts/sanitized.log"; then
   echo "error: sanitizer reported a failure" >&2
   exit 1
 fi
 
 echo "==> Injecting a synthetic failure"
-set +e
-KEEL_BIN="$tool" "$node_bin" "$here/run.mjs" \
+if run_logged "$artifacts/synthetic.log" "$node_bin" "$here/run.mjs" \
   --seed 136 \
   --iterations 1 \
   --max-bytes 16384 \
@@ -95,17 +126,18 @@ KEEL_BIN="$tool" "$node_bin" "$here/run.mjs" \
   --budget-ms 5000 \
   --target parser \
   --worker "$work/out/worker" \
-  --out-dir "$work/synthetic" \
-  --inject-failure=synthetic-stop >"$work/synthetic.log" 2>&1
-synthetic_rc=$?
-set -e
-cat "$work/synthetic.log"
+  --out-dir "$artifacts/synthetic" \
+  --inject-failure=synthetic-stop; then
+  synthetic_rc=0
+else
+  synthetic_rc=$?
+fi
 if [[ "$synthetic_rc" -ne 1 ]]; then
   echo "error: synthetic failure run exited $synthetic_rc, expected 1" >&2
   exit 1
 fi
 
-case_dir="$(find "$work/synthetic" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+case_dir="$(find "$artifacts/synthetic" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n 1 || true)"
 if [[ -z "$case_dir" ]]; then
   echo "error: synthetic failure did not preserve a case directory" >&2
   exit 1
@@ -176,18 +208,18 @@ console.log(
 NODE
 
 echo "==> Replaying the preserved case"
-KEEL_BIN="$tool" "$node_bin" "$here/run.mjs" \
+run_logged "$artifacts/replay.log" "$node_bin" "$here/run.mjs" \
   --replay "$case_dir" \
   --worker "$work/out/worker" \
-  --out-dir "$work/replay" >"$work/replay.log" 2>&1
-cat "$work/replay.log"
-if ! grep -q '^REPLAY exact=true ' "$work/replay.log"; then
+  --out-dir "$artifacts/replay"
+if ! grep -q '^REPLAY exact=true ' "$artifacts/replay.log"; then
   echo "error: preserved case did not replay exactly" >&2
   exit 1
 fi
-if ! grep -q '^REPLAY worker executed=true ' "$work/replay.log"; then
+if ! grep -q '^REPLAY worker executed=true ' "$artifacts/replay.log"; then
   echo "error: replay did not execute the worker" >&2
   exit 1
 fi
 
 echo "ts_vm fuzz harness checks passed"
+echo "artifacts: $artifacts"
