@@ -269,6 +269,38 @@ fn test_async_rejection_locations() -> void {
     )
 }
 
+fn test_awaited_error_identity() -> void {
+    let source =
+    "async function fail() { null.missing; }\n" ++
+    "const rejected = fail();\n" ++
+    "let observed;\n" ++
+    "rejected.catch(error => { observed = error; });\n" ++
+    "let same = false;\n" ++
+    "try { await rejected; } catch (error) {\n" ++
+    "  same = error instanceof TypeError && error === observed;\n" ++
+    "}\n" ++
+    "same;\n"
+    let name = "<await-error-identity.ts>"
+    let direct = direct_value(name, source) catch |error| {
+        assert_msg(false, name ++ ": direct: " ++ error)
+        return
+    }
+    let frozen = frozen_value(name, source) catch |error| {
+        assert_msg(false, name ++ ": precompiled: " ++ error)
+        return
+    }
+    assert_msg(direct == "true", name ++ ": direct error identity")
+    assert_msg(frozen == "true", name ++ ": precompiled error identity")
+
+    let uncaught =
+    "async function fail() {\n" ++
+    "  null.missing;\n" ++
+    "}\n" ++
+    "await fail();\n"
+    let outcome = check_error_location("<await-type-error.ts>", uncaught, 2, 8)
+    assert_msg(outcome.name == "TypeError", outcome.format)
+}
+
 fn test_compile_diagnostics() -> void {
     let source =
     "const café = \"ok\";\n" ++
@@ -550,6 +582,7 @@ fn main() -> i64 {
     test_erased_type_locations()
     test_finally_locations()
     test_async_rejection_locations()
+    test_awaited_error_identity()
     test_lexer_diagnostics()
     test_compile_diagnostics()
     test_await_using_diagnostics()

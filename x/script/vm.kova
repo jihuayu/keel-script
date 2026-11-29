@@ -852,8 +852,8 @@ impl RegisterVm {
                 if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
                     return Err(err)
                 }
-                let remembered = RegisterVm.snapshot_error(err)
                 let js_err = try self.error_to_js_val(err)
+                let remembered = RegisterVm.snapshot_error(err, js_err)
                 self.remember_rejection_error(js_err, remembered)
                 try self.settle_promise(promise_id, false, js_err)
             },
@@ -1007,7 +1007,7 @@ impl RegisterVm {
     }
 
     pub fn error_to_js_val(self, err: ScriptError) -> Result[ScriptValue, ScriptError] {
-        if err.kind == ScriptErrKind.ThrownValue {
+        if err.kind == ScriptErrKind.ThrownValue || err.thrown.is_object() {
             return Ok(err.thrown)
         }
         return self.lang.make_runtime_error_val(self, err)
@@ -1098,7 +1098,7 @@ impl RegisterVm {
         return annotated
     }
 
-    fn snapshot_error(err: ScriptError) -> ScriptError {
+    fn snapshot_error(err: ScriptError, thrown: ScriptValue) -> ScriptError {
         return ScriptError {
             kind: err.kind,
             name: "" ++ err.name,
@@ -1107,7 +1107,7 @@ impl RegisterVm {
             line: err.line,
             col: err.col,
             stack: "" ++ err.stack,
-            thrown: err.thrown,
+            thrown: thrown,
         }
     }
 
