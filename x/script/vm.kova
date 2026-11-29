@@ -57,11 +57,6 @@ struct TraceFrame {
     pc: i64,
 }
 
-struct RejectionDiagnostic {
-    value: ScriptValue,
-    error: ScriptError,
-}
-
 pub struct RegisterVm {
     pub realm: Realm,
     pub lang: dyn LangSemantics,
@@ -69,7 +64,6 @@ pub struct RegisterVm {
     pub open_upvals: Vec[u32],
     pub call_depth: Vec[i64],
     trace_frames: Vec[TraceFrame],
-    rejection_diagnostics: Vec[RejectionDiagnostic],
 }
 
 impl RegisterVm {
@@ -83,7 +77,6 @@ impl RegisterVm {
             open_upvals: Vec[u32].with_capacity(32),
             call_depth: cd,
             trace_frames: Vec[TraceFrame].with_capacity(16),
-            rejection_diagnostics: Vec[RejectionDiagnostic].with_capacity(8),
         }
     }
 
@@ -92,12 +85,10 @@ impl RegisterVm {
         let open_upvals = self.open_upvals
         let call_depth = self.call_depth
         let trace_frames = self.trace_frames
-        let rejection_diagnostics = self.rejection_diagnostics
         reg_stack.destroy()
         open_upvals.destroy()
         call_depth.destroy()
         trace_frames.destroy()
-        rejection_diagnostics.destroy()
     }
 
     fn depth(self) -> i64 {
@@ -279,7 +270,9 @@ impl RegisterVm {
         let evaluation_promise = self.module_dependency_promise(lm)
         if evaluation_promise >= 0 {
             let promise = self.promise_cell(evaluation_promise as u32)
-            if promise.state == PROMISE_REJECTED { return Err(self.error_from_rejection(promise.result)) }
+            if promise.state == PROMISE_REJECTED {
+                return Err(promise.rejection orelse self.error_from_js_val(promise.result))
+            }
             if promise.state == PROMISE_FULFILLED {
                 return Ok(if lm.cycle_root < 0 || lm.cycle_root == (mod_idx as i64) { promise.result }
                           else { ScriptValue.from_object(lm.exports_obj) })
@@ -396,7 +389,9 @@ impl RegisterVm {
             if evaluation_promise >= 0 {
                 let id = evaluation_promise as u32
                 let promise = self.promise_cell(id)
-                if promise.state == PROMISE_REJECTED { return Err(self.error_from_rejection(promise.result)) }
+                if promise.state == PROMISE_REJECTED {
+                    return Err(promise.rejection orelse self.error_from_js_val(promise.result))
+                }
                 if promise.state == PROMISE_PENDING { pending.push(id) }
             }
             i += 1
@@ -438,15 +433,16 @@ impl RegisterVm {
         return self.run_sync_frame(mod_idx, entry, ScriptValue.undefined(), args, upvals)
     }
 
-    fn resume_module_evaluation(self, mod_idx: u32, value: ScriptValue, rejected: bool) -> Result[void, ScriptError] {
+    fn resume_module_evaluation(self, job: MicrotaskJob) -> Result[void, ScriptError] {
+        let mod_idx = job.resume_module as u32
         let mut lm = self.realm.modules.iter_get(mod_idx as i64)
         if lm.pending_dependencies == 0 { return Ok(void) }
-        lm.pending_dependencies = if rejected { 0 } else { lm.pending_dependencies - 1 }
+        lm.pending_dependencies = if job.is_rejection { 0 } else { lm.pending_dependencies - 1 }
         let _ = self.realm.modules.set(mod_idx as i64, lm)
         let id = lm.evaluation_promise as u32
-        if rejected {
-            self.fail_module(mod_idx, self.error_from_rejection(value))
-            return self.settle_promise(id, false, value)
+        if job.is_rejection {
+            self.fail_module(mod_idx, job.rejection orelse self.error_from_js_val(job.arg))
+            return self.settle_promise_result(id, false, job.arg, job.rejection)
         }
         if lm.pending_dependencies > 0 { return Ok(void) }
         match self.run_module_body(mod_idx, lm) {
@@ -456,7 +452,7 @@ impl RegisterVm {
                 if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
                     return Err(err)
                 }
-                return self.settle_promise(id, false, try self.error_to_js_val(err))
+                return self.reject_promise_with_error(id, err)
             },
         }
     }
@@ -598,12 +594,14 @@ impl RegisterVm {
 
     pub fn alloc_promise_object(self) -> Result[u32, ScriptError] {
         let pidx = self.realm.promises.len() as u32
+        let id = try self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_PROMISE), EXOTIC_PROMISE, pidx)
         self.realm.promises.push(PromiseCell {
             state: PROMISE_PENDING,
             result: ScriptValue.undefined(),
+            rejection: None,
             reactions: Vec[PromiseReaction].new(),
         })
-        return self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_PROMISE), EXOTIC_PROMISE, pidx)
+        return Ok(id)
     }
 
     pub fn resolve_promise(self, promise: u32, value: ScriptValue) -> Result[void, ScriptError] {
@@ -620,6 +618,16 @@ impl RegisterVm {
     }
 
     pub fn settle_promise(self, promise_obj_id: u32, fulfill: bool, value: ScriptValue) -> Result[void, ScriptError] {
+        return self.settle_promise_result(promise_obj_id, fulfill, value, None)
+    }
+
+    fn reject_promise_with_error(self, promise_obj_id: u32, err: ScriptError) -> Result[void, ScriptError] {
+        let reason = try self.error_to_js_val(err)
+        let rejection = RegisterVm.snapshot_error(err, reason)
+        return self.settle_promise_result(promise_obj_id, false, reason, Some(rejection))
+    }
+
+    fn settle_promise_result(self, promise_obj_id: u32, fulfill: bool, value: ScriptValue, rejection: Option[ScriptError]) -> Result[void, ScriptError] {
         let obj = self.realm.get_object(promise_obj_id) orelse { return Ok(void) }
         if obj.exotic_kind != EXOTIC_PROMISE { return Ok(void) }
         let mut cell = self.realm.promises.iter_get(obj.exotic_idx as i64)
@@ -639,7 +647,7 @@ impl RegisterVm {
                     return self.settle_promise(promise_obj_id, true, inner.result)
                 }
                 if inner.state == PROMISE_REJECTED {
-                    return self.settle_promise(promise_obj_id, false, inner.result)
+                    return self.settle_promise_result(promise_obj_id, false, inner.result, inner.rejection)
                 }
                 inner.reactions.push(PromiseReaction {
                     on_fulfilled: ScriptValue.undefined(),
@@ -654,6 +662,7 @@ impl RegisterVm {
         }
         cell.state = if fulfill { PROMISE_FULFILLED } else { PROMISE_REJECTED }
         cell.result = value
+        cell.rejection = rejection
         let reactions = cell.reactions.clone()
         cell.reactions.clear()
         let _ = self.realm.promises.set(obj.exotic_idx as i64, cell)
@@ -661,16 +670,17 @@ impl RegisterVm {
 
         let mut i = 0
         while i < reactions.len() {
-            self.queue_promise_reaction(reactions.iter_get(i), value, !fulfill)
+            self.queue_promise_reaction(reactions.iter_get(i), cell)
             i += 1
         }
         return Ok(void)
     }
 
-    fn queue_promise_reaction(self, reaction: PromiseReaction, value: ScriptValue, rejected: bool) -> void {
+    fn queue_promise_reaction(self, reaction: PromiseReaction, cell: PromiseCell) -> void {
+        let rejected = cell.state == PROMISE_REJECTED
         self.realm.enqueue_microtask(MicrotaskJob {
             handler: if rejected { reaction.on_rejected } else { reaction.on_fulfilled },
-            arg: value, is_rejection: rejected, child_promise: reaction.child_promise,
+            arg: cell.result, is_rejection: rejected, rejection: cell.rejection, child_promise: reaction.child_promise,
             resume_susp_obj: reaction.resume_susp_obj, resume_module: reaction.resume_module,
         })
     }
@@ -680,7 +690,7 @@ impl RegisterVm {
         if cell.state == PROMISE_PENDING {
             cell.reactions.push(reaction)
         } else {
-            self.queue_promise_reaction(reaction, cell.result, cell.state == PROMISE_REJECTED)
+            self.queue_promise_reaction(reaction, cell)
         }
     }
 
@@ -695,16 +705,16 @@ impl RegisterVm {
         while let Some(job) = self.realm.pop_microtask() {
             try self.realm.consume_fuel(1)
             if job.resume_module >= 0 {
-                try self.resume_module_evaluation(job.resume_module as u32, job.arg, job.is_rejection)
+                try self.resume_module_evaluation(job)
                 continue
             }
             if job.resume_susp_obj >= 0 {
-                try self.resume_async_frame(job.resume_susp_obj as u32, job.arg, job.is_rejection)
+                try self.resume_async_frame(job.resume_susp_obj as u32, job.arg, job.is_rejection, job.rejection)
                 continue
             }
             if job.handler.is_undefined() {
                 if job.child_promise >= 0 {
-                    try self.settle_promise(job.child_promise as u32, !job.is_rejection, job.arg)
+                    try self.settle_promise_result(job.child_promise as u32, !job.is_rejection, job.arg, job.rejection)
                 }
                 continue
             }
@@ -723,8 +733,7 @@ impl RegisterVm {
                 },
                 Err(err) => {
                     if job.child_promise >= 0 {
-                        let js_err = try self.error_to_js_val(err)
-                        try self.settle_promise(job.child_promise as u32, false, js_err)
+                        try self.reject_promise_with_error(job.child_promise as u32, err)
                     } else {
                         return Err(err)
                     }
@@ -824,18 +833,22 @@ impl RegisterVm {
             async_promise_obj: promise_id as i64,
         })
         let susp_obj = try self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx)
-        try self.resume_async_frame(susp_obj, ScriptValue.undefined(), false)
+        try self.resume_async_frame(susp_obj, ScriptValue.undefined(), false, None)
         return Ok(ScriptValue.from_object(promise_id))
     }
 
-    fn resume_async_frame(self, susp_obj_id: u32, sent: ScriptValue, is_throw: bool) -> Result[void, ScriptError] {
+    fn resume_async_frame(self, susp_obj_id: u32, sent: ScriptValue, is_throw: bool, rejection: Option[ScriptError]) -> Result[void, ScriptError] {
         let roots = self.realm.pinned_roots
         roots.push(ScriptValue.from_object(susp_obj_id))
-        defer { let _ = roots.pop() }
+        roots.push(sent)
+        defer {
+            let _ = roots.pop()
+            let _ = roots.pop()
+        }
         let obj = self.realm.objects.iter_get(susp_obj_id as i64)
         let sp = self.realm.suspended.iter_get(obj.exotic_idx as i64)
         let promise_id = sp.async_promise_obj as u32
-        let step_res = self.resume_suspended_raw(susp_obj_id, sent, if is_throw { 2 } else { 0 })
+        let step_res = self.resume_suspended_raw(susp_obj_id, sent, if is_throw { 2 } else { 0 }, rejection)
         match step_res {
             Ok(sig) => {
                 match sig {
@@ -852,10 +865,7 @@ impl RegisterVm {
                 if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
                     return Err(err)
                 }
-                let js_err = try self.error_to_js_val(err)
-                let remembered = RegisterVm.snapshot_error(err, js_err)
-                self.remember_rejection_error(js_err, remembered)
-                try self.settle_promise(promise_id, false, js_err)
+                try self.reject_promise_with_error(promise_id, err)
             },
         }
         return Ok(void)
@@ -900,14 +910,14 @@ impl RegisterVm {
             let _ = self.realm.suspended.set(obj.exotic_idx as i64, done_sp)
             return Ok(IterStepResult { value: sent, done: true })
         }
-        let sig = try self.resume_suspended_raw(susp_obj_id, sent, mode)
+        let sig = try self.resume_suspended_raw(susp_obj_id, sent, mode, None)
         return match sig {
             StepSignal.ReturnVal(v) => Ok(IterStepResult { value: v, done: true }),
             StepSignal.Suspended(v) => Ok(IterStepResult { value: v, done: false }),
         }
     }
 
-    fn resume_suspended_raw(self, susp_obj_id: u32, sent: ScriptValue, mode: u8) -> Result[StepSignal, ScriptError] {
+    fn resume_suspended_raw(self, susp_obj_id: u32, sent: ScriptValue, mode: u8, rejection: Option[ScriptError]) -> Result[StepSignal, ScriptError] {
         let obj = self.realm.objects.iter_get(susp_obj_id as i64)
         let mut sp = self.realm.suspended.iter_get(obj.exotic_idx as i64)
         let was_suspended = sp.status == SUSP_YIELD || sp.status == SUSP_AWAIT
@@ -943,7 +953,7 @@ impl RegisterVm {
             dispose_stack: sp.dispose_stack.clone(),
             susp_obj: susp_obj_id as i64,
         }
-        let res = self.exec_loop(frame, mode, sent, sp.dispose_work)
+        let res = self.exec_loop(frame, mode, sent, sp.dispose_work, rejection)
         match res {
             Ok(sig) => {
                 match sig {
@@ -999,7 +1009,7 @@ impl RegisterVm {
             dispose_stack: Vec[DisposeEntry].new(),
             susp_obj: -1,
         }
-        let sig = try self.exec_loop(frame, 0, ScriptValue.undefined(), None)
+        let sig = try self.exec_loop(frame, 0, ScriptValue.undefined(), None, None)
         return match sig {
             StepSignal.ReturnVal(v) => Ok(v),
             StepSignal.Suspended(v) => Ok(v),
@@ -1111,48 +1121,6 @@ impl RegisterVm {
         }
     }
 
-    fn remember_rejection_error(
-        self,
-        value: ScriptValue,
-        err: ScriptError,
-    ) -> void {
-        let mut index = 0
-        while index < self.rejection_diagnostics.len() {
-            let record = self.rejection_diagnostics.iter_get(index)
-            if record.value.same_value(value) {
-                let _ = self.rejection_diagnostics.set(index, RejectionDiagnostic {
-                    value: value,
-                    error: err,
-                })
-                return
-            }
-            index += 1
-        }
-        self.rejection_diagnostics.push(RejectionDiagnostic {
-            value: value,
-            error: err,
-        })
-    }
-
-    fn rejection_error_for(self, value: ScriptValue) -> Option[ScriptError] {
-        let mut index = self.rejection_diagnostics.len() - 1
-        while index >= 0 {
-            let record = self.rejection_diagnostics.iter_get(index)
-            if record.value.same_value(value) {
-                return Some(record.error)
-            }
-            index -= 1
-        }
-        return None
-    }
-
-    fn error_from_rejection(self, value: ScriptValue) -> ScriptError {
-        if let Some(err) = self.rejection_error_for(value) {
-            return err
-        }
-        return self.error_from_js_val(value)
-    }
-
     fn capture_open_upval(self, abs_reg: i64) -> u32 {
         let mut i = 0
         while i < self.open_upvals.len() {
@@ -1237,7 +1205,7 @@ impl RegisterVm {
                             return Err(err)
                         }
                         let rejected = try self.alloc_promise_object()
-                        try self.settle_promise(rejected, false, try self.error_to_js_val(err))
+                        try self.reject_promise_with_error(rejected, err)
                         work.has_awaited = true
                         return Ok(DisposeProgress { work: work, awaited: Some(ScriptValue.from_object(rejected)) })
                     }
@@ -1464,22 +1432,21 @@ impl RegisterVm {
         return self.realm.globals.get(atom as i64)
     }
 
-    fn resume_disposal_work(self, mut work: DisposeWork, value: ScriptValue, rejected: bool) -> Result[DisposeWork, ScriptError] {
+    fn resume_disposal_work(self, mut work: DisposeWork, value: ScriptValue, rejection: Option[ScriptError]) -> Result[DisposeWork, ScriptError] {
         if let DisposeAfter.CloseIterator(completion) = work.after {
             let preserve_throw = match completion { FrameCompletion.Throw(_) => true, _ => false }
-            let checked = if rejected {
-                self.check_iterator_close(Err(self.error_from_rejection(value)), preserve_throw)
-            } else {
-                self.check_iterator_close(Ok(Some(value)), preserve_throw)
+            let checked = match rejection {
+                Some(err) => self.check_iterator_close(Err(err), preserve_throw),
+                None => self.check_iterator_close(Ok(Some(value)), preserve_throw),
             }
             if let Err(err) = checked { work.error = Some(err) }
-        } else if rejected {
-            work.error = Some(try self.combine_disposal_error(self.error_from_rejection(value), work.error))
+        } else if let Some(err) = rejection {
+            work.error = Some(try self.combine_disposal_error(err, work.error))
         }
         return Ok(work)
     }
 
-    fn exec_loop(self, mut frame: ExecFrame, resume_mode: u8, resume_val: ScriptValue, resumed_disposal: Option[DisposeWork]) -> Result[StepSignal, ScriptError] {
+    fn exec_loop(self, mut frame: ExecFrame, resume_mode: u8, resume_val: ScriptValue, resumed_disposal: Option[DisposeWork], rejection: Option[ScriptError]) -> Result[StepSignal, ScriptError] {
         let cur_depth = self.depth()
         let configured_depth = self.realm.counter(CNT_MAX_DEPTH)
         let max_depth = if configured_depth < SAFE_NATIVE_CALL_DEPTH { configured_depth } else { SAFE_NATIVE_CALL_DEPTH }
@@ -1516,13 +1483,18 @@ impl RegisterVm {
         let mut pending_err: Option[ScriptError] = None
         let mut pending_err_annotated = false
         let mut disposal = resumed_disposal
+        let resume_error: Option[ScriptError] = if resume_mode == 2 {
+            Some(rejection orelse self.error_from_js_val(resume_val))
+        } else {
+            None
+        }
         if let Some(work) = resumed_disposal {
-            match self.resume_disposal_work(work, resume_val, resume_mode == 2) {
+            match self.resume_disposal_work(work, resume_val, resume_error) {
                 Ok(updated) => { disposal = Some(updated) },
                 Err(fatal) => { pending_err = Some(fatal); disposal = None },
             }
-        } else if resume_mode == 2 {
-            pending_err = Some(self.error_from_rejection(resume_val))
+        } else if let Some(err) = resume_error {
+            pending_err = Some(err)
         } else if resume_mode == 1 {
             disposal = Some(self.dispose_before_completion(frame, FrameCompletion.Return(resume_val)))
         }

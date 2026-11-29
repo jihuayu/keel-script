@@ -158,6 +158,8 @@ pub struct PromiseReaction {
 pub struct PromiseCell {
     pub state: u8,
     pub result: ScriptValue,
+    // When present, rejection.thrown is the same value as result.
+    pub rejection: Option[ScriptError],
     pub reactions: Vec[PromiseReaction],
 }
 
@@ -296,6 +298,8 @@ pub struct MicrotaskJob {
     pub handler: ScriptValue,
     pub arg: ScriptValue,
     pub is_rejection: bool,
+    // Carries the diagnostic even if the source promise is swept before this job.
+    pub rejection: Option[ScriptError],
     pub child_promise: i64,
     pub resume_susp_obj: i64,
     pub resume_module: i64,
@@ -790,6 +794,9 @@ impl Realm {
             self.microtasks.clear()
             self.set_counter(CNT_MICROTASK_HEAD, 0)
         } else {
+            let mut consumed = job
+            consumed.rejection = None
+            let _ = self.microtasks.set(head, consumed)
             self.set_counter(CNT_MICROTASK_HEAD, next_head)
         }
         return Some(job)
@@ -993,6 +1000,13 @@ impl Realm {
                     obj.gc_mark = 0
                     let _ = self.objects.set(i, obj)
                 } else {
+                    if obj.exotic_kind == EXOTIC_PROMISE {
+                        let mut promise = self.promises.iter_get(obj.exotic_idx as i64)
+                        promise.result = ScriptValue.undefined()
+                        promise.rejection = None
+                        promise.reactions.clear()
+                        let _ = self.promises.set(obj.exotic_idx as i64, promise)
+                    }
                     obj.slots.clear()
                     obj.accessors.clear()
                     obj.elements.clear()

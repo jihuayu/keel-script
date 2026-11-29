@@ -301,6 +301,89 @@ fn test_awaited_error_identity() -> void {
     assert_msg(outcome.name == "TypeError", outcome.format)
 }
 
+fn test_equal_rejection_reasons() -> void {
+    let module_rejection =
+    "async function unrelated() {\n" ++
+    "  await 0;\n" ++
+    "  await 0;\n" ++
+    "  throw 1;\n" ++
+    "}\n" ++
+    "unrelated();\n" ++
+    "await 0;\n" ++
+    "throw 1;\n"
+    let module_outcome = check_error_location(
+        "<equal-module-rejections.ts>", module_rejection, 8, 1,
+    )
+    assert_msg(
+        !contains(module_outcome.stack, "unrelated"),
+        module_outcome.stack,
+    )
+
+    let forwarded_rejection =
+    "async function first() {\n" ++
+    "  throw 1;\n" ++
+    "}\n" ++
+    "async function second() {\n" ++
+    "    throw 1;\n" ++
+    "}\n" ++
+    "async function adopt() { return first(); }\n" ++
+    "async function forward() { return adopt().then(); }\n" ++
+    "const pending = forward();\n" ++
+    "second();\n" ++
+    "await pending;\n"
+    let forwarded_outcome = check_error_location(
+        "<forwarded-rejections.ts>", forwarded_rejection, 2, 3,
+    )
+    assert_msg(
+        contains(forwarded_outcome.stack, "at first ("),
+        forwarded_outcome.stack,
+    )
+    assert_msg(
+        !contains(forwarded_outcome.stack, "at second ("),
+        forwarded_outcome.stack,
+    )
+}
+
+fn check_recycled_rejection() -> Result[void, ScriptError] {
+    let runtime = try TsRuntime.create()
+    defer runtime.destroy()
+    let original = try runtime.eval_named(
+        "<collected-rejection.ts>",
+        "(() => {\n" ++
+        "  const reason = {};\n" ++
+        "  async function fail() { throw reason; }\n" ++
+        "  fail();\n" ++
+        "  return reason;\n" ++
+        "})();\n",
+    )
+    assert_msg(original.is_object(), "original rejection reason is an object")
+    let _ = runtime.collect_gc()
+    assert_msg(
+        runtime.realm.get_object(original.obj_id()).is_none(),
+        "original rejection reason was collected",
+    )
+    while runtime.realm.free_objects.len() > 0 {
+        let id = try runtime.realm.alloc_ordinary()
+        if id == original.obj_id() { break }
+    }
+    assert_msg(
+        runtime.realm.get_object(original.obj_id()).is_some(),
+        "reused original rejection reason's object ID",
+    )
+    runtime.realm.set_global("recycledReason", original, true)
+    let name = "<recycled-rejection.ts>"
+    match runtime.eval_named(name, "\n  await Promise.reject(recycledReason);") {
+        Ok(_) => { assert_msg(false, "recycled rejection unexpectedly fulfilled") },
+        Err(error) => {
+            assert_msg(error.file == name, error.format())
+            assert_msg(error.line == 2 && error.col == 3, error.format())
+            assert_msg(error.thrown.same_value(original), "recycled rejection reason")
+            assert_msg(!contains(error.stack, "<collected-rejection.ts>"), error.stack)
+        },
+    }
+    return Ok(void)
+}
+
 fn test_compile_diagnostics() -> void {
     let source =
     "const café = \"ok\";\n" ++
@@ -583,6 +666,10 @@ fn main() -> i64 {
     test_finally_locations()
     test_async_rejection_locations()
     test_awaited_error_identity()
+    test_equal_rejection_reasons()
+    check_recycled_rejection() catch |error| {
+        assert_msg(false, error.format())
+    }
     test_lexer_diagnostics()
     test_compile_diagnostics()
     test_await_using_diagnostics()
