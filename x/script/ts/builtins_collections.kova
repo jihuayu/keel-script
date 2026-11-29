@@ -27,8 +27,6 @@ import std.internal.rt.{byte_slice_raw, kovar_buf_as_str, kovar_buf_free, kovar_
 import std.math.{abs_f64, is_inf, is_nan}
 import std.mem.{ArenaMgr}
 
-@pure extern "c" fn kovar_buf_byte_len(handle: i64) -> i64
-
 extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
 
 // ============================================================================
@@ -1212,7 +1210,7 @@ fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
         }
         let ch = st.at(p)
         if ch == 34 {
-            try st.realm.reserve_string_bytes(unsafe { kovar_buf_byte_len(buf) })
+            try st.realm.reserve_string_bytes(unsafe { kovar_str_byte_len(kovar_buf_as_str(buf)) })
             st.set_cur(p + 1)
             return Ok(unsafe { kovar_buf_as_str(buf) } ++ "")
         }
@@ -1477,22 +1475,52 @@ pub fn format_ts_number(number: f64) -> String {
     return builder.finish()
 }
 
-fn reserve_json_write(vm: RegisterVm, buf: i64, extra: i64) -> Result[void, ScriptError] {
-    return vm.realm.reserve_string_bytes(unsafe { kovar_buf_byte_len(buf) } + extra)
+struct BoundedStringBuffer {
+    scratch: ArenaMgr,
+    handle: i64,
+    size: Vec[i64],
 }
 
-fn append_bounded_string(vm: RegisterVm, buf: i64, text: String) -> Result[void, ScriptError] {
-    let bytes = unsafe { kovar_str_byte_len(text) }
-    try reserve_json_write(vm, buf, bytes)
-    try vm.realm.charge_work(1 + bytes / 16)
-    unsafe { kovar_buf_push_str(buf, text) }
-    return Ok(void)
-}
+impl BoundedStringBuffer {
+    fn create(vm: RegisterVm) -> BoundedStringBuffer {
+        let scratch = vm.realm.create_string_scratch()
+        let handle = with (mem: scratch) { unsafe { kovar_buf_new() } }
+        let size = Vec[i64].with_capacity(1)
+        size.push(0)
+        return BoundedStringBuffer { scratch: scratch, handle: handle, size: size }
+    }
 
-fn push_json_punctuation(vm: RegisterVm, buf: i64, byte: i64) -> Result[void, ScriptError] {
-    try reserve_json_write(vm, buf, 1)
-    unsafe { kovar_buf_push_byte(buf, byte) }
-    return Ok(void)
+    fn reserve(self, vm: RegisterVm, extra: i64) -> Result[void, ScriptError] {
+        let size = self.size.iter_get(0) + extra
+        try vm.realm.reserve_string_bytes(size)
+        let _ = self.size.set(0, size)
+        return Ok(void)
+    }
+
+    fn append(self, vm: RegisterVm, text: String) -> Result[void, ScriptError] {
+        let bytes = unsafe { kovar_str_byte_len(text) }
+        try self.reserve(vm, bytes)
+        try vm.realm.charge_work(1 + bytes / 16)
+        unsafe { kovar_buf_push_str(self.handle, text) }
+        return Ok(void)
+    }
+
+    fn byte(self, vm: RegisterVm, byte: i64) -> Result[void, ScriptError] {
+        try self.reserve(vm, 1)
+        unsafe { kovar_buf_push_byte(self.handle, byte) }
+        return Ok(void)
+    }
+
+    fn copy_text(self) -> String {
+        return unsafe { kovar_buf_as_str(self.handle) } ++ ""
+    }
+
+    fn destroy(self) -> void {
+        let scratch = self.scratch
+        let size = self.size
+        scratch.destroy()
+        size.destroy()
+    }
 }
 
 fn json_escaped_size(vm: RegisterVm, text: String, len: i64) -> Result[i64, ScriptError] {
@@ -1520,10 +1548,11 @@ fn json_escaped_size(vm: RegisterVm, text: String, len: i64) -> Result[i64, Scri
     return Ok(bytes)
 }
 
-fn push_json_escaped_str(vm: RegisterVm, buf: i64, s: String) -> Result[void, ScriptError] {
+fn push_json_escaped_str(vm: RegisterVm, buffer: BoundedStringBuffer, s: String) -> Result[void, ScriptError] {
     let n = unsafe { kovar_str_byte_len(s) }
     try vm.realm.charge_work(1 + n / 16)
-    try reserve_json_write(vm, buf, try json_escaped_size(vm, s, n))
+    try buffer.reserve(vm, try json_escaped_size(vm, s, n))
+    let buf = buffer.handle
     unsafe { kovar_buf_push_byte(buf, 34) }
     let mut i = 0
     let mut check_at = 0
@@ -1572,7 +1601,7 @@ struct JsonWriteFrame {
 }
 
 struct JsonWriter {
-    buf: i64,
+    buf: BoundedStringBuffer,
     replacer: ScriptValue,
     stack: Vec[JsonWriteFrame],
     ancestors: HashSet[u32],
@@ -1586,7 +1615,6 @@ enum JsonWriteAwait {
 }
 
 struct JsonStringify {
-    scratch: ArenaMgr,
     writer: JsonWriter,
     root: ScriptValue,
     awaiting: Vec[JsonWriteAwait],
@@ -1604,15 +1632,14 @@ pub fn start_json_stringify(vm: RegisterVm, root: ScriptValue, input_replacer: S
         vm.realm.objects.iter_get(input_replacer.obj_id() as i64).exotic_kind != EXOTIC_ARRAY {
         input_replacer
     } else { ScriptValue.undefined() }
-    let scratch = vm.realm.create_string_scratch()
-    let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
+    let buf = BoundedStringBuffer.create(vm)
     let stack = Vec[JsonWriteFrame].with_capacity(16)
     let ancestors = HashSet[u32].with_capacity(16)
     let writer = JsonWriter { buf: buf, replacer: replacer, stack: stack, ancestors: ancestors }
     let awaiting = Vec[JsonWriteAwait].with_capacity(1)
     awaiting.push(JsonWriteAwait.Start)
     let job: dyn NativeContinuation = JsonStringify {
-        scratch: scratch, writer: writer, root: root, awaiting: awaiting,
+        writer: writer, root: root, awaiting: awaiting,
     }
     return Ok(NativeStart.Begin(job))
 }
@@ -1635,16 +1662,16 @@ impl JsonStringify {
         let omit = json_omits(vm, value)
         if let Some(_) = frame.elements {
             self.writer.stack.push(frame)
-            if omit { return append_bounded_string(vm, self.writer.buf, "null") }
+            if omit { return self.writer.buf.append(vm, "null") }
             return self.writer.write_value(vm, value)
         }
         if omit {
             self.writer.stack.push(frame)
             return Ok(void)
         }
-        if !frame.first { try push_json_punctuation(vm, self.writer.buf, 44) }
+        if !frame.first { try self.writer.buf.byte(vm, 44) }
         try push_json_escaped_str(vm, self.writer.buf, vm.realm.atoms.resolve(key))
-        try push_json_punctuation(vm, self.writer.buf, 58)
+        try self.writer.buf.byte(vm, 58)
         frame.first = false
         self.writer.stack.push(frame)
         return self.writer.write_value(vm, value)
@@ -1655,7 +1682,7 @@ impl JsonStringify {
             try vm.realm.charge_work(1)
             if let Some(elements) = frame.elements {
                 if frame.index < elements.len() {
-                    if frame.index > 0 { try push_json_punctuation(vm, self.writer.buf, 44) }
+                    if frame.index > 0 { try self.writer.buf.byte(vm, 44) }
                     let item = elements.iter_get(frame.index)
                     let index = frame.index
                     frame.index += 1
@@ -1667,7 +1694,7 @@ impl JsonStringify {
                     let _ = self.awaiting.set(0, JsonWriteAwait.Replaced(frame, key))
                     return Ok(NativeStep.Invoke(json_replacer_call(self.writer.replacer, frame.value, key, item)))
                 }
-                try push_json_punctuation(vm, self.writer.buf, 93)
+                try self.writer.buf.byte(vm, 93)
             } else if let Some(props) = frame.props {
                 while frame.index < props.len() {
                     try vm.realm.charge_work(1)
@@ -1677,11 +1704,11 @@ impl JsonStringify {
                     let _ = self.awaiting.set(0, JsonWriteAwait.Property(frame, prop.key))
                     return Ok(NativeStep.Invoke(NativeOperation.Get(frame.value, prop.key)))
                 }
-                try push_json_punctuation(vm, self.writer.buf, 125)
+                try self.writer.buf.byte(vm, 125)
             }
             let _ = self.writer.ancestors.remove(frame.value.obj_id())
         }
-        let out = unsafe { kovar_buf_as_str(self.writer.buf) } ++ ""
+        let out = self.writer.buf.copy_text()
         return Ok(NativeStep.Done(ScriptValue.from_atom(vm.realm.atoms.intern(out))))
     }
 }
@@ -1720,22 +1747,22 @@ impl NativeContinuation for JsonStringify {
     pub fn destroy(self) -> void {
         let stack = self.writer.stack
         let ancestors = self.writer.ancestors
-        let scratch = self.scratch
+        let buf = self.writer.buf
         let awaiting = self.awaiting
         stack.destroy()
         ancestors.destroy()
         awaiting.destroy()
-        scratch.destroy()
+        buf.destroy()
     }
 }
 
 impl JsonWriter {
     fn write_value(self, vm: RegisterVm, value: ScriptValue) -> Result[void, ScriptError] {
-        if value.is_null() { return append_bounded_string(vm, self.buf, "null") }
-        if value.is_bool() { return append_bounded_string(vm, self.buf, if value.payload != 0 { "true" } else { "false" }) }
+        if value.is_null() { return self.buf.append(vm, "null") }
+        if value.is_bool() { return self.buf.append(vm, if value.payload != 0 { "true" } else { "false" }) }
         if value.is_number() {
             let n = value.as_f64()
-            return append_bounded_string(vm, self.buf, if is_nan(n) || is_inf(n) { "null" } else { format_ts_number(n) })
+            return self.buf.append(vm, if is_nan(n) || is_inf(n) { "null" } else { format_ts_number(n) })
         }
         if value.is_string() {
             return push_json_escaped_str(vm, self.buf, vm.realm.atoms.resolve(value.atom_id()))
@@ -1743,17 +1770,17 @@ impl JsonWriter {
         if value.is_bigint() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Do not know how to serialize a BigInt (use JSON.rawJSON)"))
         }
-        if !value.is_object() { return append_bounded_string(vm, self.buf, "null") }
+        if !value.is_object() { return self.buf.append(vm, "null") }
         let id = value.obj_id()
         let obj = vm.realm.objects.iter_get(id as i64)
         if obj.exotic_kind == EXOTIC_RAW_JSON {
-            return append_bounded_string(vm, self.buf, vm.realm.raw_jsons.iter_get(obj.exotic_idx as i64))
+            return self.buf.append(vm, vm.realm.raw_jsons.iter_get(obj.exotic_idx as i64))
         }
         if !self.ancestors.insert(id) {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot serialize a cyclic JSON value"))
         }
         let array = obj.exotic_kind == EXOTIC_ARRAY
-        try push_json_punctuation(vm, self.buf, if array { 91 } else { 123 })
+        try self.buf.byte(vm, if array { 91 } else { 123 })
         let frame = JsonWriteFrame {
             value: value, index: 0, first: true,
             elements: if array { Some(obj.elements) } else { None },

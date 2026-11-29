@@ -1212,21 +1212,20 @@ fn construct_error_builtin(vm: RegisterVm, builtin_id: i64, args: Vec[ScriptValu
 fn array_join_helper(vm: RegisterVm, arr_oid: u32, sep: String) -> Result[String, ScriptError] {
     let elems = vm.realm.objects.iter_get(arr_oid as i64).elements.clone()
     defer elems.destroy()
-    let scratch = vm.realm.create_string_scratch()
-    defer scratch.destroy()
-    let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
+    let buf = BoundedStringBuffer.create(vm)
+    defer buf.destroy()
     let mut i = 0
     while i < elems.len() {
         try vm.realm.charge_work(1)
-        if i > 0 { try append_bounded_string(vm, buf, sep) }
+        if i > 0 { try buf.append(vm, sep) }
         let v = elems.iter_get(i)
         if !v.is_nullish() {
             let s = try vm.lang.to_string_val(vm, v)
-            try append_bounded_string(vm, buf, s)
+            try buf.append(vm, s)
         }
         i += 1
     }
-    return Ok(unsafe { kovar_buf_as_str(buf) } ++ "")
+    return Ok(buf.copy_text())
 }
 
 fn has_own_property(vm: RegisterVm, value: ScriptValue, key: u32) -> bool {
@@ -2032,20 +2031,19 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let tmpl = arg_at(args, 0)
         let raw_arr = try vm.get_prop_fast_or_slow(tmpl, ATOM_RAW, -1)
         let rlen = (try js_to_number(vm, try vm.get_prop_fast_or_slow(raw_arr, ATOM_LENGTH, -1))) as i64
-        let scratch = vm.realm.create_string_scratch()
-        defer scratch.destroy()
-        let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
+        let buf = BoundedStringBuffer.create(vm)
+        defer buf.destroy()
         let mut i: i64 = 0
         while i < rlen {
             let seg = try sem.to_string_val(vm, try sem.get_elem(vm, raw_arr, ScriptValue.from_i64(i)))
-            try append_bounded_string(vm, buf, seg)
+            try buf.append(vm, seg)
             if i + 1 < rlen && i + 1 < args.len() {
                 let sub = try sem.to_string_val(vm, args.iter_get(i + 1))
-                try append_bounded_string(vm, buf, sub)
+                try buf.append(vm, sub)
             }
             i += 1
         }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(buf.copy_text())))
     }
 
     if is_string_growth_builtin(bid) {
