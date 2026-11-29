@@ -379,6 +379,52 @@ fn frozen_multi_error(
     }
 }
 
+fn frozen_pair_error(
+    name: String,
+    dependency_name: String,
+    dependency_source: String,
+    source: String,
+) -> Result[LocationOutcome, String] {
+    let dependency_artifact = compile_artifact(
+        dependency_name,
+        dependency_source,
+    ) catch |error| {
+        return Err("dependency artifact compilation: " ++ error.format())
+    }
+    defer dependency_artifact.destroy()
+    let dependency_frozen = load_frozen_artifact(
+        dependency_artifact.bytes,
+        ISLAND_BUDGET,
+    ) catch |error| {
+        return Err("dependency artifact publication: " ++ error.format())
+    }
+    defer dependency_frozen.destroy()
+
+    let artifact = compile_artifact(name, source) catch |error| {
+        return Err("artifact compilation: " ++ error.format())
+    }
+    defer artifact.destroy()
+    let frozen = load_frozen_artifact(artifact.bytes, ISLAND_BUDGET) catch |error| {
+        return Err("artifact publication: " ++ error.format())
+    }
+    defer frozen.destroy()
+    let runtime = TsRuntime.create() catch |error| {
+        return Err("runtime creation: " ++ error.format())
+    }
+    defer runtime.destroy()
+
+    let dependency_value = runtime.eval_frozen_module(
+        dependency_frozen.retain(),
+    ) catch |error| {
+        return Err("frozen dependency execution: " ++ error.format())
+    }
+    let _ = dependency_value
+    return match runtime.eval_frozen_module(frozen.retain()) {
+        Ok(_) => Err("precompiled source completed successfully"),
+        Err(error) => Ok(capture(error)),
+    }
+}
+
 fn test_multifile_stacks() -> void {
     let dependency =
     "export function fail() {\n" ++
@@ -417,6 +463,44 @@ fn test_multifile_stacks() -> void {
     )
 }
 
+fn test_two_frozen_multifile_stacks() -> void {
+    let dependency =
+    "export function fail() {\n" ++
+    "  throw new Error(\"dep boom\");\n" ++
+    "}\n"
+    let source =
+    "import { fail } from \"./dep.ts\";\n" ++
+    "fail();\n"
+    let direct = direct_multi_error(
+        "<main.ts>",
+        "./dep.ts",
+        dependency,
+        source,
+    ) catch |error| {
+        assert_msg(false, "two-frozen direct: " ++ error)
+        return
+    }
+    let frozen = frozen_pair_error(
+        "<main.ts>",
+        "dep.ts",
+        dependency,
+        source,
+    ) catch |error| {
+        assert_msg(false, "two-frozen precompiled: " ++ error)
+        return
+    }
+    compare_outcomes("two-frozen multi-file", direct, frozen)
+    assert_msg(direct.line == 2 && direct.col == 3, "two-frozen throw location")
+    assert_msg(
+        contains(direct.stack, "dep.ts:2:3"),
+        "two-frozen dependency frame: " ++ direct.stack,
+    )
+    assert_msg(
+        contains(direct.stack, "<main.ts>:2:5"),
+        "two-frozen caller frame: " ++ direct.stack,
+    )
+}
+
 fn main() -> i64 {
     test_runtime_locations()
     test_erased_type_locations()
@@ -425,6 +509,7 @@ fn main() -> i64 {
     test_lexer_diagnostics()
     test_compile_diagnostics()
     test_multifile_stacks()
+    test_two_frozen_multifile_stacks()
     println("dwu-128 TypeScript location parity ok")
     return 0
 }
