@@ -1449,9 +1449,11 @@ impl RegisterVm {
                 }
                 return Ok(CallStart.Pending(FrameOperation.Call(acc.getter, recv, Vec[ScriptValue].new()), None))
             }
-            if obj.exotic_kind == EXOTIC_ORDINARY {
+            if obj.exotic_kind != EXOTIC_MODULE_NAMESPACE {
                 let inherited = self.prepare_proto_get(self.realm.shapes.get_proto(obj.shape_id), recv, key)
-                if let CallStart.Pending(_, _) = inherited { return Ok(inherited) }
+                if let CallStart.Pending(operation, continuation) = inherited {
+                    return Ok(CallStart.Pending(operation, continuation))
+                }
             }
         }
         return Ok(CallStart.Value(try self.lang.get_prop_slow(self, recv, key)))
@@ -1486,31 +1488,32 @@ impl RegisterVm {
         if recv.is_object() {
             let oid = recv.obj_id()
             let obj = self.realm.objects.iter_get(oid as i64)
+            let shape_id = obj.shape_id
             if obj.exotic_kind == EXOTIC_PROXY {
                 let proxy = self.realm.proxies.iter_get(obj.exotic_idx as i64)
                 return self.prepare_proxy(proxy, FrameOperation.Set(recv, key, val, ic_slot), "set")
             }
-            if obj.exotic_kind == EXOTIC_ORDINARY {
+            if obj.exotic_kind != EXOTIC_PROXY {
                 if ic_slot >= 0 {
                     let ic = self.realm.ics.iter_get(ic_slot)
-                    if ic.shape_id == (obj.shape_id as i64) && ic.slot >= 0 {
+                    if ic.shape_id == (shape_id as i64) && ic.slot >= 0 {
                         self.realm.set_counter(CNT_IC_HITS, self.realm.counter(CNT_IC_HITS) + 1)
                         let _ = obj.slots.set(ic.slot, val)
                         return Ok(CallStart.Value(ScriptValue.undefined()))
                     }
                 }
-                if let Some(prop) = self.realm.shapes.find_prop(obj.shape_id, key) {
+                if let Some(prop) = self.realm.shapes.find_prop(shape_id, key) {
                     if (prop.attrs & PROP_ACCESSOR) == 0 && (prop.attrs & PROP_WRITABLE) != 0 {
                         if ic_slot >= 0 {
                             self.realm.set_counter(CNT_IC_MISSES, self.realm.counter(CNT_IC_MISSES) + 1)
-                            let _ = self.realm.ics.set(ic_slot, InlineCache { shape_id: obj.shape_id as i64, slot: prop.slot as i64 })
+                            let _ = self.realm.ics.set(ic_slot, InlineCache { shape_id: shape_id as i64, slot: prop.slot as i64 })
                         }
                         let _ = obj.slots.set(prop.slot as i64, val)
                         return Ok(CallStart.Value(ScriptValue.undefined()))
                     }
                 }
                 if let Some(setter) = self.find_setter(oid, key) {
-                    if setter.is_undefined() {
+                    if setter.is_nullish() {
                         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot set property which has only a getter"))
                     }
                     let args = Vec[ScriptValue].with_capacity(1)
@@ -1529,7 +1532,10 @@ impl RegisterVm {
             let obj = self.realm.objects.iter_get(current)
             if let Some(prop) = self.realm.shapes.find_prop(obj.shape_id, key) {
                 if (prop.attrs & PROP_ACCESSOR) == 0 { return None }
-                return Some(obj.accessors.iter_get(obj.slots.iter_get(prop.slot as i64).payload).setter)
+                let accessor = obj.accessors.iter_get(obj.slots.iter_get(prop.slot as i64).payload)
+                let setter = accessor.setter
+                if setter.is_undefined() { return Some(ScriptValue.null()) }
+                return Some(setter)
             }
             current = self.realm.shapes.get_proto(obj.shape_id)
         }
