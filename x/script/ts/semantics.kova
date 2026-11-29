@@ -984,7 +984,7 @@ impl LangSemantics for TsSemantics {
             if !arg_at(args, 0).is_string() {
                 return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "RegExp.escape requires a string argument"))
             }
-            return Ok(exec_regexp_escape(vm, vm.realm.atoms.resolve(arg_at(args, 0).atom_id())))
+            return exec_regexp_escape(vm, vm.realm.atoms.resolve(arg_at(args, 0).atom_id()))
         }
         if builtin_id == BI_REGEXP_TEST || builtin_id == BI_REGEXP_EXEC {
             return exec_regexp_builtin(self, vm, builtin_id, this_val, args)
@@ -3157,12 +3157,16 @@ fn construct_typed_array(vm: RegisterVm, kind: u8, args: Vec[ScriptValue]) -> Re
         return alloc_typed_array_view(vm, kind, source.obj_id(), offset, length)
     }
 
+    let elem_size = if kind == TYPED_FLOAT16 { 2 } else { 1 }
     let numbers = Vec[f64].new()
     defer numbers.destroy()
     let method = try vm.get_prop_fast_or_slow(source, symbol_to_prop_key(SYM_ITERATOR), -1)
     if method.is_nullish() {
         let length = try js_to_number(vm, try vm.get_prop_fast_or_slow(source, ATOM_LENGTH, -1))
         let count = if is_nan(length) || length <= 0.0 { 0 } else { try js_to_index(vm, ScriptValue.from_f64(length)) }
+        try vm.realm.check_buffer_growth(count * elem_size)
+        try vm.realm.reserve_arena_bytes(count * 8)
+        numbers.reserve(count)
         let mut i = 0
         while i < count {
             try vm.realm.charge_work(1)
@@ -3179,12 +3183,18 @@ fn construct_typed_array(vm: RegisterVm, kind: u8, args: Vec[ScriptValue]) -> Re
             try vm.realm.charge_work(1)
             let step = try step_script_iterator(vm, iter, next)
             if step.done { break }
+            try vm.realm.check_buffer_growth((numbers.len() + 1) * elem_size)
+            if numbers.len() == numbers.capacity() {
+                let cap = if numbers.capacity() == 0 { 8 } else { numbers.capacity() * 2 }
+                try vm.realm.reserve_arena_bytes(cap * 8)
+            }
             numbers.push(try js_to_number(vm, step.value))
         }
     }
     let result = try alloc_typed_array(vm, kind, numbers.len())
     let mut i = 0
     while i < numbers.len() {
+        if (i & 1023) == 0 { try vm.realm.cooperate() }
         try typed_array_write(vm, result.obj_id(), i, numbers.iter_get(i))
         i += 1
     }

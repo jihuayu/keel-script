@@ -96,6 +96,7 @@ impl TsRuntime {
     }
 
     fn compile_and_run(self, name: String, code: String) -> Result[ScriptValue, ScriptError] {
+        try self.realm.poll_interrupt()
         let module = try compile_ts_module(name, code)
         return self.run_module(module)
     }

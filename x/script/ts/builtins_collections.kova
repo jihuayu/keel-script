@@ -812,12 +812,16 @@ pub fn uint8_from_hex(vm: RegisterVm, hex_str: String) -> Result[ScriptValue, Sc
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Hex string must have an even number of digits"))
     }
     let count = slen / 2
+    try vm.realm.check_buffer_growth(count)
+    try vm.realm.reserve_arena_bytes(count)
+    try vm.realm.charge_work(1 + count / 16)
     let bytes = Vec[u8].with_capacity(count)
     defer bytes.destroy()
     let mut i = 0
     while i < count {
-        let hi = hex_nibble(unsafe { kovar_str_byte_at(hex_str, i * 2) })
-        let lo = hex_nibble(unsafe { kovar_str_byte_at(hex_str, i * 2 + 1) })
+        if (i & 1023) == 0 { try vm.realm.cooperate() }
+        let hi = hex_nibble(byte_at_known(hex_str, slen, i * 2))
+        let lo = hex_nibble(byte_at_known(hex_str, slen, i * 2 + 1))
         if hi < 0 || lo < 0 {
             return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid character in hex string"))
         }
@@ -835,6 +839,7 @@ fn bytes_to_uint8(vm: RegisterVm, bytes: Vec[u8]) -> Result[ScriptValue, ScriptE
     let target = vm.realm.buffers.iter_get(buffer_obj.exotic_idx as i64).bytes
     let mut i = 0
     while i < bytes.len() {
+        if (i & 1023) == 0 { try vm.realm.cooperate() }
         let _ = target.set(i, bytes.iter_get(i))
         i += 1
     }
@@ -843,11 +848,15 @@ fn bytes_to_uint8(vm: RegisterVm, bytes: Vec[u8]) -> Result[ScriptValue, ScriptE
 
 pub fn uint8_to_hex(vm: RegisterVm, view_oid: u32) -> Result[ScriptValue, ScriptError] {
     let len = typed_array_len(vm, view_oid)
-    let buf = unsafe { kovar_buf_new() }
-    defer { unsafe { kovar_buf_free(buf) } }
+    try vm.realm.reserve_string_bytes(len * 2)
+    try vm.realm.charge_work(1 + len / 16)
+    let scratch = vm.realm.create_string_scratch()
+    defer scratch.destroy()
+    let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
     let digits = "0123456789abcdef"
     let mut i = 0
     while i < len {
+        if (i & 1023) == 0 { try vm.realm.cooperate() }
         let b = typed_array_read(vm, view_oid, i).payload
         unsafe {
             kovar_buf_push_byte(buf, kovar_str_byte_at(digits, (b >> 4) & 15))
@@ -873,12 +882,15 @@ fn b64_decode_char(ch: i64, url_safe: bool) -> i64 {
 // ES2026 `Uint8Array.fromBase64(str, options?)` & `u8.toBase64(options?)`
 pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool, last_chunk: String) -> Result[ScriptValue, ScriptError] {
     let slen = unsafe { kovar_str_byte_len(text) }
-    let clean = Vec[i64].with_capacity(slen)
+    try vm.realm.charge_work(1 + slen / 16)
+    try vm.realm.reserve_arena_bytes(slen)
+    let clean = Vec[u8].with_capacity(slen)
     defer clean.destroy()
     let mut i = 0
     let mut pad = 0
     while i < slen {
-        let ch = unsafe { kovar_str_byte_at(text, i) }
+        if (i & 1023) == 0 { try vm.realm.cooperate() }
+        let ch = byte_at_known(text, slen, i)
         i += 1
         if ch == 32 || ch == 9 || ch == 10 || ch == 12 || ch == 13 { continue }
         if ch == 61 {
@@ -892,7 +904,7 @@ pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool, last_chun
         if v < 0 {
             return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid base64 character"))
         }
-        clean.push(v)
+        clean.push(v as u8)
     }
     let mut rem = clean.len() % 4
     if pad != 0 && (rem < 2 || pad != 4 - rem) {
@@ -908,27 +920,31 @@ pub fn uint8_from_base64(vm: RegisterVm, text: String, url_safe: bool, last_chun
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid base64 length"))
     }
     if rem != 0 && last_chunk == "strict" {
-        let last = clean.iter_get(clean.len() - 1)
+        let last = clean.iter_get(clean.len() - 1) as i64
         let mask = if rem == 2 { 15 } else { 3 }
         if (last & mask) != 0 {
             return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid base64 overflow bits"))
         }
     }
-    let out_bytes = Vec[u8].with_capacity((clean.len() * 3) / 4)
+    let count = (clean.len() / 4) * 3 + (if rem > 0 { rem - 1 } else { 0 })
+    try vm.realm.check_buffer_growth(count)
+    try vm.realm.reserve_arena_bytes(count)
+    let out_bytes = Vec[u8].with_capacity(count)
     defer out_bytes.destroy()
     let mut k = 0
     while k + 3 < clean.len() {
-        let n = (clean.iter_get(k) << 18) | (clean.iter_get(k + 1) << 12) | (clean.iter_get(k + 2) << 6) | clean.iter_get(k + 3)
+        if (k & 1023) == 0 { try vm.realm.cooperate() }
+        let n = ((clean.iter_get(k) as i64) << 18) | ((clean.iter_get(k + 1) as i64) << 12) | ((clean.iter_get(k + 2) as i64) << 6) | (clean.iter_get(k + 3) as i64)
         out_bytes.push(((n >> 16) & 0xff) as u8)
         out_bytes.push(((n >> 8) & 0xff) as u8)
         out_bytes.push((n & 0xff) as u8)
         k += 4
     }
     if rem == 2 {
-        let n = (clean.iter_get(k) << 18) | (clean.iter_get(k + 1) << 12)
+        let n = ((clean.iter_get(k) as i64) << 18) | ((clean.iter_get(k + 1) as i64) << 12)
         out_bytes.push(((n >> 16) & 0xff) as u8)
     } else if rem == 3 {
-        let n = (clean.iter_get(k) << 18) | (clean.iter_get(k + 1) << 12) | (clean.iter_get(k + 2) << 6)
+        let n = ((clean.iter_get(k) as i64) << 18) | ((clean.iter_get(k + 1) as i64) << 12) | ((clean.iter_get(k + 2) as i64) << 6)
         out_bytes.push(((n >> 16) & 0xff) as u8)
         out_bytes.push(((n >> 8) & 0xff) as u8)
     }
@@ -943,10 +959,16 @@ pub fn uint8_to_base64(vm: RegisterVm, view_oid: u32, url_safe: bool, omit_paddi
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     }
     let len = typed_array_len(vm, view_oid)
-    let buf = unsafe { kovar_buf_new() }
-    defer { unsafe { kovar_buf_free(buf) } }
+    let tail = len % 3
+    let out_bytes = (len / 3) * 4 + (if tail == 0 { 0 } else if omit_padding { tail + 1 } else { 4 })
+    try vm.realm.reserve_string_bytes(out_bytes)
+    try vm.realm.charge_work(1 + len / 16)
+    let scratch = vm.realm.create_string_scratch()
+    defer scratch.destroy()
+    let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
     let mut i = 0
     while i + 2 < len {
+        if (i & 1023) == 0 { try vm.realm.cooperate() }
         let b0 = typed_array_read(vm, view_oid, i).payload
         let b1 = typed_array_read(vm, view_oid, i + 1).payload
         let b2 = typed_array_read(vm, view_oid, i + 2).payload
@@ -1809,18 +1831,27 @@ fn regexp_unicode_whitespace(code: i64) -> bool {
         code == 0x3000 || code == 0xfeff
 }
 
-pub fn exec_regexp_escape(vm: RegisterVm, input: String) -> ScriptValue {
+pub fn exec_regexp_escape(vm: RegisterVm, input: String) -> Result[ScriptValue, ScriptError] {
     let len = unsafe { kovar_str_byte_len(input) }
-    let buf = unsafe { kovar_buf_new() }
-    defer { unsafe { kovar_buf_free(buf) } }
+    try vm.realm.charge_work(1 + len / 16)
+    let buffer = BoundedStringBuffer.create(vm)
+    defer buffer.destroy()
+    let buf = buffer.handle
     let mut i = 0
+    let mut check_at = 0
     while i < len {
+        if i >= check_at {
+            try vm.realm.cooperate()
+            check_at = i + 512
+        }
         let scalar = utf8_next(input, i, len)
         let ch = scalar.code
         let first_alnum = i == 0 && (json_digit(ch) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122))
         if first_alnum {
+            try buffer.reserve(vm, 4)
             push_hex_escape(buf, "\\x", ch, 2)
         } else if regexp_syntax_char(ch) || ch == 47 {
+            try buffer.reserve(vm, 2)
             unsafe {
                 kovar_buf_push_byte(buf, 92)
                 kovar_buf_push_byte(buf, ch)
@@ -1828,26 +1859,30 @@ pub fn exec_regexp_escape(vm: RegisterVm, input: String) -> ScriptValue {
         } else if ch == 45 || ch == 44 || ch == 61 || ch == 60 || ch == 62 || ch == 58 ||
                   ch == 33 || ch == 35 || ch == 37 || ch == 38 || ch == 59 || ch == 64 ||
                   ch == 126 || ch == 96 || ch == 34 || ch == 39 || ch == 32 {
+            try buffer.reserve(vm, 4)
             push_hex_escape(buf, "\\x", ch, 2)
         } else if ch == 10 {
-            unsafe { kovar_buf_push_str(buf, "\\n") }
+            try buffer.append(vm, "\\n")
         } else if ch == 13 {
-            unsafe { kovar_buf_push_str(buf, "\\r") }
+            try buffer.append(vm, "\\r")
         } else if ch == 9 {
-            unsafe { kovar_buf_push_str(buf, "\\t") }
+            try buffer.append(vm, "\\t")
         } else if ch == 12 {
-            unsafe { kovar_buf_push_str(buf, "\\f") }
+            try buffer.append(vm, "\\f")
         } else if ch == 11 {
-            unsafe { kovar_buf_push_str(buf, "\\v") }
+            try buffer.append(vm, "\\v")
         } else if regexp_unicode_whitespace(ch) || (ch >= 0xd800 && ch <= 0xdfff) {
+            try buffer.reserve(vm, 6)
             push_hex_escape(buf, "\\u", ch, 4)
         } else {
+            let width = if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x10000 { 3 } else { 4 }
+            try buffer.reserve(vm, width)
             push_utf8_codepoint(buf, ch)
         }
         i += scalar.width
     }
-    let out = unsafe { kovar_buf_as_str(buf) } ++ ""
-    return ScriptValue.from_atom(vm.realm.atoms.intern(out))
+    let out = buffer.copy_text()
+    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
 }
 
 // Translate ECMAScript literal escapes to the equivalent std.regex tokens.
