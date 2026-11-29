@@ -2002,15 +2002,18 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(try sem.to_string_val(vm, a0))))
     }
     if bid == BI_STRING_FROM_CHAR_CODE || bid == BI_STRING_FROM_CODE_POINT {
-        let buf = unsafe { kovar_buf_new() }
-        defer { unsafe { kovar_buf_free(buf) } }
+        let buf = BoundedStringBuffer.create(vm)
+        defer buf.destroy()
         let mut i = 0
         while i < args.len() {
-            let cp = (try js_to_number(vm, args.iter_get(i))) as i64
-            push_utf8_codepoint(buf, if bid == BI_STRING_FROM_CHAR_CODE { cp & 0xffff } else { cp })
+            let number = (try js_to_number(vm, args.iter_get(i))) as i64
+            let cp = if bid == BI_STRING_FROM_CHAR_CODE { number & 0xffff } else { number }
+            let width = if cp <= 0x7f { 1 } else if cp <= 0x7ff { 2 } else if cp <= 0xffff { 3 } else { 4 }
+            try buf.reserve(vm, width)
+            push_utf8_codepoint(buf.handle, cp)
             i += 1
         }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(buf.copy_text())))
     }
     if bid == BI_STRING_RAW {
         let tmpl = arg_at(args, 0)

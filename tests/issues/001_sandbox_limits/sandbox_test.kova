@@ -160,6 +160,11 @@ fn byte_caps() -> Result[void, ScriptError] {
         Ok(_) => assert_msg(false, "oversized array storage admitted"),
     }
     try expect_value(rt, "[0,1].flatMap(i => i ? 42 : [1,2])[2];", ScriptValue.from_i64(42))
+    rt.realm.set_byte_limits(6, 64)
+    try expect_value(rt, "String.fromCharCode(65, 233, 30028) === 'Aé界';", ScriptValue.from_bool(true))
+    try expect_value(rt, "String.fromCodePoint(128512, 233) === '😀é';", ScriptValue.from_bool(true))
+    expect_error(rt, "String.fromCharCode(65, 233, 30028, 65);", ScriptErrKind.MemoryQuotaExceeded, "string byte length")
+    expect_error(rt, "String.fromCodePoint(128512, 233, 65);", ScriptErrKind.MemoryQuotaExceeded, "string byte length")
     rt.realm.set_byte_limits(256, 64)
     expect_error(rt, "'世界'.repeat(43);", ScriptErrKind.MemoryQuotaExceeded, "string byte length")
     expect_error(rt, "'w'.padStart(257, 'x');", ScriptErrKind.MemoryQuotaExceeded, "string byte length")
