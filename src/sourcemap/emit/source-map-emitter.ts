@@ -317,6 +317,55 @@ function explicitMappings(
   };
 }
 
+function validateSegmentsWithinText(
+  segments: readonly MappingSegment[],
+  text: TextIndex,
+  label: string,
+): void {
+  for (const segment of segments) {
+    if (
+      segment.generatedLine >= text.lineCount ||
+      segment.generatedColumn > text.lineLength(segment.generatedLine)
+    ) {
+      throw new SourceMapFormatError(
+        `${label} segment at generated ${segment.generatedLine}:${segment.generatedColumn} is outside the addressed text`,
+      );
+    }
+  }
+}
+
+function projectedInputMapOffsets(
+  segments: readonly MappingSegment[],
+  inputText: TextIndex,
+  spans: SpanTable | null,
+): readonly number[] {
+  const offsets: number[] = [];
+  for (const segment of segments) {
+    const originalOffset = inputText.offsetAt(
+      segment.generatedLine,
+      segment.generatedColumn,
+    );
+    if (spans === null) {
+      offsets.push(originalOffset);
+      continue;
+    }
+    for (const span of spans.spans) {
+      if (span.generatedStart === span.generatedEnd) {
+        continue;
+      }
+      if (
+        originalOffset >= span.originalStart &&
+        originalOffset < span.originalEnd
+      ) {
+        offsets.push(
+          span.generatedStart + (originalOffset - span.originalStart),
+        );
+      }
+    }
+  }
+  return offsets;
+}
+
 /**
  * Composes final generated positions through a type-erasure span table and an
  * optional input Source Map v3.
@@ -337,10 +386,12 @@ export function composeEmission(
   const inputSourceMap = options.sourceMap ?? options.inputSourceMap;
 
   let inputMapper: SourceMapPositionMapper | null = null;
+  let inputSegments: readonly MappingSegment[] | null = null;
+  let inputText: TextIndex | null = null;
   let metadata: SourceMapMetadata;
   if (inputSourceMap !== undefined) {
     const decoded = decodeSourceMap(inputSourceMap);
-    const { segments: _segments, ...plain } = decoded;
+    const { segments, ...plain } = decoded;
     const generatedTextForInput =
       resolved.spans === null ? generated : original;
     if (generatedTextForInput === null) {
@@ -348,6 +399,13 @@ export function composeEmission(
         "originalText is required when an input source map and spans are both supplied",
       );
     }
+    validateSegmentsWithinText(
+      segments,
+      generatedTextForInput,
+      "input source map",
+    );
+    inputSegments = segments;
+    inputText = generatedTextForInput;
     inputMapper = new SourceMapPositionMapper(decoded, {
       generatedText: generatedTextForInput,
     });
@@ -379,7 +437,16 @@ export function composeEmission(
   const includeUnmapped = options.includeUnmapped ?? true;
   const dense = options.dense ?? true;
   const spans = resolved.spans;
-  const positions = generatedPositions(generated, dense, spans);
+  const sparseInputOffsets =
+    dense || inputSegments === null || inputText === null
+      ? []
+      : projectedInputMapOffsets(inputSegments, inputText, spans);
+  const positions = generatedPositions(
+    generated,
+    dense,
+    spans,
+    sparseInputOffsets,
+  );
   const directSourceName =
     sources[sourceIndex] ??
     options.sourceName ??

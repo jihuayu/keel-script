@@ -477,6 +477,60 @@ test("dense composition keeps unmapped barriers at repeated columns", () => {
   assert.equal(mapper.originalPositionForOffset(collapse), null);
 });
 
+test("sparse composition samples input-map transitions projected through spans", () => {
+  const original = "abcd";
+  const generated = "abcd";
+  const inputMap = {
+    version: 3 as const,
+    sources: ["final.ts"],
+    sourcesContent: ["0123456789"],
+    names: [],
+    mappings: encodeMappings([
+      {
+        generatedLine: 0,
+        generatedColumn: 0,
+        sourceIndex: 0,
+        originalLine: 0,
+        originalColumn: 0,
+      },
+      {
+        generatedLine: 0,
+        generatedColumn: 1,
+        sourceIndex: 0,
+        originalLine: 0,
+        originalColumn: 1,
+      },
+      { generatedLine: 0, generatedColumn: 2 },
+      {
+        generatedLine: 0,
+        generatedColumn: 3,
+        sourceIndex: 0,
+        originalLine: 0,
+        originalColumn: 9,
+      },
+    ]),
+  };
+  const map = emitSourceMap({
+    generatedText: generated,
+    originalText: original,
+    spans: [
+      {
+        generatedStart: 0,
+        generatedEnd: 4,
+        originalStart: 0,
+        originalEnd: 4,
+      },
+    ],
+    sourceMap: inputMap,
+    dense: false,
+  });
+  const mapper = new SourceMapPositionMapper(map, {
+    generatedText: generated,
+  });
+  assert.equal(mapper.originalPositionForOffset(2), null);
+  assert.equal(mapper.originalPositionForOffset(3)?.original.column, 9);
+});
+
 test("rejects malformed and out-of-bounds span/source-map inputs", () => {
   assert.throws(
     () =>

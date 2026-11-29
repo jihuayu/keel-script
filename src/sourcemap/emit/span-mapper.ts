@@ -170,6 +170,7 @@ export function spanCandidatesAt(
 export function sparseOffsets(
   generated: TextIndex,
   table: SpanTable | null,
+  extraOffsets: readonly number[] = [],
 ): readonly number[] {
   const offsets = new Set<number>([0, generated.text.length]);
   for (const line of generated.lines) {
@@ -181,6 +182,9 @@ export function sparseOffsets(
       offsets.add(span.generatedEnd);
     }
   }
+  for (const offset of extraOffsets) {
+    offsets.add(offset);
+  }
   return [...offsets]
     .filter((offset) => offset >= 0 && offset <= generated.text.length)
     .sort((left, right) => left - right);
@@ -190,10 +194,11 @@ export function generatedPositions(
   generated: TextIndex,
   dense: boolean,
   table: SpanTable | null,
+  extraOffsets: readonly number[] = [],
 ): readonly { readonly line: number; readonly column: number; readonly offset: number }[] {
   const positions: { line: number; column: number; offset: number }[] = [];
   if (!dense) {
-    for (const offset of sparseOffsets(generated, table)) {
+    for (const offset of sparseOffsets(generated, table, extraOffsets)) {
       const position = generated.positionAt(offset);
       positions.push({
         line: position.line,
