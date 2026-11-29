@@ -1,0 +1,488 @@
+//! Source compilation, verifier adaptation, and fail-closed island publication.
+
+package bytecode.precompile
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.mem.{FrozenIsland}
+import std.text.{byte_len}
+
+import bytecode.verifier.verifier.{
+    VerifyReport,
+    VerifierLimits,
+    verify_script_module_with_limits,
+}
+import verifier_api.{
+    VerifyCompiledFunc,
+    VerifyExportBinding,
+    VerifyImportBinding,
+    VerifyInstr,
+    VerifyScriptAtoms,
+    VerifyScriptModule,
+    VerifyScriptValue,
+    VerifyUpvalDesc,
+}
+import x.script.ts.{compile_ts_module}
+import x.script.{
+    AtomTable,
+    CompiledFunc,
+    ExportBinding,
+    ImportBinding,
+    Instr,
+    OP_JUMP,
+    OP_JUMP_UNWIND,
+    OP_LOAD_UNDEF,
+    OP_LOOP_BACKEDGE,
+    OP_RETURN,
+    OP_THROW,
+    ScriptError,
+    ScriptModule,
+    ScriptValue,
+    UpvalDesc,
+    freeze_module,
+}
+
+fn compile_failure(error: ScriptError) -> PrecompileError {
+    return PrecompileError.Compile(error)
+}
+
+fn validate_limits(limits: VerifierLimits) -> Result[void, PrecompileError] {
+    limits.validate() catch |error| {
+        return Err(PrecompileError.Verify(error))
+    }
+    return Ok(void)
+}
+
+fn is_terminal_opcode(op: u8) -> bool {
+    return op == OP_JUMP || op == OP_JUMP_UNWIND ||
+    op == OP_LOOP_BACKEDGE || op == OP_RETURN || op == OP_THROW
+}
+
+fn append_fallthrough_return(mut function: CompiledFunc) -> void {
+    if function.reg_count == 0 {
+        function.reg_count = 1
+    }
+    function.code.push(Instr {
+        op: OP_LOAD_UNDEF,
+        flags: 0,
+        a: 0,
+        b: 0,
+        c: 0,
+        imm: 0,
+        span_offset: 0,
+    })
+    function.code.push(Instr {
+        op: OP_RETURN,
+        flags: 0,
+        a: 0,
+        b: 0,
+        c: 0,
+        imm: 0,
+        span_offset: 0,
+    })
+}
+
+fn normalize_fallthrough(module: ScriptModule) -> void {
+    let mut index = 0
+    while index < module.funcs.len() {
+        let mut function = module.funcs.iter_get(index)
+        let is_instantiate = match module.instantiate_func {
+            Some(value) => value as i64 == index,
+            None => false,
+        }
+        if function.code.len() == 0 {
+            if !is_instantiate {
+                append_fallthrough_return(mut function)
+            }
+        } else if !is_terminal_opcode(function.code.iter_get(function.code.len() - 1).op) {
+            append_fallthrough_return(mut function)
+        }
+        module.funcs.set(index, function)
+        index += 1
+    }
+}
+
+fn copy_strings(values: Vec[String]) -> Result[Vec[String], PrecompileError] {
+    let output = match Vec[String].try_owned_with_capacity(values.len()) {
+        Some(value) => value,
+        None => {
+            return Err(PrecompileError.OutOfMemory("allocating verifier atom table"))
+        },
+    }
+    errdefer output.destroy()
+    let mut index = 0
+    while index < values.len() {
+        output.push("" ++ values.iter_get(index))
+        index += 1
+    }
+    return Ok(output)
+}
+
+fn build_verifier_atoms(
+    atoms: AtomTable,
+) -> Result[VerifyScriptAtoms, PrecompileError] {
+    let strings = try copy_strings(atoms.strings)
+    errdefer strings.destroy()
+    let symbols = try copy_strings(atoms.sym_descriptions)
+    return Ok(VerifyScriptAtoms {
+        strings: strings,
+        symbols: symbols,
+    })
+}
+
+fn build_verifier_constants(
+    constants: Vec[ScriptValue],
+) -> Result[Vec[VerifyScriptValue], PrecompileError] {
+    let output = match Vec[VerifyScriptValue].try_owned_with_capacity(
+        constants.len(),
+    ) {
+        Some(value) => value,
+        None => {
+            return Err(PrecompileError.OutOfMemory("allocating verifier constants"))
+        },
+    }
+    errdefer output.destroy()
+    let mut index = 0
+    while index < constants.len() {
+        let value = constants.iter_get(index)
+        output.push(VerifyScriptValue {
+            tag: value.tag,
+            flags: value.flags,
+            extra: value.extra,
+            aux: value.aux,
+            payload: value.payload,
+        })
+        index += 1
+    }
+    return Ok(output)
+}
+
+fn build_verifier_functions(
+    functions: Vec[CompiledFunc],
+) -> Result[Vec[VerifyCompiledFunc], PrecompileError] {
+    let output = match Vec[VerifyCompiledFunc].try_owned_with_capacity(
+        functions.len(),
+    ) {
+        Some(value) => value,
+        None => {
+            return Err(PrecompileError.OutOfMemory("allocating verifier functions"))
+        },
+    }
+    errdefer {
+        let mut cleanup = 0
+        while cleanup < output.len() {
+            let function = output.iter_get(cleanup)
+            let code = function.code
+            let upvals = function.upvals
+            code.destroy()
+            upvals.destroy()
+            cleanup += 1
+        }
+        output.destroy()
+    }
+    let mut function_index = 0
+    while function_index < functions.len() {
+        let source = functions.iter_get(function_index)
+        let code = match Vec[VerifyInstr].try_owned_with_capacity(
+            source.code.len(),
+        ) {
+            Some(value) => value,
+            None => {
+                return Err(PrecompileError.OutOfMemory("allocating verifier instructions"))
+            },
+        }
+        errdefer code.destroy()
+        let mut instruction_index = 0
+        while instruction_index < source.code.len() {
+            let instruction = source.code.iter_get(instruction_index)
+            code.push(VerifyInstr {
+                op: instruction.op,
+                flags: instruction.flags,
+                a: instruction.a,
+                b: instruction.b,
+                c: instruction.c,
+                imm: instruction.imm,
+            })
+            instruction_index += 1
+        }
+
+        let upvals = match Vec[VerifyUpvalDesc].try_owned_with_capacity(
+            source.upvals.len(),
+        ) {
+            Some(value) => value,
+            None => {
+                return Err(PrecompileError.OutOfMemory("allocating verifier upvalues"))
+            },
+        }
+        errdefer upvals.destroy()
+        let mut upvalue_index = 0
+        while upvalue_index < source.upvals.len() {
+            let upvalue = source.upvals.iter_get(upvalue_index)
+            upvals.push(VerifyUpvalDesc {
+                is_local: upvalue.is_local,
+                index: upvalue.index,
+            })
+            upvalue_index += 1
+        }
+
+        output.push(VerifyCompiledFunc {
+            name_atom: source.name_atom,
+            param_count: source.param_count,
+            reg_count: source.reg_count,
+            is_arrow: source.is_arrow,
+            is_async: source.is_async,
+            is_generator: source.is_generator,
+            is_constructor: source.is_constructor,
+            is_derived_ctor: source.is_derived_ctor,
+            ic_count: source.ic_count,
+            code: code,
+            upvals: upvals,
+        })
+        function_index += 1
+    }
+    return Ok(output)
+}
+
+fn build_verifier_imports(
+    imports: Vec[ImportBinding],
+) -> Result[Vec[VerifyImportBinding], PrecompileError] {
+    let output = match Vec[VerifyImportBinding].try_owned_with_capacity(
+        imports.len(),
+    ) {
+        Some(value) => value,
+        None => {
+            return Err(PrecompileError.OutOfMemory("allocating verifier imports"))
+        },
+    }
+    errdefer output.destroy()
+    let mut index = 0
+    while index < imports.len() {
+        let binding = imports.iter_get(index)
+        output.push(VerifyImportBinding {
+            spec_atom: binding.spec_atom,
+            imported_atom: binding.imported_atom,
+            local_atom: binding.local_atom,
+            is_json: binding.is_json,
+            is_namespace: binding.is_namespace,
+        })
+        index += 1
+    }
+    return Ok(output)
+}
+
+fn build_verifier_exports(
+    exports: Vec[ExportBinding],
+) -> Result[Vec[VerifyExportBinding], PrecompileError] {
+    let output = match Vec[VerifyExportBinding].try_owned_with_capacity(
+        exports.len(),
+    ) {
+        Some(value) => value,
+        None => {
+            return Err(PrecompileError.OutOfMemory("allocating verifier exports"))
+        },
+    }
+    errdefer output.destroy()
+    let mut index = 0
+    while index < exports.len() {
+        let binding = exports.iter_get(index)
+        output.push(VerifyExportBinding {
+            exported_atom: binding.exported_atom,
+            local_atom: binding.local_atom,
+        })
+        index += 1
+    }
+    return Ok(output)
+}
+
+fn build_verifier_module(
+    module: ScriptModule,
+) -> Result[VerifyScriptModule, PrecompileError] {
+    let atoms = try build_verifier_atoms(module.atoms)
+    errdefer atoms.destroy()
+    let constants = try build_verifier_constants(module.constants)
+    errdefer constants.destroy()
+    let funcs = try build_verifier_functions(module.funcs)
+    errdefer {
+        let mut cleanup = 0
+        while cleanup < funcs.len() {
+            let function = funcs.iter_get(cleanup)
+            let code = function.code
+            let upvals = function.upvals
+            code.destroy()
+            upvals.destroy()
+            cleanup += 1
+        }
+        funcs.destroy()
+    }
+    let imports = try build_verifier_imports(module.imports)
+    errdefer imports.destroy()
+    let exports = try build_verifier_exports(module.exports)
+    return Ok(VerifyScriptModule {
+        name: "" ++ module.name,
+        atoms: atoms,
+        constants: constants,
+        funcs: funcs,
+        imports: imports,
+        exports: exports,
+        instantiate_func: module.instantiate_func,
+        entry_func: module.entry_func,
+        total_ic_slots: module.total_ic_slots,
+    })
+}
+
+pub fn verify_runtime_module_with_limits(
+    module: ScriptModule,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, PrecompileError] {
+    try validate_limits(limits)
+    let mirror = try build_verifier_module(module)
+    defer mirror.destroy()
+    let report = verify_script_module_with_limits(
+        mirror,
+        limits,
+    ) catch |error| {
+        return Err(PrecompileError.Verify(error))
+    }
+    return Ok(report)
+}
+
+pub fn verify_runtime_module(
+    module: ScriptModule,
+) -> Result[VerifyReport, PrecompileError] {
+    return verify_runtime_module_with_limits(module, VerifierLimits.canonical())
+}
+
+pub fn compile_verified_module_with_limits(
+    name: String,
+    source: String,
+    limits: VerifierLimits,
+) -> Result[ScriptModule, PrecompileError] {
+    try validate_limits(limits)
+    let module = compile_ts_module(name, source) catch |error| {
+        return Err(compile_failure(error))
+    }
+    errdefer module.destroy()
+    normalize_fallthrough(module)
+    let _ = try verify_runtime_module_with_limits(module, limits)
+    return Ok(module)
+}
+
+pub fn compile_verified_module(
+    name: String,
+    source: String,
+) -> Result[ScriptModule, PrecompileError] {
+    return compile_verified_module_with_limits(
+        name,
+        source,
+        VerifierLimits.canonical(),
+    )
+}
+
+fn publish_verified_module(
+    island_budget: i64,
+    module: ScriptModule,
+    limits: VerifierLimits,
+) -> Result[FrozenIsland[ScriptModule], PrecompileError] {
+    let _ = try verify_runtime_module_with_limits(module, limits)
+    return Ok(freeze_module(island_budget, module))
+}
+
+pub fn verify_artifact_with_limits(
+    input: ByteBuffer,
+    limits: VerifierLimits,
+) -> Result[VerifyReport, PrecompileError] {
+    try validate_limits(limits)
+    let module = decode_artifact(input, limits) catch |error| {
+        return Err(PrecompileError.Artifact(error))
+    }
+    defer module.destroy()
+    return verify_runtime_module_with_limits(module, limits)
+}
+
+pub fn verify_artifact(
+    input: ByteBuffer,
+) -> Result[VerifyReport, PrecompileError] {
+    return verify_artifact_with_limits(input, VerifierLimits.canonical())
+}
+
+fn source_stamp(name: String, source: String) -> SourceStamp {
+    return SourceStamp {
+        name: name,
+        sha256_hex: sha256_hex(source),
+        source_length: byte_len(source),
+    }
+}
+
+pub fn compile_frozen_source_with_limits(
+    name: String,
+    source: String,
+    island_budget: i64,
+    limits: VerifierLimits,
+) -> Result[FrozenIsland[ScriptModule], PrecompileError] {
+    let artifact = try compile_artifact_with_limits(name, source, limits)
+    defer artifact.destroy()
+    return load_frozen_artifact_with_limits(artifact.bytes, island_budget, limits)
+}
+
+pub fn compile_frozen_source(
+    name: String,
+    source: String,
+    island_budget: i64,
+) -> Result[FrozenIsland[ScriptModule], PrecompileError] {
+    return compile_frozen_source_with_limits(
+        name,
+        source,
+        island_budget,
+        VerifierLimits.canonical(),
+    )
+}
+
+pub fn compile_artifact_with_limits(
+    name: String,
+    source: String,
+    limits: VerifierLimits,
+) -> Result[PrecompiledArtifact, PrecompileError] {
+    let module = try compile_verified_module_with_limits(name, source, limits)
+    defer module.destroy()
+    let stamp = source_stamp(name, source)
+    let artifact = encode_artifact(module, stamp, limits) catch |error| {
+        return Err(PrecompileError.Artifact(error))
+    }
+    return Ok(artifact)
+}
+
+pub fn compile_artifact(
+    name: String,
+    source: String,
+) -> Result[PrecompiledArtifact, PrecompileError] {
+    return compile_artifact_with_limits(
+        name,
+        source,
+        VerifierLimits.canonical(),
+    )
+}
+
+pub fn load_frozen_artifact_with_limits(
+    input: ByteBuffer,
+    island_budget: i64,
+    limits: VerifierLimits,
+) -> Result[FrozenIsland[ScriptModule], PrecompileError] {
+    try validate_limits(limits)
+    let module = decode_artifact(input, limits) catch |error| {
+        return Err(PrecompileError.Artifact(error))
+    }
+    defer module.destroy()
+    return publish_verified_module(island_budget, module, limits)
+}
+
+pub fn load_frozen_artifact(
+    input: ByteBuffer,
+    island_budget: i64,
+) -> Result[FrozenIsland[ScriptModule], PrecompileError] {
+    return load_frozen_artifact_with_limits(
+        input,
+        island_budget,
+        VerifierLimits.canonical(),
+    )
+}
