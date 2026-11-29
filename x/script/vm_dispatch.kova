@@ -1,0 +1,849 @@
+//! Opcode handlers split by instruction family to bound the native dispatch frame.
+
+package x.script
+
+import atom
+import diagnostic
+import heap
+import opcode
+import shape
+import value
+import vm
+import std.collections.{Vec}
+
+enum InstructionEffect {
+    Next,
+    Jump(i64),
+    SetThis(ScriptValue),
+    Throw(ScriptError, bool),
+    Dispose(DisposeWork),
+    Invoke(FrameCall),
+    Complete(StepSignal),
+}
+
+impl RegisterVm {
+    fn dispatch_instruction(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        if op >= OP_LOAD_UNDEF && op <= OP_MOVE { return self.dispatch_load(frame, ins) }
+        if op >= OP_JUMP && op <= OP_LOOP_BACKEDGE { return self.dispatch_branch(frame, ins) }
+        if (op >= OP_CHECK_TDZ && op <= OP_DEF_GLOBAL) || op == OP_TYPEOF_GLOBAL { return self.dispatch_globals(frame, ins) }
+        if (op >= OP_GET_UPVAL && op <= OP_CLOSE_UPVALS) || op == OP_GET_THIS || op == OP_SET_THIS { return self.dispatch_upvars(frame, ins) }
+        if op >= OP_NEW_OBJ && op <= OP_ARR_PUSH { return self.dispatch_make_object(frame, ins) }
+        if op >= OP_ARR_SPREAD && op <= OP_COPY_DATA_PROPS { return self.dispatch_spread(frame, ins) }
+        if op >= OP_GET_PROP_IC && op <= OP_DEFINE_ACCESSOR { return self.dispatch_properties(frame, ins) }
+        if op >= OP_GET_ELEM && op <= OP_DELETE_ELEM { return self.dispatch_elements(frame, ins) }
+        if op >= OP_DEF_PRIVATE && op <= OP_HAS_PRIVATE { return self.dispatch_private_slots(frame, ins) }
+        if op >= OP_CLOSURE && op <= OP_SET_HOME_OBJ { return self.dispatch_classes(frame, ins) }
+        if op >= OP_SUPER_CALL && op <= OP_GET_SUPER_PROP { return self.dispatch_super_ops(frame, ins) }
+        if op == OP_REST_ARGS || op == OP_ARR_SLICE_REST { return self.dispatch_rest(frame, ins) }
+        if op >= OP_CALL && op <= OP_CONSTRUCT_SPREAD { return self.dispatch_call(frame, ins) }
+        if op == OP_BINARY || op == OP_UNARY { return self.dispatch_operators(frame, ins) }
+        if op == OP_PUSH_TRY || op == OP_POP_TRY || (op >= OP_JUMP_UNWIND && op <= OP_PUSH_ITER_CLOSE) { return self.dispatch_try_ops(frame, ins) }
+        if op == OP_RETURN || op == OP_THROW || op == OP_PUSH_DISPOSE || op == OP_RUN_DISPOSE || op == OP_YIELD || op == OP_AWAIT { return self.dispatch_dispose(frame, ins) }
+        if (op >= OP_GET_ITER && op <= OP_ITER_CLOSE) || op == OP_GET_ASYNC_ITER || op == OP_ITER_UNPACK { return self.dispatch_iterate(frame, ins) }
+        if op == OP_NEW_REGEXP { return self.dispatch_regexp(frame, ins) }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_load(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        let lm = self.realm.modules.iter_get(frame.mod_idx as i64)
+        if op == OP_LOAD_UNDEF {
+            let _ = self.reg_stack.set(ra, ScriptValue.undefined())
+        } else if op == OP_LOAD_NULL {
+            let _ = self.reg_stack.set(ra, ScriptValue.null())
+        } else if op == OP_LOAD_BOOL {
+            let _ = self.reg_stack.set(ra, ScriptValue.from_bool(ins.b != 0))
+        } else if op == OP_LOAD_INT {
+            let _ = self.reg_stack.set(ra, ScriptValue.from_i64(ins.imm))
+        } else if op == OP_LOAD_UNINIT {
+            let _ = self.reg_stack.set(ra, ScriptValue.uninitialized())
+        } else if op == OP_LOAD_CONST {
+            let mut cv = lm.module.constants.iter_get(ins.imm)
+            if cv.is_string() {
+                cv = ScriptValue.from_atom(self.realm.remap_atom(frame.mod_idx, cv.atom_id()))
+            }
+            let _ = self.reg_stack.set(ra, cv)
+        } else if op == OP_MOVE {
+            let _ = self.reg_stack.set(ra, self.reg_stack.iter_get(rb))
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_branch(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        if op == OP_JUMP {
+            return InstructionEffect.Jump(ins.imm)
+        } else if op == OP_LOOP_BACKEDGE {
+            if let Err(e) = self.realm.consume_fuel(1) {
+                return InstructionEffect.Throw(e, false)
+            } else {
+                return InstructionEffect.Jump(ins.imm)
+            }
+        } else if op == OP_JUMP_IF_TRUE {
+            let cond = self.reg_stack.iter_get(ra)
+            if self.lang.is_truthy(self.realm, cond) {
+                return InstructionEffect.Jump(ins.imm)
+            }
+        } else if op == OP_JUMP_IF_FALSE {
+            let cond = self.reg_stack.iter_get(ra)
+            if !self.lang.is_truthy(self.realm, cond) {
+                return InstructionEffect.Jump(ins.imm)
+            }
+        } else if op == OP_JUMP_IF_NULLISH {
+            let cond = self.reg_stack.iter_get(ra)
+            if cond.is_nullish() {
+                return InstructionEffect.Jump(ins.imm)
+            }
+        } else if op == OP_JUMP_IF_NOT_UNDEF {
+            let cond = self.reg_stack.iter_get(ra)
+            if !cond.is_undefined() {
+                return InstructionEffect.Jump(ins.imm)
+            }
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_globals(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let lm = self.realm.modules.iter_get(frame.mod_idx as i64)
+        if op == OP_CHECK_TDZ {
+            let v = self.reg_stack.iter_get(ra)
+            if v.is_uninitialized() {
+                return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot access lexical binding before initialization"), false)
+            }
+        } else if op == OP_GET_GLOBAL {
+            let gatom = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            if let Some(gv) = self.lookup_name(frame.mod_idx, gatom) {
+                if gv.is_uninitialized() {
+                    return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot access '" ++ self.realm.atoms.resolve(gatom) ++ "' before initialization"), false)
+                } else {
+                    let _ = self.reg_stack.set(ra, gv)
+                }
+            } else {
+                return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "'" ++ self.realm.atoms.resolve(gatom) ++ "' is not defined"), false)
+            }
+        } else if op == OP_TYPEOF_GLOBAL {
+            let gatom = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            if let Some(gv) = self.lookup_name(frame.mod_idx, gatom) {
+                if gv.is_uninitialized() {
+                    return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot access '" ++ self.realm.atoms.resolve(gatom) ++ "' before initialization"), false)
+                } else {
+                    let ts = self.lang.typeof_str(self.realm, gv)
+                    let _ = self.reg_stack.set(ra, ScriptValue.from_atom(self.realm.atoms.intern(ts)))
+                }
+            } else {
+                let _ = self.reg_stack.set(ra, ScriptValue.from_atom(self.realm.atoms.intern("undefined")))
+            }
+        } else if op == OP_DEF_GLOBAL {
+            let gatom = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            let val = self.reg_stack.iter_get(ra)
+            let bindings = if lm.isolated { lm.bindings } else { self.realm.globals }
+            let constants = if lm.isolated { lm.const_bindings } else { self.realm.const_globals }
+            let _ = bindings.insert(gatom as i64, val)
+            if ins.b != 0 {
+                let _ = constants.insert(gatom as i64, 1)
+            }
+        } else if op == OP_SET_GLOBAL {
+            let gatom = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            let module_local = lm.isolated && lm.bindings.contains(gatom as i64)
+            let bindings = if module_local { lm.bindings } else { self.realm.globals }
+            let constants = if module_local { lm.const_bindings } else { self.realm.const_globals }
+            if lm.isolated && lm.import_links.contains(gatom as i64) {
+                return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Assignment to an import binding"), false)
+            } else if !bindings.contains(gatom as i64) {
+                return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "'" ++ self.realm.atoms.resolve(gatom) ++ "' is not defined"), false)
+            } else if (constants.get(gatom as i64) orelse 0) != 0 {
+                return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Assignment to constant variable"), false)
+            } else {
+                let _ = bindings.insert(gatom as i64, self.reg_stack.iter_get(ra))
+            }
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_upvars(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        if op == OP_GET_UPVAL {
+            let uid = frame.upvals.iter_get(ins.b as i64)
+            let uv = self.realm.upvalues.iter_get(uid as i64)
+            let val = if uv.is_open { self.reg_stack.iter_get(uv.abs_reg) } else { uv.closed }
+            if val.is_uninitialized() {
+                return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "Cannot access captured variable before initialization"), false)
+            } else {
+                let _ = self.reg_stack.set(ra, val)
+            }
+        } else if op == OP_SET_UPVAL {
+            let uid = frame.upvals.iter_get(ins.b as i64)
+            let mut uv = self.realm.upvalues.iter_get(uid as i64)
+            let val = self.reg_stack.iter_get(ra)
+            if uv.is_open {
+                let _ = self.reg_stack.set(uv.abs_reg, val)
+            } else {
+                uv.closed = val
+                let _ = self.realm.upvalues.set(uid as i64, uv)
+            }
+        } else if op == OP_CLOSE_UPVALS {
+            self.close_upvals_from(ra)
+        } else if op == OP_GET_THIS {
+            let _ = self.reg_stack.set(ra, frame.this_val)
+        } else if op == OP_SET_THIS {
+            return InstructionEffect.SetThis(self.reg_stack.iter_get(ra))
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_make_object(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        if op == OP_NEW_OBJ {
+            match self.realm.alloc_ordinary() {
+                Ok(oid) => { let _ = self.reg_stack.set(ra, ScriptValue.from_object(oid)) },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_NEW_ARR {
+            match self.realm.alloc_array(ins.b as i64) {
+                Ok(aid) => { let _ = self.reg_stack.set(ra, ScriptValue.from_object(aid)) },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_ARR_PUSH {
+            let arr_v = self.reg_stack.iter_get(ra)
+            let item_v = self.reg_stack.iter_get(rb)
+            let mut obj = self.realm.objects.iter_get(arr_v.obj_id() as i64)
+            obj.elements.push(item_v)
+            self.realm.update_object(arr_v.obj_id(), obj)
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_spread(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        let rc = frame.base_reg + (ins.c as i64)
+        if op == OP_ARR_SPREAD {
+            let arr_v = self.reg_stack.iter_get(ra)
+            let iter_src = self.reg_stack.iter_get(rb)
+            match self.spread_into_array(arr_v.obj_id(), iter_src) {
+                Ok(_) => {},
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_OBJ_SPREAD {
+            let dst_v = self.reg_stack.iter_get(ra)
+            let src_v = self.reg_stack.iter_get(rb)
+            let empty_ex = Vec[u32].new()
+            defer empty_ex.destroy()
+            match self.copy_data_props(dst_v.obj_id(), src_v, empty_ex) {
+                Ok(_) => {},
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_COPY_DATA_PROPS {
+            // `a`: dst object reg, `b`: src object reg, `c`: excluded-keys array reg
+            let dst_v = self.reg_stack.iter_get(ra)
+            let src_v = self.reg_stack.iter_get(rb)
+            let excl_v = self.reg_stack.iter_get(rc)
+            let excl = Vec[u32].new()
+            defer excl.destroy()
+            if excl_v.is_object() {
+                let eobj = self.realm.objects.iter_get(excl_v.obj_id() as i64)
+                let mut ei = 0
+                while ei < eobj.elements.len() {
+                    let k = eobj.elements.iter_get(ei)
+                    if k.is_string() {
+                        excl.push(k.atom_id())
+                    } else if k.is_symbol() {
+                        excl.push(symbol_to_prop_key(k.aux))
+                    }
+                    ei += 1
+                }
+            }
+            match self.copy_data_props(dst_v.obj_id(), src_v, excl) {
+                Ok(_) => {},
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_properties(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        let rc = frame.base_reg + (ins.c as i64)
+        let ic_base = self.realm.modules.iter_get(frame.mod_idx as i64).ic_base
+        if op == OP_GET_PROP_IC {
+            let recv = self.reg_stack.iter_get(rb)
+            let key = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            let ic_idx = if ins.c == 65535 { -1 } else { ic_base + (ins.c as i64) }
+            match self.get_prop_fast_or_slow(recv, key, ic_idx) {
+                Ok(v) => { let _ = self.reg_stack.set(ra, v) },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_SET_PROP_IC {
+            let recv = self.reg_stack.iter_get(ra)
+            let val = self.reg_stack.iter_get(rb)
+            let key = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            let ic_idx = if ins.c == 65535 { -1 } else { ic_base + (ins.c as i64) }
+            match self.set_prop_fast_or_slow(recv, key, val, ic_idx) {
+                Ok(_) => {},
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_DEFINE_PROP {
+            let recv = self.reg_stack.iter_get(ra)
+            let key_v = self.reg_stack.iter_get(rb)
+            let val = self.reg_stack.iter_get(rc)
+            let attrs = (ins.imm & 0xff) as u8
+            match self.lang.to_prop_key(self, key_v) {
+                Ok(key) => {
+                    if recv.is_object() {
+                        if let Err(e) = self.realm.define_own_prop(recv.obj_id(), key, val, attrs) {
+                            return InstructionEffect.Throw(e, false)
+                        }
+                    }
+                },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_DEFINE_ACCESSOR {
+            let recv = self.reg_stack.iter_get(ra)
+            let key_v = self.reg_stack.iter_get(rb)
+            let fn_v = self.reg_stack.iter_get(rc)
+            let is_setter = ins.imm != 0
+            match self.lang.to_prop_key(self, key_v) {
+                Ok(key) => {
+                    if recv.is_object() {
+                        let getter = if is_setter { ScriptValue.undefined() } else { fn_v }
+                        let setter = if is_setter { fn_v } else { ScriptValue.undefined() }
+                        if let Err(e) = self.realm.define_accessor(recv.obj_id(), key, getter, setter) {
+                            return InstructionEffect.Throw(e, false)
+                        }
+                    }
+                },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_elements(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        let rc = frame.base_reg + (ins.c as i64)
+        if op == OP_GET_ELEM {
+            let recv = self.reg_stack.iter_get(rb)
+            let idx_v = self.reg_stack.iter_get(rc)
+            match self.lang.get_elem(self, recv, idx_v) {
+                Ok(v) => { let _ = self.reg_stack.set(ra, v) },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_SET_ELEM {
+            let recv = self.reg_stack.iter_get(ra)
+            let idx_v = self.reg_stack.iter_get(rb)
+            let val = self.reg_stack.iter_get(rc)
+            match self.lang.set_elem(self, recv, idx_v, val) {
+                Ok(_) => {},
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_DELETE_PROP {
+            let recv = self.reg_stack.iter_get(rb)
+            let key = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            match self.lang.delete_prop(self, recv, key) {
+                Ok(ok) => { let _ = self.reg_stack.set(ra, ScriptValue.from_bool(ok)) },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_DELETE_ELEM {
+            let recv = self.reg_stack.iter_get(rb)
+            let idx_v = self.reg_stack.iter_get(rc)
+            match self.lang.delete_elem(self, recv, idx_v) {
+                Ok(ok) => { let _ = self.reg_stack.set(ra, ScriptValue.from_bool(ok)) },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_private_slots(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        if op == OP_DEF_PRIVATE {
+            let recv = self.reg_stack.iter_get(ra)
+            let val = self.reg_stack.iter_get(rb)
+            let pkey = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            if recv.is_object() {
+                let mut obj = self.realm.objects.iter_get(recv.obj_id() as i64)
+                let mut found = -1
+                let mut pi = 0
+                while pi < obj.private_keys.len() {
+                    if obj.private_keys.iter_get(pi) == pkey {
+                        found = pi
+                        break
+                    }
+                    pi += 1
+                }
+                if found >= 0 {
+                    let _ = obj.private_vals.set(found, val)
+                } else {
+                    obj.private_keys.push(pkey)
+                    obj.private_vals.push(val)
+                }
+                self.realm.update_object(recv.obj_id(), obj)
+            }
+        } else if op == OP_GET_PRIVATE {
+            let recv = self.reg_stack.iter_get(rb)
+            let pkey = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            if !recv.is_object() {
+                return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot read private member from non-object"), false)
+            } else {
+                let obj = self.realm.objects.iter_get(recv.obj_id() as i64)
+                let mut found = -1
+                let mut pi = 0
+                while pi < obj.private_keys.len() {
+                    if obj.private_keys.iter_get(pi) == pkey {
+                        found = pi
+                        break
+                    }
+                    pi += 1
+                }
+                if found < 0 {
+                    return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot read private member from an object whose class did not declare it"), false)
+                } else {
+                    let _ = self.reg_stack.set(ra, obj.private_vals.iter_get(found))
+                }
+            }
+        } else if op == OP_SET_PRIVATE {
+            let recv = self.reg_stack.iter_get(ra)
+            let val = self.reg_stack.iter_get(rb)
+            let pkey = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            if !recv.is_object() {
+                return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot write private member to non-object"), false)
+            } else {
+                let obj = self.realm.objects.iter_get(recv.obj_id() as i64)
+                let mut found = -1
+                let mut pi = 0
+                while pi < obj.private_keys.len() {
+                    if obj.private_keys.iter_get(pi) == pkey {
+                        found = pi
+                        break
+                    }
+                    pi += 1
+                }
+                if found < 0 {
+                    return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot write private member to an object whose class did not declare it"), false)
+                } else {
+                    let _ = obj.private_vals.set(found, val)
+                }
+            }
+        } else if op == OP_HAS_PRIVATE {
+            let recv = self.reg_stack.iter_get(rb)
+            let pkey = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            if !recv.is_object() {
+                return InstructionEffect.Throw(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot use 'in' operator to search for private field in non-object"), false)
+            } else {
+                let obj = self.realm.objects.iter_get(recv.obj_id() as i64)
+                let mut has_it = false
+                let mut pi = 0
+                while pi < obj.private_keys.len() {
+                    if obj.private_keys.iter_get(pi) == pkey {
+                        has_it = true
+                        break
+                    }
+                    pi += 1
+                }
+                let _ = self.reg_stack.set(ra, ScriptValue.from_bool(has_it))
+            }
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_classes(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        let lm = self.realm.modules.iter_get(frame.mod_idx as i64)
+        let base = frame.base_reg
+        if op == OP_CLOSURE {
+            let child_fn_idx = ins.imm as u32
+            let child_meta = lm.module.funcs.iter_get(child_fn_idx as i64)
+            let uv_ids = Vec[u32].with_capacity(child_meta.upvals.len())
+            let mut ui = 0
+            while ui < child_meta.upvals.len() {
+                let desc = child_meta.upvals.iter_get(ui)
+                if desc.is_local {
+                    uv_ids.push(self.capture_open_upval(base + (desc.index as i64)))
+                } else {
+                    uv_ids.push(frame.upvals.iter_get(desc.index as i64))
+                }
+                ui += 1
+            }
+            let cidx = self.realm.closures.len() as u32
+            self.realm.closures.push(ClosureCell {
+                mod_idx: frame.mod_idx,
+                func_idx: child_fn_idx,
+                upvals: uv_ids,
+                has_bound_this: child_meta.is_arrow,
+                bound_this: if child_meta.is_arrow { frame.this_val } else { ScriptValue.undefined() },
+                bound_args: Vec[ScriptValue].new(),
+                home_obj: -1,
+                super_ctor: -1,
+            })
+            match self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_FUNCTION), EXOTIC_CLOSURE, cidx) {
+                Ok(fn_oid) => {
+                    let fn_name = self.realm.remap_atom(frame.mod_idx, child_meta.name_atom)
+                    if let Err(_) = self.realm.define_own_prop(fn_oid, ATOM_NAME, ScriptValue.from_atom(fn_name), PROP_CONFIGURABLE) {}
+                    if let Err(_) = self.realm.define_own_prop(fn_oid, ATOM_LENGTH, ScriptValue.from_i64(child_meta.param_count as i64), PROP_CONFIGURABLE) {}
+                    if !child_meta.is_arrow && !child_meta.is_async && !child_meta.is_generator {
+                        if let Ok(proto_oid) = self.realm.alloc_ordinary() {
+                            if let Err(_) = self.realm.define_own_prop(proto_oid, ATOM_CONSTRUCTOR, ScriptValue.from_object(fn_oid), PROP_METHOD) {}
+                            if let Err(_) = self.realm.define_own_prop(fn_oid, ATOM_PROTOTYPE, ScriptValue.from_object(proto_oid), PROP_WRITABLE) {}
+                        }
+                    }
+                    let _ = self.reg_stack.set(ra, ScriptValue.from_object(fn_oid))
+                },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_SET_HOME_OBJ {
+            let fn_v = self.reg_stack.iter_get(ra)
+            let home_v = self.reg_stack.iter_get(rb)
+            if fn_v.is_object() && home_v.is_object() {
+                let fobj = self.realm.objects.iter_get(fn_v.obj_id() as i64)
+                if fobj.exotic_kind == EXOTIC_CLOSURE {
+                    let mut cl = self.realm.closures.iter_get(fobj.exotic_idx as i64)
+                    cl.home_obj = home_v.obj_id() as i64
+                    let _ = self.realm.closures.set(fobj.exotic_idx as i64, cl)
+                }
+            }
+        } else if op == OP_CLASS_EXTENDS {
+            let sub_v = self.reg_stack.iter_get(ra)
+            let sup_v = self.reg_stack.iter_get(rb)
+            match self.wire_class_extends(sub_v, sup_v) {
+                Ok(_) => {},
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_super_ops(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        let rc = frame.base_reg + (ins.c as i64)
+        if op == OP_SUPER_CALL || op == OP_SUPER_CALL_SPREAD {
+            let ctor_fn_v = self.reg_stack.iter_get(rb)
+            let args = Vec[ScriptValue].new()
+            defer args.destroy()
+            if op == OP_SUPER_CALL {
+                let argc = ins.c as i64
+                let mut ai = 0
+                while ai < argc {
+                    args.push(self.reg_stack.iter_get(rb + 1 + ai))
+                    ai += 1
+                }
+            } else {
+                let arr_v = self.reg_stack.iter_get(rc)
+                if arr_v.is_object() {
+                    args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
+                }
+            }
+            match self.exec_super_call(ctor_fn_v, frame.this_val, args) {
+                Ok(new_this) => {
+                    let _ = self.reg_stack.set(ra, new_this)
+                    return InstructionEffect.SetThis(new_this)
+                },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_GET_SUPER_PROP {
+            let method_fn_v = self.reg_stack.iter_get(rb)
+            let key = self.realm.remap_atom(frame.mod_idx, ins.imm as u32)
+            match self.get_super_prop(method_fn_v, frame.this_val, key) {
+                Ok(v) => { let _ = self.reg_stack.set(ra, v) },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_rest(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        let func = self.realm.modules.iter_get(frame.mod_idx as i64).module.funcs.iter_get(frame.func_idx as i64)
+        let base = frame.base_reg
+        if op == OP_REST_ARGS {
+            let start_param = ins.b as i64
+            let full_args_v = self.reg_stack.iter_get(base + (func.reg_count as i64))
+            match self.realm.alloc_array(4) {
+                Ok(rest_id) => {
+                    if full_args_v.is_object() {
+                        let src_elems = self.realm.objects.iter_get(full_args_v.obj_id() as i64).elements
+                        let mut dst_obj = self.realm.objects.iter_get(rest_id as i64)
+                        let mut ai = start_param
+                        while ai < src_elems.len() {
+                            dst_obj.elements.push(src_elems.iter_get(ai))
+                            ai += 1
+                        }
+                        self.realm.update_object(rest_id, dst_obj)
+                    }
+                    let _ = self.reg_stack.set(ra, ScriptValue.from_object(rest_id))
+                },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_ARR_SLICE_REST {
+            let iter_v = self.reg_stack.iter_get(rb)
+            match self.realm.alloc_array(4) {
+                Ok(rest_id) => {
+                    match self.drain_iter_into_array(rest_id, iter_v) {
+                        Ok(_) => { let _ = self.reg_stack.set(ra, ScriptValue.from_object(rest_id)) },
+                        Err(e) => { return InstructionEffect.Throw(e, false) },
+                    }
+                },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_call(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        let rc = frame.base_reg + (ins.c as i64)
+        if op == OP_CALL {
+            let callee = self.reg_stack.iter_get(rb)
+            let argc = ins.c as i64
+            let args = Vec[ScriptValue].with_capacity(argc)
+            let mut ai = 0
+            while ai < argc {
+                args.push(self.reg_stack.iter_get(rb + 1 + ai))
+                ai += 1
+            }
+            return InstructionEffect.Invoke(FrameCall {
+                target: callee, receiver: ScriptValue.undefined(), args: args, destination: ra, construct: false,
+            })
+        } else if op == OP_CALL_METHOD {
+            // `rb` holds receiver (`this`), `rb + 1` holds callee, `rb + 2 ..` hold arguments (`ins.c` count).
+            let recv = self.reg_stack.iter_get(rb)
+            let callee = self.reg_stack.iter_get(rb + 1)
+            let argc = ins.c as i64
+            let args = Vec[ScriptValue].with_capacity(argc)
+            let mut ai = 0
+            while ai < argc {
+                args.push(self.reg_stack.iter_get(rb + 2 + ai))
+                ai += 1
+            }
+            return InstructionEffect.Invoke(FrameCall {
+                target: callee, receiver: recv, args: args, destination: ra, construct: false,
+            })
+        } else if op == OP_CALL_SPREAD {
+            // `rb`: receiver, `rb + 1`: callee, `rc`: args array
+            let recv = self.reg_stack.iter_get(rb)
+            let callee = self.reg_stack.iter_get(rb + 1)
+            let arr_v = self.reg_stack.iter_get(rc)
+            let args = Vec[ScriptValue].new()
+            if arr_v.is_object() {
+                args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
+            }
+            return InstructionEffect.Invoke(FrameCall {
+                target: callee, receiver: recv, args: args, destination: ra, construct: false,
+            })
+        } else if op == OP_CONSTRUCT {
+            let ctor = self.reg_stack.iter_get(rb)
+            let argc = ins.c as i64
+            let args = Vec[ScriptValue].with_capacity(argc)
+            let mut ai = 0
+            while ai < argc {
+                args.push(self.reg_stack.iter_get(rb + 1 + ai))
+                ai += 1
+            }
+            return InstructionEffect.Invoke(FrameCall {
+                target: ctor, receiver: ctor, args: args, destination: ra, construct: true,
+            })
+        } else if op == OP_CONSTRUCT_SPREAD {
+            let ctor = self.reg_stack.iter_get(rb)
+            let arr_v = self.reg_stack.iter_get(rc)
+            let args = Vec[ScriptValue].new()
+            if arr_v.is_object() {
+                args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
+            }
+            return InstructionEffect.Invoke(FrameCall {
+                target: ctor, receiver: ctor, args: args, destination: ra, construct: true,
+            })
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_operators(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        let rc = frame.base_reg + (ins.c as i64)
+        if op == OP_BINARY {
+            let lhs = self.reg_stack.iter_get(rb)
+            let rhs = self.reg_stack.iter_get(rc)
+            let bop = ins.imm as u16
+            // Fast inline integer/float arithmetic when both operands are numbers.
+            if bop == BIN_ADD && lhs.is_int() && rhs.is_int() {
+                let sum = lhs.payload + rhs.payload
+                if sum >= -2147483648 && sum <= 2147483647 {
+                    let _ = self.reg_stack.set(ra, ScriptValue.from_i64(sum))
+                    return InstructionEffect.Next
+                }
+            } else if bop == BIN_SUB && lhs.is_int() && rhs.is_int() {
+                let diff = lhs.payload - rhs.payload
+                if diff >= -2147483648 && diff <= 2147483647 {
+                    let _ = self.reg_stack.set(ra, ScriptValue.from_i64(diff))
+                    return InstructionEffect.Next
+                }
+            } else if bop == BIN_LT && lhs.is_int() && rhs.is_int() {
+                let _ = self.reg_stack.set(ra, ScriptValue.from_bool(lhs.payload < rhs.payload))
+                return InstructionEffect.Next
+            }
+            match self.lang.binary_op(self, bop, lhs, rhs) {
+                Ok(v) => { let _ = self.reg_stack.set(ra, v) },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_UNARY {
+            let operand = self.reg_stack.iter_get(rb)
+            match self.lang.unary_op(self, ins.imm as u16, operand) {
+                Ok(v) => { let _ = self.reg_stack.set(ra, v) },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_try_ops(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let rb = frame.base_reg + (ins.b as i64)
+        if op == OP_PUSH_ITER_CLOSE {
+            frame.try_stack.push(TryEntry {
+                catch_pc: -1, finally_pc: -1, catch_reg: 0, iterator_reg: ins.a,
+                iterator_is_async: ins.b != 65535 && self.reg_stack.iter_get(rb).payload != 0,
+                dispose_base: frame.dispose_stack.len(), pending: None,
+            })
+        } else if op == OP_PUSH_TRY {
+            let catch_pc = if ins.b == 65535 { -1 } else { ins.b as i64 }
+            let finally_pc = if ins.c == 65535 { -1 } else { ins.c as i64 }
+            frame.try_stack.push(TryEntry {
+                catch_pc: catch_pc,
+                finally_pc: finally_pc,
+                catch_reg: ins.a,
+                iterator_reg: 65535,
+                iterator_is_async: false,
+                dispose_base: frame.dispose_stack.len(),
+                pending: None,
+            })
+        } else if op == OP_JUMP_UNWIND {
+            let jump = UnwindJump {
+                pc: ins.imm, try_depth: ins.a as i64, dispose_depth: ins.b as i64, close_reg: ins.c,
+            }
+            return InstructionEffect.Dispose(self.dispose_before_completion(frame, FrameCompletion.Jump(jump)))
+        } else if op == OP_END_FINALLY {
+            if let Some(handler) = frame.try_stack.pop() {
+                if let Some(completion) = handler.pending {
+                    if let FrameCompletion.Throw(err) = completion {
+                        return InstructionEffect.Throw(err, true)
+                    } else {
+                        return InstructionEffect.Dispose(self.dispose_before_completion(frame, completion))
+                    }
+                }
+            }
+        } else if op == OP_POP_TRY {
+            let _ = frame.try_stack.pop()
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_dispose(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        if op == OP_PUSH_DISPOSE {
+            let res_val = self.reg_stack.iter_get(ra)
+            let is_async = ins.b != 0
+            match self.make_dispose_entry(res_val, is_async) {
+                Ok(entry) => frame.dispose_stack.push(entry),
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_RUN_DISPOSE {
+            return InstructionEffect.Dispose(DisposeWork { target: ins.imm, after: DisposeAfter.Continue, error: None, has_awaited: false })
+        } else if op == OP_YIELD || op == OP_AWAIT {
+            let yielded = self.reg_stack.iter_get(rb)
+            if frame.susp_obj >= 0 {
+                let status = if op == OP_YIELD { SUSP_YIELD } else { SUSP_AWAIT }
+                return InstructionEffect.Complete(self.suspend_frame(frame, status, yielded, None))
+            }
+        } else if op == OP_THROW {
+            let thrown_val = self.reg_stack.iter_get(ra)
+            return InstructionEffect.Throw(self.error_from_js_val(thrown_val), false)
+        } else if op == OP_RETURN {
+            return InstructionEffect.Dispose(self.dispose_before_completion(frame, FrameCompletion.Return(self.reg_stack.iter_get(ra))))
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_iterate(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let op = ins.op
+        let ra = frame.base_reg + (ins.a as i64)
+        let rb = frame.base_reg + (ins.b as i64)
+        let rc = frame.base_reg + (ins.c as i64)
+        if op == OP_GET_ITER {
+            let iterable = self.reg_stack.iter_get(rb)
+            match self.lang.get_iterator(self, iterable, ins.c != 0) {
+                Ok(it) => { let _ = self.reg_stack.set(ra, it) },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_GET_ASYNC_ITER {
+            let iterable = self.reg_stack.iter_get(rb)
+            match self.get_async_iterator(iterable) {
+                Ok(source) => {
+                    let _ = self.reg_stack.set(ra, source.iterator)
+                    let _ = self.reg_stack.set(rc, ScriptValue.from_bool(source.is_async))
+                },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_ITER_NEXT || op == OP_ITER_UNPACK {
+            let input = self.reg_stack.iter_get(rc)
+            let step_result = if op == OP_ITER_NEXT { self.lang.iter_next(self, input) }
+                              else { self.unpack_iterator_result(input) }
+            match step_result {
+                Ok(step) => {
+                    let _ = self.reg_stack.set(ra, step.value)
+                    let _ = self.reg_stack.set(rb, ScriptValue.from_bool(step.done))
+                },
+                Err(e) => { return InstructionEffect.Throw(e, false) },
+            }
+        } else if op == OP_ITER_CLOSE {
+            if let Err(err) = self.close_iterator(self.reg_stack.iter_get(ra)) {
+                return InstructionEffect.Throw(err, false)
+            }
+        }
+        return InstructionEffect.Next
+    }
+
+    fn dispatch_regexp(self, frame: ExecFrame, ins: Instr) -> InstructionEffect {
+        let ra = frame.base_reg + (ins.a as i64)
+        let pat_atom = self.realm.remap_atom(frame.mod_idx, ins.b as u32)
+        let flg_atom = self.realm.remap_atom(frame.mod_idx, ins.c as u32)
+        let ridx = self.realm.regexps.len() as u32
+        self.realm.regexps.push(RegExpCell {
+            pattern: self.realm.atoms.resolve(pat_atom),
+            flags: self.realm.atoms.resolve(flg_atom),
+        })
+        match self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_REGEXP), EXOTIC_REGEXP, ridx) {
+            Ok(roid) => {
+                if let Err(_) = self.realm.define_own_prop(roid, ATOM_SOURCE, ScriptValue.from_atom(pat_atom), 0) {}
+                let _ = self.reg_stack.set(ra, ScriptValue.from_object(roid))
+            },
+            Err(e) => { return InstructionEffect.Throw(e, false) },
+        }
+        return InstructionEffect.Next
+    }
+}
