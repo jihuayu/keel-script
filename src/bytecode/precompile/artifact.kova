@@ -474,14 +474,14 @@ fn section_reader(
     return ArtifactReader.open(input, section.offset, section.offset + section.size)
 }
 
-fn decode_source(
+fn validate_source(
     input: ByteBuffer,
     section: ArtifactSection,
     limits: VerifierLimits,
-) -> Result[SourceStamp, ArtifactError] {
+) -> Result[void, ArtifactError] {
     let mut reader = try section_reader(input, section)
     let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
-    let name = try reader.read_length_string(maximum)
+    let _name = try reader.read_length_string(maximum)
     let digest = try reader.read_length_string(64)
     if !valid_sha256_hex(digest) {
         return Err(artifact_error(
@@ -505,11 +505,7 @@ fn decode_source(
             reader.position,
         ))
     }
-    return Ok(SourceStamp {
-        name: name,
-        sha256_hex: digest,
-        source_length: source_length,
-    })
+    return Ok(void)
 }
 
 fn decode_string_list(
@@ -535,138 +531,6 @@ fn decode_string_list(
         index += 1
     }
     return Ok(output)
-}
-
-fn build_atom_table(
-    strings: Vec[String],
-    symbols: Vec[String],
-    global_symbols: Vec[GlobalSymbol],
-) -> Result[AtomTable, ArtifactError] {
-    let map = HashMap[String, i64].with_capacity(strings.len())
-    errdefer map.destroy()
-    let ascii_flags = match Vec[u8].try_owned_with_capacity(strings.len()) {
-        Some(value) => value,
-        None => {
-            return Err(artifact_error(
-                ArtifactErrorKind.OutOfMemory,
-                "allocating artifact atom flags",
-                -1,
-            ))
-        },
-    }
-    errdefer ascii_flags.destroy()
-    let mut index = 0
-    while index < strings.len() {
-        let text = strings.iter_get(index)
-        if let Some(_) = map.get(text) {
-            return Err(artifact_error(
-                ArtifactErrorKind.InvalidArtifact,
-                "artifact atom table contains a duplicate string",
-                -1,
-            ))
-        }
-        let _ = map.insert(text, index)
-        ascii_flags.push(if check_is_ascii(text) { 1 } else { 0 })
-        index += 1
-    }
-
-    let globals = HashMap[String, i64].with_capacity(global_symbols.len())
-    errdefer globals.destroy()
-    index = 0
-    while index < global_symbols.len() {
-        let entry = global_symbols.iter_get(index)
-        if entry.symbol < 0 || entry.symbol >= symbols.len() {
-            return Err(artifact_error(
-                ArtifactErrorKind.InvalidReference,
-                "global symbol references an unknown symbol",
-                -1,
-            ))
-        }
-        if let Some(_) = globals.get(entry.key) {
-            return Err(artifact_error(
-                ArtifactErrorKind.InvalidArtifact,
-                "global symbol table contains a duplicate key",
-                -1,
-            ))
-        }
-        let _ = globals.insert(entry.key, entry.symbol)
-        index += 1
-    }
-    return Ok(AtomTable {
-        strings: strings,
-        ascii_flags: ascii_flags,
-        map: map,
-        sym_descriptions: symbols,
-        global_sym_map: globals,
-    })
-}
-
-fn decode_atoms(
-    input: ByteBuffer,
-    section: ArtifactSection,
-    limits: VerifierLimits,
-) -> Result[AtomTable, ArtifactError] {
-    let mut reader = try section_reader(input, section)
-    let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
-    let string_count = (try reader.read_u32()) as i64
-    if string_count > limits.max_atoms {
-        return Err(artifact_error(
-            ArtifactErrorKind.LimitExceeded,
-            "artifact atom count exceeds the limit",
-            section.offset,
-        ))
-    }
-    let strings = try decode_string_list(mut reader, string_count, maximum, "artifact atoms")
-    errdefer strings.destroy()
-    let symbol_count = (try reader.read_u32()) as i64
-    if symbol_count > limits.max_atoms {
-        return Err(artifact_error(
-            ArtifactErrorKind.LimitExceeded,
-            "artifact symbol count exceeds the limit",
-            reader.position - 4,
-        ))
-    }
-    let symbols = try decode_string_list(
-        mut reader,
-        symbol_count,
-        maximum,
-        "artifact symbols",
-    )
-    errdefer symbols.destroy()
-    let global_count = (try reader.read_u32()) as i64
-    if global_count > limits.max_atoms {
-        return Err(artifact_error(
-            ArtifactErrorKind.LimitExceeded,
-            "artifact global-symbol count exceeds the limit",
-            reader.position - 4,
-        ))
-    }
-    let globals = match Vec[GlobalSymbol].try_owned_with_capacity(global_count) {
-        Some(value) => value,
-        None => {
-            return Err(artifact_error(
-                ArtifactErrorKind.OutOfMemory,
-                "allocating artifact global symbols",
-                reader.position,
-            ))
-        },
-    }
-    errdefer globals.destroy()
-    let mut index = 0
-    while index < global_count {
-        let key = try reader.read_length_string(maximum)
-        let symbol = (try reader.read_u32()) as i64
-        globals.push(GlobalSymbol { key: key, symbol: symbol })
-        index += 1
-    }
-    if reader.remaining() != 0 {
-        return Err(artifact_error(
-            ArtifactErrorKind.InvalidArtifact,
-            "atom section has trailing bytes",
-            reader.position,
-        ))
-    }
-    return build_atom_table(strings, symbols, globals)
 }
 
 fn decode_constants(
@@ -1062,10 +926,17 @@ fn decode_module(
     }
 
     let line_count = (try reader.read_u32()) as i64
-    if line_count <= 0 || line_count > limits.max_instructions {
+    if line_count <= 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidArtifact,
+            "artifact line map must not be empty",
+            reader.position - 4,
+        ))
+    }
+    if line_count > limits.max_instructions {
         return Err(artifact_error(
             ArtifactErrorKind.LimitExceeded,
-            "artifact line-map count is invalid",
+            "artifact line-map count exceeds the limit",
             reader.position - 4,
         ))
     }
@@ -1118,21 +989,126 @@ fn minimum(left: i64, right: i64) -> i64 {
     return if left < right { left } else { right }
 }
 
-fn decode_artifact(
+fn decode_module_body(
     input: ByteBuffer,
+    layout: ArtifactLayout,
     limits: VerifierLimits,
 ) -> Result[ScriptModule, ArtifactError] {
-    let layout = try read_layout(input, limits)
-    defer layout.sections.destroy()
+    try validate_source(input, layout.sections.iter_get(0), limits)
+    let atoms = {
+        let atom_section = layout.sections.iter_get(1)
+        let mut reader = try section_reader(input, atom_section)
+        let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
+        let string_count = (try reader.read_u32()) as i64
+        if string_count > limits.max_atoms {
+            return Err(artifact_error(
+                ArtifactErrorKind.LimitExceeded,
+                "artifact atom count exceeds the limit",
+                atom_section.offset,
+            ))
+        }
+        let strings = try decode_string_list(
+            mut reader,
+            string_count,
+            maximum,
+            "artifact atoms",
+        )
+        errdefer strings.destroy()
+        let symbol_count = (try reader.read_u32()) as i64
+        if symbol_count > limits.max_atoms {
+            return Err(artifact_error(
+                ArtifactErrorKind.LimitExceeded,
+                "artifact symbol count exceeds the limit",
+                reader.position - 4,
+            ))
+        }
+        let symbols = try decode_string_list(
+            mut reader,
+            symbol_count,
+            maximum,
+            "artifact symbols",
+        )
+        errdefer symbols.destroy()
+        let global_count = (try reader.read_u32()) as i64
+        if global_count > limits.max_atoms {
+            return Err(artifact_error(
+                ArtifactErrorKind.LimitExceeded,
+                "artifact global-symbol count exceeds the limit",
+                reader.position - 4,
+            ))
+        }
+        let global_sym_map = HashMap[String, i64].with_capacity(global_count)
+        errdefer global_sym_map.destroy()
+        let mut global_index = 0
+        while global_index < global_count {
+            let key = try reader.read_length_string(maximum)
+            let symbol = (try reader.read_u32()) as i64
+            if symbol < 0 || symbol >= symbols.len() {
+                return Err(artifact_error(
+                    ArtifactErrorKind.InvalidReference,
+                    "global symbol references an unknown symbol",
+                    reader.position - 4,
+                ))
+            }
+            if let Some(_) = global_sym_map.get(key) {
+                return Err(artifact_error(
+                    ArtifactErrorKind.InvalidArtifact,
+                    "global symbol table contains a duplicate key",
+                    reader.position - 4,
+                ))
+            }
+            let _ = global_sym_map.insert(key, symbol)
+            global_index += 1
+        }
+        if reader.remaining() != 0 {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidArtifact,
+                "atom section has trailing bytes",
+                reader.position,
+            ))
+        }
 
-    let _source = try decode_source(input, layout.sections.iter_get(0), limits)
-    let atoms = try decode_atoms(input, layout.sections.iter_get(1), limits)
+        let atom_map = HashMap[String, i64].with_capacity(strings.len())
+        errdefer atom_map.destroy()
+        let ascii_flags = Vec[u8].try_owned_with_capacity(strings.len()) orelse {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact atom flags",
+                reader.position,
+            ))
+        }
+        errdefer ascii_flags.destroy()
+        let mut index = 0
+        while index < strings.len() {
+            let text = strings.iter_get(index)
+            if let Some(_) = atom_map.get(text) {
+                return Err(artifact_error(
+                    ArtifactErrorKind.InvalidArtifact,
+                    "artifact atom table contains a duplicate string",
+                    -1,
+                ))
+            }
+            let _ = atom_map.insert(text, index)
+            ascii_flags.push(if check_is_ascii(text) { 1 } else { 0 })
+            index += 1
+        }
+
+        AtomTable {
+            strings: strings,
+            ascii_flags: ascii_flags,
+            map: atom_map,
+            sym_descriptions: symbols,
+            global_sym_map: global_sym_map,
+        }
+    }
     errdefer atoms.destroy()
     let constants = try decode_constants(input, layout.sections.iter_get(2), limits)
     errdefer constants.destroy()
-    let code = try decode_code(input, layout.sections.iter_get(4), limits)
-    defer code.destroy()
-    let funcs = try decode_functions(input, layout.sections.iter_get(3), code, limits)
+    let funcs = {
+        let code = try decode_code(input, layout.sections.iter_get(4), limits)
+        defer code.destroy()
+        try decode_functions(input, layout.sections.iter_get(3), code, limits)
+    }
     errdefer destroy_functions(funcs)
     let metadata = try decode_module(input, layout.sections.iter_get(5), limits)
     return Ok(ScriptModule {
@@ -1148,6 +1124,16 @@ fn decode_artifact(
         entry_func: metadata.entry_func,
         total_ic_slots: metadata.total_ic_slots,
     })
+}
+
+fn decode_artifact(
+    input: ByteBuffer,
+    limits: VerifierLimits,
+) -> Result[ScriptModule, ArtifactError] {
+    let layout = try read_layout(input, limits)
+    let result = decode_module_body(input, layout, limits)
+    layout.sections.destroy()
+    return result
 }
 
 fn put_u8(output: ByteBuffer, value: u8) -> Result[void, ArtifactError] {
