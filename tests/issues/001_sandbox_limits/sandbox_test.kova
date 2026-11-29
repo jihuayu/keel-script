@@ -69,6 +69,10 @@ fn array_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
     return Ok(void)
 }
 
+fn iterator_quota_error(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "test iterator quota"))
+}
+
 fn promise_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
     try expect_value(rt,
         "async function go(n) { if (!n) return 42; return await go(n - 1); } await go(550);",
@@ -80,6 +84,14 @@ fn promise_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
         "let toDo = 550; function execute(resolve) { if (!--toDo) { resolve(42); return; } " ++
         "let child = new Promise(execute); resolve(child); } await new Promise(execute);",
         ScriptValue.from_i64(42))
+    let _ = try rt.register_fn("iteratorQuota", iterator_quota_error)
+    let _ = try rt.eval("let noIterator = { [Symbol.iterator]: iteratorQuota }; " ++
+        "let noStep = { [Symbol.iterator]() { return this; }, next: iteratorQuota };")
+    expect_error(rt, "Promise.all(noIterator);", ScriptErrKind.MemoryQuotaExceeded, "test iterator quota")
+    expect_error(rt, "Promise.allSettled(noStep);", ScriptErrKind.MemoryQuotaExceeded, "test iterator quota")
+    expect_error(rt, "Promise.any(noIterator);", ScriptErrKind.MemoryQuotaExceeded, "test iterator quota")
+    expect_error(rt, "Promise.race(noStep);", ScriptErrKind.MemoryQuotaExceeded, "test iterator quota")
+    try expect_value(rt, "await Promise.all(null).catch(() => 42);", ScriptValue.from_i64(42))
     return Ok(void)
 }
 

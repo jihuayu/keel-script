@@ -2631,7 +2631,7 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
                         },
                         Err(e) => {
                             items.destroy()
-                            if e.is_interrupted() { return Err(e) }
+                            if e.is_fatal() { return Err(e) }
                             let je = try vm.error_to_js_val(e)
                             try vm.settle_promise(pid, false, je)
                             return Ok(ScriptValue.from_object(pid))
@@ -2641,7 +2641,7 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
             },
             Err(e) => {
                 items.destroy()
-                if e.is_interrupted() { return Err(e) }
+                if e.is_fatal() { return Err(e) }
                 let je = try vm.error_to_js_val(e)
                 try vm.settle_promise(pid, false, je)
                 return Ok(ScriptValue.from_object(pid))
