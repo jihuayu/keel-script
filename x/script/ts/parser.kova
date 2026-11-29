@@ -421,7 +421,6 @@ impl TsParser {
                 return Ok(Some(vd))
             }
             if t.text == "await" && self.cur.peek_at(1).text == "using" && self.cur.peek_at(2).kind == TK_IDENT && !self.cur.peek_at(1).newline_before {
-                let _ = self.cur.advance() // consume `await`
                 if self.in_top_level() {
                     let _ = self.ast.has_top_level_await.set(0, 1)
                 }
@@ -519,6 +518,7 @@ impl TsParser {
 
     fn parse_var_stmt(self, vkind: u8, consume_semi: bool) -> Result[i32, ScriptError] {
         let kw = self.cur.advance()
+        if vkind == VAR_AWAIT_USING { let _ = self.cur.advance() } // consume `using`
         let decls = Vec[VarDeclarator].new()
         while true {
             let pat = try self.parse_binding_pattern()
@@ -907,6 +907,7 @@ impl TsParser {
         }
 
         // Check lexical / var declaration in `for (...)`
+        let binding_offset = self.cur.peek().offset
         let mut has_var_kw = false
         let mut vkind: u8 = VAR_VAR
         if self.cur.at_ident("const") || self.cur.at_ident("let") || self.cur.at_ident("var") {
@@ -918,7 +919,6 @@ impl TsParser {
             vkind = VAR_USING
         } else if self.cur.at_ident("await") && self.cur.peek_at(1).text == "using" &&
                   self.cur.peek_at(2).kind == TK_IDENT && !self.cur.peek_at(1).newline_before {
-            let _ = self.cur.advance()
             if self.in_top_level() {
                 let _ = self.ast.has_top_level_await.set(0, 1)
             }
@@ -929,6 +929,7 @@ impl TsParser {
         if has_var_kw {
             let cp = self.cur.save()
             let _ = self.cur.advance()
+            if vkind == VAR_AWAIT_USING { let _ = self.cur.advance() }
             let pat = try self.parse_binding_pattern()
             if self.cur.eat_kind(TK_COLON) {
                 try self.cur.skip_type_expr(true)
@@ -943,6 +944,7 @@ impl TsParser {
                 let body = (try self.parse_stmt()) orelse self.ast.simple_stmt(ST_EMPTY, kw.offset)
                 let mut st = StmtNode.create(if is_of { ST_FOR_OF } else { ST_FOR_IN }, kw.offset)
                 st.var_kind = vkind
+                st.binding_offset = binding_offset
                 st.is_for_await = is_await
                 st.a = pat
                 st.b = rhs

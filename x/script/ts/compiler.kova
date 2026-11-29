@@ -775,7 +775,8 @@ impl ModuleCompiler {
                 try self.bind_pattern(decl.pat, val_reg, st.var_kind, is_script_top, st.offset)
                 if st.var_kind == VAR_USING || st.var_kind == VAR_AWAIT_USING {
                     if st.var_kind == VAR_AWAIT_USING && !self.active_frames.iter_get(self.top_idx()).is_async {
-                        return Err(ScriptError.syntax(self.file, 1, 1, "await using requires an async context"))
+                        let loc = self.line_map.locate(st.offset as i64)
+                        return Err(ScriptError.syntax(self.file, loc.line, loc.col, "await using requires an async context"))
                     }
                     let is_async = if st.var_kind == VAR_AWAIT_USING { 1 as u16 } else { 0 as u16 }
                     let _ = self.emit(OP_PUSH_DISPOSE, val_reg, is_async, 0, 0, st.offset)
@@ -999,7 +1000,8 @@ impl ModuleCompiler {
                 try self.bind_pattern(st.a, val_reg, st.var_kind, false, st.offset)
                 if st.var_kind == VAR_USING || st.var_kind == VAR_AWAIT_USING {
                     if st.var_kind == VAR_AWAIT_USING && !self.active_frames.iter_get(self.top_idx()).is_async {
-                        return Err(ScriptError.syntax(self.file, 1, 1, "await using requires an async context"))
+                        let loc = self.line_map.locate(st.binding_offset as i64)
+                        return Err(ScriptError.syntax(self.file, loc.line, loc.col, "await using requires an async context"))
                     }
                     let _ = self.emit(OP_PUSH_DISPOSE, val_reg, if st.var_kind == VAR_AWAIT_USING { 1 } else { 0 }, 0, 0, st.offset)
                     let idx = self.top_idx()

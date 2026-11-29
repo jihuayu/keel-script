@@ -309,6 +309,50 @@ fn test_compile_diagnostics() -> void {
     )
 }
 
+fn check_await_using_diagnostic(
+    name: String,
+    source: String,
+    line: i64,
+    col: i64,
+) -> void {
+    let direct = direct_error(name, source) catch |error| {
+        assert_msg(false, name ++ ": direct: " ++ error)
+        return
+    }
+    let compiled = compile_error(name, source) catch |error| {
+        assert_msg(false, name ++ ": artifact: " ++ error)
+        return
+    }
+    compare_outcomes(name, direct, compiled)
+    assert_msg(direct.file == name, name ++ ": diagnostic file")
+    assert_msg(direct.line == line && direct.col == col, direct.format)
+    assert_msg(
+        direct.message == "await using requires an async context",
+        direct.format,
+    )
+}
+
+fn test_await_using_diagnostics() -> void {
+    check_await_using_diagnostic(
+        "<await-using.ts>",
+        "function f() {\r\n  const 名 = \"😀\"; await using x = null;\r\n}\r\n",
+        2,
+        19,
+    )
+    check_await_using_diagnostic(
+        "<for-await-using.ts>",
+        "function f() {\n  for (\n    await using x of []) {}\n}\n",
+        3,
+        5,
+    )
+    check_await_using_diagnostic(
+        "<for-init-await-using.ts>",
+        "function f() {\n  for (await using x = null; false;) {}\n}\n",
+        2,
+        8,
+    )
+}
+
 fn lexer_error_outcome(name: String, source: String) -> LocationOutcome {
     let direct = direct_error(name, source) catch |error| {
         assert_msg(false, "lexer direct: " ++ error)
@@ -508,6 +552,7 @@ fn main() -> i64 {
     test_async_rejection_locations()
     test_lexer_diagnostics()
     test_compile_diagnostics()
+    test_await_using_diagnostics()
     test_multifile_stacks()
     test_two_frozen_multifile_stacks()
     println("dwu-128 TypeScript location parity ok")
