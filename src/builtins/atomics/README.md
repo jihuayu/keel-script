@@ -60,4 +60,8 @@ any ready waiters whose host jobs are still awaiting execution:
 Each fulfilled promise schedules one `WaitAsyncCompletion` with an ID unique
 to its queue. Destroying a pending promise attempts cancellation and wakes
 suspended observers with the winning outcome. The queue retains the state
-until the host job and suspended observers exit.
+until the host job and suspended observers exit. Destroying the queue
+invalidates its promise handles and releases all pending completions. New
+status queries on those handles return `Abandoned`, and calling
+`promise.destroy()` is safe. Observers already awaiting a result receive the
+winning outcome before teardown finishes.

@@ -3,6 +3,14 @@
 package builtins.atomics
 
 import std.collections.{Vec}
+import std.internal.rt.{
+    ManagedRef,
+    keel_borrow_write_begin_ref,
+    keel_borrow_write_end,
+    keel_chunk_mgr_alloc,
+    keel_chunk_mgr_create,
+    keel_chunk_validate,
+}
 import std.sync.{CoMutex, Completion, SyncErr}
 import std.task.{TaskMgr, with_cancel_shield}
 
@@ -49,8 +57,10 @@ pub struct WaitAsyncCompletion {
     pub value: WaitAsyncValue,
 }
 
-// Keep the live registry protected by one gate. Promise handles use an ID to
-// look up their state until queue teardown retires them to cached results.
+extern "c" fn keel_coro_yield() -> void
+extern "c" fn keel_chunk_mgr_dispose(arena: usize) -> void
+
+// The queue gate protects the live promise registry.
 struct WaitAsyncState {
     id: i64,
     status: WaitAsyncStatus,
@@ -63,24 +73,8 @@ struct WaitAsyncState {
 struct WaitAsyncQueueState {
     next_id: i64,
     closing: bool,
-    destroyed: bool,
     active: i64, // Host jobs and suspended observers.
     jobs: Vec[WaitAsyncCompletion],
-}
-
-// Queue teardown destroys the registry, gate, and completions. Promise handles
-// that outlive the queue keep only this compact result table until they are
-// destroyed, so discarded results cannot pin the queue's runtime resources.
-struct WaitAsyncRetiredPromise {
-    id: i64,
-    status: WaitAsyncStatus,
-    owned: bool,
-}
-
-struct WaitAsyncRetiredState {
-    destroyed: bool,
-    handles: i64,
-    promises: Vec[WaitAsyncRetiredPromise],
 }
 
 const CANCEL_SHIELD_MS: i64 = 9223372036854775807
@@ -93,24 +87,23 @@ pub struct WaitAsyncMicrotaskQueue {
     idle: Completion,
     state: Vec[WaitAsyncQueueState],
     promises: Vec[WaitAsyncState],
-    retired: Vec[WaitAsyncRetiredState],
+    lifetime_arena: usize,
+    lifetime: ManagedRef,
 }
 
 impl WaitAsyncMicrotaskQueue {
     pub fn create() -> WaitAsyncMicrotaskQueue {
+        // The private arena holds only the queue's generation token.
+        let lifetime_arena = unsafe { keel_chunk_mgr_create(0) }
+        assert_msg(lifetime_arena != 0, "could not allocate waitAsync queue lifetime arena")
+        let lifetime = unsafe { keel_chunk_mgr_alloc(lifetime_arena, 1) }
+        assert_msg(lifetime.address != 0, "could not allocate waitAsync queue lifetime token")
         let state = Vec[WaitAsyncQueueState].with_capacity(1)
         state.push(WaitAsyncQueueState {
             next_id: 1,
             closing: false,
-            destroyed: false,
             active: 0,
             jobs: Vec[WaitAsyncCompletion].new(),
-        })
-        let retired = Vec[WaitAsyncRetiredState].with_capacity(1)
-        retired.push(WaitAsyncRetiredState {
-            destroyed: false,
-            handles: 0,
-            promises: Vec[WaitAsyncRetiredPromise].new(),
         })
         return WaitAsyncMicrotaskQueue {
             gate: CoMutex.create(),
@@ -118,82 +111,32 @@ impl WaitAsyncMicrotaskQueue {
             idle: Completion.create(),
             state: state,
             promises: Vec[WaitAsyncState].new(),
-            retired: retired,
+            lifetime_arena: lifetime_arena,
+            lifetime: lifetime,
         }
     }
 
-    fn is_destroyed(self) -> bool {
-        return self.retired.index_get(0).destroyed
+    fn borrow_live(self) -> bool {
+        while !unsafe { keel_borrow_write_begin_ref(self.lifetime) } {
+            if !unsafe { keel_chunk_validate(self.lifetime) } { return false }
+            unsafe { keel_coro_yield() }
+        }
+        return true
     }
 
-    fn retired_status(self, id: i64) -> WaitAsyncStatus {
-        let retired = self.retired.index_get(0)
-        for index in 0..retired.promises.len() {
-            let promise = retired.promises.index_get(index)
-            if promise.id == id {
-                return promise.status
-            }
-        }
-        return WaitAsyncStatus.Abandoned
-    }
-
-    fn retire_locked(self) -> i64 {
-        let promises = Vec[WaitAsyncRetiredPromise].with_capacity(self.promises.len())
-        let mut handles = 0
-        for index in 0..self.promises.len() {
-            let promise = self.promises.index_get(index)
-            if !promise.owned {
-                continue
-            }
-            handles += 1
-            promises.push(WaitAsyncRetiredPromise {
-                id: promise.id,
-                status: promise.status,
-                owned: true,
-            })
-        }
-        let _ = self.retired.set(0, WaitAsyncRetiredState {
-            destroyed: true,
-            handles: handles,
-            promises: promises,
-        },
-        )
-        return handles
-    }
-
-    fn destroy_retired_handle(self, id: i64) -> void {
-        let retired = self.retired.index_get(0)
-        if !retired.destroyed || retired.handles == 0 {
-            return
-        }
-        for index in 0..retired.promises.len() {
-            let mut promise = retired.promises.index_get(index)
-            if promise.id != id || !promise.owned {
-                continue
-            }
-            promise.owned = false
-            let _ = retired.promises.set(index, promise)
-            let remaining = retired.handles - 1
-            let _ = self.retired.set(0, WaitAsyncRetiredState {
-                destroyed: true,
-                handles: remaining,
-                promises: retired.promises,
-            },
-            )
-            if remaining == 0 {
-                let table = self.retired
-                table.destroy()
-            }
-            return
-        }
+    // Hold the generation-checked borrow until the gate is locked, so teardown
+    // cannot destroy the gate between checking liveness and acquiring it.
+    fn lock_live(self) -> bool {
+        if !self.borrow_live() { return false }
+        self.gate.lock()
+        unsafe { keel_borrow_write_end(self.lifetime.address) }
+        return true
     }
 
     pub fn enqueue(self, completion: WaitAsyncCompletion) -> void {
         with_cancel_shield(CANCEL_SHIELD_MS, || {
-            if self.is_destroyed() { return }
-            self.gate.lock()
+            if !self.lock_live() { return }
             defer self.gate.unlock()
-            if self.state.index_get(0).destroyed { return }
             self.state.index_get(0).jobs.push(completion)
         },
         )
@@ -201,10 +144,8 @@ impl WaitAsyncMicrotaskQueue {
 
     pub fn len(self) -> i64 {
         return with_cancel_shield(CANCEL_SHIELD_MS, || -> i64 {
-            if self.is_destroyed() { return 0 }
-            self.gate.lock()
+            if !self.lock_live() { return 0 }
             defer self.gate.unlock()
-            if self.state.index_get(0).destroyed { return 0 }
             return self.state.index_get(0).jobs.len()
         },
         )
@@ -212,14 +153,10 @@ impl WaitAsyncMicrotaskQueue {
 
     pub fn drain(self) -> Vec[WaitAsyncCompletion] {
         return with_cancel_shield(CANCEL_SHIELD_MS, || -> Vec[WaitAsyncCompletion] {
-            if self.is_destroyed() {
+            if !self.lock_live() {
                 return Vec[WaitAsyncCompletion].new()
             }
-            self.gate.lock()
             defer self.gate.unlock()
-            if self.state.index_get(0).destroyed {
-                return Vec[WaitAsyncCompletion].new()
-            }
             for index in 0..self.promises.len() {
                 let _ = self.resolve_locked(index)
             }
@@ -234,23 +171,26 @@ impl WaitAsyncMicrotaskQueue {
 
     pub fn destroy(self) -> void {
         with_cancel_shield(CANCEL_SHIELD_MS, || {
-            if self.is_destroyed() { return }
+            if !self.borrow_live() { return }
+
+            // Retire admission while holding the exclusive borrow. Any caller
+            // already admitted has locked the gate. Teardown owns the queue
+            // resources until all jobs and suspended observers have returned.
+            unsafe {
+                // The runtime invalidates the generation and keeps the
+                // borrowed chunk alive until the borrow ends.
+                keel_chunk_mgr_dispose(self.lifetime_arena)
+                keel_borrow_write_end(self.lifetime.address)
+            }
+
             self.gate.lock()
             let mut state = self.state.index_get(0)
-            if state.destroyed {
-                self.gate.unlock()
-                return
-            }
             state.closing = true
-            state.destroyed = true
             let _ = self.state.set(0, state)
             for index in 0..self.promises.len() {
                 let _ = self.abandon_locked(index)
             }
-            let _ = self.retire_locked()
-            let mut state = self.state.index_get(0)
             let active = state.active
-            let _ = self.state.set(0, state)
             self.gate.unlock()
 
             if active != 0 {
@@ -262,17 +202,11 @@ impl WaitAsyncMicrotaskQueue {
             // Host jobs and observers are quiescent, so their completions and
             // the live registry can be released even if promise handles remain.
             self.gate.lock()
-            let mut state = self.state.index_get(0)
-            let jobs = state.jobs
-            state.jobs = Vec[WaitAsyncCompletion].new()
-            let _ = self.state.set(0, state)
+            let jobs = self.state.index_get(0).jobs
             for index in 0..self.promises.len() {
-                let mut promise = self.promises.index_get(index)
-                if let Some(completion) = promise.completion {
+                if let Some(completion) = self.promises.index_get(index).completion {
                     completion.destroy()
                 }
-                promise.completion = None
-                let _ = self.promises.set(index, promise)
             }
             let promises = self.promises
             let state_cell = self.state
@@ -284,24 +218,18 @@ impl WaitAsyncMicrotaskQueue {
             state_cell.destroy()
             idle.destroy()
             gate.destroy()
-            if self.retired.index_get(0).handles == 0 {
-                let table = self.retired
-                table.destroy()
-            }
         },
         )
     }
 
     fn register(self, waiter: SharedWaiter) -> Result[WaitAsyncPromise, AtomicsError] {
         return with_cancel_shield(CANCEL_SHIELD_MS, || -> Result[WaitAsyncPromise, AtomicsError] {
-            self.gate.lock()
-            defer self.gate.unlock()
-            let mut state = self.state.index_get(0)
-            if state.closing {
+            if !self.lock_live() {
                 waiter.destroy()
                 return Err(AtomicsError.operation_error("Atomics.waitAsync queue is closing"))
             }
-
+            defer self.gate.unlock()
+            let mut state = self.state.index_get(0)
             let id = state.next_id
             state.next_id += 1
             let _ = self.state.set(0, state)
@@ -460,10 +388,12 @@ impl WaitAsyncResult {
     }
 }
 
+/// Status queries return Abandoned once the queue begins teardown. Observers
+/// already awaiting the promise receive its outcome before teardown finishes.
 pub struct WaitAsyncPromise {
     id: i64,
     deadline: i64,
-    queue: WaitAsyncMicrotaskQueue, // Live queue, or retired status after teardown.
+    queue: WaitAsyncMicrotaskQueue,
 }
 
 impl WaitAsyncPromise {
@@ -478,10 +408,7 @@ impl WaitAsyncPromise {
     pub fn status(self) -> WaitAsyncStatus {
         let queue = self.queue
         return with_cancel_shield(CANCEL_SHIELD_MS, || -> WaitAsyncStatus {
-            if queue.is_destroyed() {
-                return queue.retired_status(self.id)
-            }
-            queue.gate.lock()
+            if !queue.lock_live() { return WaitAsyncStatus.Abandoned }
             defer queue.gate.unlock()
             let index = queue.find_locked(self.id)
             if index < 0 { return WaitAsyncStatus.Abandoned }
@@ -511,10 +438,7 @@ impl WaitAsyncPromise {
     pub fn poll(self) -> WaitAsyncStatus {
         let queue = self.queue
         return with_cancel_shield(CANCEL_SHIELD_MS, || -> WaitAsyncStatus {
-            if queue.is_destroyed() {
-                return queue.retired_status(self.id)
-            }
-            queue.gate.lock()
+            if !queue.lock_live() { return WaitAsyncStatus.Abandoned }
             defer queue.gate.unlock()
             let index = queue.find_locked(self.id)
             if index < 0 { return WaitAsyncStatus.Abandoned }
@@ -526,10 +450,7 @@ impl WaitAsyncPromise {
     fn begin_await(self) -> (WaitAsyncStatus, Option[Completion]) {
         let queue = self.queue
         return with_cancel_shield(CANCEL_SHIELD_MS, || -> (WaitAsyncStatus, Option[Completion]) {
-            if queue.is_destroyed() {
-                return (queue.retired_status(self.id), None)
-            }
-            queue.gate.lock()
+            if !queue.lock_live() { return (WaitAsyncStatus.Abandoned, None) }
             defer queue.gate.unlock()
             let index = queue.find_locked(self.id)
             if index < 0 { return (WaitAsyncStatus.Abandoned, None) }
@@ -573,10 +494,7 @@ impl WaitAsyncPromise {
     pub fn abandon(self) -> bool {
         let queue = self.queue
         return with_cancel_shield(CANCEL_SHIELD_MS, || -> bool {
-            if queue.is_destroyed() {
-                return false
-            }
-            queue.gate.lock()
+            if !queue.lock_live() { return false }
             defer queue.gate.unlock()
             let index = queue.find_locked(self.id)
             if index < 0 {
@@ -592,22 +510,15 @@ impl WaitAsyncPromise {
     pub fn destroy(self) -> void {
         let queue = self.queue
         with_cancel_shield(CANCEL_SHIELD_MS, || {
-            if queue.is_destroyed() {
-                queue.destroy_retired_handle(self.id)
-                return
-            }
-            queue.gate.lock()
+            if !queue.lock_live() { return }
+            defer queue.gate.unlock()
             let index = queue.find_locked(self.id)
-            if index < 0 || !queue.promises.index_get(index).owned {
-                queue.gate.unlock()
-                return
-            }
+            if index < 0 || !queue.promises.index_get(index).owned { return }
             let _ = queue.abandon_locked(index)
             let mut promise = queue.promises.index_get(index)
             promise.owned = false
             let _ = queue.promises.set(index, promise)
             queue.reap_locked(index)
-            queue.gate.unlock()
         },
         )
     }

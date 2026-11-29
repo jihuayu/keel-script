@@ -581,7 +581,7 @@ test "destroying a pending waitAsync promise wakes suspended observers safely" {
     assert_eq(queue.len(), 0)
 }
 
-test "pending and settled waitAsync promises outlive their queue" {
+test "pending and settled waitAsync handles are invalidated by queue teardown" {
     let block = must_block(4)
     defer { let _ = block.release(1) }
     let buffer = block.buffer(1)
@@ -606,7 +606,7 @@ test "pending and settled waitAsync promises outlive their queue" {
     assert_eq(block.ref_count(), 1)
     assert_msg(pending.await_result() == WaitAsyncStatus.Abandoned, "queue cancels pending work")
     pending.destroy()
-    expect_fulfilled(settled.poll(), WaitAsyncValue.Ok, "after queue destroy")
+    assert_msg(settled.poll() == WaitAsyncStatus.Abandoned, "queue invalidates settled handles")
     settled.destroy()
 }
 
@@ -675,9 +675,8 @@ test "queue teardown reclaims discarded waitAsync results safely" {
     assert_eq(block.ref_count(), 1)
     assert_eq(drainer.len(), 0)
 
-    // The retained handle still observes its retired result and can be
-    // destroyed without touching the queue's freed gate or completion.
-    expect_fulfilled(queued.poll(), WaitAsyncValue.Ok, "retained result after teardown")
+    // A stale handle can be queried and destroyed after the queue frees its state.
+    assert_msg(queued.poll() == WaitAsyncStatus.Abandoned, "settled handle is stale")
     queued.destroy()
     assert_msg(discarded.status() == WaitAsyncStatus.Abandoned,
         "discarded result retires as abandoned",
