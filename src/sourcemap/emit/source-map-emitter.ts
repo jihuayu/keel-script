@@ -408,6 +408,13 @@ export function composeEmission(
         bias,
       );
       if (mapped === null) {
+        if (includeUnmapped) {
+          segments.push({
+            generatedLine: position.line,
+            generatedColumn: position.column,
+          });
+          emitted = true;
+        }
         continue;
       }
       ensureSourcesLength(sources, sourcesContent, mapped.sourceIndex);

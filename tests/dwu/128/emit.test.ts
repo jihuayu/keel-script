@@ -418,6 +418,65 @@ test("sparse emission keeps span boundaries and dense emission is exact", () => 
   );
 });
 
+test("dense composition keeps unmapped barriers at repeated columns", () => {
+  const original = "const a: number = 1;";
+  const erasures = exactErasures(original, [": number"]);
+  const generated = applyErasures(original, erasures);
+  const inputMap = {
+    version: 3 as const,
+    sources: ["final.ts"],
+    sourcesContent: ["const a: number = 1;\nconst a = 1;\n"],
+    names: [],
+    mappings: encodeMappings([
+      {
+        generatedLine: 0,
+        generatedColumn: 0,
+        sourceIndex: 0,
+        originalLine: 0,
+        originalColumn: 0,
+      },
+      {
+        generatedLine: 0,
+        generatedColumn: 7,
+        sourceIndex: 0,
+        originalLine: 1,
+        originalColumn: 0,
+      },
+      { generatedLine: 0, generatedColumn: 15 },
+      {
+        generatedLine: 0,
+        generatedColumn: 16,
+        sourceIndex: 0,
+        originalLine: 1,
+        originalColumn: 1,
+      },
+    ]),
+  };
+  const map = emitSourceMap({
+    generatedText: generated,
+    originalText: original,
+    erasures,
+    sourceMap: inputMap,
+  });
+  const collapse = erasures[0].start;
+  const atCollapse = decodeMappings(map.mappings).filter(
+    (segment) =>
+      segment.generatedLine === 0 && segment.generatedColumn === collapse,
+  );
+  assert.equal(atCollapse.length, 2);
+  assert.notEqual(atCollapse[0].sourceIndex, undefined);
+  assert.equal(atCollapse[1].sourceIndex, undefined);
+
+  const mapper = new SourceMapPositionMapper(map, {
+    generatedText: generated,
+  });
+  assert.notEqual(
+    mapper.originalPositionForOffset(collapse, { bias: "first" }),
+    null,
+  );
+  assert.equal(mapper.originalPositionForOffset(collapse), null);
+});
+
 test("rejects malformed and out-of-bounds span/source-map inputs", () => {
   assert.throws(
     () =>
