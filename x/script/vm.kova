@@ -1950,7 +1950,7 @@ impl RegisterVm {
     fn check_dispatch_tick(self) -> Result[void, ScriptError] {
         let tick = (self.dispatch_ticks.iter_get(0) + 1) & 255
         let _ = self.dispatch_ticks.set(0, tick)
-        if tick == 0 { return self.realm.poll_interrupt() }
+        if tick == 0 { return self.realm.cooperate() }
         return Ok(void)
     }
 

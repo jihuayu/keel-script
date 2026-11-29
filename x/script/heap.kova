@@ -13,6 +13,8 @@ import std.internal.rt.{kovar_str_byte_len}
 import std.mem.{ArenaMgr}
 import std.task.{is_canceled}
 
+extern "c" fn kovar_coro_yield() -> void
+
 pub const OBJ_EXTENSIBLE: u16 = 1
 pub const OBJ_SEALED: u16 = 2
 pub const OBJ_FROZEN: u16 = 4
@@ -95,7 +97,8 @@ pub const CNT_ARENA_BUDGET_BYTES: i64 = 28
 const CNT_MAX_STRING_BYTES: i64 = 29
 const CNT_MAX_TOTAL_BUFFER_BYTES: i64 = 30
 const CNT_BUFFER_BYTES: i64 = 31
-pub const CNT_COUNT: i64 = 32
+const CNT_WORK_POLLS: i64 = 32
+pub const CNT_COUNT: i64 = 33
 
 const DEFAULT_MAX_STRING_BYTES: i64 = 4 * 1024 * 1024
 const DEFAULT_MAX_TOTAL_BUFFER_BYTES: i64 = 8 * 1024 * 1024
@@ -425,6 +428,7 @@ impl Realm {
         let _ = counters.set(CNT_MAX_STRING_BYTES, DEFAULT_MAX_STRING_BYTES)
         let _ = counters.set(CNT_MAX_TOTAL_BUFFER_BYTES, DEFAULT_MAX_TOTAL_BUFFER_BYTES)
         let _ = counters.set(CNT_BUFFER_BYTES, 0)
+        let _ = counters.set(CNT_WORK_POLLS, 0)
         return Realm {
             atoms: AtomTable.create(),
             shapes: ShapeTable.create(),
@@ -487,8 +491,17 @@ impl Realm {
         return Ok(void)
     }
 
+    pub fn cooperate(self) -> Result[void, ScriptError] {
+        try self.poll_interrupt()
+        unsafe { kovar_coro_yield() }
+        return self.poll_interrupt()
+    }
+
     pub fn charge_work(self, units: i64) -> Result[void, ScriptError] {
         try self.poll_interrupt()
+        let polls = (self.counter(CNT_WORK_POLLS) + 1) & 255
+        self.set_counter(CNT_WORK_POLLS, polls)
+        if polls == 0 { try self.cooperate() }
         if units > 0 { return self.consume_fuel(units) }
         return Ok(void)
     }
