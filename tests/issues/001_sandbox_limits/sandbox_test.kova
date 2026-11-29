@@ -152,6 +152,14 @@ fn byte_caps() -> Result[void, ScriptError] {
     expect_error(rt, "new Uint8Array(1 << 30);", ScriptErrKind.MemoryQuotaExceeded, "budget")
     expect_error(rt, "new Uint8Array({ length: 1 << 30 });", ScriptErrKind.MemoryQuotaExceeded, "budget")
     expect_error(rt, "let sparse = []; sparse[1 << 30] = 1;", ScriptErrKind.MemoryQuotaExceeded, "Array element storage")
+    let flat = try rt.eval("let chunk = [1,2,3,4,5]; [0].flatMap(() => chunk);")
+    let elements = rt.realm.objects.iter_get(flat.obj_id() as i64).elements
+    assert(elements.len() == 5 && elements.capacity() == 5)
+    match rt.realm.reserve_array_elements(elements, 1 << 30) {
+        Err(err) => assert(err.kind == ScriptErrKind.MemoryQuotaExceeded),
+        Ok(_) => assert_msg(false, "oversized array storage admitted"),
+    }
+    try expect_value(rt, "[0,1].flatMap(i => i ? 42 : [1,2])[2];", ScriptValue.from_i64(42))
     rt.realm.set_byte_limits(256, 64)
     expect_error(rt, "'世界'.repeat(43);", ScriptErrKind.MemoryQuotaExceeded, "string byte length")
     expect_error(rt, "'w'.padStart(257, 'x');", ScriptErrKind.MemoryQuotaExceeded, "string byte length")

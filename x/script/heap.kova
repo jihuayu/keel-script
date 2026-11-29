@@ -619,6 +619,15 @@ impl Realm {
         return self.reserve_arena_bytes(bytes)
     }
 
+    pub fn reserve_array_elements(self, elements: Vec[ScriptValue], length: i64) -> Result[void, ScriptError] {
+        let current = elements.capacity()
+        if length <= current { return Ok(void) }
+        // Vec.reserve grows to at least twice the current capacity.
+        try self.check_array_storage(if length > current * 2 { length } else { current * 2 })
+        elements.reserve(length)
+        return Ok(void)
+    }
+
     pub fn resize_array_elements(self, elements: Vec[ScriptValue], length: i64) -> Result[void, ScriptError] {
         let old = elements.len()
         if length < old {
@@ -627,11 +636,7 @@ impl Realm {
         } else if length > old {
             try self.check_array_storage(length)
             try self.charge_work(1 + (length - old) / 16)
-            if length > elements.capacity() {
-                let capacity = if length > elements.capacity() * 2 { length } else { elements.capacity() * 2 }
-                try self.check_array_storage(capacity)
-                elements.reserve(length)
-            }
+            try self.reserve_array_elements(elements, length)
             while elements.len() < length { elements.push(ScriptValue.undefined()) }
         }
         return Ok(void)

@@ -84,8 +84,10 @@ impl NativeContinuation for ArrayCallback {
             } else if value.is_object() && vm.realm.objects.iter_get(value.obj_id() as i64).exotic_kind == EXOTIC_ARRAY {
                 let mapped = vm.realm.objects.iter_get(value.obj_id() as i64).elements
                 try vm.realm.charge_work(mapped.len())
+                try vm.realm.reserve_array_elements(elements, elements.len() + mapped.len())
                 elements.extend(mapped)
             } else {
+                try vm.realm.reserve_array_elements(elements, elements.len() + 1)
                 elements.push(value)
             }
         } else {
