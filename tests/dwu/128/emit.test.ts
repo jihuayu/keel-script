@@ -616,6 +616,60 @@ test("rejects malformed and out-of-bounds span/source-map inputs", () => {
       emitSourceMap({
         generatedText: "a",
         originalText: "a",
+        sourceMap: {
+          version: 3,
+          sources: ["final.ts"],
+          sourcesContent: ["a"],
+          names: [],
+          mappings: encodeMappings([
+            {
+              generatedLine: 0,
+              generatedColumn: 2,
+              sourceIndex: 0,
+              originalLine: 0,
+              originalColumn: 0,
+            },
+          ]),
+        },
+      }),
+    /outside the addressed text/,
+  );
+  assert.throws(
+    () =>
+      emitSourceMap({
+        generatedText: "ab",
+        originalText: "ab",
+        spans: [
+          {
+            generatedStart: 0,
+            generatedEnd: 2,
+            originalStart: 0,
+            originalEnd: 2,
+          },
+        ],
+        sourceMap: {
+          version: 3,
+          sources: ["final.ts"],
+          sourcesContent: ["ab"],
+          names: [],
+          mappings: encodeMappings([
+            {
+              generatedLine: 0,
+              generatedColumn: 3,
+              sourceIndex: 0,
+              originalLine: 0,
+              originalColumn: 0,
+            },
+          ]),
+        },
+      }),
+    /outside the addressed text/,
+  );
+  assert.throws(
+    () =>
+      emitSourceMap({
+        generatedText: "a",
+        originalText: "a",
         mappings: [
           {
             generatedLine: 1,
