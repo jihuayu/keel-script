@@ -378,17 +378,11 @@ function sourceProjectFingerprint(projectRoot) {
         .join(prefix, entry.name)
         .split(path.sep)
         .join("/");
-      let stat;
-      try {
-        stat = fs.statSync(full);
-      } catch {
-        continue;
-      }
-      if (stat.isDirectory()) {
+      // Symlinked dependency roots are visited through manifest paths below.
+      if (entry.isDirectory()) {
         visit(full, relative);
         continue;
       }
-      if (!stat.isFile()) continue;
       if (
         relative !== "keel.mod" &&
         relative !== "kovar.mod" &&
@@ -399,6 +393,11 @@ function sourceProjectFingerprint(projectRoot) {
         !relative.endsWith(".keel") &&
         !relative.endsWith(".bmeta")
       ) {
+        continue;
+      }
+      try {
+        if (!fs.statSync(full).isFile()) continue;
+      } catch {
         continue;
       }
       const content = fs.readFileSync(full);

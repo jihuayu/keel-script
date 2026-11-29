@@ -27,7 +27,9 @@ fi
 mkdir -p "$artifact_root"
 artifacts="$(mktemp -d "$artifact_root/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")"
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/ts-vm-fuzz.XXXXXXXX")"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/ts-vm-fuzz.XXXXXXXX")"
+work="$scratch/project"
+unrelated="$scratch/unrelated"
 cleanup() {
   local status=$?
   trap - EXIT
@@ -40,7 +42,10 @@ cleanup() {
       tail -n 200 "$log" >&2 || true
     done
   fi
-  rm -rf -- "$work"
+  if [[ -d "$unrelated" ]]; then
+    chmod u+rwx "$unrelated"
+  fi
+  rm -rf -- "$scratch"
   exit "$status"
 }
 trap cleanup EXIT
@@ -219,6 +224,40 @@ if ! grep -q '^REPLAY exact=true ' "$artifacts/replay.log"; then
 fi
 if ! grep -q '^REPLAY worker executed=true ' "$artifacts/replay.log"; then
   echo "error: replay did not execute the worker" >&2
+  exit 1
+fi
+
+echo "==> Capturing and replaying a source worker case with an unreadable directory symlink"
+mkdir "$unrelated"
+cp "$work/tests/worker.keel" "$unrelated/unused.keel"
+chmod 100 "$unrelated"
+ln -s "$unrelated" "$work/unrelated"
+if run_logged "$artifacts/synthetic-source.log" "$node_bin" "$here/run.mjs" \
+  --seed 136 \
+  --iterations 1 \
+  --budget-ms 5000 \
+  --target parser \
+  --worker-source "$work/tests/worker.keel" \
+  --out-dir "$artifacts/synthetic-source" \
+  --inject-failure=synthetic-stop; then
+  synthetic_rc=0
+else
+  synthetic_rc=$?
+fi
+source_cases=("$artifacts/synthetic-source/"*-synthetic)
+if [[ "$synthetic_rc" -ne 1 || ! -f "${source_cases[0]}/manifest.json" ]]; then
+  echo "error: source worker run did not preserve a synthetic failure (exit $synthetic_rc)" >&2
+  exit 1
+fi
+
+# Renaming the link also detects traversal when running as root.
+mv "$work/unrelated" "$work/renamed-unrelated"
+run_logged "$artifacts/replay-source.log" "$node_bin" "$here/run.mjs" \
+  --replay "${source_cases[0]}" \
+  --worker-source "$work/tests/worker.keel" \
+  --out-dir "$artifacts/replay-source"
+if ! grep -q '^REPLAY exact=true ' "$artifacts/replay-source.log"; then
+  echo "error: preserved source worker case did not replay exactly" >&2
   exit 1
 fi
 
