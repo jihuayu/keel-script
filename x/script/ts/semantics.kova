@@ -2249,7 +2249,6 @@ fn start_array_from_async(vm: RegisterVm, promise: u32, items: ScriptValue, map_
     try vm.realm.define_own_prop(st, vm.realm.atoms.intern("thisArg"), this_arg, PROP_DEFAULT)
     try vm.realm.define_own_prop(st, vm.realm.atoms.intern("step"), step, PROP_DEFAULT)
     try vm.realm.define_own_prop(st, vm.realm.atoms.intern("append"), append, PROP_DEFAULT)
-    try vm.realm.define_own_prop(st, ATOM_REJECT, try make_promise_Capabilities_fn(vm, promise, false), PROP_DEFAULT)
     return queue_from_async_input(vm, state, promise, arr)
 }
 
@@ -2272,13 +2271,12 @@ fn queue_from_async_input(vm: RegisterVm, st: ScriptValue, promise: u32, arr: Sc
         try vm.lang.get_elem(vm, source, ScriptValue.from_i64(index))
     }
     let step = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("step"), -1)
-    return await_from_async_value(vm, st, value, step)
+    return await_from_async_value(vm, promise, value, step)
 }
 
-fn await_from_async_value(vm: RegisterVm, st: ScriptValue, value: ScriptValue, callback: ScriptValue) -> Result[void, ScriptError] {
-    let rejection = try vm.get_prop_fast_or_slow(st, ATOM_REJECT, -1)
+fn await_from_async_value(vm: RegisterVm, promise: u32, value: ScriptValue, callback: ScriptValue) -> Result[void, ScriptError] {
     let pending = try wrap_ts_promise(vm, value)
-    vm.attach_promise_reaction(pending, callback, rejection, -1, -1)
+    vm.attach_promise_rejection_forwarder(pending, callback, promise)
     return Ok(void)
 }
 
@@ -2305,7 +2303,7 @@ fn continue_array_from_async(vm: RegisterVm, st: ScriptValue, promise: u32, mapp
             args.push(ScriptValue.from_i64(elements.len()))
             let result = try vm.call_value(mapper, this_arg, args)
             let append = try vm.get_prop_fast_or_slow(st, vm.realm.atoms.intern("append"), -1)
-            return await_from_async_value(vm, st, result, append)
+            return await_from_async_value(vm, promise, result, append)
         }
     }
     elements.push(item)
@@ -2725,8 +2723,8 @@ fn format_int_radix(val: i64, radix: i64) -> String {
     return unsafe { kovar_buf_as_str(buf) } ++ ""
 }
 
-fn make_promise_Capabilities_fn(vm: RegisterVm, promise_oid: u32, is_resolve: bool) -> Result[ScriptValue, ScriptError] {
-    return make_aux_native_fn(vm, if is_resolve { BI_PROMISE_RESOLVE_FN } else { BI_PROMISE_REJECT_FN }, promise_oid as i64, ScriptValue.from_object(promise_oid))
+fn make_promise_resolve_fn(vm: RegisterVm, promise_oid: u32) -> Result[ScriptValue, ScriptError] {
+    return make_aux_native_fn(vm, BI_PROMISE_RESOLVE_FN, promise_oid as i64, ScriptValue.from_object(promise_oid))
 }
 
 fn make_aux_native_fn(vm: RegisterVm, bid: i64, aux_i64: i64, aux_val: ScriptValue) -> Result[ScriptValue, ScriptError] {
@@ -2932,9 +2930,8 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
             let mut i = 0
             while i < items.len() {
                 let sub_p = try vm.wrap_into_promise(items.iter_get(i))
-                let res_fn = try make_promise_Capabilities_fn(vm, pid, true)
-                let rej_fn = try make_promise_Capabilities_fn(vm, pid, false)
-                vm.attach_promise_reaction(sub_p, res_fn, rej_fn, -1, -1)
+                let res_fn = try make_promise_resolve_fn(vm, pid)
+                vm.attach_promise_rejection_forwarder(sub_p, res_fn, pid)
                 i += 1
             }
             return Ok(ScriptValue.from_object(pid))
@@ -2968,14 +2965,13 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
             let sub_p = try vm.wrap_into_promise(items.iter_get(k))
             if bid == BI_PROMISE_ALL {
                 let on_ok = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k, ScriptValue.from_object(st_oid))
-                let on_rej = try make_promise_Capabilities_fn(vm, pid, false)
-                vm.attach_promise_reaction(sub_p, on_ok, on_rej, -1, -1)
+                vm.attach_promise_rejection_forwarder(sub_p, on_ok, pid)
             } else if bid == BI_PROMISE_ALL_SETTLED {
                 let on_ok = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k * 2, ScriptValue.from_object(st_oid))
                 let on_rej = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k * 2 + 1, ScriptValue.from_object(st_oid))
                 vm.attach_promise_reaction(sub_p, on_ok, on_rej, -1, -1)
             } else {
-                let on_ok = try make_promise_Capabilities_fn(vm, pid, true)
+                let on_ok = try make_promise_resolve_fn(vm, pid)
                 let on_rej = try make_aux_native_fn(vm, BI_PROMISE_ALL_ELEM_FN, k, ScriptValue.from_object(st_oid))
                 vm.attach_promise_reaction(sub_p, on_ok, on_rej, -1, -1)
             }

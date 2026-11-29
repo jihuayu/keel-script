@@ -269,6 +269,31 @@ fn test_async_rejection_locations() -> void {
     )
 }
 
+fn test_combinator_rejection_locations() -> void {
+    let pending =
+    "async function fail() {\n" ++
+    "  await 0;\n" ++
+    "  throw new Error(\"combinator failure\");\n" ++
+    "}\n"
+    let all = check_error_location(
+        "<promise-all.ts>", pending ++ "await Promise.all([0, fail()]);\n", 3, 3,
+    )
+    assert_msg(contains(all.stack, "at fail ("), all.stack)
+
+    let settled =
+    "async function fail() {\n" ++
+    "  throw new Error(\"race failure\");\n" ++
+    "}\n" ++
+    "await Promise.race([fail(), Promise.resolve(0)]);\n"
+    let race = check_error_location("<promise-race.ts>", settled, 2, 3)
+    assert_msg(contains(race.stack, "at fail ("), race.stack)
+
+    let from_async = check_error_location(
+        "<array-from-async.ts>", pending ++ "await Array.fromAsync([0, fail()]);\n", 3, 3,
+    )
+    assert_msg(contains(from_async.stack, "at fail ("), from_async.stack)
+}
+
 fn test_awaited_error_identity() -> void {
     let source =
     "async function fail() { null.missing; }\n" ++
@@ -665,6 +690,7 @@ fn main() -> i64 {
     test_erased_type_locations()
     test_finally_locations()
     test_async_rejection_locations()
+    test_combinator_rejection_locations()
     test_awaited_error_identity()
     test_equal_rejection_reasons()
     check_recycled_rejection() catch |error| {

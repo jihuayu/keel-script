@@ -405,7 +405,7 @@ impl RegisterVm {
             while i < pending.len() {
                 self.add_promise_reaction(pending.iter_get(i), PromiseReaction {
                     on_fulfilled: ScriptValue.undefined(), on_rejected: ScriptValue.undefined(),
-                    child_promise: -1, resume_susp_obj: -1, resume_module: mod_idx as i64,
+                    child_promise: -1, rejection_only: false, resume_susp_obj: -1, resume_module: mod_idx as i64,
                 })
                 i += 1
             }
@@ -653,6 +653,7 @@ impl RegisterVm {
                     on_fulfilled: ScriptValue.undefined(),
                     on_rejected: ScriptValue.undefined(),
                     child_promise: promise_obj_id as i64,
+                    rejection_only: false,
                     resume_susp_obj: -1,
                     resume_module: -1,
                 })
@@ -678,9 +679,10 @@ impl RegisterVm {
 
     fn queue_promise_reaction(self, reaction: PromiseReaction, cell: PromiseCell) -> void {
         let rejected = cell.state == PROMISE_REJECTED
+        let child = if reaction.rejection_only && !rejected { -1 } else { reaction.child_promise }
         self.realm.enqueue_microtask(MicrotaskJob {
             handler: if rejected { reaction.on_rejected } else { reaction.on_fulfilled },
-            arg: cell.result, is_rejection: rejected, rejection: cell.rejection, child_promise: reaction.child_promise,
+            arg: cell.result, is_rejection: rejected, rejection: cell.rejection, child_promise: child,
             resume_susp_obj: reaction.resume_susp_obj, resume_module: reaction.resume_module,
         })
     }
@@ -697,7 +699,14 @@ impl RegisterVm {
     pub fn attach_promise_reaction(self, promise_obj_id: u32, on_fulfilled: ScriptValue, on_rejected: ScriptValue, child_promise: i64, resume_susp_obj: i64) -> void {
         self.add_promise_reaction(promise_obj_id, PromiseReaction {
             on_fulfilled: on_fulfilled, on_rejected: on_rejected, child_promise: child_promise,
-            resume_susp_obj: resume_susp_obj, resume_module: -1,
+            rejection_only: false, resume_susp_obj: resume_susp_obj, resume_module: -1,
+        })
+    }
+
+    pub fn attach_promise_rejection_forwarder(self, promise_obj_id: u32, on_fulfilled: ScriptValue, target_promise: u32) -> void {
+        self.add_promise_reaction(promise_obj_id, PromiseReaction {
+            on_fulfilled: on_fulfilled, on_rejected: ScriptValue.undefined(), child_promise: target_promise as i64,
+            rejection_only: true, resume_susp_obj: -1, resume_module: -1,
         })
     }
 
