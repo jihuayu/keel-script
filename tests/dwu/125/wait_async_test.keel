@@ -646,6 +646,45 @@ test "queue teardown detaches pending jobs from later drains" {
     assert_eq(block.ref_count(), 1)
 }
 
+test "queue teardown reclaims discarded waitAsync results safely" {
+    let block = must_block(4)
+    defer { let _ = block.release(1) }
+    let buffer = block.buffer(1)
+    let view = view_on_buffer(buffer, 1)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    let zero = AtomicsValue.integer(0)
+    let queued = must_promise(
+        wait_async(view, 0, zero, AtomicsValue.undefined(), queue),
+        "queued discarded promise",
+    )
+    match buffer.notify(0, 1) {
+        Ok(woken) => assert_eq(woken, 1),
+        Err(error) => assert_msg(false, error.format()),
+    }
+    expect_fulfilled(queued.poll(), WaitAsyncValue.Ok, "queued discarded promise settles")
+    assert_eq(queue.len(), 1)
+
+    let discarded = must_promise(
+        wait_async(view, 0, zero, AtomicsValue.undefined(), queue),
+        "discarded pending promise",
+    )
+    assert_eq(block.waiter_count(), 1)
+    let drainer = queue
+    queue.destroy()
+    assert_eq(block.waiter_count(), 0)
+    assert_eq(block.ref_count(), 1)
+    assert_eq(drainer.len(), 0)
+
+    // The retained handle still observes its retired result and can be
+    // destroyed without touching the queue's freed gate or completion.
+    expect_fulfilled(queued.poll(), WaitAsyncValue.Ok, "retained result after teardown")
+    queued.destroy()
+    assert_msg(discarded.status() == WaitAsyncStatus.Abandoned,
+        "discarded result retires as abandoned",
+    )
+    // `discarded` deliberately remains undestroyed across queue teardown.
+}
+
 test "waitAsync handles sticky task cancellation and keeps it set" {
     let block = must_block(4)
     defer { let _ = block.release(1) }
