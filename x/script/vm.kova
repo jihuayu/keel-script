@@ -47,12 +47,13 @@ struct ExecFrame {
     dispose_stack: Vec[DisposeEntry],
     susp_obj: i64,
     return_instance: Option[ScriptValue],
-    call_destination: i64,
+    async_entry: bool,
 }
 
 enum CallStart {
     Value(ScriptValue),
     Frame(ExecFrame),
+    Native(NativeCallback, dyn NativeContinuation),
 }
 
 enum FrameOutcome {
@@ -73,25 +74,47 @@ struct FrameCall {
     construct: bool,
 }
 
+enum CallContinuation {
+    Script(i64),
+    Native(dyn NativeContinuation, i64),
+}
+
+enum ExecutionAction {
+    Enter(ExecFrame),
+    Run(ExecFrame, Option[ScriptError], Option[DisposeWork]),
+    Invoke(FrameCall),
+    Finish(FrameOutcome),
+}
+
 pub struct RegisterVm {
     pub realm: Realm,
     pub lang: dyn LangSemantics,
     pub reg_stack: Vec[ScriptValue],
     pub open_upvals: Vec[u32],
     frames: Vec[ExecFrame],
+    continuations: Vec[CallContinuation],
+    native_hooks: Vec[NativeCallHook],
     dispatch_ticks: Vec[i64],
 }
 
 impl RegisterVm {
     pub fn create(realm: Realm, lang: dyn LangSemantics) -> RegisterVm {
+        return RegisterVm.with_native_hook(realm, lang, None)
+    }
+
+    pub fn with_native_hook(realm: Realm, lang: dyn LangSemantics, native_hook: Option[NativeCallHook]) -> RegisterVm {
         let ticks = Vec[i64].with_capacity(1)
         ticks.push(0)
+        let hooks = Vec[NativeCallHook].new()
+        if let Some(hook) = native_hook { hooks.push(hook) }
         return RegisterVm {
             realm: realm,
             lang: lang,
             reg_stack: Vec[ScriptValue].with_capacity(256),
             open_upvals: Vec[u32].with_capacity(32),
             frames: Vec[ExecFrame].with_capacity(16),
+            continuations: Vec[CallContinuation].with_capacity(16),
+            native_hooks: hooks,
             dispatch_ticks: ticks,
         }
     }
@@ -100,10 +123,14 @@ impl RegisterVm {
         let reg_stack = self.reg_stack
         let open_upvals = self.open_upvals
         let frames = self.frames
+        let continuations = self.continuations
+        let hooks = self.native_hooks
         let ticks = self.dispatch_ticks
         reg_stack.destroy()
         open_upvals.destroy()
         frames.destroy()
+        continuations.destroy()
+        hooks.destroy()
         ticks.destroy()
     }
 
@@ -518,7 +545,7 @@ impl RegisterVm {
                 let cb = entry.callback
                 return Ok(CallStart.Value(try cb(ctx, args)))
             }
-            return Ok(CallStart.Value(try self.lang.call_builtin(self, nf.builtin_id, eff_this, args, nf)))
+            return self.prepare_builtin(nf, eff_this, args, false)
         }
         if obj.exotic_kind != EXOTIC_CLOSURE {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "object is not callable"))
@@ -541,8 +568,7 @@ impl RegisterVm {
             return Ok(CallStart.Value(generator))
         }
         if fn_meta.is_async {
-            let promise = try self.start_async_call(cl.mod_idx, cl.func_idx, eff_this, call_args, cl.upvals.clone())
-            return Ok(CallStart.Value(promise))
+            return Ok(CallStart.Frame(try self.make_async_frame(cl.mod_idx, cl.func_idx, eff_this, call_args, cl.upvals.clone())))
         }
         return Ok(CallStart.Frame(try self.make_sync_frame(cl.mod_idx, cl.func_idx, eff_this, call_args, cl.upvals)))
     }
@@ -586,7 +612,7 @@ impl RegisterVm {
         }
         if obj.exotic_kind == EXOTIC_NATIVE_FN {
             let nf = self.realm.native_fns.iter_get(obj.exotic_idx as i64)
-            return Ok(CallStart.Value(try self.lang.construct_builtin(self, nf.builtin_id, args, nf)))
+            return self.prepare_builtin(nf, ScriptValue.undefined(), args, true)
         }
         if obj.exotic_kind != EXOTIC_CLOSURE {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "object is not a constructor"))
@@ -604,6 +630,21 @@ impl RegisterVm {
         let mut frame = try self.make_sync_frame(cl.mod_idx, cl.func_idx, inst_val, args, cl.upvals)
         frame.return_instance = Some(inst_val)
         return Ok(CallStart.Frame(frame))
+    }
+
+    fn prepare_builtin(self, nf: NativeFnCell, receiver: ScriptValue, args: Vec[ScriptValue], construct: bool) -> Result[CallStart, ScriptError] {
+        if let Some(hook) = self.native_hooks.first() {
+            if let Some(start) = try hook(self, nf, receiver, args, construct) {
+                return match start {
+                    NativeStart.Done(value) => Ok(CallStart.Value(value)),
+                    NativeStart.Call(callback, continuation) => Ok(CallStart.Native(callback, continuation)),
+                }
+            }
+        }
+        if construct {
+            return Ok(CallStart.Value(try self.lang.construct_builtin(self, nf.builtin_id, args, nf)))
+        }
+        return Ok(CallStart.Value(try self.lang.call_builtin(self, nf.builtin_id, receiver, args, nf)))
     }
 
     pub fn alloc_promise_object(self) -> Result[u32, ScriptError] {
@@ -825,6 +866,10 @@ impl RegisterVm {
     }
 
     fn start_async_call(self, mod_idx: u32, func_idx: u32, this_val: ScriptValue, args: Vec[ScriptValue], upvals: Vec[u32]) -> Result[ScriptValue, ScriptError] {
+        return self.finish_call(CallStart.Frame(try self.make_async_frame(mod_idx, func_idx, this_val, args, upvals)))
+    }
+
+    fn make_async_frame(self, mod_idx: u32, func_idx: u32, this_val: ScriptValue, args: Vec[ScriptValue], upvals: Vec[u32]) -> Result[ExecFrame, ScriptError] {
         let promise_id = try self.alloc_promise_object()
         let lm = self.realm.modules.iter_get(mod_idx as i64)
         let fn_meta = lm.module.funcs.iter_get(func_idx as i64)
@@ -861,8 +906,9 @@ impl RegisterVm {
             async_promise_obj: promise_id as i64,
         })
         let susp_obj = try self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx)
-        try self.resume_async_frame(susp_obj, ScriptValue.undefined(), false, None)
-        return Ok(ScriptValue.from_object(promise_id))
+        let mut frame = self.build_suspended_frame(susp_obj, ScriptValue.undefined(), 0)
+        frame.async_entry = true
+        return Ok(frame)
     }
 
     fn resume_async_frame(self, susp_obj_id: u32, sent: ScriptValue, is_throw: bool, rejection: Option[ScriptError]) -> Result[void, ScriptError] {
@@ -873,30 +919,35 @@ impl RegisterVm {
             let _ = roots.pop()
             let _ = roots.pop()
         }
-        let obj = self.realm.objects.iter_get(susp_obj_id as i64)
+        let result = match self.resume_suspended_raw(susp_obj_id, sent, if is_throw { 2 } else { 0 }, rejection) {
+            Ok(signal) => FrameOutcome.Success(signal),
+            Err(err) => FrameOutcome.Failure(err),
+        }
+        let _ = try self.complete_async_frame(susp_obj_id, result)
+        return Ok(void)
+    }
+
+    fn complete_async_frame(self, susp_obj: u32, result: FrameOutcome) -> Result[ScriptValue, ScriptError] {
+        let obj = self.realm.objects.iter_get(susp_obj as i64)
         let sp = self.realm.suspended.iter_get(obj.exotic_idx as i64)
-        let promise_id = sp.async_promise_obj as u32
-        let step_res = self.resume_suspended_raw(susp_obj_id, sent, if is_throw { 2 } else { 0 }, rejection)
-        match step_res {
-            Ok(sig) => {
-                match sig {
-                    StepSignal.ReturnVal(v) => {
-                        try self.resolve_promise(promise_id, v)
-                    },
-                    StepSignal.Suspended(awaited_val) => {
-                        let wrapped_id = try self.wrap_into_promise(awaited_val)
-                        self.attach_promise_reaction(wrapped_id, ScriptValue.undefined(), ScriptValue.undefined(), -1, susp_obj_id as i64)
-                    },
-                }
+        let promise = sp.async_promise_obj as u32
+        let roots = self.realm.pinned_roots
+        roots.push(ScriptValue.from_object(susp_obj))
+        defer { let _ = roots.pop() }
+        match result {
+            FrameOutcome.Success(StepSignal.ReturnVal(value)) => {
+                try self.resolve_promise(promise, value)
             },
-            Err(err) => {
-                if err.is_fatal() {
-                    return Err(err)
-                }
-                try self.reject_promise_with_error(promise_id, err)
+            FrameOutcome.Success(StepSignal.Suspended(value)) => {
+                let wrapped = try self.wrap_into_promise(value)
+                self.attach_promise_reaction(wrapped, ScriptValue.undefined(), ScriptValue.undefined(), -1, susp_obj as i64)
+            },
+            FrameOutcome.Failure(err) => {
+                if err.is_fatal() { return Err(err) }
+                try self.reject_promise_with_error(promise, err)
             },
         }
-        return Ok(void)
+        return Ok(ScriptValue.from_object(promise))
     }
 
     pub fn wrap_into_promise(self, val: ScriptValue) -> Result[u32, ScriptError] {
@@ -947,6 +998,13 @@ impl RegisterVm {
 
     fn resume_suspended_raw(self, susp_obj_id: u32, sent: ScriptValue, mode: u8, rejection: Option[ScriptError]) -> Result[StepSignal, ScriptError] {
         let obj = self.realm.objects.iter_get(susp_obj_id as i64)
+        let sp = self.realm.suspended.iter_get(obj.exotic_idx as i64)
+        let frame = self.build_suspended_frame(susp_obj_id, sent, mode)
+        return self.exec_loop(frame, mode, sent, sp.dispose_work, rejection)
+    }
+
+    fn build_suspended_frame(self, susp_obj_id: u32, sent: ScriptValue, mode: u8) -> ExecFrame {
+        let obj = self.realm.objects.iter_get(susp_obj_id as i64)
         let mut sp = self.realm.suspended.iter_get(obj.exotic_idx as i64)
         let was_suspended = sp.status == SUSP_YIELD || sp.status == SUSP_AWAIT
         sp.status = SUSP_RUNNING
@@ -969,7 +1027,7 @@ impl RegisterVm {
             let _ = self.reg_stack.set(base + (prev_ins.a as i64), sent)
         }
 
-        let frame = ExecFrame {
+        return ExecFrame {
             mod_idx: sp.mod_idx,
             func_idx: sp.func_idx,
             base_reg: base,
@@ -981,29 +1039,8 @@ impl RegisterVm {
             dispose_stack: sp.dispose_stack.clone(),
             susp_obj: susp_obj_id as i64,
             return_instance: None,
-            call_destination: -1,
+            async_entry: false,
         }
-        let res = self.exec_loop(frame, mode, sent, sp.dispose_work, rejection)
-        match res {
-            Ok(sig) => {
-                match sig {
-                    StepSignal.ReturnVal(_) => {
-                        let mut finished = self.realm.suspended.iter_get(obj.exotic_idx as i64)
-                        finished.status = SUSP_DONE
-                        finished.dispose_work = None
-                        let _ = self.realm.suspended.set(obj.exotic_idx as i64, finished)
-                    },
-                    StepSignal.Suspended(_) => {},
-                }
-            },
-            Err(_) => {
-                let mut finished = self.realm.suspended.iter_get(obj.exotic_idx as i64)
-                finished.status = SUSP_DONE
-                finished.dispose_work = None
-                let _ = self.realm.suspended.set(obj.exotic_idx as i64, finished)
-            },
-        }
-        return res
     }
 
     fn run_sync_frame(self, mod_idx: u32, func_idx: u32, this_val: ScriptValue, args: Vec[ScriptValue], upvals: Vec[u32]) -> Result[ScriptValue, ScriptError] {
@@ -1011,13 +1048,9 @@ impl RegisterVm {
     }
 
     fn finish_call(self, call: CallStart) -> Result[ScriptValue, ScriptError] {
-        match call {
-            CallStart.Value(value) => { return Ok(value) },
-            CallStart.Frame(frame) => {
-                let signal = try self.exec_loop(frame, 0, ScriptValue.undefined(), None, None)
-                return Ok(RegisterVm.call_result(signal))
-            },
-        }
+        let boundary = self.continuations.len()
+        let action = self.start_call(call)
+        return Ok(RegisterVm.call_result(try self.drive(boundary, action)))
     }
 
     fn call_result(signal: StepSignal) -> ScriptValue {
@@ -1061,7 +1094,7 @@ impl RegisterVm {
             dispose_stack: Vec[DisposeEntry].new(),
             susp_obj: -1,
             return_instance: None,
-            call_destination: -1,
+            async_entry: false,
         })
     }
 
@@ -1515,6 +1548,27 @@ impl RegisterVm {
     fn finish_frame(self, frame: ExecFrame, result: FrameOutcome) -> FrameOutcome {
         let _ = self.realm.active_frames.pop()
         self.cleanup_frame_stack(frame.base_reg, frame)
+        return self.finish_frame_result(frame, result)
+    }
+
+    fn finish_frame_result(self, frame: ExecFrame, result: FrameOutcome) -> FrameOutcome {
+        if frame.susp_obj >= 0 {
+            if let FrameOutcome.Success(StepSignal.Suspended(_)) = result {
+                // The suspension handler already saved the frame.
+            } else {
+                let obj = self.realm.objects.iter_get(frame.susp_obj)
+                let mut finished = self.realm.suspended.iter_get(obj.exotic_idx as i64)
+                finished.status = SUSP_DONE
+                finished.dispose_work = None
+                let _ = self.realm.suspended.set(obj.exotic_idx as i64, finished)
+            }
+            if frame.async_entry {
+                return match self.complete_async_frame(frame.susp_obj as u32, result) {
+                    Ok(value) => FrameOutcome.Success(StepSignal.ReturnVal(value)),
+                    Err(err) => FrameOutcome.Failure(err),
+                }
+            }
+        }
         return match result {
             FrameOutcome.Success(StepSignal.ReturnVal(value)) => {
                 let returned = if value.is_object() { value } else { frame.return_instance orelse value }
@@ -1524,9 +1578,13 @@ impl RegisterVm {
         }
     }
 
-    fn exec_loop(self, mut frame: ExecFrame, resume_mode: u8, resume_val: ScriptValue, resumed_disposal: Option[DisposeWork], rejection: Option[ScriptError]) -> Result[StepSignal, ScriptError] {
-        try self.push_frame(frame)
-        let boundary = self.frames.len()
+    fn exec_loop(self, frame: ExecFrame, resume_mode: u8, resume_val: ScriptValue, resumed_disposal: Option[DisposeWork], rejection: Option[ScriptError]) -> Result[StepSignal, ScriptError] {
+        if let Err(err) = self.push_frame(frame) {
+            return match self.finish_frame_result(frame, FrameOutcome.Failure(err)) {
+                FrameOutcome.Success(signal) => Ok(signal),
+                FrameOutcome.Failure(fatal) => Err(fatal),
+            }
+        }
         let mut pending_err: Option[ScriptError] = None
         let mut disposal = resumed_disposal
         let resume_error: Option[ScriptError] = if resume_mode == 2 {
@@ -1545,57 +1603,125 @@ impl RegisterVm {
             disposal = Some(self.dispose_before_completion(frame, FrameCompletion.Return(resume_val)))
         }
 
+        return self.drive(self.continuations.len(), ExecutionAction.Run(frame, pending_err, disposal))
+    }
 
-        while true {
-            let step = self.step_frame(frame, pending_err, disposal)
-            disposal = None
-            let result = match step {
-                Ok(FrameStep.Invoke(mut caller, request)) => {
-                    frame = caller
-                    let args = request.args
-                    let started = if request.construct {
-                        self.prepare_construct(request.target, args, request.receiver)
-                    } else {
-                        self.prepare_call(request.target, request.receiver, args)
-                    }
-                    args.destroy()
-                    match started {
-                        Ok(CallStart.Frame(child)) => {
-                            match self.push_frame(child) {
-                                Ok(_) => {
-                                    caller.call_destination = request.destination
-                                    self.frames.push(caller)
-                                    frame = child
-                                    pending_err = None
-                                },
-                                Err(err) => { pending_err = Some(err) },
-                            }
-                        },
-                        Ok(CallStart.Value(value)) => {
-                            let _ = self.reg_stack.set(request.destination, value)
-                            pending_err = None
-                        },
-                        Err(err) => { pending_err = Some(err) },
-                    }
-                    continue
-                },
-                Ok(FrameStep.Complete(signal)) => FrameOutcome.Success(signal),
-                Err(err) => FrameOutcome.Failure(err),
-            }
-            let finished = self.finish_frame(frame, result)
-            if self.frames.len() == boundary {
-                return match finished {
-                    FrameOutcome.Success(signal) => Ok(signal),
-                    FrameOutcome.Failure(err) => Err(err),
+    fn callback_action(callback: NativeCallback) -> ExecutionAction {
+        return ExecutionAction.Invoke(FrameCall {
+            target: callback.callee, receiver: callback.receiver, args: callback.args,
+            destination: -1, construct: false,
+        })
+    }
+
+    fn start_call(self, start: CallStart) -> ExecutionAction {
+        return match start {
+            CallStart.Value(value) => ExecutionAction.Finish(FrameOutcome.Success(StepSignal.ReturnVal(value))),
+            CallStart.Frame(frame) => ExecutionAction.Enter(frame),
+            CallStart.Native(callback, continuation) => {
+                let roots = self.realm.pinned_roots
+                let base = roots.len()
+                continuation.pin(roots)
+                self.continuations.push(CallContinuation.Native(continuation, base))
+                RegisterVm.callback_action(callback)
+            },
+        }
+    }
+
+    fn invoke(self, request: FrameCall) -> ExecutionAction {
+        let args = request.args
+        defer args.destroy()
+        let started = if request.construct {
+            self.prepare_construct(request.target, args, request.receiver)
+        } else {
+            self.prepare_call(request.target, request.receiver, args)
+        }
+        return match started {
+            Ok(start) => self.start_call(start),
+            Err(err) => ExecutionAction.Finish(FrameOutcome.Failure(err)),
+        }
+    }
+
+    fn resume_native(self, continuation: dyn NativeContinuation, base: i64, outcome: FrameOutcome) -> ExecutionAction {
+        let roots = self.realm.pinned_roots
+        let result = match outcome {
+            FrameOutcome.Success(signal) => NativeCallbackResult.Value(RegisterVm.call_result(signal)),
+            FrameOutcome.Failure(err) => NativeCallbackResult.Error(err),
+        }
+        let root = match result {
+            NativeCallbackResult.Value(value) => value,
+            NativeCallbackResult.Error(err) => {
+                if err.is_fatal() {
+                    continuation.destroy()
+                    while roots.len() > base { let _ = roots.pop() }
+                    return ExecutionAction.Finish(FrameOutcome.Failure(err))
                 }
-            }
-            frame = self.frames.pop() orelse { return Err(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing caller frame")) }
-            pending_err = match finished {
-                FrameOutcome.Success(signal) => {
-                    let _ = self.reg_stack.set(frame.call_destination, RegisterVm.call_result(signal))
-                    None
+                err.thrown
+            },
+        }
+        roots.push(root)
+        let step = continuation.resume(self, result)
+        let _ = roots.pop()
+        let finished = match step {
+            Ok(NativeStep.Call(callback)) => {
+                self.continuations.push(CallContinuation.Native(continuation, base))
+                return RegisterVm.callback_action(callback)
+            },
+            Ok(NativeStep.Done(value)) => FrameOutcome.Success(StepSignal.ReturnVal(value)),
+            Err(err) => FrameOutcome.Failure(err),
+        }
+        continuation.destroy()
+        while roots.len() > base { let _ = roots.pop() }
+        return ExecutionAction.Finish(finished)
+    }
+
+    fn drive_script(self, frame: ExecFrame, error: Option[ScriptError], disposal: Option[DisposeWork]) -> ExecutionAction {
+        return match self.step_frame(frame, error, disposal) {
+            Ok(FrameStep.Invoke(caller, request)) => {
+                self.frames.push(caller)
+                self.continuations.push(CallContinuation.Script(request.destination))
+                ExecutionAction.Invoke(request)
+            },
+            Ok(FrameStep.Complete(signal)) => ExecutionAction.Finish(self.finish_frame(frame, FrameOutcome.Success(signal))),
+            Err(err) => ExecutionAction.Finish(self.finish_frame(frame, FrameOutcome.Failure(err))),
+        }
+    }
+
+    fn resume_caller(self, destination: i64, result: FrameOutcome) -> ExecutionAction {
+        let frame = self.frames.pop() orelse {
+            return ExecutionAction.Finish(FrameOutcome.Failure(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing caller frame")))
+        }
+        return match result {
+            FrameOutcome.Success(signal) => {
+                let _ = self.reg_stack.set(destination, RegisterVm.call_result(signal))
+                ExecutionAction.Run(frame, None, None)
+            },
+            FrameOutcome.Failure(err) => ExecutionAction.Run(frame, Some(err), None),
+        }
+    }
+
+    fn drive(self, boundary: i64, initial: ExecutionAction) -> Result[StepSignal, ScriptError] {
+        let mut action = initial
+        while true {
+            action = match action {
+                ExecutionAction.Enter(frame) => match self.push_frame(frame) {
+                    Ok(_) => ExecutionAction.Run(frame, None, None),
+                    Err(err) => ExecutionAction.Finish(self.finish_frame_result(frame, FrameOutcome.Failure(err))),
                 },
-                FrameOutcome.Failure(err) => Some(err),
+                ExecutionAction.Run(frame, error, disposal) => self.drive_script(frame, error, disposal),
+                ExecutionAction.Invoke(request) => self.invoke(request),
+                ExecutionAction.Finish(result) => {
+                    if self.continuations.len() == boundary {
+                        return match result {
+                            FrameOutcome.Success(signal) => Ok(signal),
+                            FrameOutcome.Failure(err) => Err(err),
+                        }
+                    }
+                    match self.continuations.pop() {
+                        Some(CallContinuation.Script(destination)) => self.resume_caller(destination, result),
+                        Some(CallContinuation.Native(continuation, base)) => self.resume_native(continuation, base, result),
+                        None => { return Err(ScriptError.runtime(ScriptErrKind.HostError, "InternalError", "Missing VM continuation")) },
+                    }
+                },
             }
         }
         return Ok(StepSignal.ReturnVal(ScriptValue.undefined()))

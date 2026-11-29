@@ -47,6 +47,37 @@ pub struct IterStepResult {
     pub done: bool,
 }
 
+// A native builtin can leave a continuation on the VM stack while it calls
+// guest code. The continuation owns its state until it completes or unwinds.
+pub struct NativeCallback {
+    pub callee: ScriptValue,
+    pub receiver: ScriptValue,
+    pub args: Vec[ScriptValue],
+}
+
+pub enum NativeCallbackResult {
+    Value(ScriptValue),
+    Error(ScriptError),
+}
+
+pub enum NativeStep {
+    Done(ScriptValue),
+    Call(NativeCallback),
+}
+
+pub trait NativeContinuation {
+    pub fn pin(self, roots: Vec[ScriptValue]) -> void
+    pub fn resume(self, vm: RegisterVm, result: NativeCallbackResult) -> Result[NativeStep, ScriptError]
+    pub fn destroy(self) -> void
+}
+
+pub enum NativeStart {
+    Done(ScriptValue),
+    Call(NativeCallback, dyn NativeContinuation),
+}
+
+pub type NativeCallHook = fn(RegisterVm, NativeFnCell, ScriptValue, Vec[ScriptValue], bool) -> Result[Option[NativeStart], ScriptError]
+
 // Pluggable language semantics hook invoked by RegisterVm on polymorphic / slow-path ops.
 pub trait LangSemantics {
     pub fn lang_name(self) -> String
