@@ -662,6 +662,14 @@ function loadCorpus(target) {
     if (!fs.existsSync(file)) {
       fail(`missing corpus input: ${file}`);
     }
+    const minBudgetSteps = entry.minBudgetSteps ?? 0;
+    if (
+      !Number.isSafeInteger(minBudgetSteps) ||
+      minBudgetSteps < 0 ||
+      minBudgetSteps > HARD_LIMITS.budgetSteps
+    ) {
+      fail(`invalid corpus minBudgetSteps for ${target}[${index}]`);
+    }
     return {
       id: `${target}/corpus/${entry.file}`,
       target,
@@ -669,6 +677,7 @@ function loadCorpus(target) {
       origin: `corpus:${entry.file}`,
       expected: entry.expected,
       expectedCode: typeof entry.code === "string" ? entry.code : null,
+      minBudgetSteps,
       iteration: -1,
       seedText: "",
     };
@@ -682,7 +691,10 @@ function generateCases(target, options) {
     fail(`corpus for ${target} needs at least one accepted control`);
   }
   const baselines = accepted.map((entry) => entry.data);
-  const cases = [...corpus];
+  const cases = corpus.map((entry) => {
+    if (options.budgetSteps >= entry.minBudgetSteps) return entry;
+    return { ...entry, expected: null, expectedCode: null };
+  });
   for (let iteration = 0; iteration < options.iterations; iteration += 1) {
     const rng = makeRng(options.seed ^ (BigInt(iteration + 1) << 32n));
     const impl = TARGET_IMPL[target];
