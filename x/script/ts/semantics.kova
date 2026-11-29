@@ -2249,7 +2249,7 @@ fn exec_string_growth_builtin(vm: RegisterVm, bid: i64, this_val: ScriptValue, a
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
         try vm.realm.reserve_string_bytes(result_bytes)
-        try vm.realm.charge_work(1 + full_cycles + result_bytes / 16)
+        try vm.realm.charge_work(1 + result_bytes / 16)
         let scratch = vm.realm.create_string_scratch()
         defer scratch.destroy()
         let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }

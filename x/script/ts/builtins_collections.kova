@@ -5,7 +5,7 @@ package x.script.ts
 import builtins_ids
 import x.script.{
     ATOM_DONE, ATOM_LENGTH, ATOM_NEXT, ATOM_RAW_JSON, ATOM_RETURN, ATOM_SOURCE, ATOM_VALUE,
-    CNT_PROTO_ARRAYBUFFER, CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
+    CNT_MAX_DEPTH, CNT_PROTO_ARRAYBUFFER, CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
     CNT_PROTO_OBJECT, CNT_PROTO_REGEXP, CNT_PROTO_SET, CNT_PROTO_UINT8ARRAY,
     CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
     EXOTIC_ARRAY, EXOTIC_ARRAY_BUFFER, EXOTIC_CLOSURE, EXOTIC_NATIVE_FN, EXOTIC_ITERATOR, EXOTIC_MAP, EXOTIC_RAW_JSON, EXOTIC_REGEXP, EXOTIC_TYPED_ARRAY,
@@ -1125,8 +1125,13 @@ fn parse_json_key(st: JsonParseState) -> Result[u32, ScriptError] {
 fn parse_json_node(vm: RegisterVm, st: JsonParseState) -> Result[JsonParsedNode, ScriptError] {
     let parents = Vec[JsonParseFrame].with_capacity(16)
     defer parents.destroy()
+    let call_limit = st.realm.counter(CNT_MAX_DEPTH)
+    let nesting_limit = if call_limit > 128 { call_limit } else { 128 }
     while true {
         try st.realm.charge_work(1)
+        if parents.len() > nesting_limit {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "JSON nesting limit exceeded"))
+        }
         try st.skip_ws()
         let ch = st.at(st.cur())
         let mut node = JsonParsedNode { val: ScriptValue.undefined(), start: 0, end: 0 }

@@ -546,6 +546,7 @@ impl Realm {
     }
 
     pub fn check_buffer_growth(self, added: i64) -> Result[void, ScriptError] {
+        try self.reserve_arena_bytes(added)
         if added > self.counter(CNT_MAX_TOTAL_BUFFER_BYTES) - self.counter(CNT_BUFFER_BYTES) {
             return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "total ArrayBuffer byte limit exceeded"))
         }
