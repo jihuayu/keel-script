@@ -361,6 +361,9 @@ fn start_promise_callback(vm: RegisterVm, bid: i64, aux: ScriptValue, args: Vec[
 
 pub fn ts_native_continuation(vm: RegisterVm, nf: NativeFnCell, recv: ScriptValue, args: Vec[ScriptValue], construct: bool) -> Result[Option[NativeStart], ScriptError] {
     let bid = nf.builtin_id
+    if !construct && is_string_growth_builtin(bid) {
+        return Ok(Some(NativeStart.Done(try exec_string_growth_builtin(vm, bid, recv, args))))
+    }
     if !construct && bid >= BI_JSON_PARSE && bid <= BI_JSON_RAW_JSON {
         return Ok(Some(try prepare_json_builtin(vm, bid, args)))
     }

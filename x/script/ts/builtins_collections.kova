@@ -1481,7 +1481,7 @@ fn reserve_json_write(vm: RegisterVm, buf: i64, extra: i64) -> Result[void, Scri
     return vm.realm.reserve_string_bytes(unsafe { kovar_buf_byte_len(buf) } + extra)
 }
 
-fn push_json_text(vm: RegisterVm, buf: i64, text: String) -> Result[void, ScriptError] {
+fn append_bounded_string(vm: RegisterVm, buf: i64, text: String) -> Result[void, ScriptError] {
     let bytes = unsafe { kovar_str_byte_len(text) }
     try reserve_json_write(vm, buf, bytes)
     try vm.realm.charge_work(1 + bytes / 16)
@@ -1635,7 +1635,7 @@ impl JsonStringify {
         let omit = json_omits(vm, value)
         if let Some(_) = frame.elements {
             self.writer.stack.push(frame)
-            if omit { return push_json_text(vm, self.writer.buf, "null") }
+            if omit { return append_bounded_string(vm, self.writer.buf, "null") }
             return self.writer.write_value(vm, value)
         }
         if omit {
@@ -1731,11 +1731,11 @@ impl NativeContinuation for JsonStringify {
 
 impl JsonWriter {
     fn write_value(self, vm: RegisterVm, value: ScriptValue) -> Result[void, ScriptError] {
-        if value.is_null() { return push_json_text(vm, self.buf, "null") }
-        if value.is_bool() { return push_json_text(vm, self.buf, if value.payload != 0 { "true" } else { "false" }) }
+        if value.is_null() { return append_bounded_string(vm, self.buf, "null") }
+        if value.is_bool() { return append_bounded_string(vm, self.buf, if value.payload != 0 { "true" } else { "false" }) }
         if value.is_number() {
             let n = value.as_f64()
-            return push_json_text(vm, self.buf, if is_nan(n) || is_inf(n) { "null" } else { format_ts_number(n) })
+            return append_bounded_string(vm, self.buf, if is_nan(n) || is_inf(n) { "null" } else { format_ts_number(n) })
         }
         if value.is_string() {
             return push_json_escaped_str(vm, self.buf, vm.realm.atoms.resolve(value.atom_id()))
@@ -1743,11 +1743,11 @@ impl JsonWriter {
         if value.is_bigint() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Do not know how to serialize a BigInt (use JSON.rawJSON)"))
         }
-        if !value.is_object() { return push_json_text(vm, self.buf, "null") }
+        if !value.is_object() { return append_bounded_string(vm, self.buf, "null") }
         let id = value.obj_id()
         let obj = vm.realm.objects.iter_get(id as i64)
         if obj.exotic_kind == EXOTIC_RAW_JSON {
-            return push_json_text(vm, self.buf, vm.realm.raw_jsons.iter_get(obj.exotic_idx as i64))
+            return append_bounded_string(vm, self.buf, vm.realm.raw_jsons.iter_get(obj.exotic_idx as i64))
         }
         if !self.ancestors.insert(id) {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot serialize a cyclic JSON value"))

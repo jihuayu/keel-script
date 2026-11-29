@@ -38,7 +38,7 @@ import x.script.{
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
     byte_at_known, is_symbol_prop_key, parse_array_index, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
-    utf16_prefix_byte_len, utf16_slice, utf16_to_well_formed,
+    utf16_prefix_byte_len, utf16_slice, utf16_to_well_formed, utf8_next,
 }
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
@@ -1212,15 +1212,17 @@ fn construct_error_builtin(vm: RegisterVm, builtin_id: i64, args: Vec[ScriptValu
 fn array_join_helper(vm: RegisterVm, arr_oid: u32, sep: String) -> Result[String, ScriptError] {
     let elems = vm.realm.objects.iter_get(arr_oid as i64).elements.clone()
     defer elems.destroy()
-    let buf = unsafe { kovar_buf_new() }
-    defer { unsafe { kovar_buf_free(buf) } }
+    let scratch = vm.realm.create_string_scratch()
+    defer scratch.destroy()
+    let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
     let mut i = 0
     while i < elems.len() {
-        if i > 0 { unsafe { kovar_buf_push_str(buf, sep) } }
+        try vm.realm.charge_work(1)
+        if i > 0 { try append_bounded_string(vm, buf, sep) }
         let v = elems.iter_get(i)
         if !v.is_nullish() {
             let s = try vm.lang.to_string_val(vm, v)
-            unsafe { kovar_buf_push_str(buf, s) }
+            try append_bounded_string(vm, buf, s)
         }
         i += 1
     }
@@ -2030,21 +2032,25 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let tmpl = arg_at(args, 0)
         let raw_arr = try vm.get_prop_fast_or_slow(tmpl, ATOM_RAW, -1)
         let rlen = (try js_to_number(vm, try vm.get_prop_fast_or_slow(raw_arr, ATOM_LENGTH, -1))) as i64
-        let buf = unsafe { kovar_buf_new() }
-        defer { unsafe { kovar_buf_free(buf) } }
+        let scratch = vm.realm.create_string_scratch()
+        defer scratch.destroy()
+        let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
         let mut i: i64 = 0
         while i < rlen {
             let seg = try sem.to_string_val(vm, try sem.get_elem(vm, raw_arr, ScriptValue.from_i64(i)))
-            unsafe { kovar_buf_push_str(buf, seg) }
+            try append_bounded_string(vm, buf, seg)
             if i + 1 < rlen && i + 1 < args.len() {
                 let sub = try sem.to_string_val(vm, args.iter_get(i + 1))
-                unsafe { kovar_buf_push_str(buf, sub) }
+                try append_bounded_string(vm, buf, sub)
             }
             i += 1
         }
         return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
     }
 
+    if is_string_growth_builtin(bid) {
+        return exec_string_growth_builtin(vm, bid, this_val, args)
+    }
     let s = try sem.to_string_val(vm, this_val)
     let sid = vm.realm.atoms.intern(s)
     let asc = vm.realm.atoms.is_ascii(sid)
@@ -2125,76 +2131,6 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
     if bid == BI_STR_TRIM_END { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(trim_end(s)))) }
     if bid == BI_STR_TO_LOWER { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(to_lower(s)))) }
     if bid == BI_STR_TO_UPPER { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(to_upper(s)))) }
-    if bid == BI_STR_REPEAT {
-        let count_number = try js_to_number(vm, arg_at(args, 0))
-        if is_inf(count_number) {
-            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
-        }
-        let count_integer = if is_nan(count_number) {
-            0.0
-        } else if count_number < 0.0 {
-            unsafe { ceil(count_number) }
-        } else {
-            unsafe { floor(count_number) }
-        }
-        if count_integer < 0.0 {
-            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
-        }
-        let s_bytes = unsafe { kovar_str_byte_len(s) }
-        if count_integer == 0.0 || s_bytes == 0 { return Ok(ScriptValue.from_atom(ATOM_EMPTY)) }
-        if count_integer > 9007199254740991.0 {
-            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
-        }
-        let cnt = count_integer as i64
-        let result_bytes = s_bytes.checked_mul(cnt) orelse {
-            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
-        }
-        try vm.realm.reserve_string_bytes(result_bytes)
-        try vm.realm.charge_work(cnt + result_bytes / 16)
-        let buf = unsafe { kovar_buf_new() }
-        defer { unsafe { kovar_buf_free(buf) } }
-        let mut i = 0
-        while i < cnt {
-            if (i & 255) == 0 { try vm.realm.poll_interrupt() }
-            unsafe { kovar_buf_push_str(buf, s) }
-            i += 1
-        }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
-    }
-    if bid == BI_STR_PAD_START || bid == BI_STR_PAD_END {
-        let target_len = (try js_to_number(vm, arg_at(args, 0))) as i64
-        if target_len <= ulen { return Ok(ScriptValue.from_atom(sid)) }
-        let pad_s = if arg_at(args, 1).is_undefined() { " " } else { try sem.to_string_val(vm, arg_at(args, 1)) }
-        let pad_asc = vm.realm.atoms.is_ascii(vm.realm.atoms.intern(pad_s))
-        let pad_ul = utf16_len(pad_s, pad_asc)
-        if pad_ul == 0 { return Ok(ScriptValue.from_atom(sid)) }
-        let needed = target_len - ulen
-        let full_cycles = needed / pad_ul
-        let remainder_units = needed % pad_ul
-        let full_bytes = (unsafe { kovar_str_byte_len(pad_s) }).checked_mul(full_cycles) orelse {
-            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
-        }
-        let fill_bytes = full_bytes.checked_add(utf16_prefix_byte_len(pad_s, pad_asc, remainder_units)) orelse {
-            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
-        }
-        let result_bytes = fill_bytes.checked_add(unsafe { kovar_str_byte_len(s) }) orelse {
-            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
-        }
-        try vm.realm.reserve_string_bytes(result_bytes)
-        try vm.realm.charge_work(1 + result_bytes / 16)
-        let buf = unsafe { kovar_buf_new() }
-        defer { unsafe { kovar_buf_free(buf) } }
-        if bid == BI_STR_PAD_END { unsafe { kovar_buf_push_str(buf, s) } }
-        let mut cycle = 0
-        while cycle < full_cycles {
-            if (cycle & 255) == 0 { try vm.realm.poll_interrupt() }
-            unsafe { kovar_buf_push_str(buf, pad_s) }
-            cycle += 1
-        }
-        push_utf16_prefix(buf, pad_s, pad_asc, remainder_units)
-        if bid == BI_STR_PAD_START { unsafe { kovar_buf_push_str(buf, s) } }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
-    }
     if bid == BI_STR_SPLIT {
         let out_id = try vm.realm.alloc_array(4)
         if arg_at(args, 0).is_undefined() {
@@ -2232,11 +2168,6 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         vm.realm.update_object(out_id, o)
         return Ok(ScriptValue.from_object(out_id))
     }
-    if bid == BI_STR_REPLACE || bid == BI_STR_REPLACE_ALL {
-        let search = try sem.to_string_val(vm, arg_at(args, 0))
-        let rep = try sem.to_string_val(vm, arg_at(args, 1))
-        return replace_string(vm, sid, s, search, rep, bid == BI_STR_REPLACE_ALL)
-    }
     if bid == BI_STR_MATCH {
         let a0 = arg_at(args, 0)
         if a0.is_object() && vm.realm.objects.iter_get(a0.obj_id() as i64).exotic_kind == EXOTIC_REGEXP {
@@ -2250,6 +2181,114 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
     return Ok(ScriptValue.undefined())
 }
 
+fn is_string_growth_builtin(bid: i64) -> bool {
+    return bid == BI_STR_REPEAT || bid == BI_STR_PAD_START || bid == BI_STR_PAD_END ||
+        bid == BI_STR_REPLACE || bid == BI_STR_REPLACE_ALL
+}
+
+fn metered_utf16_len(vm: RegisterVm, text: String, ascii: bool) -> Result[i64, ScriptError] {
+    let bytes = unsafe { kovar_str_byte_len(text) }
+    if ascii { return Ok(bytes) }
+    try vm.realm.charge_work(1 + bytes / 16)
+    let mut i = 0
+    let mut check_at = 0
+    let mut units = 0
+    while i < bytes {
+        if i >= check_at {
+            try vm.realm.poll_interrupt()
+            check_at = i + 512
+        }
+        let scalar = utf8_next(text, i, bytes)
+        units += if scalar.code > 0xffff { 2 } else { 1 }
+        i += scalar.width
+    }
+    return Ok(units)
+}
+
+fn exec_string_growth_builtin(vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let s = try vm.lang.to_string_val(vm, this_val)
+    let sid = if this_val.is_string() { this_val.atom_id() } else { vm.realm.atoms.intern(s) }
+    if bid == BI_STR_REPEAT {
+        let count_number = try js_to_number(vm, arg_at(args, 0))
+        if is_inf(count_number) {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
+        }
+        let count_integer = if is_nan(count_number) {
+            0.0
+        } else if count_number < 0.0 {
+            unsafe { ceil(count_number) }
+        } else {
+            unsafe { floor(count_number) }
+        }
+        if count_integer < 0.0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
+        }
+        let s_bytes = unsafe { kovar_str_byte_len(s) }
+        if count_integer == 0.0 || s_bytes == 0 { return Ok(ScriptValue.from_atom(ATOM_EMPTY)) }
+        if count_integer > 9007199254740991.0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid count value in String.prototype.repeat"))
+        }
+        let cnt = count_integer as i64
+        let result_bytes = s_bytes.checked_mul(cnt) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
+        }
+        try vm.realm.reserve_string_bytes(result_bytes)
+        try vm.realm.charge_work(cnt + result_bytes / 16)
+        let scratch = vm.realm.create_string_scratch()
+        defer scratch.destroy()
+        let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
+        let mut i = 0
+        while i < cnt {
+            if (i & 255) == 0 { try vm.realm.poll_interrupt() }
+            unsafe { kovar_buf_push_str(buf, s) }
+            i += 1
+        }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
+    }
+    if bid == BI_STR_PAD_START || bid == BI_STR_PAD_END {
+        let ulen = try metered_utf16_len(vm, s, vm.realm.atoms.is_ascii(sid))
+        let target_len = (try js_to_number(vm, arg_at(args, 0))) as i64
+        if target_len <= ulen { return Ok(ScriptValue.from_atom(sid)) }
+        let pad_s = if arg_at(args, 1).is_undefined() { " " } else { try vm.lang.to_string_val(vm, arg_at(args, 1)) }
+        let pad_asc = vm.realm.atoms.is_ascii(vm.realm.atoms.intern(pad_s))
+        let pad_ul = try metered_utf16_len(vm, pad_s, pad_asc)
+        if pad_ul == 0 { return Ok(ScriptValue.from_atom(sid)) }
+        let needed = target_len - ulen
+        let full_cycles = needed / pad_ul
+        let remainder_units = needed % pad_ul
+        let full_bytes = (unsafe { kovar_str_byte_len(pad_s) }).checked_mul(full_cycles) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
+        }
+        let fill_bytes = full_bytes.checked_add(utf16_prefix_byte_len(pad_s, pad_asc, remainder_units)) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
+        }
+        let result_bytes = fill_bytes.checked_add(unsafe { kovar_str_byte_len(s) }) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
+        }
+        try vm.realm.reserve_string_bytes(result_bytes)
+        try vm.realm.charge_work(1 + full_cycles + result_bytes / 16)
+        let scratch = vm.realm.create_string_scratch()
+        defer scratch.destroy()
+        let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
+        if bid == BI_STR_PAD_END { unsafe { kovar_buf_push_str(buf, s) } }
+        let mut cycle = 0
+        while cycle < full_cycles {
+            if (cycle & 255) == 0 { try vm.realm.poll_interrupt() }
+            unsafe { kovar_buf_push_str(buf, pad_s) }
+            cycle += 1
+        }
+        push_utf16_prefix(buf, pad_s, pad_asc, remainder_units)
+        if bid == BI_STR_PAD_START { unsafe { kovar_buf_push_str(buf, s) } }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
+    }
+    if bid == BI_STR_REPLACE || bid == BI_STR_REPLACE_ALL {
+        let search = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        let rep = try vm.lang.to_string_val(vm, arg_at(args, 1))
+        return replace_string(vm, sid, s, search, rep, bid == BI_STR_REPLACE_ALL)
+    }
+    return Ok(ScriptValue.undefined())
+}
+
 fn replace_string(vm: RegisterVm, sid: u32, text: String, needle: String, replacement: String, all: bool) -> Result[ScriptValue, ScriptError] {
     let length = unsafe { kovar_str_byte_len(text) }
     let width = unsafe { kovar_str_byte_len(needle) }
@@ -2259,8 +2298,9 @@ fn replace_string(vm: RegisterVm, sid: u32, text: String, needle: String, replac
         try vm.realm.charge_work(1 + length + replacement_bytes)
         return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(replacement ++ text)))
     }
-    let buf = unsafe { kovar_buf_new() }
-    defer { unsafe { kovar_buf_free(buf) } }
+    let scratch = vm.realm.create_string_scratch()
+    defer scratch.destroy()
+    let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
     let mut copied = 0
     let mut output_bytes = 0
     let mut offset = 0
@@ -2273,14 +2313,14 @@ fn replace_string(vm: RegisterVm, sid: u32, text: String, needle: String, replac
                 try vm.realm.charge_work(scan_work)
                 scan_work = 0
             }
-            if unsafe { kovar_str_byte_at(text, offset + index) != kovar_str_byte_at(needle, index) } { break }
+            if byte_at_known(text, length, offset + index) != byte_at_known(needle, width, index) { break }
             index += 1
         }
         if index == width {
             output_bytes += offset - copied + replacement_bytes
             try vm.realm.reserve_string_bytes(output_bytes)
             try vm.realm.charge_work(offset - copied + replacement_bytes)
-            try push_replacement_slice(vm, buf, text, copied, offset)
+            try push_replacement_slice(vm, buf, text, length, copied, offset)
             unsafe { kovar_buf_push_str(buf, replacement) }
             copied = offset + width
             offset = copied
@@ -2293,15 +2333,15 @@ fn replace_string(vm: RegisterVm, sid: u32, text: String, needle: String, replac
     if copied == 0 { return Ok(ScriptValue.from_atom(sid)) }
     try vm.realm.reserve_string_bytes(output_bytes + length - copied)
     try vm.realm.charge_work(length - copied)
-    try push_replacement_slice(vm, buf, text, copied, length)
+    try push_replacement_slice(vm, buf, text, length, copied, length)
     return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
 }
 
-fn push_replacement_slice(vm: RegisterVm, buf: i64, text: String, start: i64, end: i64) -> Result[void, ScriptError] {
+fn push_replacement_slice(vm: RegisterVm, buf: i64, text: String, length: i64, start: i64, end: i64) -> Result[void, ScriptError] {
     let mut index = start
     while index < end {
         if (index & 1023) == 0 { try vm.realm.poll_interrupt() }
-        unsafe { kovar_buf_push_byte(buf, kovar_str_byte_at(text, index)) }
+        unsafe { kovar_buf_push_byte(buf, byte_at_known(text, length, index)) }
         index += 1
     }
     return Ok(void)
@@ -3053,14 +3093,14 @@ fn exec_regexp_value(vm: RegisterVm, builtin: i64, recv: ScriptValue, regex: Reg
         let number = try js_to_number(vm, try vm.get_prop_fast_or_slow(recv, last_index, -1))
         if is_nan(number) || number <= 0.0 { 0 }
         else if number > 9007199254740991.0 { -1 }
-        else { regexp_input_offset(text, number as i64, regexp_is_unicode(regex.flags)) }
+        else { try regexp_input_offset(vm, text, number as i64, regexp_is_unicode(regex.flags)) }
     } else { 0 }
     let groups = Vec[CaptureSpan].new()
     defer groups.destroy()
     if from >= 0 {
         if let Some(m) = try exec_regexp_match_first(vm, regex.pattern, regex.flags, text, from, sticky, groups) {
             if stateful {
-                let end = regexp_index(text, m.end)
+                let end = try regexp_index(vm, text, m.end)
                 try vm.set_prop_fast_or_slow(recv, last_index, ScriptValue.from_i64(end), -1)
             }
             if builtin == BI_REGEXP_TEST { return Ok(ScriptValue.from_bool(true)) }
@@ -3083,7 +3123,7 @@ fn regexp_result_array(vm: RegisterVm, found: RegExpMatch, text: String) -> Resu
         elements.push(value)
         i += 1
     }
-    let index = regexp_index(text, found.start)
+    let index = try regexp_index(vm, text, found.start)
     try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("index"), ScriptValue.from_i64(index), PROP_DEFAULT)
     try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("input"), ScriptValue.from_atom(vm.realm.atoms.intern(text)), PROP_DEFAULT)
     try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("groups"), ScriptValue.undefined(), PROP_DEFAULT)

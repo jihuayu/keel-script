@@ -4,7 +4,7 @@ package x.script.ts
 
 import builtins_collections
 import regexp_case
-import x.script.{RegisterVm, ScriptErrKind, ScriptError, Utf8Step, byte_slice_raw, check_is_ascii, push_utf8_codepoint, utf16_len, utf8_next}
+import x.script.{Realm, RegisterVm, ScriptErrKind, ScriptError, Utf8Step, byte_at_known, byte_slice_raw, check_is_ascii, push_utf8_codepoint, utf16_len, utf8_next}
 import std.collections.{Vec}
 import std.internal.rt.{kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_str_byte_at, kovar_str_byte_len}
 import std.mem.{ArenaMgr}
@@ -549,22 +549,24 @@ fn in_regex_range(code: i64, low: i64, high: i64, cases: RegexCase) -> bool {
 }
 
 impl TaggedRegex {
-    fn accepts(self, state: i64, scalar: i64, cases: RegexCase) -> bool {
+    fn accepts(self, realm: Realm, state: i64, scalar: i64, cases: RegexCase) -> Result[bool, ScriptError] {
         let op = self.code.iter_get(state * 3)
         let operand = self.code.iter_get(state * 3 + 1)
-        if op == RX_OP_LITERAL { return in_regex_range(scalar, operand, operand, cases) }
-        if op == RX_OP_ANY { return self.dot_all || !line_terminator(scalar) }
-        if op != RX_OP_CLASS && op != RX_OP_NOT_CLASS { return false }
+        if op == RX_OP_LITERAL { return Ok(in_regex_range(scalar, operand, operand, cases)) }
+        if op == RX_OP_ANY { return Ok(self.dot_all || !line_terminator(scalar)) }
+        if op != RX_OP_CLASS && op != RX_OP_NOT_CLASS { return Ok(false) }
         let mut index = operand
+        try realm.charge_work(1 + (state - operand) / 16)
         while index < state {
+            if (index & 255) == 0 { try realm.poll_interrupt() }
             let low = self.code.iter_get(index * 3 + 1)
             let high = self.code.iter_get(index * 3 + 2)
             if in_regex_range(scalar, low, high, cases) {
-                return op == RX_OP_CLASS
+                return Ok(op == RX_OP_CLASS)
             }
             index += 1
         }
-        return op == RX_OP_NOT_CLASS
+        return Ok(op == RX_OP_NOT_CLASS)
     }
 }
 
@@ -587,25 +589,47 @@ fn match_character(text: String, offset: i64, length: i64, unicode: bool) -> Mat
     return MatchCharacter { code: scalar.code, next_offset: next }
 }
 
-pub fn regexp_input_offset(text: String, index: i64, unicode: bool) -> i64 {
+pub fn regexp_input_offset(vm: RegisterVm, text: String, index: i64, unicode: bool) -> Result[i64, ScriptError] {
     let length = unsafe { kovar_str_byte_len(text) }
+    if index > length { return Ok(-1) }
+    try vm.realm.charge_work(1 + index / 16)
     let mut byte = 0
     let mut units = 0
+    let mut check_at = 0
     while byte < length && units < index {
+        if byte >= check_at {
+            try vm.realm.poll_interrupt()
+            check_at = byte + 512
+        }
         let scalar = regexp_code_point(text, byte, length, unicode)
         if scalar.code > 0xffff {
-            if units + 1 == index { return (byte << 1) + (if unicode { 0 } else { 1 }) }
+            if units + 1 == index { return Ok((byte << 1) + (if unicode { 0 } else { 1 })) }
             units += 2
         } else {
             units += 1
         }
         byte += scalar.width
     }
-    return if units == index { byte << 1 } else { -1 }
+    return Ok(if units == index { byte << 1 } else { -1 })
 }
 
-pub fn regexp_index(text: String, offset: i64) -> i64 {
-    return utf16_len(byte_slice_raw(text, 0, offset >> 1), false) + (offset & 1)
+pub fn regexp_index(vm: RegisterVm, text: String, offset: i64) -> Result[i64, ScriptError] {
+    let end = offset >> 1
+    let length = unsafe { kovar_str_byte_len(text) }
+    try vm.realm.charge_work(1 + end / 16)
+    let mut byte = 0
+    let mut units = 0
+    let mut check_at = 0
+    while byte < end {
+        if byte >= check_at {
+            try vm.realm.poll_interrupt()
+            check_at = byte + 512
+        }
+        let scalar = utf8_next(text, byte, length)
+        units += if scalar.code > 0xffff { 2 } else { 1 }
+        byte += scalar.width
+    }
+    return Ok(units + (offset & 1))
 }
 
 pub fn advance_regexp_offset(text: String, offset: i64, unicode: bool) -> i64 {
@@ -649,7 +673,7 @@ fn position_at(text: String, offset: i64, length: i64, multiline: bool, code: i6
     if multiline {
         if !can_begin && (offset & 1) == 0 {
             let mut prev = (offset >> 1) - 1
-            while prev > 0 && (unsafe { kovar_str_byte_at(text, prev) } & 192) == 128 { prev -= 1 }
+            while prev > 0 && (byte_at_known(text, length, prev) & 192) == 128 { prev -= 1 }
             can_begin = line_terminator(utf8_next(text, prev, length).code)
         }
         if !can_end { can_end = line_terminator(code) }
@@ -672,18 +696,25 @@ struct TaggedStates {
 }
 
 impl TaggedStates {
-    fn create(states: i64, width: i64) -> TaggedStates {
+    fn create(realm: Realm, states: i64, width: i64) -> Result[TaggedStates, ScriptError] {
+        try realm.charge_work(1 + states * (width + 1) / 16)
         let seen = Vec[i64].with_capacity(states)
+        errdefer seen.destroy()
         let tags = Vec[i64].with_capacity(states * width)
+        errdefer tags.destroy()
         let mut i = 0
         while i < states { seen.push(-1); i += 1 }
         i = 0
-        while i < states * width { tags.push(-1); i += 1 }
-        return TaggedStates {
+        while i < states * width {
+            if (i & 1023) == 0 { try realm.poll_interrupt() }
+            tags.push(-1)
+            i += 1
+        }
+        return Ok(TaggedStates {
             active: Vec[i64].with_capacity(states), origins: Vec[i64].with_capacity(states),
             seen: seen, tags: tags, stack: Vec[RegexThread].with_capacity(states * 2 + 1),
             width: width,
-        }
+        })
     }
 
     fn destroy(self) -> void {
@@ -705,14 +736,18 @@ impl TaggedStates {
 
     // At the same input position all paths reaching a state have the same
     // possible suffixes. Only the highest-priority path's tags can win.
-    fn add(self, code: Vec[i64], entry: i64, origin: i64, pos: MatchPosition, seed: Vec[i64], seed_state: i64) -> i64 {
-        let mut visited = 0
+    fn add(self, realm: Realm, code: Vec[i64], entry: i64, origin: i64, pos: MatchPosition, seed: Vec[i64], seed_state: i64) -> Result[void, ScriptError] {
+        let mut cost = 0
         self.schedule(entry, -1)
         while let Some(thread) = self.stack.pop() {
             let state = thread.state
             if self.seen.iter_get(state) == pos.offset { continue }
             let _ = self.seen.set(state, pos.offset)
-            visited += 1
+            cost += 1 + self.width / 8
+            if cost >= 256 {
+                try realm.charge_work(cost)
+                cost = 0
+            }
             let row = state * self.width
             let mut i = 0
             while i < self.width {
@@ -746,7 +781,7 @@ impl TaggedStates {
                 self.origins.push(origin)
             }
         }
-        return visited
+        return realm.charge_work(cost)
     }
 }
 
@@ -754,9 +789,9 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
     groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
     let states = regex.code.len() / 3
     let width = regex.groups * 2
-    let first = TaggedStates.create(states, width)
-    let second = TaggedStates.create(states, width)
+    let first = try TaggedStates.create(vm.realm, states, width)
     defer first.destroy()
+    let second = try TaggedStates.create(vm.realm, states, width)
     defer second.destroy()
     let mut current = first
     let mut next = second
@@ -766,11 +801,10 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
     let mut character = match_character(text, from, length, regex.unicode)
     let mut pos = position_at(text, from, length, regex.multiline, character.code)
     while (pos.offset >> 1) <= length {
-        let mut cost = 1
         if begin < 0 && (!sticky || pos.offset == from) {
-            cost += current.add(regex.code, regex.entry, pos.offset, pos, current.tags, -1)
+            try current.add(vm.realm, regex.code, regex.entry, pos.offset, pos, current.tags, -1)
         }
-        cost += current.active.len()
+        try vm.realm.charge_work(1 + current.active.len())
         let scalar = character.code
         let cases = if regex.ignore_case && scalar >= 0 { regex_case_equivalents(scalar, regex.unicode) }
             else { RegexCase { first: scalar, second: scalar, third: scalar } }
@@ -781,6 +815,7 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
         next.origins.clear()
         let mut i = 0
         while i < current.active.len() {
+            if (i & 255) == 0 { try vm.realm.poll_interrupt() }
             let state = current.active.iter_get(i)
             let origin = current.origins.iter_get(i)
             if regex.code.iter_get(state * 3) == RX_OP_MATCH {
@@ -798,13 +833,12 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
                 // Subsequent threads have lower source priority.
                 break
             }
-            if scalar >= 0 && regex.accepts(state, scalar, cases) {
+            if scalar >= 0 && (try regex.accepts(vm.realm, state, scalar, cases)) {
                 let target = regex.code.iter_get(state * 3 + 2)
-                cost += next.add(regex.code, target, origin, advance, current.tags, state)
+                try next.add(vm.realm, regex.code, target, origin, advance, current.tags, state)
             }
             i += 1
         }
-        try vm.realm.charge_work(cost)
         if scalar < 0 || (next.active.len() == 0 && (begin >= 0 || sticky)) { break }
         let tmp = current
         current = next
