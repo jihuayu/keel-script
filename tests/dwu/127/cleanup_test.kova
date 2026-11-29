@@ -118,6 +118,28 @@ fn test_publication_budget_cleanup() -> void {
     audit.unchanged("undersized island budget cleanup")
 }
 
+fn test_oversized_module_name_budget() -> void {
+    let name = repeat("m", 64 * 1024)
+    let artifact = artifact_for(name, "42;") catch |error| {
+        assert_msg(false, "compile oversized module name fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+
+    // Native arena usage for this fixture, including the dedicated name chunk
+    // and the small tables copied into the active chunk afterward.
+    let budget: i64 = 71600
+    let frozen = load_frozen_artifact(artifact.bytes, budget) catch |error| {
+        assert_msg(false, "exact budget for oversized module name: " ++ error.format())
+        return
+    }
+    defer frozen.destroy()
+    frozen.with_ref(|module: ref ScriptModule| -> void {
+        assert_msg(module.name == name, "published module name matches oversized fixture")
+    })
+    expect_publication_oom(artifact.bytes, budget - 1)
+}
+
 fn test_rejection_cleanup() -> void {
     let artifact = cleanup_artifact() catch |error| {
         assert_msg(false, "compile cleanup fixture: " ++ error)
@@ -281,6 +303,7 @@ fn test_compile_failure_cleanup() -> void {
 
 pub fn run_cleanup_tests() -> void {
     test_publication_budget_cleanup()
+    test_oversized_module_name_budget()
     test_rejection_cleanup()
     test_verification_cleanup()
     test_surrogate_atom_cleanup()
