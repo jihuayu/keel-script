@@ -460,7 +460,10 @@ fn account_island_allocation(
     if next_used > budget {
         return None
     }
-    let chunk_used = if grow {
+    let chunk_used = if oversized {
+        // A dedicated chunk adds to the budget without replacing the active chunk.
+        usage.chunk_used
+    } else if grow {
         island_checked_add(ISLAND_ARENA_START, aligned) orelse { return None }
     } else {
         island_checked_add(start, aligned) orelse { return None }
