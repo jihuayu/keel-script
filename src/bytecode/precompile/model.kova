@@ -1,0 +1,154 @@
+//! Precompile pipeline errors and verified artifact metadata.
+
+package bytecode.precompile
+
+import std.bytes.{ByteBuffer}
+import std.fmt.{fmt_i64}
+
+import bytecode.verifier.verifier.{
+    VerifyError,
+}
+import x.script.{ScriptErrKind, ScriptError}
+
+pub enum ArtifactErrorKind {
+    BadMagic,
+    UnsupportedVersion,
+    InvalidHeader,
+    InvalidDirectory,
+    SectionOutOfBounds,
+    SectionOverlap,
+    SectionMisaligned,
+    InvalidPadding,
+    TrailingGarbage,
+    Truncated,
+    IntegerOverflow,
+    InvalidUtf8,
+    InvalidArtifact,
+    InvalidLimits,
+    LimitExceeded,
+    InvalidReference,
+    InvalidConstant,
+    OutOfMemory,
+}
+
+impl ArtifactErrorKind {
+    pub fn code(self) -> String {
+        return match self {
+            ArtifactErrorKind.BadMagic => "bad_magic",
+            ArtifactErrorKind.UnsupportedVersion => "unsupported_version",
+            ArtifactErrorKind.InvalidHeader => "invalid_header",
+            ArtifactErrorKind.InvalidDirectory => "invalid_directory",
+            ArtifactErrorKind.SectionOutOfBounds => "section_out_of_bounds",
+            ArtifactErrorKind.SectionOverlap => "section_overlap",
+            ArtifactErrorKind.SectionMisaligned => "section_misaligned",
+            ArtifactErrorKind.InvalidPadding => "invalid_padding",
+            ArtifactErrorKind.TrailingGarbage => "trailing_garbage",
+            ArtifactErrorKind.Truncated => "truncated",
+            ArtifactErrorKind.IntegerOverflow => "integer_overflow",
+            ArtifactErrorKind.InvalidUtf8 => "invalid_utf8",
+            ArtifactErrorKind.InvalidArtifact => "invalid_artifact",
+            ArtifactErrorKind.InvalidLimits => "invalid_limits",
+            ArtifactErrorKind.LimitExceeded => "limit_exceeded",
+            ArtifactErrorKind.InvalidReference => "invalid_reference",
+            ArtifactErrorKind.InvalidConstant => "invalid_constant",
+            ArtifactErrorKind.OutOfMemory => "out_of_memory",
+        }
+    }
+}
+
+pub struct ArtifactError {
+    pub kind: ArtifactErrorKind,
+    pub message: String,
+    pub byte_offset: i64,
+}
+
+impl ArtifactError {
+    pub fn code(self) -> String {
+        return self.kind.code()
+    }
+
+    pub fn format(self) -> String {
+        let location = if self.byte_offset >= 0 {
+            " at byte " ++ fmt_i64(self.byte_offset)
+        } else {
+            ""
+        }
+        return self.code() ++ location ++ ": " ++ self.message
+    }
+}
+
+pub fn artifact_error(
+    kind: ArtifactErrorKind,
+    message: String,
+    byte_offset: i64,
+) -> ArtifactError {
+    return ArtifactError {
+        kind: kind,
+        message: message,
+        byte_offset: byte_offset,
+    }
+}
+
+pub enum PrecompileError {
+    Artifact(ArtifactError),
+    Compile(ScriptError),
+    Verify(VerifyError),
+    OutOfMemory(String),
+}
+
+impl PrecompileError {
+    pub fn code(self) -> String {
+        return match self {
+            PrecompileError.Artifact(error) => error.code(),
+            PrecompileError.Compile(error) => match error.kind {
+                ScriptErrKind.SyntaxError => "syntax_error",
+                ScriptErrKind.TypeError => "compile_type_error",
+                ScriptErrKind.ReferenceError => "compile_reference_error",
+                ScriptErrKind.RangeError => "compile_range_error",
+                ScriptErrKind.FuelExhausted => "compile_fuel_exhausted",
+                ScriptErrKind.MemoryQuotaExceeded => "compile_memory_quota_exceeded",
+                ScriptErrKind.ThrownValue => "compile_thrown_value",
+                ScriptErrKind.HostError => "compile_host_error",
+            },
+            PrecompileError.Verify(error) => error.code(),
+            PrecompileError.OutOfMemory(_) => "out_of_memory",
+        }
+    }
+
+    pub fn format(self) -> String {
+        return match self {
+            PrecompileError.Artifact(error) => error.format(),
+            PrecompileError.Compile(error) => error.format(),
+            PrecompileError.Verify(error) => error.format(),
+            PrecompileError.OutOfMemory(message) => "out_of_memory: " ++ message,
+        }
+    }
+
+    pub fn script_error(self) -> Option[ScriptError] {
+        return match self {
+            PrecompileError.Compile(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+pub struct SourceStamp {
+    pub name: String,
+    pub sha256_hex: String,
+    pub source_length: i64,
+}
+
+pub struct PrecompiledArtifact {
+    pub bytes: ByteBuffer,
+    pub source: SourceStamp,
+}
+
+impl PrecompiledArtifact {
+    pub fn len(self) -> i64 {
+        return self.bytes.len()
+    }
+
+    pub fn destroy(self) -> void {
+        self.bytes.destroy()
+    }
+}

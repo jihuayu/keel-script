@@ -1,0 +1,1652 @@
+//! Canonical KPB1 precompiled-module artifact codec.
+
+package bytecode.precompile
+
+import std.bytes.{ByteBuffer, BytesErr}
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len}
+
+import bytecode.verifier.verifier.{VerifierLimits}
+import x.script.{
+    AtomTable,
+    CompiledFunc,
+    ExportBinding,
+    ImportBinding,
+    Instr,
+    LineMap,
+    ScriptModule,
+    ScriptValue,
+    TAG_BIGINT,
+    TAG_BOOL,
+    TAG_FLOAT,
+    TAG_INT,
+    TAG_NULL,
+    TAG_STRING,
+    TAG_SYMBOL,
+    TAG_UNDEFINED,
+    UpvalDesc,
+    check_is_ascii,
+}
+
+pub const ARTIFACT_MAGIC_0: u8 = 0x4b
+pub const ARTIFACT_MAGIC_1: u8 = 0x50
+pub const ARTIFACT_MAGIC_2: u8 = 0x42
+pub const ARTIFACT_MAGIC_3: u8 = 0x31
+pub const ARTIFACT_FORMAT_MAJOR: u16 = 1
+pub const ARTIFACT_FORMAT_MINOR: u16 = 0
+pub const ARTIFACT_HEADER_SIZE: i64 = 32
+pub const ARTIFACT_DIRECTORY_ENTRY_SIZE: i64 = 12
+pub const ARTIFACT_SECTION_COUNT: i64 = 6
+pub const ARTIFACT_PAYLOAD_OFFSET: i64 = ARTIFACT_HEADER_SIZE + ARTIFACT_SECTION_COUNT * ARTIFACT_DIRECTORY_ENTRY_SIZE
+pub const ARTIFACT_SECTION_ALIGNMENT: i64 = 8
+pub const ARTIFACT_INSTRUCTION_SIZE: i64 = 20
+pub const ARTIFACT_MAX_STRING_BYTES: i64 = 4 * 1024 * 1024
+pub const ARTIFACT_MAX_SOURCE_LENGTH: i64 = 1024 * 1024 * 1024 * 1024
+
+const SECTION_SOURCE: u16 = 1
+const SECTION_ATOMS: u16 = 2
+const SECTION_CONSTANTS: u16 = 3
+const SECTION_FUNCTIONS: u16 = 4
+const SECTION_CODE: u16 = 5
+const SECTION_MODULE: u16 = 6
+
+const CONST_UNDEFINED: u8 = 0
+const CONST_NULL: u8 = 1
+const CONST_FALSE: u8 = 2
+const CONST_TRUE: u8 = 3
+const CONST_INT: u8 = 4
+const CONST_FLOAT: u8 = 5
+const CONST_STRING: u8 = 6
+const CONST_SYMBOL: u8 = 7
+const CONST_BIGINT: u8 = 8
+
+const FUNC_ARROW: u8 = 1
+const FUNC_ASYNC: u8 = 2
+const FUNC_GENERATOR: u8 = 4
+const FUNC_CONSTRUCTOR: u8 = 8
+const FUNC_DERIVED_CTOR: u8 = 16
+const FUNC_FLAG_MASK: u8 = 31
+
+struct ArtifactReader {
+    input: ByteBuffer,
+    position: i64,
+    end: i64,
+}
+
+impl ArtifactReader {
+    fn open(input: ByteBuffer, start: i64, end: i64) -> Result[ArtifactReader, ArtifactError] {
+        if start < 0 || end < start || end > input.len() {
+            return Err(artifact_error(
+                ArtifactErrorKind.SectionOutOfBounds,
+                "artifact section range is out of bounds",
+                start,
+            ))
+        }
+        return Ok(ArtifactReader { input: input, position: start, end: end })
+    }
+
+    fn remaining(self) -> i64 {
+        return self.end - self.position
+    }
+
+    fn read_u8(mut self) -> Result[u8, ArtifactError] {
+        if self.position >= self.end {
+            return Err(artifact_error(
+                ArtifactErrorKind.Truncated,
+                "unexpected end of artifact section",
+                self.position,
+            ))
+        }
+        let value = self.input.at(self.position) orelse {
+            return Err(artifact_error(
+                ArtifactErrorKind.Truncated,
+                "artifact byte is missing",
+                self.position,
+            ))
+        }
+        self.position += 1
+        return Ok(value)
+    }
+
+    fn read_u16(mut self) -> Result[u16, ArtifactError] {
+        let low = try self.read_u8()
+        let high = try self.read_u8()
+        return Ok((low as u16) | ((high as u16) << 8))
+    }
+
+    fn read_u32(mut self) -> Result[u32, ArtifactError] {
+        let b0 = try self.read_u8()
+        let b1 = try self.read_u8()
+        let b2 = try self.read_u8()
+        let b3 = try self.read_u8()
+        return Ok(
+            (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24),
+        )
+    }
+
+    fn read_u64(mut self) -> Result[u64, ArtifactError] {
+        let low = try self.read_u32()
+        let high = try self.read_u32()
+        return Ok((low as u64) | ((high as u64) << 32))
+    }
+
+    fn read_i64(mut self) -> Result[i64, ArtifactError] {
+        return Ok((try self.read_u64()) as i64)
+    }
+
+    fn read_string(mut self, length: i64, maximum: i64) -> Result[String, ArtifactError] {
+        if length < 0 {
+            return Err(artifact_error(
+                ArtifactErrorKind.IntegerOverflow,
+                "negative string length",
+                self.position,
+            ))
+        }
+        if length > maximum {
+            return Err(artifact_error(
+                ArtifactErrorKind.LimitExceeded,
+                "artifact string length " ++ fmt_i64(length) ++
+                " exceeds limit " ++ fmt_i64(maximum),
+                self.position,
+            ))
+        }
+        if length > self.remaining() {
+            return Err(artifact_error(
+                ArtifactErrorKind.Truncated,
+                "artifact string needs " ++ fmt_i64(length) ++
+                " bytes but only " ++ fmt_i64(self.remaining()) ++ " remain",
+                self.position,
+            ))
+        }
+        let start = self.position
+        let bytes = self.input.slice(start, start + length) catch |error| {
+            return Err(bytes_error(error, start))
+        }
+        defer bytes.destroy()
+        let text = bytes.to_str() catch |error| {
+            return Err(bytes_error(error, start))
+        }
+        self.position = start + length
+        return Ok(text)
+    }
+
+    fn read_length_string(mut self, maximum: i64) -> Result[String, ArtifactError] {
+        let length = (try self.read_u32()) as i64
+        return self.read_string(length, maximum)
+    }
+}
+
+struct ArtifactSection {
+    kind: u16,
+    offset: i64,
+    size: i64,
+}
+
+struct ArtifactLayout {
+    sections: Vec[ArtifactSection],
+}
+
+struct GlobalSymbol {
+    key: String,
+    symbol: i64,
+}
+
+struct ModuleSection {
+    name: String,
+    is_module: bool,
+    instantiate_func: Option[u32],
+    entry_func: u32,
+    total_ic_slots: u32,
+    imports: Vec[ImportBinding],
+    exports: Vec[ExportBinding],
+    line_map: LineMap,
+}
+
+fn bytes_error(error: BytesErr, offset: i64) -> ArtifactError {
+    return match error {
+        BytesErr.InvalidCapacity => artifact_error(
+            ArtifactErrorKind.InvalidHeader,
+            "invalid byte-buffer capacity",
+            offset,
+        ),
+        BytesErr.OutOfBounds => artifact_error(
+            ArtifactErrorKind.SectionOutOfBounds,
+            "byte-buffer range is out of bounds",
+            offset,
+        ),
+        BytesErr.InvalidText => artifact_error(
+            ArtifactErrorKind.InvalidUtf8,
+            "artifact text is not valid UTF-8",
+            offset,
+        ),
+        BytesErr.OutOfMemory => artifact_error(
+            ArtifactErrorKind.OutOfMemory,
+            "artifact allocation failed",
+            offset,
+        ),
+    }
+}
+
+fn checked_add(left: i64, right: i64, offset: i64) -> Result[i64, ArtifactError] {
+    if left < 0 || right < 0 || left > 9223372036854775807 - right {
+        return Err(artifact_error(
+            ArtifactErrorKind.IntegerOverflow,
+            "artifact size overflow",
+            offset,
+        ))
+    }
+    return Ok(left + right)
+}
+
+fn align8(value: i64) -> Result[i64, ArtifactError] {
+    let padded = try checked_add(value, ARTIFACT_SECTION_ALIGNMENT - 1, value)
+    return Ok((padded / ARTIFACT_SECTION_ALIGNMENT) * ARTIFACT_SECTION_ALIGNMENT)
+}
+
+fn valid_sha256_hex(text: String) -> bool {
+    if byte_len(text) != 64 {
+        return false
+    }
+    let mut index = 0
+    while index < 64 {
+        let ch = byte_at(text, index)
+        if ! ((ch >= 48 && ch <= 57) || (ch >= 97 && ch <= 102)) {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
+fn ensure_zero(input: ByteBuffer, start: i64, end: i64) -> Result[void, ArtifactError] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(artifact_error(
+            ArtifactErrorKind.SectionOutOfBounds,
+            "padding range is out of bounds",
+            start,
+        ))
+    }
+    let mut index = start
+    while index < end {
+        let value = input.at(index) orelse {
+            return Err(artifact_error(
+                ArtifactErrorKind.Truncated,
+                "padding byte is missing",
+                index,
+            ))
+        }
+        if value != 0 {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidPadding,
+                "artifact padding must be zero",
+                index,
+            ))
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn read_layout(input: ByteBuffer, limits: VerifierLimits) -> Result[ArtifactLayout, ArtifactError] {
+    let actual_size = input.len()
+    if actual_size < ARTIFACT_HEADER_SIZE {
+        return Err(artifact_error(
+            ArtifactErrorKind.Truncated,
+            "artifact header is truncated",
+            actual_size,
+        ))
+    }
+    if limits.max_file_bytes <= 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidLimits,
+            "artifact file limit must be positive",
+            0,
+        ))
+    }
+    if actual_size > limits.max_file_bytes {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact exceeds the file-size limit",
+            0,
+        ))
+    }
+
+    let mut reader = try ArtifactReader.open(input, 0, actual_size)
+    if (try reader.read_u8()) != ARTIFACT_MAGIC_0 ||
+    (try reader.read_u8()) != ARTIFACT_MAGIC_1 ||
+    (try reader.read_u8()) != ARTIFACT_MAGIC_2 ||
+    (try reader.read_u8()) != ARTIFACT_MAGIC_3 {
+        return Err(artifact_error(
+            ArtifactErrorKind.BadMagic,
+            "KPB1 magic does not match",
+            0,
+        ))
+    }
+    if (try reader.read_u16()) != ARTIFACT_FORMAT_MAJOR ||
+    (try reader.read_u16()) != ARTIFACT_FORMAT_MINOR {
+        return Err(artifact_error(
+            ArtifactErrorKind.UnsupportedVersion,
+            "unsupported KPB1 version",
+            4,
+        ))
+    }
+    if (try reader.read_u32()) != 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidHeader,
+            "artifact header flags must be zero",
+            8,
+        ))
+    }
+    if (try reader.read_u16()) as i64 != ARTIFACT_SECTION_COUNT {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidHeader,
+            "artifact section count must be six",
+            12,
+        ))
+    }
+    if (try reader.read_u16()) as i64 != ARTIFACT_DIRECTORY_ENTRY_SIZE {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidHeader,
+            "artifact directory entry size must be twelve",
+            14,
+        ))
+    }
+    let file_size = (try reader.read_u32()) as i64
+    if file_size > limits.max_file_bytes {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "declared artifact size exceeds the limit",
+            16,
+        ))
+    }
+    if file_size < actual_size {
+        return Err(artifact_error(
+            ArtifactErrorKind.TrailingGarbage,
+            "artifact has trailing bytes",
+            16,
+        ))
+    }
+    if file_size > actual_size {
+        return Err(artifact_error(
+            ArtifactErrorKind.Truncated,
+            "artifact is shorter than its declared size",
+            16,
+        ))
+    }
+    if (try reader.read_u32()) as i64 != ARTIFACT_HEADER_SIZE ||
+    (try reader.read_u32()) as i64 != ARTIFACT_PAYLOAD_OFFSET ||
+    (try reader.read_u32()) != 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidHeader,
+            "artifact header geometry is invalid",
+            20,
+        ))
+    }
+
+    let sections = match Vec[ArtifactSection].try_owned_with_capacity(ARTIFACT_SECTION_COUNT) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact section table",
+                32,
+            ))
+        },
+    }
+    errdefer sections.destroy()
+    let mut previous_end = ARTIFACT_PAYLOAD_OFFSET
+    let mut index = 0
+    while index < ARTIFACT_SECTION_COUNT {
+        let kind = try reader.read_u16()
+        let flags = try reader.read_u16()
+        let offset = (try reader.read_u32()) as i64
+        let size = (try reader.read_u32()) as i64
+        if kind != (index + 1) as u16 || flags != 0 {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidDirectory,
+                "artifact directory entry is invalid",
+                ARTIFACT_HEADER_SIZE + index * ARTIFACT_DIRECTORY_ENTRY_SIZE,
+            ))
+        }
+        if offset % ARTIFACT_SECTION_ALIGNMENT != 0 {
+            return Err(artifact_error(
+                ArtifactErrorKind.SectionMisaligned,
+                "artifact section is not eight-byte aligned",
+                offset,
+            ))
+        }
+        if offset < ARTIFACT_PAYLOAD_OFFSET || offset > file_size ||
+        size > file_size - offset {
+            return Err(artifact_error(
+                ArtifactErrorKind.SectionOutOfBounds,
+                "artifact section is outside the file",
+                offset,
+            ))
+        }
+        if offset < previous_end {
+            return Err(artifact_error(
+                ArtifactErrorKind.SectionOverlap,
+                "artifact sections overlap",
+                offset,
+            ))
+        }
+        let expected = try align8(previous_end)
+        if offset != expected {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidDirectory,
+                "artifact sections must be contiguous",
+                offset,
+            ))
+        }
+        try ensure_zero(input, previous_end, expected)
+        sections.push(ArtifactSection {
+            kind: kind,
+            offset: offset,
+            size: size,
+        })
+        previous_end = offset + size
+        index += 1
+    }
+    let final_size = try align8(previous_end)
+    if final_size > file_size {
+        return Err(artifact_error(
+            ArtifactErrorKind.SectionOutOfBounds,
+            "artifact final padding exceeds the file",
+            final_size,
+        ))
+    }
+    if final_size < file_size {
+        return Err(artifact_error(
+            ArtifactErrorKind.TrailingGarbage,
+            "artifact has unclaimed trailing bytes",
+            final_size,
+        ))
+    }
+    try ensure_zero(input, previous_end, final_size)
+    return Ok(ArtifactLayout { sections: sections })
+}
+
+fn section_reader(
+    input: ByteBuffer,
+    section: ArtifactSection,
+) -> Result[ArtifactReader, ArtifactError] {
+    return ArtifactReader.open(input, section.offset, section.offset + section.size)
+}
+
+fn decode_source(
+    input: ByteBuffer,
+    section: ArtifactSection,
+    limits: VerifierLimits,
+) -> Result[SourceStamp, ArtifactError] {
+    let mut reader = try section_reader(input, section)
+    let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
+    let name = try reader.read_length_string(maximum)
+    let digest = try reader.read_length_string(64)
+    if !valid_sha256_hex(digest) {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidHeader,
+            "artifact source digest must be lowercase SHA-256",
+            reader.position - 64,
+        ))
+    }
+    let source_length = (try reader.read_u64()) as i64
+    if source_length < 0 || source_length > ARTIFACT_MAX_SOURCE_LENGTH {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidHeader,
+            "artifact source length is invalid",
+            reader.position - 8,
+        ))
+    }
+    if reader.remaining() != 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidArtifact,
+            "source section has trailing bytes",
+            reader.position,
+        ))
+    }
+    return Ok(SourceStamp {
+        name: name,
+        sha256_hex: digest,
+        source_length: source_length,
+    })
+}
+
+fn decode_string_list(
+    mut reader: ArtifactReader,
+    count: i64,
+    maximum: i64,
+    label: String,
+) -> Result[Vec[String], ArtifactError] {
+    let output = match Vec[String].try_owned_with_capacity(count) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating " ++ label,
+                reader.position,
+            ))
+        },
+    }
+    errdefer output.destroy()
+    let mut index = 0
+    while index < count {
+        output.push(try reader.read_length_string(maximum))
+        index += 1
+    }
+    return Ok(output)
+}
+
+fn build_atom_table(
+    strings: Vec[String],
+    symbols: Vec[String],
+    global_symbols: Vec[GlobalSymbol],
+) -> Result[AtomTable, ArtifactError] {
+    let map = HashMap[String, i64].with_capacity(strings.len())
+    errdefer map.destroy()
+    let ascii_flags = match Vec[u8].try_owned_with_capacity(strings.len()) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact atom flags",
+                -1,
+            ))
+        },
+    }
+    errdefer ascii_flags.destroy()
+    let mut index = 0
+    while index < strings.len() {
+        let text = strings.iter_get(index)
+        if let Some(_) = map.get(text) {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidArtifact,
+                "artifact atom table contains a duplicate string",
+                -1,
+            ))
+        }
+        let _ = map.insert(text, index)
+        ascii_flags.push(if check_is_ascii(text) { 1 } else { 0 })
+        index += 1
+    }
+
+    let globals = HashMap[String, i64].with_capacity(global_symbols.len())
+    errdefer globals.destroy()
+    index = 0
+    while index < global_symbols.len() {
+        let entry = global_symbols.iter_get(index)
+        if entry.symbol < 0 || entry.symbol >= symbols.len() {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidReference,
+                "global symbol references an unknown symbol",
+                -1,
+            ))
+        }
+        if let Some(_) = globals.get(entry.key) {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidArtifact,
+                "global symbol table contains a duplicate key",
+                -1,
+            ))
+        }
+        let _ = globals.insert(entry.key, entry.symbol)
+        index += 1
+    }
+    return Ok(AtomTable {
+        strings: strings,
+        ascii_flags: ascii_flags,
+        map: map,
+        sym_descriptions: symbols,
+        global_sym_map: globals,
+    })
+}
+
+fn decode_atoms(
+    input: ByteBuffer,
+    section: ArtifactSection,
+    limits: VerifierLimits,
+) -> Result[AtomTable, ArtifactError] {
+    let mut reader = try section_reader(input, section)
+    let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
+    let string_count = (try reader.read_u32()) as i64
+    if string_count > limits.max_atoms {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact atom count exceeds the limit",
+            section.offset,
+        ))
+    }
+    let strings = try decode_string_list(mut reader, string_count, maximum, "artifact atoms")
+    errdefer strings.destroy()
+    let symbol_count = (try reader.read_u32()) as i64
+    if symbol_count > limits.max_atoms {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact symbol count exceeds the limit",
+            reader.position - 4,
+        ))
+    }
+    let symbols = try decode_string_list(
+        mut reader,
+        symbol_count,
+        maximum,
+        "artifact symbols",
+    )
+    errdefer symbols.destroy()
+    let global_count = (try reader.read_u32()) as i64
+    if global_count > limits.max_atoms {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact global-symbol count exceeds the limit",
+            reader.position - 4,
+        ))
+    }
+    let globals = match Vec[GlobalSymbol].try_owned_with_capacity(global_count) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact global symbols",
+                reader.position,
+            ))
+        },
+    }
+    errdefer globals.destroy()
+    let mut index = 0
+    while index < global_count {
+        let key = try reader.read_length_string(maximum)
+        let symbol = (try reader.read_u32()) as i64
+        globals.push(GlobalSymbol { key: key, symbol: symbol })
+        index += 1
+    }
+    if reader.remaining() != 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidArtifact,
+            "atom section has trailing bytes",
+            reader.position,
+        ))
+    }
+    return build_atom_table(strings, symbols, globals)
+}
+
+fn decode_constants(
+    input: ByteBuffer,
+    section: ArtifactSection,
+    limits: VerifierLimits,
+) -> Result[Vec[ScriptValue], ArtifactError] {
+    let mut reader = try section_reader(input, section)
+    let count = (try reader.read_u32()) as i64
+    if count > limits.max_constants {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact constant count exceeds the limit",
+            section.offset,
+        ))
+    }
+    let constants = match Vec[ScriptValue].try_owned_with_capacity(count) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact constants",
+                reader.position,
+            ))
+        },
+    }
+    errdefer constants.destroy()
+    let mut index = 0
+    while index < count {
+        let tag = try reader.read_u8()
+        if tag == CONST_UNDEFINED {
+            constants.push(ScriptValue.undefined())
+        } else if tag == CONST_NULL {
+            constants.push(ScriptValue.null())
+        } else if tag == CONST_FALSE {
+            constants.push(ScriptValue.from_bool(false))
+        } else if tag == CONST_TRUE {
+            constants.push(ScriptValue.from_bool(true))
+        } else if tag == CONST_INT {
+            constants.push(ScriptValue.from_i64(try reader.read_i64()))
+        } else if tag == CONST_FLOAT {
+            let bits = try reader.read_u64()
+            let exponent = bits & 0x7ff0000000000000
+            let mantissa = bits & 0x000fffffffffffff
+            if exponent == 0x7ff0000000000000 && mantissa != 0 &&
+            bits != 0x7ff8000000000000 {
+                return Err(artifact_error(
+                    ArtifactErrorKind.InvalidConstant,
+                    "artifact float has a non-canonical NaN payload",
+                    reader.position - 8,
+                ))
+            }
+            constants.push(ScriptValue {
+                tag: TAG_FLOAT,
+                flags: 0,
+                extra: 0,
+                aux: 0,
+                payload: bits as i64,
+            })
+        } else if tag == CONST_STRING {
+            constants.push(ScriptValue.from_atom(try reader.read_u32()))
+        } else if tag == CONST_SYMBOL {
+            constants.push(ScriptValue.from_symbol(try reader.read_u32()))
+        } else if tag == CONST_BIGINT {
+            constants.push(ScriptValue.from_bigint(try reader.read_i64()))
+        } else {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidConstant,
+                "artifact constant tag is unknown",
+                reader.position - 1,
+            ))
+        }
+        index += 1
+    }
+    if reader.remaining() != 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidConstant,
+            "constant section has trailing bytes",
+            reader.position,
+        ))
+    }
+    return Ok(constants)
+}
+
+fn decode_code(
+    input: ByteBuffer,
+    section: ArtifactSection,
+    limits: VerifierLimits,
+) -> Result[Vec[Instr], ArtifactError] {
+    if section.size % ARTIFACT_INSTRUCTION_SIZE != 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidArtifact,
+            "code section is not instruction aligned",
+            section.offset,
+        ))
+    }
+    let count = section.size / ARTIFACT_INSTRUCTION_SIZE
+    if count > limits.max_instructions {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact instruction count exceeds the limit",
+            section.offset,
+        ))
+    }
+    let mut reader = try section_reader(input, section)
+    let output = match Vec[Instr].try_owned_with_capacity(count) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact instructions",
+                section.offset,
+            ))
+        },
+    }
+    errdefer output.destroy()
+    let mut index = 0
+    while index < count {
+        output.push(Instr {
+            op: try reader.read_u8(),
+            flags: try reader.read_u8(),
+            a: try reader.read_u16(),
+            b: try reader.read_u16(),
+            c: try reader.read_u16(),
+            imm: try reader.read_i64(),
+            span_offset: (try reader.read_u32()) as i32,
+        })
+        index += 1
+    }
+    if reader.remaining() != 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidArtifact,
+            "code section has trailing bytes",
+            reader.position,
+        ))
+    }
+    return Ok(output)
+}
+
+fn destroy_functions(functions: Vec[CompiledFunc]) -> void {
+    let mut index = 0
+    while index < functions.len() {
+        let function = functions.iter_get(index)
+        let code = function.code
+        let upvals = function.upvals
+        code.destroy()
+        upvals.destroy()
+        index += 1
+    }
+    functions.destroy()
+}
+
+fn decode_functions(
+    input: ByteBuffer,
+    section: ArtifactSection,
+    code: Vec[Instr],
+    limits: VerifierLimits,
+) -> Result[Vec[CompiledFunc], ArtifactError] {
+    let mut reader = try section_reader(input, section)
+    let count = (try reader.read_u32()) as i64
+    if count > limits.max_functions {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact function count exceeds the limit",
+            section.offset,
+        ))
+    }
+    let functions = match Vec[CompiledFunc].try_owned_with_capacity(count) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact functions",
+                reader.position,
+            ))
+        },
+    }
+    errdefer destroy_functions(functions)
+    let mut code_cursor = 0
+    let mut index = 0
+    while index < count {
+        let name_atom = try reader.read_u32()
+        let param_count = try reader.read_u16()
+        let reg_count = try reader.read_u16()
+        let flags = try reader.read_u8()
+        if (flags & ~FUNC_FLAG_MASK) != 0 {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidArtifact,
+                "artifact function has reserved flags",
+                reader.position - 1,
+            ))
+        }
+        let ic_count = try reader.read_u32()
+        let code_offset = (try reader.read_u32()) as i64
+        let instruction_count = (try reader.read_u32()) as i64
+        let upvalue_count = (try reader.read_u32()) as i64
+        if code_cursor < 0 || code_cursor > code.len() ||
+        code_offset != code_cursor ||
+        instruction_count > code.len() - code_cursor {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidArtifact,
+                "artifact function code range offset " ++ fmt_i64(code_offset) ++
+                " count " ++ fmt_i64(instruction_count) ++
+                " is invalid at code cursor " ++ fmt_i64(code_cursor),
+                reader.position - 12,
+            ))
+        }
+        if upvalue_count > limits.max_upvalues {
+            return Err(artifact_error(
+                ArtifactErrorKind.LimitExceeded,
+                "artifact upvalue count exceeds the limit",
+                reader.position - 4,
+            ))
+        }
+
+        let upvals = match Vec[UpvalDesc].try_owned_with_capacity(upvalue_count) {
+            Some(value) => value,
+            None => {
+                return Err(artifact_error(
+                    ArtifactErrorKind.OutOfMemory,
+                    "allocating artifact upvalues",
+                    reader.position,
+                ))
+            },
+        }
+        errdefer upvals.destroy()
+        let mut upvalue_index = 0
+        while upvalue_index < upvalue_count {
+            let is_local = try reader.read_u8()
+            if is_local > 1 {
+                return Err(artifact_error(
+                    ArtifactErrorKind.InvalidArtifact,
+                    "artifact upvalue mode must be zero or one",
+                    reader.position - 1,
+                ))
+            }
+            upvals.push(UpvalDesc {
+                is_local: is_local != 0,
+                index: try reader.read_u16(),
+            })
+            upvalue_index += 1
+        }
+
+        let function_code = match Vec[Instr].try_owned_with_capacity(instruction_count) {
+            Some(value) => value,
+            None => {
+                return Err(artifact_error(
+                    ArtifactErrorKind.OutOfMemory,
+                    "allocating artifact function code",
+                    reader.position,
+                ))
+            },
+        }
+        errdefer function_code.destroy()
+        let mut instruction_index = 0
+        while instruction_index < instruction_count {
+            function_code.push(code.iter_get(code_cursor + instruction_index))
+            instruction_index += 1
+        }
+        functions.push(CompiledFunc {
+            name_atom: name_atom,
+            param_count: param_count,
+            reg_count: reg_count,
+            is_arrow: (flags & FUNC_ARROW) != 0,
+            is_async: (flags & FUNC_ASYNC) != 0,
+            is_generator: (flags & FUNC_GENERATOR) != 0,
+            is_constructor: (flags & FUNC_CONSTRUCTOR) != 0,
+            is_derived_ctor: (flags & FUNC_DERIVED_CTOR) != 0,
+            ic_count: ic_count,
+            code: function_code,
+            upvals: upvals,
+        })
+        code_cursor += instruction_count
+        index += 1
+    }
+    if reader.remaining() != 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidArtifact,
+            "function section has trailing bytes",
+            reader.position,
+        ))
+    }
+    if code_cursor != code.len() {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidArtifact,
+            "code section contains unclaimed instructions",
+            section.offset,
+        ))
+    }
+    return Ok(functions)
+}
+
+fn decode_module(
+    input: ByteBuffer,
+    section: ArtifactSection,
+    limits: VerifierLimits,
+) -> Result[ModuleSection, ArtifactError] {
+    let mut reader = try section_reader(input, section)
+    let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
+    let name = try reader.read_length_string(maximum)
+    let is_module = try reader.read_u8()
+    if is_module > 1 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidArtifact,
+            "artifact module flag must be zero or one",
+            reader.position - 1,
+        ))
+    }
+    let entry_func = try reader.read_u32()
+    let has_instantiate = try reader.read_u8()
+    if has_instantiate > 1 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidArtifact,
+            "artifact instantiate flag must be zero or one",
+            reader.position - 1,
+        ))
+    }
+    let mut instantiate_func: Option[u32] = None
+    if has_instantiate == 1 {
+        instantiate_func = Some(try reader.read_u32())
+    }
+    let total_ic_slots = try reader.read_u32()
+
+    let import_count = (try reader.read_u32()) as i64
+    if import_count > limits.max_imports {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact import count exceeds the limit",
+            reader.position - 4,
+        ))
+    }
+    let imports = match Vec[ImportBinding].try_owned_with_capacity(import_count) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact imports",
+                reader.position,
+            ))
+        },
+    }
+    errdefer imports.destroy()
+    let mut index = 0
+    while index < import_count {
+        let spec_atom = try reader.read_u32()
+        let imported_atom = try reader.read_u32()
+        let local_atom = try reader.read_u32()
+        let is_json = try reader.read_u8()
+        let is_namespace = try reader.read_u8()
+        if is_json > 1 || is_namespace > 1 {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidArtifact,
+                "artifact import flags must be zero or one",
+                reader.position - 2,
+            ))
+        }
+        imports.push(ImportBinding {
+            spec_atom: spec_atom,
+            imported_atom: imported_atom,
+            local_atom: local_atom,
+            is_json: is_json != 0,
+            is_namespace: is_namespace != 0,
+        })
+        index += 1
+    }
+
+    let export_count = (try reader.read_u32()) as i64
+    if export_count > limits.max_exports {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact export count exceeds the limit",
+            reader.position - 4,
+        ))
+    }
+    let exports = match Vec[ExportBinding].try_owned_with_capacity(export_count) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact exports",
+                reader.position,
+            ))
+        },
+    }
+    errdefer exports.destroy()
+    index = 0
+    while index < export_count {
+        exports.push(ExportBinding {
+            exported_atom: try reader.read_u32(),
+            local_atom: try reader.read_u32(),
+        })
+        index += 1
+    }
+
+    let line_count = (try reader.read_u32()) as i64
+    if line_count <= 0 || line_count > limits.max_instructions {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact line-map count is invalid",
+            reader.position - 4,
+        ))
+    }
+    let line_starts = match Vec[i64].try_owned_with_capacity(line_count) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact line map",
+                reader.position,
+            ))
+        },
+    }
+    errdefer line_starts.destroy()
+    index = 0
+    let mut previous: i64 = -1
+    while index < line_count {
+        let start = try reader.read_i64()
+        if start < 0 || (index == 0 && start != 0) || start <= previous {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidArtifact,
+                "artifact line map must start at zero and increase",
+                reader.position - 8,
+            ))
+        }
+        line_starts.push(start)
+        previous = start
+        index += 1
+    }
+    if reader.remaining() != 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidArtifact,
+            "module section has trailing bytes",
+            reader.position,
+        ))
+    }
+    return Ok(ModuleSection {
+        name: name,
+        is_module: is_module != 0,
+        instantiate_func: instantiate_func,
+        entry_func: entry_func,
+        total_ic_slots: total_ic_slots,
+        imports: imports,
+        exports: exports,
+        line_map: LineMap { line_starts: line_starts },
+    })
+}
+
+fn minimum(left: i64, right: i64) -> i64 {
+    return if left < right { left } else { right }
+}
+
+fn decode_artifact(
+    input: ByteBuffer,
+    limits: VerifierLimits,
+) -> Result[ScriptModule, ArtifactError] {
+    let layout = try read_layout(input, limits)
+    defer layout.sections.destroy()
+
+    let _source = try decode_source(input, layout.sections.iter_get(0), limits)
+    let atoms = try decode_atoms(input, layout.sections.iter_get(1), limits)
+    errdefer atoms.destroy()
+    let constants = try decode_constants(input, layout.sections.iter_get(2), limits)
+    errdefer constants.destroy()
+    let code = try decode_code(input, layout.sections.iter_get(4), limits)
+    defer code.destroy()
+    let funcs = try decode_functions(input, layout.sections.iter_get(3), code, limits)
+    errdefer destroy_functions(funcs)
+    let metadata = try decode_module(input, layout.sections.iter_get(5), limits)
+    return Ok(ScriptModule {
+        name: metadata.name,
+        atoms: atoms,
+        constants: constants,
+        funcs: funcs,
+        imports: metadata.imports,
+        exports: metadata.exports,
+        is_module: metadata.is_module,
+        line_map: metadata.line_map,
+        instantiate_func: metadata.instantiate_func,
+        entry_func: metadata.entry_func,
+        total_ic_slots: metadata.total_ic_slots,
+    })
+}
+
+fn put_u8(output: ByteBuffer, value: u8) -> Result[void, ArtifactError] {
+    output.push_byte(value) catch |error| {
+        return Err(bytes_error(error, output.len()))
+    }
+    return Ok(void)
+}
+
+fn put_u16(output: ByteBuffer, value: u16) -> Result[void, ArtifactError] {
+    let mut index = 0
+    while index < 2 {
+        try put_u8(output, ((value >> ((index * 8) as u16)) & 255) as u8)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn put_u32(output: ByteBuffer, value: u32) -> Result[void, ArtifactError] {
+    let mut index = 0
+    while index < 4 {
+        try put_u8(output, ((value >> ((index * 8) as u32)) & 255) as u8)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn put_u64(output: ByteBuffer, value: u64) -> Result[void, ArtifactError] {
+    let mut index = 0
+    while index < 8 {
+        try put_u8(output, ((value >> ((index * 8) as u64)) & 255) as u8)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn put_i64(output: ByteBuffer, value: i64) -> Result[void, ArtifactError] {
+    return put_u64(output, value as u64)
+}
+
+fn put_bytes(output: ByteBuffer, source: ByteBuffer) -> Result[void, ArtifactError] {
+    output.append_bytes(source) catch |error| {
+        return Err(bytes_error(error, output.len()))
+    }
+    return Ok(void)
+}
+
+fn put_zeroes(output: ByteBuffer, count: i64) -> Result[void, ArtifactError] {
+    if count < 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.IntegerOverflow,
+            "negative padding length",
+            output.len(),
+        ))
+    }
+    let mut index = 0
+    while index < count {
+        try put_u8(output, 0)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn put_length_string(
+    output: ByteBuffer,
+    text: String,
+    maximum: i64,
+) -> Result[void, ArtifactError] {
+    let length = byte_len(text)
+    if length > maximum || length > 4294967295 {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact string length " ++ fmt_i64(length) ++ " exceeds limit " ++ fmt_i64(maximum),
+            output.len(),
+        ))
+    }
+    try put_u32(output, length as u32)
+    output.append_str(text) catch |error| {
+        return Err(bytes_error(error, output.len()))
+    }
+    return Ok(void)
+}
+
+fn new_buffer(capacity: i64) -> Result[ByteBuffer, ArtifactError] {
+    let buffer = ByteBuffer.owned_with_capacity(capacity) catch |error| {
+        return Err(bytes_error(error, 0))
+    }
+    return Ok(buffer)
+}
+
+fn encode_source(source: SourceStamp, limits: VerifierLimits) -> Result[ByteBuffer, ArtifactError] {
+    let output = try new_buffer(128)
+    errdefer output.destroy()
+    let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
+    try put_length_string(output, source.name, maximum)
+    try put_length_string(output, source.sha256_hex, 64)
+    try put_u64(output, source.source_length as u64)
+    return Ok(output)
+}
+
+fn string_less(left: String, right: String) -> bool {
+    let left_len = byte_len(left)
+    let right_len = byte_len(right)
+    let limit = minimum(left_len, right_len)
+    let mut index = 0
+    while index < limit {
+        let left_byte = byte_at(left, index)
+        let right_byte = byte_at(right, index)
+        if left_byte != right_byte {
+            return left_byte < right_byte
+        }
+        index += 1
+    }
+    return left_len < right_len
+}
+
+fn compare_global_symbols(left: GlobalSymbol, right: GlobalSymbol) -> bool {
+    return string_less(left.key, right.key)
+}
+
+fn encode_atoms(atoms: AtomTable, limits: VerifierLimits) -> Result[ByteBuffer, ArtifactError] {
+    if atoms.strings.len() > limits.max_atoms || atoms.sym_descriptions.len() > limits.max_atoms {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact atom table exceeds the limit",
+            0,
+        ))
+    }
+    let output = try new_buffer(4096)
+    errdefer output.destroy()
+    let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
+    try put_u32(output, atoms.strings.len() as u32)
+    let mut index = 0
+    while index < atoms.strings.len() {
+        try put_length_string(output, atoms.strings.iter_get(index), maximum)
+        index += 1
+    }
+    try put_u32(output, atoms.sym_descriptions.len() as u32)
+    index = 0
+    while index < atoms.sym_descriptions.len() {
+        try put_length_string(output, atoms.sym_descriptions.iter_get(index), maximum)
+        index += 1
+    }
+
+    let keys = atoms.global_sym_map.keys()
+    defer keys.destroy()
+    let globals = match Vec[GlobalSymbol].try_owned_with_capacity(keys.len()) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact global symbols",
+                output.len(),
+            ))
+        },
+    }
+    defer globals.destroy()
+    index = 0
+    while index < keys.len() {
+        let key = keys.iter_get(index)
+        globals.push(GlobalSymbol {
+            key: key,
+            symbol: atoms.global_sym_map.get(key) orelse - 1,
+        })
+        index += 1
+    }
+    globals.sort_by(compare_global_symbols)
+    try put_u32(output, globals.len() as u32)
+    index = 0
+    while index < globals.len() {
+        let entry = globals.iter_get(index)
+        try put_length_string(output, entry.key, maximum)
+        if entry.symbol < 0 || entry.symbol > 4294967295 {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidReference,
+                "global symbol id is not a u32",
+                output.len(),
+            ))
+        }
+        try put_u32(output, entry.symbol as u32)
+        index += 1
+    }
+    return Ok(output)
+}
+
+fn encode_constants(
+    constants: Vec[ScriptValue],
+    limits: VerifierLimits,
+) -> Result[ByteBuffer, ArtifactError] {
+    if constants.len() > limits.max_constants {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact constant count exceeds the limit",
+            0,
+        ))
+    }
+    let output = try new_buffer(constants.len() * 9 + 4)
+    errdefer output.destroy()
+    try put_u32(output, constants.len() as u32)
+    let mut index = 0
+    while index < constants.len() {
+        let value = constants.iter_get(index)
+        if value.tag == TAG_UNDEFINED {
+            try put_u8(output, CONST_UNDEFINED)
+        } else if value.tag == TAG_NULL {
+            try put_u8(output, CONST_NULL)
+        } else if value.tag == TAG_BOOL {
+            try put_u8(output, if value.payload != 0 { CONST_TRUE } else { CONST_FALSE })
+        } else if value.tag == TAG_INT {
+            try put_u8(output, CONST_INT)
+            try put_i64(output, value.payload)
+        } else if value.tag == TAG_FLOAT {
+            try put_u8(output, CONST_FLOAT)
+            try put_u64(output, value.payload as u64)
+        } else if value.tag == TAG_STRING {
+            try put_u8(output, CONST_STRING)
+            try put_u32(output, value.atom_id())
+        } else if value.tag == TAG_SYMBOL {
+            try put_u8(output, CONST_SYMBOL)
+            try put_u32(output, value.atom_id())
+        } else if value.tag == TAG_BIGINT {
+            try put_u8(output, CONST_BIGINT)
+            try put_i64(output, value.payload)
+        } else {
+            return Err(artifact_error(
+                ArtifactErrorKind.InvalidConstant,
+                "artifact constant must be primitive",
+                output.len(),
+            ))
+        }
+        index += 1
+    }
+    return Ok(output)
+}
+
+fn function_flags(function: CompiledFunc) -> u8 {
+    let mut flags: u8 = 0
+    if function.is_arrow { flags |= FUNC_ARROW }
+    if function.is_async { flags |= FUNC_ASYNC }
+    if function.is_generator { flags |= FUNC_GENERATOR }
+    if function.is_constructor { flags |= FUNC_CONSTRUCTOR }
+    if function.is_derived_ctor { flags |= FUNC_DERIVED_CTOR }
+    return flags
+}
+
+fn encode_code_and_functions(
+    functions: Vec[CompiledFunc],
+    limits: VerifierLimits,
+) -> Result[Vec[ByteBuffer], ArtifactError] {
+    if functions.len() > limits.max_functions {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact function count exceeds the limit",
+            0,
+        ))
+    }
+    let code = try new_buffer(4096)
+    errdefer code.destroy()
+    let descriptors = try new_buffer(1024)
+    errdefer descriptors.destroy()
+    try put_u32(descriptors, functions.len() as u32)
+    let mut code_cursor: i64 = 0
+    let mut function_index = 0
+    while function_index < functions.len() {
+        let function = functions.iter_get(function_index)
+        let instruction_count = function.code.len()
+        if instruction_count < 0 || code_cursor > 4294967295 ||
+        instruction_count > 4294967295 {
+            return Err(artifact_error(
+                ArtifactErrorKind.IntegerOverflow,
+                "artifact code offset is not a u32",
+                descriptors.len(),
+            ))
+        }
+        try put_u32(descriptors, function.name_atom)
+        try put_u16(descriptors, function.param_count)
+        try put_u16(descriptors, function.reg_count)
+        try put_u8(descriptors, function_flags(function))
+        try put_u32(descriptors, function.ic_count)
+        try put_u32(descriptors, code_cursor as u32)
+        try put_u32(descriptors, instruction_count as u32)
+        try put_u32(descriptors, function.upvals.len() as u32)
+        let mut upvalue_index = 0
+        while upvalue_index < function.upvals.len() {
+            let upvalue = function.upvals.iter_get(upvalue_index)
+            try put_u8(descriptors, if upvalue.is_local { 1 } else { 0 })
+            try put_u16(descriptors, upvalue.index)
+            upvalue_index += 1
+        }
+        let mut instruction_index = 0
+        while instruction_index < instruction_count {
+            let instruction = function.code.iter_get(instruction_index)
+            try put_u8(code, instruction.op)
+            try put_u8(code, instruction.flags)
+            try put_u16(code, instruction.a)
+            try put_u16(code, instruction.b)
+            try put_u16(code, instruction.c)
+            try put_i64(code, instruction.imm)
+            try put_u32(code, instruction.span_offset as u32)
+            instruction_index += 1
+        }
+        code_cursor += instruction_count
+        function_index += 1
+    }
+    if code_cursor > limits.max_instructions {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact instruction count exceeds the limit",
+            code.len(),
+        ))
+    }
+    let result = match Vec[ByteBuffer].try_owned_with_capacity(2) {
+        Some(value) => value,
+        None => {
+            return Err(artifact_error(
+                ArtifactErrorKind.OutOfMemory,
+                "allocating artifact code sections",
+                descriptors.len(),
+            ))
+        },
+    }
+    result.push(descriptors)
+    result.push(code)
+    return Ok(result)
+}
+
+fn encode_module(
+    module: ScriptModule,
+    limits: VerifierLimits,
+) -> Result[ByteBuffer, ArtifactError] {
+    if module.imports.len() > limits.max_imports || module.exports.len() > limits.max_exports {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact module table exceeds the limit",
+            0,
+        ))
+    }
+    let output = try new_buffer(4096)
+    errdefer output.destroy()
+    let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
+    try put_length_string(output, module.name, maximum)
+    try put_u8(output, if module.is_module { 1 } else { 0 })
+    try put_u32(output, module.entry_func)
+    if let Some(instantiate) = module.instantiate_func {
+        try put_u8(output, 1)
+        try put_u32(output, instantiate)
+    } else {
+        try put_u8(output, 0)
+    }
+    try put_u32(output, module.total_ic_slots)
+    try put_u32(output, module.imports.len() as u32)
+    let mut index = 0
+    while index < module.imports.len() {
+        let binding = module.imports.iter_get(index)
+        try put_u32(output, binding.spec_atom)
+        try put_u32(output, binding.imported_atom)
+        try put_u32(output, binding.local_atom)
+        try put_u8(output, if binding.is_json { 1 } else { 0 })
+        try put_u8(output, if binding.is_namespace { 1 } else { 0 })
+        index += 1
+    }
+    try put_u32(output, module.exports.len() as u32)
+    index = 0
+    while index < module.exports.len() {
+        let binding = module.exports.iter_get(index)
+        try put_u32(output, binding.exported_atom)
+        try put_u32(output, binding.local_atom)
+        index += 1
+    }
+    try put_u32(output, module.line_map.line_starts.len() as u32)
+    index = 0
+    while index < module.line_map.line_starts.len() {
+        try put_i64(output, module.line_map.line_starts.iter_get(index))
+        index += 1
+    }
+    return Ok(output)
+}
+
+fn write_header(
+    output: ByteBuffer,
+    file_size: i64,
+    offsets: Vec[i64],
+    sizes: Vec[i64],
+) -> Result[void, ArtifactError] {
+    try put_u8(output, ARTIFACT_MAGIC_0)
+    try put_u8(output, ARTIFACT_MAGIC_1)
+    try put_u8(output, ARTIFACT_MAGIC_2)
+    try put_u8(output, ARTIFACT_MAGIC_3)
+    try put_u16(output, ARTIFACT_FORMAT_MAJOR)
+    try put_u16(output, ARTIFACT_FORMAT_MINOR)
+    try put_u32(output, 0)
+    try put_u16(output, ARTIFACT_SECTION_COUNT as u16)
+    try put_u16(output, ARTIFACT_DIRECTORY_ENTRY_SIZE as u16)
+    try put_u32(output, file_size as u32)
+    try put_u32(output, ARTIFACT_HEADER_SIZE as u32)
+    try put_u32(output, ARTIFACT_PAYLOAD_OFFSET as u32)
+    try put_u32(output, 0)
+    let mut index = 0
+    while index < ARTIFACT_SECTION_COUNT {
+        try put_u16(output, (index + 1) as u16)
+        try put_u16(output, 0)
+        try put_u32(output, offsets.iter_get(index) as u32)
+        try put_u32(output, sizes.iter_get(index) as u32)
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn encode_artifact(
+    module: ScriptModule,
+    source: SourceStamp,
+    limits: VerifierLimits,
+) -> Result[PrecompiledArtifact, ArtifactError] {
+    if limits.max_file_bytes <= 0 {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidLimits,
+            "artifact file limit must be positive",
+            0,
+        ))
+    }
+    let source_bytes = try encode_source(source, limits)
+    defer source_bytes.destroy()
+    let atom_bytes = try encode_atoms(module.atoms, limits)
+    defer atom_bytes.destroy()
+    let constant_bytes = try encode_constants(module.constants, limits)
+    defer constant_bytes.destroy()
+    let function_sections = try encode_code_and_functions(module.funcs, limits)
+    defer {
+        let mut cleanup = 0
+        while cleanup < function_sections.len() {
+            function_sections.iter_get(cleanup).destroy()
+            cleanup += 1
+        }
+        function_sections.destroy()
+    }
+    let function_bytes = function_sections.iter_get(0)
+    let code_bytes = function_sections.iter_get(1)
+    let module_bytes = try encode_module(module, limits)
+    defer module_bytes.destroy()
+
+    let section_bytes = Vec[ByteBuffer].with_capacity(ARTIFACT_SECTION_COUNT)
+    defer section_bytes.destroy()
+    section_bytes.push(source_bytes)
+    section_bytes.push(atom_bytes)
+    section_bytes.push(constant_bytes)
+    section_bytes.push(function_bytes)
+    section_bytes.push(code_bytes)
+    section_bytes.push(module_bytes)
+
+    let offsets = Vec[i64].with_capacity(ARTIFACT_SECTION_COUNT)
+    defer offsets.destroy()
+    let sizes = Vec[i64].with_capacity(ARTIFACT_SECTION_COUNT)
+    defer sizes.destroy()
+    let mut cursor = ARTIFACT_PAYLOAD_OFFSET
+    let mut index = 0
+    while index < ARTIFACT_SECTION_COUNT {
+        let offset = try align8(cursor)
+        let payload = section_bytes.iter_get(index)
+        offsets.push(offset)
+        sizes.push(payload.len())
+        cursor = try checked_add(offset, payload.len(), offset)
+        index += 1
+    }
+    let file_size = try align8(cursor)
+    if file_size > limits.max_file_bytes {
+        return Err(artifact_error(
+            ArtifactErrorKind.LimitExceeded,
+            "artifact exceeds the file-size limit",
+            0,
+        ))
+    }
+    if file_size > 4294967295 {
+        return Err(artifact_error(
+            ArtifactErrorKind.IntegerOverflow,
+            "artifact file size is not a u32",
+            0,
+        ))
+    }
+
+    let output = try new_buffer(file_size)
+    errdefer output.destroy()
+    try write_header(output, file_size, offsets, sizes)
+    index = 0
+    while index < ARTIFACT_SECTION_COUNT {
+        let offset = offsets.iter_get(index)
+        try put_zeroes(output, offset - output.len())
+        try put_bytes(output, section_bytes.iter_get(index))
+        index += 1
+    }
+    try put_zeroes(output, file_size - output.len())
+    if output.len() != file_size {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidArtifact,
+            "encoded artifact size does not match its header",
+            output.len(),
+        ))
+    }
+    return Ok(PrecompiledArtifact {
+        bytes: output,
+        source: source,
+    })
+}
