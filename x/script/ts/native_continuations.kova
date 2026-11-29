@@ -359,8 +359,73 @@ fn start_promise_callback(vm: RegisterVm, bid: i64, aux: ScriptValue, args: Vec[
     return Ok(NativeStart.Invoke(NativeOperation.Call(NativeCallback { callee: callee, receiver: receiver, args: callback_args }), continuation))
 }
 
+fn is_forwarded_call_builtin(bid: i64) -> bool {
+    return bid == BI_FN_CALL || bid == BI_FN_APPLY || bid == BI_REFLECT_APPLY || bid == BI_REFLECT_CONSTRUCT
+}
+
+fn prepare_forwarded_call(vm: RegisterVm, bid: i64, this_val: ScriptValue, args: Vec[ScriptValue]) -> NativeStart {
+    let forwarded = Vec[ScriptValue].new()
+    let target = if bid == BI_FN_CALL || bid == BI_FN_APPLY { this_val } else { arg_at(args, 0) }
+    if bid == BI_FN_CALL {
+        let mut i = 1
+        while i < args.len() {
+            forwarded.push(args.iter_get(i))
+            i += 1
+        }
+    } else {
+        let array = arg_at(args, if bid == BI_REFLECT_APPLY { 2 } else { 1 })
+        if array.is_object() {
+            forwarded.extend(vm.realm.objects.iter_get(array.obj_id() as i64).elements)
+        }
+    }
+    if bid == BI_REFLECT_CONSTRUCT {
+        let candidate = arg_at(args, 2)
+        let new_target = if candidate.is_object() { candidate } else { target }
+        return NativeStart.Tail(NativeOperation.Construct(target, new_target, forwarded))
+    }
+    let receiver = arg_at(args, if bid == BI_REFLECT_APPLY { 1 } else { 0 })
+    return NativeStart.Tail(NativeOperation.Call(NativeCallback { callee: target, receiver: receiver, args: forwarded }))
+}
+
+struct ReflectResult {
+    set: bool,
+}
+
+impl NativeContinuation for ReflectResult {
+    pub fn pin(self, roots: Vec[ScriptValue]) -> void {}
+
+    pub fn resume(self, vm: RegisterVm, result: NativeCallbackResult) -> Result[NativeStep, ScriptError] {
+        return match result {
+            NativeCallbackResult.Value(value) => Ok(NativeStep.Done(if self.set { ScriptValue.from_bool(true) } else { value })),
+            NativeCallbackResult.Error(_) => Ok(NativeStep.Done(ScriptValue.from_bool(false))),
+        }
+    }
+
+    pub fn destroy(self) -> void {}
+}
+
+fn prepare_reflect_access(vm: RegisterVm, bid: i64, args: Vec[ScriptValue]) -> Result[NativeStart, ScriptError] {
+    let target = arg_at(args, 0)
+    if bid == BI_REFLECT_HAS && !target.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Reflect.has target is not an object"))
+    }
+    let key = try vm.lang.to_prop_key(vm, arg_at(args, 1))
+    if bid == BI_REFLECT_GET { return Ok(NativeStart.Tail(NativeOperation.Get(target, key))) }
+    if bid == BI_REFLECT_HAS { return Ok(NativeStart.Tail(NativeOperation.Has(target, key))) }
+    let set = bid == BI_REFLECT_SET
+    let operation = if set { NativeOperation.Set(target, key, arg_at(args, 2)) } else { NativeOperation.Delete(target, key) }
+    let pending: dyn NativeContinuation = ReflectResult { set: set }
+    return Ok(NativeStart.Invoke(operation, pending))
+}
+
 pub fn ts_native_continuation(vm: RegisterVm, nf: NativeFnCell, recv: ScriptValue, args: Vec[ScriptValue], construct: bool) -> Result[Option[NativeStart], ScriptError] {
     let bid = nf.builtin_id
+    if !construct && is_forwarded_call_builtin(bid) {
+        return Ok(Some(prepare_forwarded_call(vm, bid, recv, args)))
+    }
+    if !construct && bid >= BI_REFLECT_GET && bid <= BI_REFLECT_DELETE_PROP {
+        return Ok(Some(try prepare_reflect_access(vm, bid, args)))
+    }
     if !construct && is_string_growth_builtin(bid) {
         return Ok(Some(NativeStart.Done(try exec_string_growth_builtin(vm, bid, recv, args))))
     }

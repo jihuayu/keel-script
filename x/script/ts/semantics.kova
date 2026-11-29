@@ -881,23 +881,8 @@ impl LangSemantics for TsSemantics {
         }
 
         // 3. Function.prototype.{call, apply, bind}
-        if builtin_id == BI_FN_CALL {
-            let recv = arg_at(args, 0)
-            let rest = Vec[ScriptValue].new()
-            defer rest.destroy()
-            let mut i = 1
-            while i < args.len() { rest.push(args.iter_get(i)); i += 1 }
-            return vm.call_value(this_val, recv, rest)
-        }
-        if builtin_id == BI_FN_APPLY {
-            let recv = arg_at(args, 0)
-            let arr = arg_at(args, 1)
-            let rest = Vec[ScriptValue].new()
-            defer rest.destroy()
-            if arr.is_object() {
-                rest.extend(vm.realm.objects.iter_get(arr.obj_id() as i64).elements)
-            }
-            return vm.call_value(this_val, recv, rest)
+        if is_forwarded_call_builtin(builtin_id) {
+            return vm.run_native(prepare_forwarded_call(vm, builtin_id, this_val, args))
         }
         if builtin_id == BI_FN_BIND {
             if !this_val.is_object() {
@@ -3374,34 +3359,8 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
 
 fn dispatch_reflect_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     let target = arg_at(args, 0)
-    if bid == BI_REFLECT_GET {
-        let pk = try sem.to_prop_key(vm, arg_at(args, 1))
-        return vm.get_prop_fast_or_slow(target, pk, -1)
-    }
-    if bid == BI_REFLECT_SET {
-        let pk = try sem.to_prop_key(vm, arg_at(args, 1))
-        return match vm.set_prop_fast_or_slow(target, pk, arg_at(args, 2), -1) {
-            Ok(_) => Ok(ScriptValue.from_bool(true)),
-            Err(err) => {
-                if err.is_interrupted() { return Err(err) }
-                Ok(ScriptValue.from_bool(false))
-            },
-        }
-    }
-    if bid == BI_REFLECT_HAS {
-        if !target.is_object() { return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Reflect.has target is not an object")) }
-        let pk = try sem.to_prop_key(vm, arg_at(args, 1))
-        return Ok(ScriptValue.from_bool(try has_property_js(vm, target.obj_id(), pk)))
-    }
-    if bid == BI_REFLECT_DELETE_PROP {
-        let pk = try sem.to_prop_key(vm, arg_at(args, 1))
-        return match sem.delete_prop(vm, target, pk) {
-            Ok(ok) => Ok(ScriptValue.from_bool(ok)),
-            Err(err) => {
-                if err.is_interrupted() { return Err(err) }
-                Ok(ScriptValue.from_bool(false))
-            },
-        }
+    if bid >= BI_REFLECT_GET && bid <= BI_REFLECT_DELETE_PROP {
+        return vm.run_native(try prepare_reflect_access(vm, bid, args))
     }
     if bid == BI_REFLECT_OWN_KEYS {
         let out_id = try vm.realm.alloc_array(4)
@@ -3419,24 +3378,8 @@ fn dispatch_reflect_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, args: Ve
         }
         return Ok(ScriptValue.from_object(out_id))
     }
-    if bid == BI_REFLECT_APPLY {
-        let arr = arg_at(args, 2)
-        let call_args = Vec[ScriptValue].new()
-        defer call_args.destroy()
-        if arr.is_object() {
-            call_args.extend(vm.realm.objects.iter_get(arr.obj_id() as i64).elements)
-        }
-        return vm.call_value(target, arg_at(args, 1), call_args)
-    }
-    if bid == BI_REFLECT_CONSTRUCT {
-        let arr = arg_at(args, 1)
-        let new_target = if args.len() >= 3 && arg_at(args, 2).is_object() { arg_at(args, 2) } else { target }
-        let call_args = Vec[ScriptValue].new()
-        defer call_args.destroy()
-        if arr.is_object() {
-            call_args.extend(vm.realm.objects.iter_get(arr.obj_id() as i64).elements)
-        }
-        return vm.construct_value(target, call_args, new_target)
+    if is_forwarded_call_builtin(bid) {
+        return vm.run_native(prepare_forwarded_call(vm, bid, ScriptValue.undefined(), args))
     }
     if bid == BI_REFLECT_GET_PROTO {
         return dispatch_object_builtin(sem, vm, BI_OBJECT_GET_PROTO, ScriptValue.undefined(), args)

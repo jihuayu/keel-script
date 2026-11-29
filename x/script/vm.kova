@@ -602,6 +602,7 @@ impl RegisterVm {
     fn native_call_start(start: NativeStart) -> CallStart {
         return match start {
             NativeStart.Done(value) => CallStart.Value(value),
+            NativeStart.Tail(operation) => CallStart.Pending(RegisterVm.native_frame_operation(operation), None),
             NativeStart.Invoke(operation, continuation) => CallStart.Native(operation, continuation),
             NativeStart.Begin(continuation) => CallStart.BeginNative(continuation),
         }
@@ -1682,10 +1683,14 @@ impl RegisterVm {
         return self.drive(self.continuations.len(), ExecutionAction.Run(frame, pending_err, disposal))
     }
 
-    fn native_action(operation: NativeOperation) -> ExecutionAction {
+    fn native_frame_operation(operation: NativeOperation) -> FrameOperation {
         return match operation {
-            NativeOperation.Call(callback) => ExecutionAction.Invoke(FrameOperation.Call(callback.callee, callback.receiver, callback.args)),
-            NativeOperation.Get(recv, key) => ExecutionAction.Invoke(FrameOperation.Get(recv, key, -1)),
+            NativeOperation.Call(callback) => FrameOperation.Call(callback.callee, callback.receiver, callback.args),
+            NativeOperation.Construct(ctor, new_target, args) => FrameOperation.Construct(ctor, new_target, args),
+            NativeOperation.Get(recv, key) => FrameOperation.Get(recv, key, -1),
+            NativeOperation.Set(recv, key, value) => FrameOperation.Set(recv, key, value, -1),
+            NativeOperation.Delete(recv, key) => FrameOperation.Delete(recv, key),
+            NativeOperation.Has(recv, key) => FrameOperation.Has(recv, key),
         }
     }
 
@@ -1698,7 +1703,7 @@ impl RegisterVm {
                 let base = roots.len()
                 continuation.pin(roots)
                 self.continuations.push(CallContinuation.Native(continuation, base))
-                RegisterVm.native_action(operation)
+                ExecutionAction.Invoke(RegisterVm.native_frame_operation(operation))
             },
             CallStart.BeginNative(continuation) => {
                 let roots = self.realm.pinned_roots
@@ -1759,7 +1764,7 @@ impl RegisterVm {
         let finished = match step {
             Ok(NativeStep.Invoke(operation)) => {
                 self.continuations.push(CallContinuation.Native(continuation, base))
-                return RegisterVm.native_action(operation)
+                return ExecutionAction.Invoke(RegisterVm.native_frame_operation(operation))
             },
             Ok(NativeStep.Done(value)) => FrameOutcome.Success(StepSignal.ReturnVal(value)),
             Err(err) => FrameOutcome.Failure(err),

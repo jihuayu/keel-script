@@ -62,7 +62,11 @@ pub enum NativeCallbackResult {
 
 pub enum NativeOperation {
     Call(NativeCallback),
+    Construct(ScriptValue, ScriptValue, Vec[ScriptValue]),
     Get(ScriptValue, u32),
+    Set(ScriptValue, u32, ScriptValue),
+    Delete(ScriptValue, u32),
+    Has(ScriptValue, u32),
 }
 
 pub enum NativeStep {
@@ -78,6 +82,7 @@ pub trait NativeContinuation {
 
 pub enum NativeStart {
     Done(ScriptValue),
+    Tail(NativeOperation),
     Invoke(NativeOperation, dyn NativeContinuation),
     Begin(dyn NativeContinuation),
 }
