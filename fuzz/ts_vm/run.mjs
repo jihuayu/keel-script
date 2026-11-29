@@ -803,6 +803,7 @@ function loadCorpus(target) {
       origin: `corpus:${entry.file}`,
       expected: entry.expected,
       expectedCode: typeof entry.code === "string" ? entry.code : null,
+      allowFuelExhausted: entry.allowFuelExhausted === true,
       minBudgetSteps,
       iteration: -1,
       seedText: "",
@@ -818,7 +819,10 @@ function generateCases(target, options) {
   }
   const baselines = accepted.map((entry) => entry.data);
   const cases = corpus.map((entry) => {
-    if (options.budgetSteps >= entry.minBudgetSteps) return entry;
+    if (options.budgetSteps >= entry.minBudgetSteps) {
+      return { ...entry, allowFuelExhausted: false };
+    }
+    if (entry.allowFuelExhausted) return entry;
     return { ...entry, expected: null, expectedCode: null };
   });
   for (let iteration = 0; iteration < options.iterations; iteration += 1) {
@@ -1095,13 +1099,23 @@ function classifyFailure(entry, execution, options) {
       detail: sanitizerText,
     };
   }
+  if (
+    entry.allowFuelExhausted &&
+    execution.outcome.status === "limit" &&
+    execution.outcome.code === "fuel_exhausted"
+  ) {
+    return null;
+  }
   if (entry.expected !== null && execution.outcome.status !== entry.expected) {
+    const expected = entry.allowFuelExhausted
+      ? `${entry.expected} or fuel_exhausted`
+      : entry.expected;
     return {
       class: "invariant",
       signature: sha256(
         `expected_status|${entry.id}|${entry.expected}|${execution.outcome.status}`,
       ),
-      detail: `expected ${entry.expected}, got ${execution.outcome.status}`,
+      detail: `expected ${expected}, got ${execution.outcome.status}/${execution.outcome.code}`,
     };
   }
   if (
@@ -1180,6 +1194,7 @@ function writeFailure(
     },
     expected: entry.expected,
     expectedCode: entry.expectedCode,
+    ...(entry.allowFuelExhausted ? { allowFuelExhausted: true } : {}),
     actual: execution.outcome ? normalizedOutcome(execution) : null,
     failure: {
       ...failure,
@@ -1321,6 +1336,12 @@ function validateReplayManifest(manifest, maxInputBytes) {
     typeof manifest.expectedCode !== "string"
   ) {
     fail("replay manifest expected code is invalid");
+  }
+  if (
+    manifest.allowFuelExhausted !== undefined &&
+    typeof manifest.allowFuelExhausted !== "boolean"
+  ) {
+    fail("replay manifest fuel exhaustion expectation is invalid");
   }
   const failure = manifest.failure;
   if (
@@ -1492,6 +1513,7 @@ function runReplay(options, identity, repo, worker) {
     origin: manifest.origin,
     expected: manifest.expected,
     expectedCode: manifest.expectedCode,
+    allowFuelExhausted: manifest.allowFuelExhausted === true,
     iteration: manifest.caseIndex,
     seedText: manifest.seed,
   };
