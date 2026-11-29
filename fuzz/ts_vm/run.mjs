@@ -400,7 +400,18 @@ function sourceProjectFingerprint(projectRoot) {
       } catch {
         continue;
       }
-      const content = fs.readFileSync(full);
+      let content;
+      try {
+        content = fs.readFileSync(full);
+      } catch (error) {
+        if (
+          entry.isSymbolicLink() &&
+          ["EACCES", "EPERM", "ENOENT"].includes(error.code)
+        ) {
+          continue;
+        }
+        throw error;
+      }
       hash.update(`${relative}\0${content.length}\0`);
       hash.update(content);
       hash.update("\0");
