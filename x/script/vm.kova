@@ -598,22 +598,22 @@ impl RegisterVm {
     }
 
     pub fn run_native(self, start: NativeStart) -> Result[ScriptValue, ScriptError] {
-        return self.finish_call(RegisterVm.native_call_start(start))
+        return self.finish_call(try self.native_call_start(start))
     }
 
-    fn native_call_start(start: NativeStart) -> CallStart {
+    fn native_call_start(self, start: NativeStart) -> Result[CallStart, ScriptError] {
         return match start {
-            NativeStart.Done(value) => CallStart.Value(value),
-            NativeStart.Tail(operation) => CallStart.Pending(RegisterVm.native_frame_operation(operation), None),
-            NativeStart.Invoke(operation, continuation) => CallStart.Native(operation, continuation),
-            NativeStart.Begin(continuation) => CallStart.BeginNative(continuation),
+            NativeStart.Done(value) => Ok(CallStart.Value(value)),
+            NativeStart.Tail(operation) => Ok(CallStart.Pending(try self.charge_native_operation(operation), None)),
+            NativeStart.Invoke(operation, continuation) => Ok(CallStart.Native(operation, continuation)),
+            NativeStart.Begin(continuation) => Ok(CallStart.BeginNative(continuation)),
         }
     }
 
     fn prepare_builtin(self, nf: NativeFnCell, receiver: ScriptValue, args: Vec[ScriptValue], construct: bool) -> Result[CallStart, ScriptError] {
         if let Some(hook) = self.native_hooks.first() {
             if let Some(start) = try hook(self, nf, receiver, args, construct) {
-                return Ok(RegisterVm.native_call_start(start))
+                return self.native_call_start(start)
             }
         }
         if construct {
@@ -1696,16 +1696,29 @@ impl RegisterVm {
         }
     }
 
+    fn charge_native_operation(self, native: NativeOperation) -> Result[FrameOperation, ScriptError] {
+        let operation = RegisterVm.native_frame_operation(native)
+        if let Err(err) = self.realm.charge_work(1) {
+            RegisterVm.release_operation(operation)
+            return Err(err)
+        }
+        return Ok(operation)
+    }
+
     fn start_call(self, start: CallStart) -> ExecutionAction {
         return match start {
             CallStart.Value(value) => ExecutionAction.Finish(FrameOutcome.Success(StepSignal.ReturnVal(value))),
             CallStart.Frame(frame) => ExecutionAction.Enter(frame),
             CallStart.Native(operation, continuation) => {
+                let request = self.charge_native_operation(operation) catch |err| {
+                    continuation.destroy()
+                    return ExecutionAction.Finish(FrameOutcome.Failure(err))
+                }
                 let roots = self.realm.pinned_roots
                 let base = roots.len()
                 continuation.pin(roots)
                 self.continuations.push(CallContinuation.Native(continuation, base))
-                ExecutionAction.Invoke(RegisterVm.native_frame_operation(operation))
+                ExecutionAction.Invoke(request)
             },
             CallStart.BeginNative(continuation) => {
                 let roots = self.realm.pinned_roots
@@ -1770,8 +1783,13 @@ impl RegisterVm {
         let _ = roots.remove(result_root)
         let finished = match step {
             Ok(NativeStep.Invoke(operation)) => {
-                self.continuations.push(CallContinuation.Native(continuation, base))
-                return ExecutionAction.Invoke(RegisterVm.native_frame_operation(operation))
+                match self.charge_native_operation(operation) {
+                    Ok(request) => {
+                        self.continuations.push(CallContinuation.Native(continuation, base))
+                        return ExecutionAction.Invoke(request)
+                    },
+                    Err(err) => FrameOutcome.Failure(err),
+                }
             },
             Ok(NativeStep.Done(value)) => FrameOutcome.Success(StepSignal.ReturnVal(value)),
             Err(err) => FrameOutcome.Failure(err),

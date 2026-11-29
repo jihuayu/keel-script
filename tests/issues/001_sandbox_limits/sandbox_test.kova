@@ -5,7 +5,7 @@ import std.mem.{ArenaMgr}
 import std.sync.{Completion}
 import std.task.{TaskMgr, cancel_current, monotonic_now_ns}
 import std.text.{contains}
-import x.script.{HostCallCtx, InterruptHandle, SandboxLimits, ScriptErrKind, ScriptError, ScriptValue}
+import x.script.{HostCallCtx, InterruptHandle, NativeCallback, NativeOperation, NativeStart, SandboxLimits, ScriptErrKind, ScriptError, ScriptValue}
 import x.script.ts.{TsRuntime}
 
 extern "c" fn keel_rt_audit_live_bytes() -> i64
@@ -181,6 +181,48 @@ fn builtin_fuel() -> Result[void, ScriptError] {
     return Ok(void)
 }
 
+fn forward_native_call(rt: TsRuntime, callee: ScriptValue, arg: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    return with (mem: rt.string_arena) {
+        let args = Vec[ScriptValue].new()
+        args.push(arg)
+        rt.vm.run_native(NativeStart.Tail(NativeOperation.Call(NativeCallback {
+            callee: callee, receiver: ScriptValue.undefined(), args: args,
+        })))
+    }
+}
+
+fn native_forwarding_budget() -> Result[void, ScriptError] {
+    let token = InterruptHandle.create()
+    defer token.destroy()
+    let rt = try TsRuntime.with_interrupt(SandboxLimits.default_limits(), 16 * 1024 * 1024, Some(token))
+    defer rt.destroy()
+    let _ = try rt.eval("let fromCode = String.fromCharCode; let promiseTry = Promise.try;")
+    let callee = rt.realm.get_global_by_name("fromCode")
+    let code = ScriptValue.from_i64(42)
+    rt.realm.set_fuel(0)
+    match forward_native_call(rt, callee, code) {
+        Err(err) => assert_msg(err.kind == ScriptErrKind.FuelExhausted, err.message),
+        Ok(_) => assert_msg(false, "native forwarding did not charge fuel"),
+    }
+    rt.realm.set_fuel(1)
+    match forward_native_call(rt, rt.realm.get_global_by_name("promiseTry"), callee) {
+        Err(err) => assert_msg(err.kind == ScriptErrKind.FuelExhausted, err.message),
+        Ok(_) => assert_msg(false, "native callback invocation did not charge fuel"),
+    }
+    assert(rt.realm.pinned_roots.is_empty())
+    rt.realm.set_fuel(10)
+    let value = try forward_native_call(rt, callee, code)
+    assert(value.strict_eq(ScriptValue.from_atom(rt.realm.atoms.intern("*"))))
+    token.request()
+    match forward_native_call(rt, callee, code) {
+        Err(err) => assert_msg(err.is_interrupted(), err.message),
+        Ok(_) => assert_msg(false, "native forwarding did not poll interruption"),
+    }
+    assert(rt.realm.active_frames.is_empty())
+    assert(rt.realm.pinned_roots.is_empty())
+    return Ok(void)
+}
+
 fn mark_ready(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     let ready = context.get(READY) orelse { return Err(ScriptError.interrupted()) }
     ready.complete()
@@ -302,6 +344,10 @@ fn run_budget_cases() -> void {
             Err(err) => assert_msg(false, err.message),
         }
         match builtin_fuel() {
+            Ok(_) => {},
+            Err(err) => assert_msg(false, err.message),
+        }
+        match native_forwarding_budget() {
             Ok(_) => {},
             Err(err) => assert_msg(false, err.message),
         }
