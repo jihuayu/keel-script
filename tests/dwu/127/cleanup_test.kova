@@ -6,8 +6,10 @@ import std.bytes.{ByteBuffer}
 import std.err.{ErrorManager, StrictErrMgr}
 import std.fmt.{fmt_i64}
 import std.mem.{free, malloc}
+import std.text.{repeat}
 
 import bytecode.precompile.precompile.{
+    PrecompileError,
     PrecompiledArtifact,
     compile_artifact,
     load_frozen_artifact,
@@ -19,6 +21,17 @@ import x.script.{ScriptModule}
 extern "c" fn keel_rwlock_init(lock: i64) -> void
 extern "c" fn keel_rwlock_write_lock(lock: i64) -> bool
 extern "c" fn keel_rwlock_write_unlock(lock: i64) -> void
+extern "c" fn keel_alloc_track_enable(category: String) -> bool
+extern "c" fn keel_alloc_track_disable() -> void
+extern "c" fn keel_alloc_track_snapshot(summary: i64, entries: i64, capacity: usize) -> usize
+
+@repr(.c)
+struct AllocationSummary {
+    enabled_mask: u32,
+    live_count: usize,
+    transferred_count: usize,
+    unattributed_count: u64,
+}
 
 const CLEANUP_SOURCE: String = "const values = [1, 2, 3]; values.reduce((a: number, b: number) => a + b, 0);"
 
@@ -36,7 +49,10 @@ fn warm_artifact(bytes_input: ByteBuffer) -> void {
 
 fn expect_publication_oom(bytes: ByteBuffer, budget: i64) -> void {
     let frozen = load_frozen_artifact(bytes, budget) catch |error| {
-        assert_msg(error.code() == "out_of_memory", error.format())
+        match error {
+            PrecompileError.OutOfMemory(_) => {},
+            _ => { assert_msg(false, error.format()) },
+        }
         return
     }
     frozen.destroy()
@@ -156,6 +172,54 @@ fn test_verification_cleanup() -> void {
     println("verification failure cleanup ok")
 }
 
+fn test_surrogate_atom_cleanup() -> void {
+    // The atom is larger than a native arena chunk's usable capacity, so a
+    // leaked copy appears in the chunk tracker even if the text arena is warm.
+    let source = "const text = '" ++ repeat("a", 64 * 1024) ++ "\\uD800'; text.length;"
+    let artifact = artifact_for("<dwu-127-surrogate-cleanup>", source) catch |error| {
+        assert_msg(false, "compile surrogate cleanup fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    let bytes = artifact.bytes
+    let bad_module = with_u8(bytes, module_is_module_offset(bytes), 255)
+    defer bad_module.destroy()
+    let bad_opcode = with_u8(bytes, last_instruction_offset(bytes), 255)
+    defer bad_opcode.destroy()
+    warm_artifact(bytes)
+
+    let summary = unsafe { malloc(sizeof[AllocationSummary]()) }
+    assert_msg(summary != 0, "allocate native chunk tracker summary")
+    defer { unsafe { free(summary) } }
+    assert_msg(unsafe { keel_alloc_track_enable("chunk") }, "enable native chunk tracking")
+    defer { unsafe { keel_alloc_track_disable() } }
+
+    let mut attempt = 0
+    while attempt < 2 {
+        expect_load_error_code(
+            bad_module,
+            "surrogate before module decode failure",
+            "invalid_artifact",
+        )
+        expect_load_error_code(
+            bad_opcode,
+            "surrogate before load verification failure",
+            "invalid_opcode",
+        )
+        expect_verify_error_code(
+            bad_opcode,
+            "surrogate before artifact verification failure",
+            "invalid_opcode",
+        )
+        expect_publication_oom(bytes, sizeof[ScriptModule]() + 512)
+        let _ = unsafe { keel_alloc_track_snapshot(summary, 0, 0) }
+        let allocations = unsafe { ptr_load[AllocationSummary](summary, 0) }
+        assert_msg(allocations.live_count == 0, "failed surrogate artifact retained arena chunks")
+        attempt += 1
+    }
+    println("surrogate atom failure cleanup ok")
+}
+
 fn test_successful_lifecycle_cleanup() -> void {
     let artifact = cleanup_artifact() catch |error| {
         assert_msg(false, "compile lifecycle fixture: " ++ error)
@@ -205,6 +269,7 @@ pub fn run_cleanup_tests() -> void {
     test_publication_budget_cleanup()
     test_rejection_cleanup()
     test_verification_cleanup()
+    test_surrogate_atom_cleanup()
     test_successful_lifecycle_cleanup()
     test_compile_failure_cleanup()
 }

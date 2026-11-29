@@ -106,17 +106,12 @@ fn normalize_fallthrough(module: ScriptModule) -> void {
 }
 
 fn copy_strings(values: Vec[String]) -> Result[Vec[String], PrecompileError] {
-    let output = match Vec[String].try_owned_with_capacity(values.len()) {
+    // The mirror lives within verification and borrows its immutable text.
+    let output = match values.try_clone_owned() {
         Some(value) => value,
         None => {
             return Err(PrecompileError.OutOfMemory("allocating verifier atom table"))
         },
-    }
-    errdefer output.destroy()
-    let mut index = 0
-    while index < values.len() {
-        output.push("" ++ values.iter_get(index))
-        index += 1
     }
     return Ok(output)
 }
@@ -321,7 +316,7 @@ fn build_verifier_module(
     errdefer imports.destroy()
     let exports = try build_verifier_exports(module.exports)
     return Ok(VerifyScriptModule {
-        name: "" ++ module.name,
+        name: module.name,
         atoms: atoms,
         constants: constants,
         funcs: funcs,
@@ -403,11 +398,11 @@ pub fn verify_artifact_with_limits(
     limits: VerifierLimits,
 ) -> Result[VerifyReport, PrecompileError] {
     try validate_limits(limits)
-    let module = decode_artifact(input, limits) catch |error| {
+    let decoded = decode_artifact(input, limits) catch |error| {
         return Err(PrecompileError.Artifact(error))
     }
-    defer module.destroy()
-    return verify_runtime_module_with_limits(module, limits)
+    defer decoded.destroy()
+    return verify_runtime_module_with_limits(decoded.module, limits)
 }
 
 pub fn verify_artifact(
@@ -479,11 +474,11 @@ pub fn load_frozen_artifact_with_limits(
     limits: VerifierLimits,
 ) -> Result[FrozenIsland[ScriptModule], PrecompileError] {
     try validate_limits(limits)
-    let module = decode_artifact(input, limits) catch |error| {
+    let decoded = decode_artifact(input, limits) catch |error| {
         return Err(PrecompileError.Artifact(error))
     }
-    defer module.destroy()
-    return publish_verified_module(island_budget, module, limits)
+    defer decoded.destroy()
+    return publish_verified_module(island_budget, decoded.module, limits)
 }
 
 pub fn load_frozen_artifact(

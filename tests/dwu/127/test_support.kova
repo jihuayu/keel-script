@@ -501,10 +501,9 @@ pub fn expect_load_error_code(input: ByteBuffer, label: String, expected: String
             assert_msg(false, label ++ ": invalid artifact became an island")
         },
         Err(error) => {
-            assert_msg(
-                error.code() == expected,
-                label ++ ": got " ++ error.code() ++ ", expected " ++ expected,
-            )
+            if error.code() != expected {
+                assert_msg(false, label ++ ": got " ++ error.code() ++ ", expected " ++ expected)
+            }
         },
     }
 }
@@ -515,10 +514,9 @@ pub fn expect_verify_error_code(input: ByteBuffer, label: String, expected: Stri
             assert_msg(false, label ++ ": verifier accepted invalid artifact")
         },
         Err(error) => {
-            assert_msg(
-                error.code() == expected,
-                label ++ ": got " ++ error.code() ++ ", expected " ++ expected,
-            )
+            if error.code() != expected {
+                assert_msg(false, label ++ ": got " ++ error.code() ++ ", expected " ++ expected)
+            }
         },
     }
 }

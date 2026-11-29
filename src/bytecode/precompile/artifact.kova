@@ -7,6 +7,7 @@ import std.collections.{HashMap, Vec}
 import std.err.{isolate}
 import std.fmt.{fmt_i64}
 import std.internal.rt.{keel_buf_free, keel_buf_new}
+import std.mem.{ArenaMgr}
 import std.text.{byte_at, byte_len}
 
 import bytecode.verifier.verifier.{VerifierLimits}
@@ -150,6 +151,7 @@ impl ArtifactReader {
         mut self,
         maximum: i64,
         encoding: ArtifactStringEncoding,
+        text_arena: ArenaMgr,
     ) -> Result[String, ArtifactError] {
         let length = (try self.read_u32()) as i64
         if length > maximum {
@@ -173,12 +175,10 @@ impl ArtifactReader {
             return Err(bytes_error(error, start))
         }
         defer bytes.destroy()
-        let text = match encoding {
-            ArtifactStringEncoding.Utf8 => bytes.to_str() catch |error| {
-                return Err(bytes_error(error, start))
-            },
-            ArtifactStringEncoding.Wtf8 => try decode_runtime_string(bytes, start),
+        let decoded = with (mem: text_arena) {
+            decode_artifact_string(bytes, start, encoding)
         }
+        let text = try decoded
         self.position = start + length
         return Ok(text)
     }
@@ -192,6 +192,20 @@ struct ArtifactSection {
 
 struct ArtifactLayout {
     sections: Vec[ArtifactSection],
+}
+
+struct DecodedArtifact {
+    module: ScriptModule,
+    text_arena: ArenaMgr,
+}
+
+impl DecodedArtifact {
+    fn destroy(self) -> void {
+        let module = self.module
+        let text_arena = self.text_arena
+        module.destroy()
+        text_arena.destroy()
+    }
 }
 
 struct GlobalSymbol {
@@ -268,11 +282,19 @@ fn valid_wtf8(bytes: ByteBuffer) -> bool {
     return continuation == 0
 }
 
-fn decode_runtime_string(bytes: ByteBuffer, offset: i64) -> Result[String, ArtifactError] {
+fn decode_artifact_string(
+    bytes: ByteBuffer,
+    offset: i64,
+    encoding: ArtifactStringEncoding,
+) -> Result[String, ArtifactError] {
     match bytes.to_str() {
         Ok(text) => { return Ok(text) },
         Err(BytesErr.InvalidText) => {},
         Err(error) => { return Err(bytes_error(error, offset)) },
+    }
+    match encoding {
+        ArtifactStringEncoding.Utf8 => { return Err(bytes_error(BytesErr.InvalidText, offset)) },
+        ArtifactStringEncoding.Wtf8 => {},
     }
     if !valid_wtf8(bytes) {
         return Err(artifact_error(
@@ -548,11 +570,12 @@ fn validate_source(
     input: ByteBuffer,
     section: ArtifactSection,
     limits: VerifierLimits,
+    text_arena: ArenaMgr,
 ) -> Result[void, ArtifactError] {
     let mut reader = try section_reader(input, section)
     let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
-    let _name = try reader.read_length_string(maximum, ArtifactStringEncoding.Utf8)
-    let digest = try reader.read_length_string(64, ArtifactStringEncoding.Utf8)
+    let _name = try reader.read_length_string(maximum, ArtifactStringEncoding.Utf8, text_arena)
+    let digest = try reader.read_length_string(64, ArtifactStringEncoding.Utf8, text_arena)
     if !valid_sha256_hex(digest) {
         return Err(artifact_error(
             ArtifactErrorKind.InvalidHeader,
@@ -583,6 +606,7 @@ fn decode_string_list(
     count: i64,
     maximum: i64,
     label: String,
+    text_arena: ArenaMgr,
 ) -> Result[Vec[String], ArtifactError] {
     let output = match Vec[String].try_owned_with_capacity(count) {
         Some(value) => value,
@@ -597,7 +621,7 @@ fn decode_string_list(
     errdefer output.destroy()
     let mut index = 0
     while index < count {
-        output.push(try reader.read_length_string(maximum, ArtifactStringEncoding.Wtf8))
+        output.push(try reader.read_length_string(maximum, ArtifactStringEncoding.Wtf8, text_arena))
         index += 1
     }
     return Ok(output)
@@ -897,10 +921,11 @@ fn decode_module(
     input: ByteBuffer,
     section: ArtifactSection,
     limits: VerifierLimits,
+    text_arena: ArenaMgr,
 ) -> Result[ModuleSection, ArtifactError] {
     let mut reader = try section_reader(input, section)
     let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
-    let name = try reader.read_length_string(maximum, ArtifactStringEncoding.Utf8)
+    let name = try reader.read_length_string(maximum, ArtifactStringEncoding.Utf8, text_arena)
     let is_module = try reader.read_u8()
     if is_module > 1 {
         return Err(artifact_error(
@@ -1064,8 +1089,9 @@ fn decode_module_body(
     input: ByteBuffer,
     layout: ArtifactLayout,
     limits: VerifierLimits,
+    text_arena: ArenaMgr,
 ) -> Result[ScriptModule, ArtifactError] {
-    try validate_source(input, layout.sections.iter_get(0), limits)
+    try validate_source(input, layout.sections.iter_get(0), limits, text_arena)
     let atoms = {
         let atom_section = layout.sections.iter_get(1)
         let mut reader = try section_reader(input, atom_section)
@@ -1083,6 +1109,7 @@ fn decode_module_body(
             string_count,
             maximum,
             "artifact atoms",
+            text_arena,
         )
         errdefer strings.destroy()
         let symbol_count = (try reader.read_u32()) as i64
@@ -1098,6 +1125,7 @@ fn decode_module_body(
             symbol_count,
             maximum,
             "artifact symbols",
+            text_arena,
         )
         errdefer symbols.destroy()
         let global_count = (try reader.read_u32()) as i64
@@ -1112,7 +1140,11 @@ fn decode_module_body(
         errdefer global_sym_map.destroy()
         let mut global_index = 0
         while global_index < global_count {
-            let key = try reader.read_length_string(maximum, ArtifactStringEncoding.Wtf8)
+            let key = try reader.read_length_string(
+                maximum,
+                ArtifactStringEncoding.Wtf8,
+                text_arena,
+            )
             let symbol = (try reader.read_u32()) as i64
             if symbol < 0 || symbol >= symbols.len() {
                 return Err(artifact_error(
@@ -1181,7 +1213,7 @@ fn decode_module_body(
         try decode_functions(input, layout.sections.iter_get(3), code, limits)
     }
     errdefer destroy_functions(funcs)
-    let metadata = try decode_module(input, layout.sections.iter_get(5), limits)
+    let metadata = try decode_module(input, layout.sections.iter_get(5), limits, text_arena)
     return Ok(ScriptModule {
         name: metadata.name,
         atoms: atoms,
@@ -1200,11 +1232,20 @@ fn decode_module_body(
 fn decode_artifact(
     input: ByteBuffer,
     limits: VerifierLimits,
-) -> Result[ScriptModule, ArtifactError] {
+) -> Result[DecodedArtifact, ArtifactError] {
     let layout = try read_layout(input, limits)
-    let result = decode_module_body(input, layout, limits)
-    layout.sections.destroy()
-    return result
+    defer layout.sections.destroy()
+    // Decoded strings live through verification and the island's deep copy.
+    let text_arena = ArenaMgr.try_create(9223372036854775807) orelse {
+        return Err(artifact_error(
+            ArtifactErrorKind.OutOfMemory,
+            "allocating artifact text arena",
+            -1,
+        ))
+    }
+    errdefer text_arena.destroy()
+    let module = try decode_module_body(input, layout, limits, text_arena)
+    return Ok(DecodedArtifact { module: module, text_arena: text_arena })
 }
 
 fn put_u8(output: ByteBuffer, value: u8) -> Result[void, ArtifactError] {
