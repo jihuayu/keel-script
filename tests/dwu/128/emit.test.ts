@@ -583,6 +583,24 @@ test("rejects malformed and out-of-bounds span/source-map inputs", () => {
     () =>
       emitSourceMap({
         generatedText: "a",
+        originalText: "abc",
+        erasures: [{ start: 1, end: 2 }],
+      }),
+    /erasure-derived span length/,
+  );
+  assert.throws(
+    () =>
+      emitSourceMap({
+        generatedText: "abcd",
+        originalText: "abc",
+        erasures: [{ start: 1, end: 2 }],
+      }),
+    /erasure-derived span length/,
+  );
+  assert.throws(
+    () =>
+      emitSourceMap({
+        generatedText: "a",
         originalText: "a",
         sourceMap: {
           version: 3,

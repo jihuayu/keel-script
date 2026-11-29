@@ -82,10 +82,16 @@ function buildSpanTable(
         "originalText is required when composing erasures",
       );
     }
-    return SpanTable.fromErasures(
+    const table = SpanTable.fromErasures(
       original.text.length,
       options.erasures as readonly ErasureRange[],
     );
+    if (table.generatedLength !== generated.text.length) {
+      throw new SourceMapError(
+        "erasure-derived span length does not match generatedText",
+      );
+    }
+    return table;
   }
 
   return null;
