@@ -5,6 +5,7 @@ package bytecode.precompile
 import std.bytes.{ByteBuffer}
 import std.collections.{Vec}
 import std.crypto.{sha256_hex}
+import std.err.{isolate}
 import std.mem.{FrozenIsland}
 import std.text.{byte_len}
 
@@ -385,7 +386,14 @@ fn publish_verified_module(
     limits: VerifierLimits,
 ) -> Result[FrozenIsland[ScriptModule], PrecompileError] {
     let _ = try verify_runtime_module_with_limits(module, limits)
-    return Ok(freeze_module(island_budget, module))
+    // The island primitives and arena-backed collections trap on allocation
+    // failure. Isolation unwinds the mutable island before returning the error.
+    let frozen = isolate(|| -> FrozenIsland[ScriptModule] {
+        return freeze_module(island_budget, module)
+    }) catch |_| {
+        return Err(PrecompileError.OutOfMemory("publishing verified module"))
+    }
+    return Ok(move frozen)
 }
 
 pub fn verify_artifact_with_limits(

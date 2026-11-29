@@ -12,6 +12,7 @@ import bytecode.precompile.precompile.{
     verify_artifact,
 }
 import test_support
+import x.script.{ScriptModule}
 
 const CLEANUP_SOURCE: String = "const values = [1, 2, 3]; values.reduce((a: number, b: number) => a + b, 0);"
 
@@ -25,6 +26,34 @@ fn warm_artifact(bytes_input: ByteBuffer) -> void {
         return
     }
     frozen.destroy()
+}
+
+fn expect_publication_oom(bytes: ByteBuffer, budget: i64) -> void {
+    let frozen = load_frozen_artifact(bytes, budget) catch |error| {
+        assert_msg(error.code() == "out_of_memory", error.format())
+        return
+    }
+    frozen.destroy()
+    assert_msg(false, "undersized budget published an island")
+}
+
+fn test_publication_budget_cleanup() -> void {
+    let artifact = cleanup_artifact() catch |error| {
+        assert_msg(false, "compile publication fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    let bytes = artifact.bytes
+    let partial_budget = sizeof[ScriptModule]() + 512
+    warm_artifact(bytes)
+    expect_publication_oom(bytes, 1)
+    expect_publication_oom(bytes, partial_budget)
+
+    let audit = LeakAudit.read()
+    expect_publication_oom(bytes, 1)
+    expect_publication_oom(bytes, partial_budget)
+    warm_artifact(bytes)
+    audit.unchanged("undersized island budget cleanup")
 }
 
 fn test_rejection_cleanup() -> void {
@@ -141,6 +170,7 @@ fn test_compile_failure_cleanup() -> void {
 }
 
 pub fn run_cleanup_tests() -> void {
+    test_publication_budget_cleanup()
     test_rejection_cleanup()
     test_verification_cleanup()
     test_successful_lifecycle_cleanup()

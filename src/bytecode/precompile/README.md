@@ -13,7 +13,9 @@ module in a canonical KPB1 artifact, verifies it, and publishes a deep-copied
    `verify_script_module_with_limits`.
 4. `encode_artifact` writes the complete module as KPB1.
 5. Loading validates the KPB1 header and directory, decodes every section,
-   verifies the decoded module again, and only then calls `freeze_module`.
+   verifies the decoded module again, and calls `freeze_module` inside a trap
+   boundary. An island allocation failure releases the partial island and
+   returns `PrecompileError.OutOfMemory`.
 
 There is no public module-to-island function. Publication always re-verifies a
 decoded artifact immediately before the freeze operation.
