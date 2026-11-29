@@ -5,7 +5,19 @@ package dwu.temporal_test
 import builtins.temporal.{
     Disambiguation, Duration, DurationUnit, Instant, Overflow, PlainDate,
     PlainDateTime, PlainMonthDay, PlainTime, PlainYearMonth, RoundingMode,
-    TemporalErrorKind, ZonedDateTime, i128_text, parse_duration_unit,
+    TemporalError, TemporalErrorKind, ZonedDateTime, i128_text, parse_duration_unit,
+}
+
+fn duration_fixture(years: i64, months: i64, weeks: i64, days: i64,
+    hours: i64, minutes: i64, seconds: i64,
+    milliseconds: i64, microseconds: i64, nanoseconds: i64,
+) -> Duration {
+    return Duration.new(years, months, weeks, days, hours, minutes, seconds,
+        milliseconds, microseconds, nanoseconds,
+    ) catch |err| {
+        assert_msg(false, "duration fixture: " ++ err.format())
+        return Duration.zero()
+    }
 }
 
 fn hours_unit() -> DurationUnit {
@@ -131,7 +143,7 @@ fn test_calendar_overflow() -> void {
         assert_msg(false, "January fixture")
         return
     }
-    let month = Duration.new(0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+    let month = duration_fixture(0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
     let constrained = january.add_with_overflow(month, Overflow.Constrain) catch |err| {
         assert_msg(false, "constrained month: " ++ err.format())
         return
@@ -148,7 +160,7 @@ fn test_calendar_overflow() -> void {
         assert_msg(false, "leap-day fixture")
         return
     }
-    let year = Duration.new(1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    let year = duration_fixture(1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     let constrained_year = leap_day.add_with_overflow(year, Overflow.Constrain) catch |err| {
         assert_msg(false, "constrained year: " ++ err.format())
         return
@@ -164,7 +176,7 @@ fn test_calendar_overflow() -> void {
     let days = PlainDate.from_string("2024-01-31") catch |_| {
         return
     }
-    let next = days.add(Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)) catch |_| {
+    let next = days.add(duration_fixture(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)) catch |_| {
         assert_msg(false, "day arithmetic")
         return
     }
@@ -173,7 +185,7 @@ fn test_calendar_overflow() -> void {
         assert_msg(false, "date until")
         return
     }
-    assert_eq(difference.days, 1)
+    assert_eq(difference.days(), 1)
 }
 
 fn test_reverse_calendar_differences() -> void {
@@ -301,7 +313,7 @@ fn test_plain_ranges() -> void {
         return
     }
     assert_eq(same_date.to_string(), "-271821-04-19")
-    let day = Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+    let day = duration_fixture(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
     match first_date.subtract(day) {
         Ok(_) => assert_msg(false, "date arithmetic past the minimum must reject"),
         Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
@@ -346,7 +358,7 @@ fn test_plain_ranges() -> void {
         assert_msg(false, "maximum plain date-time: " ++ err.format())
         return
     }
-    let nanosecond = Duration.new(0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+    let nanosecond = duration_fixture(0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
     match last.add(nanosecond) {
         Ok(_) => assert_msg(false, "date-time arithmetic past the maximum must reject"),
         Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
@@ -366,7 +378,7 @@ fn test_plain_types() -> void {
             return
         }
     assert_eq(date_time.to_string(), "2024-02-29T23:30:00.000000001")
-    let carried = date_time.add(Duration.new(0, 0, 0, 0, 0, 30, 0, 0, 0, 0)) catch |_| {
+    let carried = date_time.add(duration_fixture(0, 0, 0, 0, 0, 30, 0, 0, 0, 0)) catch |_| {
         assert_msg(false, "date-time carry")
         return
     }
@@ -582,7 +594,7 @@ fn test_durations() -> void {
         return
     }
     assert_eq(duration.to_string(), "P1DT2H3M4.5S")
-    assert_eq(duration.nanoseconds, 500000000)
+    assert_eq(duration.nanoseconds(), 500000000)
 
     let hour_minutes = Duration.from_string("PT1H29M") catch |_| {
         assert_msg(false, "round fixture")
@@ -601,10 +613,10 @@ fn test_durations() -> void {
         return
     }
     assert_eq(negative.to_string(), "-PT1.5S")
-    assert_eq(negative.seconds, -1)
-    assert_eq(negative.nanoseconds, -500000000)
+    assert_eq(negative.seconds(), -1)
+    assert_eq(negative.nanoseconds(), -500000000)
 
-    let total = Duration.new(0, 0, 0, 0, 1, 30, 0, 0, 0, 0).total(
+    let total = duration_fixture(0, 0, 0, 0, 1, 30, 0, 0, 0, 0).total(
         "minutes") catch |_| {
             assert_msg(false, "duration total")
             return
@@ -612,9 +624,38 @@ fn test_durations() -> void {
     assert_msg(total == 90.0, "ninety minutes")
 }
 
+fn assert_duration_field_out_of_range(result: Result[Duration, TemporalError]) -> void {
+    match result {
+        Ok(_) => assert_msg(false, "a duration field of i64::MIN must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.OutOfRange),
+    }
+}
+
+fn test_duration_field_range() -> void {
+    let minimum: i64 = -9223372036854775808
+    assert_duration_field_out_of_range(Duration.new(minimum, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    assert_duration_field_out_of_range(Duration.new(0, minimum, 0, 0, 0, 0, 0, 0, 0, 0))
+    assert_duration_field_out_of_range(Duration.new(0, 0, minimum, 0, 0, 0, 0, 0, 0, 0))
+    assert_duration_field_out_of_range(Duration.new(0, 0, 0, minimum, 0, 0, 0, 0, 0, 0))
+    assert_duration_field_out_of_range(Duration.new(0, 0, 0, 0, minimum, 0, 0, 0, 0, 0))
+    assert_duration_field_out_of_range(Duration.new(0, 0, 0, 0, 0, minimum, 0, 0, 0, 0))
+    assert_duration_field_out_of_range(Duration.new(0, 0, 0, 0, 0, 0, minimum, 0, 0, 0))
+    assert_duration_field_out_of_range(Duration.new(0, 0, 0, 0, 0, 0, 0, minimum, 0, 0))
+    assert_duration_field_out_of_range(Duration.new(0, 0, 0, 0, 0, 0, 0, 0, minimum, 0))
+    assert_duration_field_out_of_range(Duration.new(0, 0, 0, 0, 0, 0, 0, 0, 0, minimum))
+    assert_duration_field_out_of_range(Duration.from_fields(0, 0, 0, minimum, 0, 0, 0, 0, 0, 0))
+
+    let max: i64 = 9223372036854775807
+    let mixed = duration_fixture(max, -max, max, -max, max, -max, max, -max, max, -max)
+    let negated = duration_fixture(-max, max, -max, max, -max, max, -max, max, -max, max)
+    let positive = duration_fixture(max, max, max, max, max, max, max, max, max, max)
+    assert_msg(mixed.negated().equals(negated), "negated flips the sign of each boundary field")
+    assert_msg(mixed.abs().equals(positive), "abs makes each boundary field positive")
+}
+
 fn test_duration_arithmetic() -> void {
-    let hour = Duration.new(0, 0, 0, 0, 1, 0, 0, 0, 0, 0)
-    let half_hour = Duration.new(0, 0, 0, 0, 0, 30, 0, 0, 0, 0)
+    let hour = duration_fixture(0, 0, 0, 0, 1, 0, 0, 0, 0, 0)
+    let half_hour = duration_fixture(0, 0, 0, 0, 0, 30, 0, 0, 0, 0)
     let positive = hour.subtract(half_hour) catch |err| {
         assert_msg(false, "subtract half an hour: " ++ err.format())
         return
@@ -626,13 +667,13 @@ fn test_duration_arithmetic() -> void {
     }
     assert_eq(negative.to_string(), "-PT30M")
 
-    let day = Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+    let day = duration_fixture(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)
     let shorter_day = day.subtract(hour) catch |err| {
         assert_msg(false, "subtract an hour from a day: " ++ err.format())
         return
     }
     assert_eq(shorter_day.to_string(), "PT23H")
-    let longer_day = day.add(Duration.new(0, 0, 0, 0, 25, 0, 0, 0, 0, 0)) catch |err| {
+    let longer_day = day.add(duration_fixture(0, 0, 0, 0, 25, 0, 0, 0, 0, 0)) catch |err| {
         assert_msg(false, "balance hours into days: " ++ err.format())
         return
     }
@@ -647,7 +688,7 @@ fn test_duration_arithmetic() -> void {
         return
     }
     assert_eq(large_negative.negated().to_string(), "P9223372036854775807D")
-    assert_eq(large_negative.abs().days, 9223372036854775807)
+    assert_eq(large_negative.abs().days(), 9223372036854775807)
     match large_negative.add(negative_hours) {
         Ok(_) => assert_msg(false, "balancing to i64::MIN days must overflow"),
         Err(err) => assert_msg(err.kind == TemporalErrorKind.OutOfRange, err.format()),
@@ -661,17 +702,17 @@ fn test_duration_arithmetic() -> void {
         Err(err) => assert_msg(err.kind == TemporalErrorKind.OutOfRange, err.format()),
     }
 
-    let month = Duration.new(0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+    let month = duration_fixture(0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
     match month.add(hour) {
         Ok(_) => assert_msg(false, "adding a month requires a relative date"),
         Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidDuration, err.format()),
     }
-    let week = Duration.new(0, 0, 1, 0, 0, 0, 0, 0, 0, 0)
+    let week = duration_fixture(0, 0, 1, 0, 0, 0, 0, 0, 0, 0)
     match hour.subtract(week) {
         Ok(_) => assert_msg(false, "subtracting a week requires a relative date"),
         Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidDuration, err.format()),
     }
-    let year = Duration.new(1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    let year = duration_fixture(1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     match year.subtract(year) {
         Ok(_) => assert_msg(false, "subtracting equal years requires a relative date"),
         Err(err) => assert_msg(err.kind == TemporalErrorKind.InvalidDuration, err.format()),
@@ -679,16 +720,16 @@ fn test_duration_arithmetic() -> void {
 }
 
 fn test_duration_second_carry() -> void {
-    let whole = Duration.new(0, 0, 0, 0, 0, 0, 0, 1000, 0, 0)
+    let whole = duration_fixture(0, 0, 0, 0, 0, 0, 0, 1000, 0, 0)
     assert_eq(whole.to_string(), "PT1S")
-    let fractional = Duration.new(0, 0, 0, 0, 0, 0, -2, -999, -1000, -42)
+    let fractional = duration_fixture(0, 0, 0, 0, 0, 0, -2, -999, -1000, -42)
     assert_eq(fractional.to_string(), "-PT3.000000042S")
     let parsed = Duration.from_string(fractional.to_string()) catch |err| {
         assert_msg(false, "carried duration parse: " ++ err.format())
         return
     }
-    assert_eq(parsed.seconds, -3)
-    assert_eq(parsed.nanoseconds, -42)
+    assert_eq(parsed.seconds(), -3)
+    assert_eq(parsed.nanoseconds(), -42)
 }
 
 fn assert_nanosecond_difference_overflow(start: Instant, end: Instant) -> void {
@@ -715,8 +756,8 @@ fn test_instant_difference_range() -> void {
         assert_msg(false, "microsecond difference: " ++ err.format())
         return
     }
-    assert_eq(difference.microseconds, 18446744073709551)
-    assert_eq(difference.nanoseconds, 616)
+    assert_eq(difference.microseconds(), 18446744073709551)
+    assert_eq(difference.nanoseconds(), 616)
     let minimum = Instant.from_epoch_nanoseconds(-9223372036854775808) catch |err| {
         assert_msg(false, "minimum difference endpoint: " ++ err.format())
         return
@@ -730,9 +771,9 @@ fn test_instant_difference_range() -> void {
         assert_msg(false, "smallest supported nanosecond difference: " ++ err.format())
         return
     }
-    assert_eq(smallest.nanoseconds, -9223372036854775807)
-    assert_eq(smallest.negated().nanoseconds, 9223372036854775807)
-    assert_eq(smallest.abs().nanoseconds, 9223372036854775807)
+    assert_eq(smallest.nanoseconds(), -9223372036854775807)
+    assert_eq(smallest.negated().nanoseconds(), 9223372036854775807)
+    assert_eq(smallest.abs().nanoseconds(), 9223372036854775807)
 }
 
 fn test_maximum_instant() -> void {
@@ -741,7 +782,7 @@ fn test_maximum_instant() -> void {
         return
     }
     let almost = maximum.subtract(
-        Duration.new(0, 0, 0, 0, 0, 0, 0, 0, 0, 1)) catch |err| {
+        duration_fixture(0, 0, 0, 0, 0, 0, 0, 0, 0, 1)) catch |err| {
             assert_msg(false, "one nanosecond subtraction: " ++ err.format())
             return
         }
@@ -835,8 +876,8 @@ fn test_plain_time_difference_units() -> void {
         assert_msg(false, "minute difference: " ++ err.format())
         return
     }
-    assert_eq(difference.hours, 0)
-    assert_eq(difference.minutes, 90)
+    assert_eq(difference.hours(), 0)
+    assert_eq(difference.minutes(), 90)
     assert_eq(difference.to_string(), "PT90M")
 }
 
@@ -865,6 +906,8 @@ fn main() -> i64 {
     println("Berlin first pinned instant ok")
     test_durations()
     println("durations ok")
+    test_duration_field_range()
+    println("duration field range ok")
     test_duration_arithmetic()
     println("duration arithmetic ok")
     test_duration_second_carry()
@@ -879,6 +922,6 @@ fn main() -> i64 {
     println("duration grammar ok")
     test_plain_time_difference_units()
     println("plain-time difference units ok")
-    println("DWU 116: 19 groups passed, 0 skipped")
+    println("DWU 116: 20 groups passed, 0 skipped")
     return 0
 }

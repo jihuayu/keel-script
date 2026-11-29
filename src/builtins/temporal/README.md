@@ -19,6 +19,10 @@ Every string parser validates the complete ISO value before construction.
 and expanded signed years.  Zoned date units advance through local calendar
 arithmetic and zone resolution; time units advance by elapsed nanoseconds.
 
+`Duration.new` and `Duration.from_fields` return a `Result` and accept field
+values from `-9223372036854775807` through `9223372036854775807`. Read individual
+fields through getters such as `days()`.
+
 Example:
 
 ```keel
@@ -29,7 +33,11 @@ let start = ZonedDateTime.from_string(
     println(err.format())
     return 1
 }
-let next = start.add(Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0)) catch |err| {
+let day = Duration.new(0, 0, 0, 1, 0, 0, 0, 0, 0, 0) catch |err| {
+    println(err.format())
+    return 1
+}
+let next = start.add(day) catch |err| {
     println(err.format())
     return 1
 }

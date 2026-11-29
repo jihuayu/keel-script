@@ -130,16 +130,16 @@ pub enum DurationUnit {
 }
 
 pub struct Duration {
-    pub years: i64,
-    pub months: i64,
-    pub weeks: i64,
-    pub days: i64,
-    pub hours: i64,
-    pub minutes: i64,
-    pub seconds: i64,
-    pub milliseconds: i64,
-    pub microseconds: i64,
-    pub nanoseconds: i64,
+    years: i64,
+    months: i64,
+    weeks: i64,
+    days: i64,
+    hours: i64,
+    minutes: i64,
+    seconds: i64,
+    milliseconds: i64,
+    microseconds: i64,
+    nanoseconds: i64,
 }
 
 pub struct Instant {
@@ -837,6 +837,25 @@ impl Duration {
     pub fn new(years: i64, months: i64, weeks: i64, days: i64,
         hours: i64, minutes: i64, seconds: i64,
         milliseconds: i64, microseconds: i64, nanoseconds: i64,
+    ) -> Result[Duration, TemporalError] {
+        return Ok(Duration.from_valid_fields(
+            try checked_duration_field(years as i128),
+            try checked_duration_field(months as i128),
+            try checked_duration_field(weeks as i128),
+            try checked_duration_field(days as i128),
+            try checked_duration_field(hours as i128),
+            try checked_duration_field(minutes as i128),
+            try checked_duration_field(seconds as i128),
+            try checked_duration_field(milliseconds as i128),
+            try checked_duration_field(microseconds as i128),
+            try checked_duration_field(nanoseconds as i128),
+        ))
+    }
+
+    // Every field must be in [-i64::MAX, i64::MAX] so sign changes are infallible.
+    fn from_valid_fields(years: i64, months: i64, weeks: i64, days: i64,
+        hours: i64, minutes: i64, seconds: i64,
+        milliseconds: i64, microseconds: i64, nanoseconds: i64,
     ) -> Duration {
         return Duration {
             years: years, months: months, weeks: weeks, days: days,
@@ -849,14 +868,14 @@ impl Duration {
     pub fn from_fields(years: i64, months: i64, weeks: i64, days: i64,
         hours: i64, minutes: i64, seconds: i64,
         milliseconds: i64, microseconds: i64, nanoseconds: i64,
-    ) -> Duration {
+    ) -> Result[Duration, TemporalError] {
         return Duration.new(years, months, weeks, days, hours, minutes, seconds,
             milliseconds, microseconds, nanoseconds,
         )
     }
 
     pub fn zero() -> Duration {
-        return Duration.new(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        return Duration.from_valid_fields(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     }
 
     pub fn from_string(text: String) -> Result[Duration, TemporalError] {
@@ -912,14 +931,14 @@ impl Duration {
     }
 
     pub fn negated(self) -> Duration {
-        return Duration.new(-self.years, -self.months, -self.weeks, -self.days,
+        return Duration.from_valid_fields(-self.years, -self.months, -self.weeks, -self.days,
             -self.hours, -self.minutes, -self.seconds, -self.milliseconds,
             -self.microseconds, -self.nanoseconds,
         )
     }
 
     pub fn abs(self) -> Duration {
-        return Duration.new(
+        return Duration.from_valid_fields(
             if self.years < 0 { -self.years } else { self.years },
             if self.months < 0 { -self.months } else { self.months },
             if self.weeks < 0 { -self.weeks } else { self.weeks },
@@ -1158,7 +1177,7 @@ fn duration_from_nanoseconds(value: i128,
         remaining -= (microseconds as i128) * NANOS_PER_MICROSECOND
     }
     let nanoseconds = remaining as i64
-    return Ok(Duration.new(0, 0, weeks, days, hours, minutes, seconds,
+    return Ok(Duration.from_valid_fields(0, 0, weeks, days, hours, minutes, seconds,
         milliseconds, microseconds, nanoseconds,
     ))
 }
@@ -1339,7 +1358,7 @@ fn parse_duration(text: String) -> Result[Duration, TemporalError] {
             "'T' must be followed by a time component",
         ))
     }
-    return Ok(Duration.new(years, months, weeks, days, hours, minutes, seconds,
+    return Ok(Duration.from_valid_fields(years, months, weeks, days, hours, minutes, seconds,
         0, 0, nanoseconds,
     ))
 }
@@ -1621,19 +1640,19 @@ fn date_until_duration(start: PlainDate, end: PlainDate,
             end.year, end.month, end.day,
         )
         if largest_code == 0 {
-            return Ok(Duration.new(total_months / 12, total_months % 12, 0, days,
+            return Duration.new(total_months / 12, total_months % 12, 0, days,
                 0, 0, 0, 0, 0, 0,
-            ))
+            )
         }
-        return Ok(Duration.new(0, total_months, 0, days, 0, 0, 0, 0, 0, 0))
+        return Duration.new(0, total_months, 0, days, 0, 0, 0, 0, 0, 0)
     }
     if largest_code == 2 {
-        return Ok(Duration.new(0, 0, total_days / 7, total_days % 7,
+        return Duration.new(0, 0, total_days / 7, total_days % 7,
             0, 0, 0, 0, 0, 0,
-        ))
+        )
     }
     if largest_code == 3 {
-        return Ok(Duration.new(0, 0, 0, total_days, 0, 0, 0, 0, 0, 0))
+        return Duration.new(0, 0, 0, total_days, 0, 0, 0, 0, 0, 0)
     }
     let nanoseconds = (total_days as i128) * NANOS_PER_DAY
     return duration_from_nanoseconds(nanoseconds, largest)
@@ -2364,7 +2383,7 @@ fn combine_date_time_duration(date_part: Duration,
     remainder: i128,
 ) -> Result[Duration, TemporalError] {
     let time_part = try duration_from_nanoseconds(remainder, DurationUnit.Hour)
-    return Ok(Duration.new(
+    return Ok(Duration.from_valid_fields(
         date_part.years, date_part.months, date_part.weeks, date_part.days,
         time_part.hours, time_part.minutes, time_part.seconds,
         time_part.milliseconds, time_part.microseconds, time_part.nanoseconds,
@@ -2554,9 +2573,9 @@ impl PlainYearMonth {
         }
         let months = (other.year - self.year) * 12 + other.month - self.month
         if largest_code == 1 {
-            return Ok(Duration.new(0, months, 0, 0, 0, 0, 0, 0, 0, 0))
+            return Duration.new(0, months, 0, 0, 0, 0, 0, 0, 0, 0)
         }
-        return Ok(Duration.new(months / 12, months % 12, 0, 0, 0, 0, 0, 0, 0, 0))
+        return Duration.new(months / 12, months % 12, 0, 0, 0, 0, 0, 0, 0, 0)
     }
 
     pub fn since(self, other: PlainYearMonth) -> Result[Duration, TemporalError] {
@@ -3020,10 +3039,10 @@ fn calendar_unit_duration(unit: DurationUnit,
     count: i64,
 ) -> Result[Duration, TemporalError] {
     return match unit {
-        DurationUnit.Year => Ok(Duration.new(count, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
-        DurationUnit.Month => Ok(Duration.new(0, count, 0, 0, 0, 0, 0, 0, 0, 0)),
-        DurationUnit.Week => Ok(Duration.new(0, 0, count, 0, 0, 0, 0, 0, 0, 0)),
-        DurationUnit.Day => Ok(Duration.new(0, 0, 0, count, 0, 0, 0, 0, 0, 0)),
+        DurationUnit.Year => Duration.new(count, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        DurationUnit.Month => Duration.new(0, count, 0, 0, 0, 0, 0, 0, 0, 0),
+        DurationUnit.Week => Duration.new(0, 0, count, 0, 0, 0, 0, 0, 0, 0),
+        DurationUnit.Day => Duration.new(0, 0, 0, count, 0, 0, 0, 0, 0, 0),
         _ => Err(temporal_error(TemporalErrorKind.InvalidUnit,
             "a calendar unit is required",
         )),
@@ -3339,10 +3358,10 @@ impl ZonedDateTime {
         disambiguation: Disambiguation,
     ) -> Result[ZonedDateTime, TemporalError] {
         let zone = zone_from_zoned(self)
-        let date_duration = Duration.new(duration.years, duration.months,
+        let date_duration = Duration.from_valid_fields(duration.years, duration.months,
             duration.weeks, duration.days, 0, 0, 0, 0, 0, 0,
         )
-        let time_duration = Duration.new(0, 0, 0, 0, duration.hours,
+        let time_duration = Duration.from_valid_fields(0, 0, 0, 0, duration.hours,
             duration.minutes, duration.seconds, duration.milliseconds,
             duration.microseconds, duration.nanoseconds,
         )
