@@ -60,9 +60,14 @@ pub enum NativeCallbackResult {
     Error(ScriptError),
 }
 
+pub enum NativeOperation {
+    Call(NativeCallback),
+    Get(ScriptValue, u32),
+}
+
 pub enum NativeStep {
     Done(ScriptValue),
-    Call(NativeCallback),
+    Invoke(NativeOperation),
 }
 
 pub trait NativeContinuation {
@@ -73,7 +78,8 @@ pub trait NativeContinuation {
 
 pub enum NativeStart {
     Done(ScriptValue),
-    Call(NativeCallback, dyn NativeContinuation),
+    Invoke(NativeOperation, dyn NativeContinuation),
+    Begin(dyn NativeContinuation),
 }
 
 pub type NativeCallHook = fn(RegisterVm, NativeFnCell, ScriptValue, Vec[ScriptValue], bool) -> Result[Option[NativeStart], ScriptError]

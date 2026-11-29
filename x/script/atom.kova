@@ -5,6 +5,12 @@ package x.script
 import std.collections.{HashMap, Vec}
 import std.internal.rt.{byte_slice_raw, kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_buf_push_str, kovar_str_byte_at, kovar_str_byte_len}
 
+@pure extern "c" fn kovar_str_byte_at_known(text: String, length: i64, index: i64) -> i64
+
+pub fn byte_at_known(text: String, length: i64, index: i64) -> i64 {
+    return unsafe { kovar_str_byte_at_known(text, length, index) }
+}
+
 // Pre-seeded well-known Atom IDs shared across script realms.
 pub const ATOM_EMPTY: u32 = 0
 pub const ATOM_LENGTH: u32 = 1
@@ -58,7 +64,7 @@ pub fn check_is_ascii(s: String) -> bool {
     let n = unsafe { kovar_str_byte_len(s) }
     let mut i = 0
     while i < n {
-        if unsafe { kovar_str_byte_at(s, i) } >= 128 {
+        if byte_at_known(s, n, i) >= 128 {
             return false
         }
         i += 1
@@ -207,25 +213,25 @@ pub struct Utf8Step {
 }
 
 pub fn utf8_next(s: String, pos: i64, total: i64) -> Utf8Step {
-    let b0 = unsafe { kovar_str_byte_at(s, pos) }
+    let b0 = byte_at_known(s, total, pos)
     if b0 < 0x80 {
         return Utf8Step { code: b0, width: 1 }
     }
     if (b0 & 0xe0) == 0xc0 && pos + 1 < total {
-        let b1 = unsafe { kovar_str_byte_at(s, pos + 1) }
+        let b1 = byte_at_known(s, total, pos + 1)
         let cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f)
         return Utf8Step { code: cp, width: 2 }
     }
     if (b0 & 0xf0) == 0xe0 && pos + 2 < total {
-        let b1 = unsafe { kovar_str_byte_at(s, pos + 1) }
-        let b2 = unsafe { kovar_str_byte_at(s, pos + 2) }
+        let b1 = byte_at_known(s, total, pos + 1)
+        let b2 = byte_at_known(s, total, pos + 2)
         let cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f)
         return Utf8Step { code: cp, width: 3 }
     }
     if (b0 & 0xf8) == 0xf0 && pos + 3 < total {
-        let b1 = unsafe { kovar_str_byte_at(s, pos + 1) }
-        let b2 = unsafe { kovar_str_byte_at(s, pos + 2) }
-        let b3 = unsafe { kovar_str_byte_at(s, pos + 3) }
+        let b1 = byte_at_known(s, total, pos + 1)
+        let b2 = byte_at_known(s, total, pos + 2)
+        let b3 = byte_at_known(s, total, pos + 3)
         let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)
         return Utf8Step { code: cp, width: 4 }
     }

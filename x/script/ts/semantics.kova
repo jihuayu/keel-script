@@ -34,7 +34,7 @@ import x.script.{
     TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED,
     TYPED_FLOAT16, TYPED_UINT8,
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
-    ClosureCell, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, ProxyCell,
+    ClosureCell, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, NativeStart, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
     is_symbol_prop_key, parse_array_index, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
@@ -1001,17 +1001,8 @@ impl LangSemantics for TsSemantics {
         }
 
         // 12. JSON, RegExp, Proxy & Reflect
-        if builtin_id == BI_JSON_PARSE {
-            let text = try self.to_string_val(vm, arg_at(args, 0))
-            let reviver = if args.len() >= 2 && is_callable_obj(vm.realm, arg_at(args, 1)) { arg_at(args, 1) } else { ScriptValue.undefined() }
-            return exec_json_parse(vm, text, reviver)
-        }
-        if builtin_id == BI_JSON_STRINGIFY {
-            return exec_json_stringify(vm, arg_at(args, 0), arg_at(args, 1))
-        }
-        if builtin_id == BI_JSON_RAW_JSON {
-            let raw_s = try self.to_string_val(vm, arg_at(args, 0))
-            return exec_json_raw_json(vm, raw_s)
+        if builtin_id >= BI_JSON_PARSE && builtin_id <= BI_JSON_RAW_JSON {
+            return vm.run_native(try prepare_json_builtin(vm, builtin_id, args))
         }
         if builtin_id == BI_JSON_IS_RAW_JSON {
             let v = arg_at(args, 0)
@@ -1123,6 +1114,19 @@ fn construct_proxy(vm: RegisterVm, args: Vec[ScriptValue]) -> Result[ScriptValue
     vm.realm.proxies.push(ProxyCell { target: target, handler: handler, revoked: false })
     let poid = try vm.realm.alloc_object_with_proto(-1, EXOTIC_PROXY, pidx)
     return Ok(ScriptValue.from_object(poid))
+}
+
+fn prepare_json_builtin(vm: RegisterVm, builtin: i64, args: Vec[ScriptValue]) -> Result[NativeStart, ScriptError] {
+    if builtin == BI_JSON_STRINGIFY {
+        return start_json_stringify(vm, arg_at(args, 0), arg_at(args, 1))
+    }
+    let text = try vm.lang.to_string_val(vm, arg_at(args, 0))
+    if builtin == BI_JSON_RAW_JSON {
+        return Ok(NativeStart.Done(try exec_json_raw_json(vm, text)))
+    }
+    let callback = arg_at(args, 1)
+    let reviver = if is_callable_obj(vm.realm, callback) { callback } else { ScriptValue.undefined() }
+    return start_json_parse(vm, text, reviver)
 }
 
 fn has_property_js(vm: RegisterVm, oid: u32, key: u32) -> Result[bool, ScriptError] {

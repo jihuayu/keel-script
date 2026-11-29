@@ -54,7 +54,8 @@ struct ExecFrame {
 enum CallStart {
     Value(ScriptValue),
     Frame(ExecFrame),
-    Native(NativeCallback, dyn NativeContinuation),
+    Native(NativeOperation, dyn NativeContinuation),
+    BeginNative(dyn NativeContinuation),
     Pending(FrameOperation, Option[ProxyContinuation]),
 }
 
@@ -601,7 +602,8 @@ impl RegisterVm {
     fn native_call_start(start: NativeStart) -> CallStart {
         return match start {
             NativeStart.Done(value) => CallStart.Value(value),
-            NativeStart.Call(callback, continuation) => CallStart.Native(callback, continuation),
+            NativeStart.Invoke(operation, continuation) => CallStart.Native(operation, continuation),
+            NativeStart.Begin(continuation) => CallStart.BeginNative(continuation),
         }
     }
 
@@ -1680,20 +1682,30 @@ impl RegisterVm {
         return self.drive(self.continuations.len(), ExecutionAction.Run(frame, pending_err, disposal))
     }
 
-    fn callback_action(callback: NativeCallback) -> ExecutionAction {
-        return ExecutionAction.Invoke(FrameOperation.Call(callback.callee, callback.receiver, callback.args))
+    fn native_action(operation: NativeOperation) -> ExecutionAction {
+        return match operation {
+            NativeOperation.Call(callback) => ExecutionAction.Invoke(FrameOperation.Call(callback.callee, callback.receiver, callback.args)),
+            NativeOperation.Get(recv, key) => ExecutionAction.Invoke(FrameOperation.Get(recv, key, -1)),
+        }
     }
 
     fn start_call(self, start: CallStart) -> ExecutionAction {
         return match start {
             CallStart.Value(value) => ExecutionAction.Finish(FrameOutcome.Success(StepSignal.ReturnVal(value))),
             CallStart.Frame(frame) => ExecutionAction.Enter(frame),
-            CallStart.Native(callback, continuation) => {
+            CallStart.Native(operation, continuation) => {
                 let roots = self.realm.pinned_roots
                 let base = roots.len()
                 continuation.pin(roots)
                 self.continuations.push(CallContinuation.Native(continuation, base))
-                RegisterVm.callback_action(callback)
+                RegisterVm.native_action(operation)
+            },
+            CallStart.BeginNative(continuation) => {
+                let roots = self.realm.pinned_roots
+                let base = roots.len()
+                continuation.pin(roots)
+                self.continuations.push(CallContinuation.Native(continuation, base))
+                ExecutionAction.Finish(FrameOutcome.Success(StepSignal.ReturnVal(ScriptValue.undefined())))
             },
             CallStart.Pending(operation, continuation) => {
                 if let Some(pending) = continuation { self.park_proxy(pending) }
@@ -1740,13 +1752,14 @@ impl RegisterVm {
                 err.thrown
             },
         }
+        let result_root = roots.len()
         roots.push(root)
         let step = continuation.resume(self, result)
-        let _ = roots.pop()
+        let _ = roots.remove(result_root)
         let finished = match step {
-            Ok(NativeStep.Call(callback)) => {
+            Ok(NativeStep.Invoke(operation)) => {
                 self.continuations.push(CallContinuation.Native(continuation, base))
-                return RegisterVm.callback_action(callback)
+                return RegisterVm.native_action(operation)
             },
             Ok(NativeStep.Done(value)) => FrameOutcome.Success(StepSignal.ReturnVal(value)),
             Err(err) => FrameOutcome.Failure(err),

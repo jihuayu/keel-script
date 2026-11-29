@@ -7,7 +7,7 @@ import builtins_collections
 import semantics
 import x.script.{
     ATOM_PROMISE, ATOM_THEN, ATOM_VALUE, EXOTIC_ARRAY,
-    NativeCallback, NativeCallbackResult, NativeContinuation, NativeFnCell, NativeStart,
+    NativeCallback, NativeCallbackResult, NativeContinuation, NativeFnCell, NativeOperation, NativeStart,
     NativeStep, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
 }
 import std.collections.{Vec}
@@ -53,7 +53,7 @@ impl ArrayCallback {
         args.push(index_value)
         args.push(self.receiver)
         let _ = self.state.set(0, state)
-        return Ok(NativeStep.Call(NativeCallback { callee: self.callback, receiver: self.this_arg, args: args }))
+        return Ok(NativeStep.Invoke(NativeOperation.Call(NativeCallback { callee: self.callback, receiver: self.this_arg, args: args })))
     }
 }
 
@@ -155,9 +155,9 @@ fn start_array_callback(vm: RegisterVm, bid: i64, receiver: ScriptValue, args: V
             continuation.destroy()
             Ok(NativeStart.Done(value))
         },
-        NativeStep.Call(callback) => {
+        NativeStep.Invoke(operation) => {
             let pending: dyn NativeContinuation = continuation
-            Ok(NativeStart.Call(callback, pending))
+            Ok(NativeStart.Invoke(operation, pending))
         },
     }
 }
@@ -234,11 +234,14 @@ fn start_promise_callback(vm: RegisterVm, bid: i64, aux: ScriptValue, args: Vec[
         }
     }
     let continuation: dyn NativeContinuation = state
-    return Ok(NativeStart.Call(NativeCallback { callee: callee, receiver: receiver, args: callback_args }, continuation))
+    return Ok(NativeStart.Invoke(NativeOperation.Call(NativeCallback { callee: callee, receiver: receiver, args: callback_args }), continuation))
 }
 
 pub fn ts_native_continuation(vm: RegisterVm, nf: NativeFnCell, recv: ScriptValue, args: Vec[ScriptValue], construct: bool) -> Result[Option[NativeStart], ScriptError] {
     let bid = nf.builtin_id
+    if !construct && bid >= BI_JSON_PARSE && bid <= BI_JSON_RAW_JSON {
+        return Ok(Some(try prepare_json_builtin(vm, bid, args)))
+    }
     if construct && bid == BI_PROXY_CTOR {
         return Ok(Some(NativeStart.Done(try construct_proxy(vm, args))))
     }

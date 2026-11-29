@@ -8,23 +8,26 @@ import x.script.{
     CNT_PROTO_ARRAYBUFFER, CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
     CNT_PROTO_OBJECT, CNT_PROTO_REGEXP, CNT_PROTO_SET, CNT_PROTO_UINT8ARRAY,
     CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
-    EXOTIC_ARRAY, EXOTIC_ARRAY_BUFFER, EXOTIC_ITERATOR, EXOTIC_MAP, EXOTIC_RAW_JSON, EXOTIC_REGEXP, EXOTIC_TYPED_ARRAY,
+    EXOTIC_ARRAY, EXOTIC_ARRAY_BUFFER, EXOTIC_CLOSURE, EXOTIC_NATIVE_FN, EXOTIC_ITERATOR, EXOTIC_MAP, EXOTIC_RAW_JSON, EXOTIC_REGEXP, EXOTIC_TYPED_ARRAY,
     ITER_ARRAY_ENTRIES, ITER_ARRAY_KEYS, ITER_ARRAY_VALUES, ITER_GENERATOR,
     ITER_HELPER_CONCAT, ITER_HELPER_DROP, ITER_HELPER_FILTER, ITER_HELPER_MAP, ITER_HELPER_TAKE,
     ITER_MAP_ENTRIES, ITER_MAP_KEYS, ITER_MAP_VALUES, ITER_SET_VALUES, ITER_STRING_CHARS,
     OBJ_FROZEN, OBJ_SEALED, PROP_DEFAULT, PROP_ENUMERABLE, SYM_ITERATOR,
     TYPED_FLOAT16, TYPED_UINT8,
     ArrayBufferCell, IterStepResult, IteratorCell, MapPair, OrderedMapCell, RegExpCell,
-    RegisterVm, ScriptErrKind, ScriptError, ScriptValue, TypedViewCell,
-    bits_to_f64, f16_bits_to_f64, f64_to_bits, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
+    NativeCallback, NativeCallbackResult, NativeContinuation, NativeOperation, NativeStart, NativeStep,
+    Realm, RegisterVm, ScriptErrKind, ScriptError, ScriptValue, ShapeProp, TypedViewCell,
+    byte_at_known, bits_to_f64, f16_bits_to_f64, f64_to_bits, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
     utf8_next,
 }
-import std.collections.{HashMap, Vec}
+import std.collections.{HashMap, HashSet, Vec}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
 import std.internal.rt.{byte_slice_raw, kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_buf_push_str, kovar_str_byte_at, kovar_str_byte_len}
 import std.math.{abs_f64, is_inf, is_nan}
 import std.mem.{ArenaMgr}
+
+@pure extern "c" fn kovar_buf_byte_len(handle: i64) -> i64
 
 extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
 
@@ -993,8 +996,6 @@ pub fn uint8_to_base64(vm: RegisterVm, view_oid: u32, url_safe: bool, omit_paddi
 // 5. ES2026 JSON.parse (with reviver `context.source`), JSON.stringify & JSON.rawJSON
 // ============================================================================
 
-const MAX_JSON_DEPTH: i64 = 128
-
 struct JsonParsedNode {
     val: ScriptValue,
     start: i64,
@@ -1002,6 +1003,7 @@ struct JsonParsedNode {
 }
 
 struct JsonParseState {
+    realm: Realm,
     text: String,
     len: i64,
     pos: Vec[i64],
@@ -1017,17 +1019,28 @@ impl JsonParseState {
     fn set_cur(self, p: i64) -> void { let _ = self.pos.set(0, p) }
 
     fn at(self, p: i64) -> i64 {
-        if p >= self.len { return -1 }
-        return unsafe { kovar_str_byte_at(self.text, p) }
+        return byte_at_known(self.text, self.len, p)
     }
 
-    fn skip_ws(self) -> void {
+    fn skip_ws(self) -> Result[void, ScriptError] {
         let mut p = self.cur()
         while p < self.len {
             let b = self.at(p)
-            if b == 32 || b == 9 || b == 10 || b == 13 { p += 1 } else { break }
+            if b != 32 && b != 9 && b != 10 && b != 13 { break }
+            if (p & 511) == 0 { try self.realm.poll_interrupt() }
+            p += 1
         }
         self.set_cur(p)
+        return Ok(void)
+    }
+
+    fn skip_digits(self, start: i64) -> Result[i64, ScriptError] {
+        let mut p = start
+        while json_digit(self.at(p)) {
+            if (p & 511) == 0 { try self.realm.poll_interrupt() }
+            p += 1
+        }
+        return Ok(p)
     }
 
     fn record_source(self, holder: u32, key: u32, node: JsonParsedNode) -> void {
@@ -1047,14 +1060,14 @@ fn parse_json_number(st: JsonParseState, start: i64) -> Result[JsonParsedNode, S
     if st.at(p) == 48 {
         p += 1
     } else {
-        while json_digit(st.at(p)) { p += 1 }
+        p = try st.skip_digits(p)
     }
     if st.at(p) == 46 {
         p += 1
         if !json_digit(st.at(p)) {
             return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid JSON fraction"))
         }
-        while json_digit(st.at(p)) { p += 1 }
+        p = try st.skip_digits(p)
     }
     if st.at(p) == 101 || st.at(p) == 69 {
         p += 1
@@ -1062,18 +1075,103 @@ fn parse_json_number(st: JsonParseState, start: i64) -> Result[JsonParsedNode, S
         if !json_digit(st.at(p)) {
             return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid JSON exponent"))
         }
-        while json_digit(st.at(p)) { p += 1 }
+        p = try st.skip_digits(p)
     }
     let number = parse_f64_str(byte_slice_raw(st.text, start, p))
     st.set_cur(p)
     return Ok(JsonParsedNode { val: ScriptValue.from_f64(number), start: start, end: p })
 }
 
-fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[JsonParsedNode, ScriptError] {
-    if depth > MAX_JSON_DEPTH {
-        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "JSON nesting limit exceeded"))
+struct JsonParseFrame {
+    id: u32,
+    array: bool,
+    key: u32,
+}
+
+fn parse_json_key(st: JsonParseState) -> Result[u32, ScriptError] {
+    try st.skip_ws()
+    if st.at(st.cur()) != 34 {
+        return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Expected quoted property name in JSON"))
     }
-    st.skip_ws()
+    let key = st.realm.atoms.intern(try parse_json_string(st))
+    try st.skip_ws()
+    if st.at(st.cur()) != 58 {
+        return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Expected ':' after property name in JSON"))
+    }
+    st.set_cur(st.cur() + 1)
+    return Ok(key)
+}
+
+fn parse_json_node(vm: RegisterVm, st: JsonParseState) -> Result[JsonParsedNode, ScriptError] {
+    let parents = Vec[JsonParseFrame].with_capacity(16)
+    defer parents.destroy()
+    while true {
+        try st.realm.charge_work(1)
+        try st.skip_ws()
+        let ch = st.at(st.cur())
+        let mut node = JsonParsedNode { val: ScriptValue.undefined(), start: 0, end: 0 }
+        if ch == 91 || ch == 123 {
+            let array = ch == 91
+            let close = if array { 93 } else { 125 }
+            try st.realm.reserve_arena_bytes(4096)
+            let id = if array { try st.realm.alloc_array(4) } else { try st.realm.alloc_ordinary() }
+            st.set_cur(st.cur() + 1)
+            try st.skip_ws()
+            if st.at(st.cur()) != close {
+                let key = if array { 0 as u32 } else { try parse_json_key(st) }
+                parents.push(JsonParseFrame { id: id, array: array, key: key })
+                continue
+            }
+            st.set_cur(st.cur() + 1)
+            node.val = ScriptValue.from_object(id)
+        } else {
+            node = try parse_json_scalar(vm, st)
+        }
+        while true {
+            let mut parent = parents.pop() orelse { return Ok(node) }
+            try add_json_member(st, parent, node)
+            try st.skip_ws()
+            let separator = st.at(st.cur())
+            if separator == (if parent.array { 93 } else { 125 }) {
+                st.set_cur(st.cur() + 1)
+                node = JsonParsedNode { val: ScriptValue.from_object(parent.id), start: 0, end: 0 }
+            } else if separator == 44 {
+                st.set_cur(st.cur() + 1)
+                if !parent.array { parent.key = try parse_json_key(st) }
+                parents.push(parent)
+                break
+            } else {
+                let message = if parent.array { "Expected ',' or ']' in JSON array" } else { "Expected ',' or '}' in JSON object" }
+                return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", message))
+            }
+        }
+    }
+    return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Unexpected end of JSON input"))
+}
+
+fn add_json_member(st: JsonParseState, parent: JsonParseFrame, node: JsonParsedNode) -> Result[void, ScriptError] {
+    let realm = st.realm
+    if parent.array {
+        let elements = realm.objects.iter_get(parent.id as i64).elements
+        if elements.len() == elements.capacity() {
+            try realm.reserve_arena_bytes(elements.capacity() * 32 + 256)
+        }
+        if let Some(_) = st.sources {
+            st.record_source(parent.id, realm.atoms.intern(fmt_i64(elements.len())), node)
+        }
+        elements.push(node.val)
+        return Ok(void)
+    }
+    let obj = realm.objects.iter_get(parent.id as i64)
+    let props = realm.shapes.shapes.iter_get(obj.shape_id as i64).props
+    try realm.charge_work(1 + props.len())
+    try realm.reserve_arena_bytes(4096 + props.len() * 32)
+    try realm.define_own_prop(parent.id, parent.key, node.val, PROP_DEFAULT)
+    st.record_source(parent.id, parent.key, node)
+    return Ok(void)
+}
+
+fn parse_json_scalar(vm: RegisterVm, st: JsonParseState) -> Result[JsonParsedNode, ScriptError] {
     let start = st.cur()
     let ch = st.at(start)
     if ch < 0 {
@@ -1098,69 +1196,23 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
     if ch == 45 || json_digit(ch) {
         return parse_json_number(st, start)
     }
-    if ch == 91 {
-        st.set_cur(start + 1)
-        let arr = try vm.realm.alloc_array(4)
-        let elements = vm.realm.objects.iter_get(arr as i64).elements
-        st.skip_ws()
-        if st.at(st.cur()) != 93 {
-            while true {
-                let node = try parse_json_node(vm, st, depth + 1)
-                if let Some(_) = st.sources {
-                    st.record_source(arr, vm.realm.atoms.intern(fmt_i64(elements.len())), node)
-                }
-                elements.push(node.val)
-                st.skip_ws()
-                if st.at(st.cur()) != 44 { break }
-                st.set_cur(st.cur() + 1)
-            }
-        }
-        if st.at(st.cur()) != 93 {
-            return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Expected ',' or ']' in JSON array"))
-        }
-        st.set_cur(st.cur() + 1)
-        return Ok(JsonParsedNode { val: ScriptValue.from_object(arr), start: 0, end: 0 })
-    }
-    if ch == 123 {
-        st.set_cur(start + 1)
-        let obj = try vm.realm.alloc_ordinary()
-        st.skip_ws()
-        if st.at(st.cur()) != 125 {
-            while true {
-                st.skip_ws()
-                if st.at(st.cur()) != 34 {
-                    return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Expected quoted property name in JSON"))
-                }
-                let key = vm.realm.atoms.intern(try parse_json_string(st))
-                st.skip_ws()
-                if st.at(st.cur()) != 58 {
-                    return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Expected ':' after property name in JSON"))
-                }
-                st.set_cur(st.cur() + 1)
-                let node = try parse_json_node(vm, st, depth + 1)
-                try vm.realm.define_own_prop(obj, key, node.val, PROP_DEFAULT)
-                st.record_source(obj, key, node)
-                st.skip_ws()
-                if st.at(st.cur()) != 44 { break }
-                st.set_cur(st.cur() + 1)
-            }
-        }
-        if st.at(st.cur()) != 125 {
-            return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Expected ',' or '}' in JSON object"))
-        }
-        st.set_cur(st.cur() + 1)
-        return Ok(JsonParsedNode { val: ScriptValue.from_object(obj), start: 0, end: 0 })
-    }
     return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Unexpected token in JSON"))
 }
 
 fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
-    let buf = unsafe { kovar_buf_new() }
-    defer { unsafe { kovar_buf_free(buf) } }
+    let scratch = st.realm.create_string_scratch()
+    defer scratch.destroy()
+    let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
     let mut p = st.cur() + 1
+    let mut check_at = p
     while p < st.len {
-        let ch = unsafe { kovar_str_byte_at(st.text, p) }
+        if p >= check_at {
+            try st.realm.poll_interrupt()
+            check_at = p + 512
+        }
+        let ch = st.at(p)
         if ch == 34 {
+            try st.realm.reserve_string_bytes(unsafe { kovar_buf_byte_len(buf) })
             st.set_cur(p + 1)
             return Ok(unsafe { kovar_buf_as_str(buf) } ++ "")
         }
@@ -1170,7 +1222,7 @@ fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
         if ch == 92 {
             p += 1
             if p >= st.len { break }
-            let esc = unsafe { kovar_str_byte_at(st.text, p) }
+            let esc = st.at(p)
             if esc == 34 || esc == 92 || esc == 47 { unsafe { kovar_buf_push_byte(buf, esc) }; p += 1 }
             else if esc == 98 { unsafe { kovar_buf_push_byte(buf, 8) }; p += 1 }
             else if esc == 102 { unsafe { kovar_buf_push_byte(buf, 12) }; p += 1 }
@@ -1178,13 +1230,13 @@ fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
             else if esc == 114 { unsafe { kovar_buf_push_byte(buf, 13) }; p += 1 }
             else if esc == 116 { unsafe { kovar_buf_push_byte(buf, 9) }; p += 1 }
             else if esc == 117 && p + 4 < st.len {
-                let high = read_hex_digits(st.text, p + 1, 4)
+                let high = read_json_hex(st, p + 1)
                 if high < 0 {
                     return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid unicode escape in JSON"))
                 }
                 p += 5
                 if high >= 0xd800 && high <= 0xdbff && p + 5 < st.len && st.at(p) == 92 && st.at(p + 1) == 117 {
-                    let low = read_hex_digits(st.text, p + 2, 4)
+                    let low = read_json_hex(st, p + 2)
                     if low >= 0xdc00 && low <= 0xdfff {
                         push_utf8_codepoint(buf, 0x10000 + ((high - 0xd800) << 10) + low - 0xdc00)
                         p += 6
@@ -1203,87 +1255,200 @@ fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
     return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Unterminated JSON string"))
 }
 
-fn apply_json_reviver(vm: RegisterVm, st: JsonParseState, reviver: ScriptValue, holder: ScriptValue, key: u32, depth: i64) -> Result[ScriptValue, ScriptError] {
-    if depth > MAX_JSON_DEPTH {
-        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "JSON reviver nesting limit exceeded"))
+fn read_json_hex(st: JsonParseState, start: i64) -> i64 {
+    let mut digits = 0
+    let mut i = 0
+    while i < 4 {
+        let value = hex_nibble(st.at(start + i))
+        if value < 0 { return -1 }
+        digits = (digits << 4) | value
+        i += 1
     }
-    let value = try vm.get_prop_fast_or_slow(holder, key, -1)
+    return digits
+}
+
+struct JsonReviveFrame {
+    holder: ScriptValue,
+    key: u32,
+    value: ScriptValue,
+    index: i64,
+    array_length: i64,
+    props: Option[Vec[ShapeProp]],
+}
+
+fn json_revive_frame(vm: RegisterVm, holder: ScriptValue, key: u32, value: ScriptValue) -> JsonReviveFrame {
+    let mut frame = JsonReviveFrame { holder: holder, key: key, value: value, index: 0, array_length: 0, props: None }
     if value.is_object() {
         let obj = vm.realm.objects.iter_get(value.obj_id() as i64)
         if obj.exotic_kind == EXOTIC_ARRAY {
-            let len = obj.elements.len()
-            let mut i = 0
-            while i < len {
-                let index = vm.realm.atoms.intern(fmt_i64(i))
-                let item = try apply_json_reviver(vm, st, reviver, value, index, depth + 1)
-                try vm.lang.set_elem(vm, value, ScriptValue.from_i64(i), item)
-                i += 1
-            }
+            frame.array_length = obj.elements.len()
         } else {
-            let props = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64).props
-            let mut i = 0
-            while i < props.len() {
-                let prop = props.iter_get(i)
-                i += 1
-                if (prop.attrs & PROP_ENUMERABLE) == 0 || is_symbol_prop_key(prop.key) { continue }
-                let item = try apply_json_reviver(vm, st, reviver, value, prop.key, depth + 1)
-                if item.is_undefined() {
-                    let _ = try vm.lang.delete_prop(vm, value, prop.key)
-                } else {
-                    try vm.realm.define_own_prop(value.obj_id(), prop.key, item, PROP_DEFAULT)
-                }
+            frame.props = Some(vm.realm.shapes.shapes.iter_get(obj.shape_id as i64).props)
+        }
+    }
+    return frame
+}
+
+fn revive_child_key(vm: RegisterVm, mut frame: JsonReviveFrame, stack: Vec[JsonReviveFrame]) -> Result[Option[u32], ScriptError] {
+    if frame.index < frame.array_length {
+        let key = vm.realm.atoms.intern(fmt_i64(frame.index))
+        frame.index += 1
+        stack.push(frame)
+        return Ok(Some(key))
+    }
+    if let Some(props) = frame.props {
+        while frame.index < props.len() {
+            try vm.realm.charge_work(1)
+            let prop = props.iter_get(frame.index)
+            frame.index += 1
+            if (prop.attrs & PROP_ENUMERABLE) != 0 && !is_symbol_prop_key(prop.key) {
+                stack.push(frame)
+                return Ok(Some(prop.key))
             }
         }
     }
+    return Ok(None)
+}
+
+enum JsonReviveAwait {
+    Start,
+    Child(ScriptValue, u32),
+    Result(JsonReviveFrame),
+}
+
+struct JsonReviver {
+    text: String,
+    sources: Option[HashMap[i64, JsonParsedNode]],
+    callback: ScriptValue,
+    holder: ScriptValue,
+    stack: Vec[JsonReviveFrame],
+    awaiting: Vec[JsonReviveAwait],
+}
+
+impl JsonReviver {
+    fn next(self, vm: RegisterVm) -> Result[NativeStep, ScriptError] {
+        try vm.realm.charge_work(1)
+        let frame = self.stack.pop() orelse { return Ok(NativeStep.Done(ScriptValue.undefined())) }
+        if let Some(key) = try revive_child_key(vm, frame, self.stack) {
+            let _ = self.awaiting.set(0, JsonReviveAwait.Child(frame.value, key))
+            return Ok(NativeStep.Invoke(NativeOperation.Get(frame.value, key)))
+        }
+        let _ = self.awaiting.set(0, JsonReviveAwait.Result(frame))
+        return Ok(NativeStep.Invoke(NativeOperation.Call(try make_json_reviver_call(
+            vm, self.text, self.sources, self.callback, frame.holder, frame.key, frame.value))))
+    }
+
+    fn apply(self, vm: RegisterVm, parent: JsonReviveFrame, frame: JsonReviveFrame, value: ScriptValue) -> Result[void, ScriptError] {
+        if let Some(_) = parent.props {
+            if value.is_undefined() {
+                let _ = try vm.delete_property(frame.holder, frame.key)
+            } else {
+                try vm.realm.define_own_prop(frame.holder.obj_id(), frame.key, value, PROP_DEFAULT)
+            }
+        } else {
+            try vm.lang.set_elem(vm, frame.holder, ScriptValue.from_i64(parent.index - 1), value)
+        }
+        return Ok(void)
+    }
+}
+
+impl NativeContinuation for JsonReviver {
+    pub fn pin(self, roots: Vec[ScriptValue]) -> void {
+        roots.push(self.callback)
+        roots.push(self.holder)
+    }
+
+    pub fn resume(self, vm: RegisterVm, result: NativeCallbackResult) -> Result[NativeStep, ScriptError] {
+        let value = match result {
+            NativeCallbackResult.Value(value) => value,
+            NativeCallbackResult.Error(err) => { return Err(err) },
+        }
+        match self.awaiting.iter_get(0) {
+            JsonReviveAwait.Start => {},
+            JsonReviveAwait.Child(holder, key) => {
+                if value.is_object() { vm.realm.pinned_roots.push(value) }
+                self.stack.push(json_revive_frame(vm, holder, key, value))
+            },
+            JsonReviveAwait.Result(frame) => {
+                let parent = self.stack.last() orelse { return Ok(NativeStep.Done(value)) }
+                try self.apply(vm, parent, frame, value)
+            },
+        }
+        return self.next(vm)
+    }
+
+    pub fn destroy(self) -> void {
+        if let Some(map) = self.sources { map.destroy() }
+        let stack = self.stack
+        let awaiting = self.awaiting
+        stack.destroy()
+        awaiting.destroy()
+    }
+}
+
+fn make_json_reviver_call(vm: RegisterVm, text: String, source_map: Option[HashMap[i64, JsonParsedNode]], reviver: ScriptValue, holder: ScriptValue, key: u32, value: ScriptValue) -> Result[NativeCallback, ScriptError] {
     let context_id = try vm.realm.alloc_ordinary()
-    if let Some(sources) = st.sources {
+    if let Some(sources) = source_map {
         if let Some(node) = sources.get(json_source_key(holder.obj_id(), key)) {
             if node.end > node.start && value.same_value(node.val) {
-                let text = byte_slice_raw(st.text, node.start, node.end)
-                try vm.realm.define_own_prop(context_id, ATOM_SOURCE, ScriptValue.from_atom(vm.realm.atoms.intern(text)), PROP_DEFAULT)
+                let source_text = byte_slice_raw(text, node.start, node.end)
+                try vm.realm.define_own_prop(context_id, ATOM_SOURCE, ScriptValue.from_atom(vm.realm.atoms.intern(source_text)), PROP_DEFAULT)
             }
         }
     }
     let args = Vec[ScriptValue].with_capacity(3)
-    defer args.destroy()
     args.push(ScriptValue.from_atom(key))
     args.push(value)
     args.push(ScriptValue.from_object(context_id))
-    return vm.call_value(reviver, holder, args)
+    return Ok(NativeCallback { callee: reviver, receiver: holder, args: args })
 }
 
 pub fn exec_json_parse(vm: RegisterVm, text: String, reviver: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    return vm.run_native(try start_json_parse(vm, text, reviver))
+}
+
+pub fn start_json_parse(vm: RegisterVm, text: String, reviver: ScriptValue) -> Result[NativeStart, ScriptError] {
     let pos = Vec[i64].with_capacity(1)
     defer pos.destroy()
     pos.push(0)
     let sources: Option[HashMap[i64, JsonParsedNode]] = if reviver.is_undefined() { None } else { Some(HashMap[i64, JsonParsedNode].new()) }
-    defer { if let Some(map) = sources { map.destroy() } }
-    let st = JsonParseState { text: text, len: unsafe { kovar_str_byte_len(text) }, pos: pos, sources: sources }
-    let root = try parse_json_node(vm, st, 0)
-    st.skip_ws()
+    errdefer { if let Some(map) = sources { map.destroy() } }
+    let st = JsonParseState { realm: vm.realm, text: text, len: unsafe { kovar_str_byte_len(text) }, pos: pos, sources: sources }
+    try vm.realm.check_string_size(st.len)
+    try vm.realm.charge_work(1 + st.len / 16)
+    let root = try parse_json_node(vm, st)
+    try st.skip_ws()
     if st.cur() != st.len {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Unexpected trailing characters in JSON"))
     }
-    if !reviver.is_undefined() {
-        let holder = try vm.realm.alloc_ordinary()
-        try vm.realm.define_own_prop(holder, 0, root.val, PROP_DEFAULT)
-        st.record_source(holder, 0, root)
-        return apply_json_reviver(vm, st, reviver, ScriptValue.from_object(holder), 0, 0)
+    if reviver.is_undefined() { return Ok(NativeStart.Done(root.val)) }
+    let holder = try vm.realm.alloc_ordinary()
+    try vm.realm.define_own_prop(holder, 0, root.val, PROP_DEFAULT)
+    st.record_source(holder, 0, root)
+    let holder_value = ScriptValue.from_object(holder)
+    let stack = Vec[JsonReviveFrame].with_capacity(16)
+    stack.push(json_revive_frame(vm, holder_value, 0, root.val))
+    let awaiting = Vec[JsonReviveAwait].with_capacity(1)
+    awaiting.push(JsonReviveAwait.Start)
+    let job: dyn NativeContinuation = JsonReviver {
+        text: text, sources: sources, callback: reviver, holder: holder_value, stack: stack, awaiting: awaiting,
     }
-    return Ok(root.val)
+    return Ok(NativeStart.Begin(job))
 }
 
 pub fn exec_json_raw_json(vm: RegisterVm, raw: String) -> Result[ScriptValue, ScriptError] {
     let pos = Vec[i64].with_capacity(1)
     defer pos.destroy()
     pos.push(0)
-    let st = JsonParseState { text: raw, len: unsafe { kovar_str_byte_len(raw) }, pos: pos, sources: None }
-    st.skip_ws()
+    let st = JsonParseState { realm: vm.realm, text: raw, len: unsafe { kovar_str_byte_len(raw) }, pos: pos, sources: None }
+    try vm.realm.reserve_string_bytes(st.len)
+    try vm.realm.charge_work(1 + st.len / 16)
+    try st.skip_ws()
     let first = st.at(0)
     if st.cur() != 0 || first == 91 || first == 123 {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "JSON.rawJSON requires a primitive JSON token without whitespace"))
     }
-    let node = try parse_json_node(vm, st, 0)
+    let node = try parse_json_node(vm, st)
     if node.end != st.len {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "JSON.rawJSON requires a primitive JSON token without whitespace"))
     }
@@ -1312,12 +1477,62 @@ pub fn format_ts_number(number: f64) -> String {
     return builder.finish()
 }
 
-fn push_json_escaped_str(buf: i64, s: String) -> void {
-    unsafe { kovar_buf_push_byte(buf, 34) }
-    let n = unsafe { kovar_str_byte_len(s) }
+fn reserve_json_write(vm: RegisterVm, buf: i64, extra: i64) -> Result[void, ScriptError] {
+    return vm.realm.reserve_string_bytes(unsafe { kovar_buf_byte_len(buf) } + extra)
+}
+
+fn push_json_text(vm: RegisterVm, buf: i64, text: String) -> Result[void, ScriptError] {
+    let bytes = unsafe { kovar_str_byte_len(text) }
+    try reserve_json_write(vm, buf, bytes)
+    try vm.realm.charge_work(1 + bytes / 16)
+    unsafe { kovar_buf_push_str(buf, text) }
+    return Ok(void)
+}
+
+fn push_json_punctuation(vm: RegisterVm, buf: i64, byte: i64) -> Result[void, ScriptError] {
+    try reserve_json_write(vm, buf, 1)
+    unsafe { kovar_buf_push_byte(buf, byte) }
+    return Ok(void)
+}
+
+fn json_escaped_size(vm: RegisterVm, text: String, len: i64) -> Result[i64, ScriptError] {
+    let mut bytes = len + 2
     let mut i = 0
+    let mut check_at = 0
+    while i < len {
+        if i >= check_at {
+            try vm.realm.poll_interrupt()
+            check_at = i + 512
+        }
+        let ch = byte_at_known(text, len, i)
+        if ch < 32 {
+            bytes += if ch == 8 || ch == 9 || ch == 10 || ch == 12 || ch == 13 { 1 } else { 5 }
+        } else if ch == 34 || ch == 92 {
+            bytes += 1
+        } else if ch >= 128 {
+            let scalar = utf8_next(text, i, len)
+            if scalar.code >= 0xd800 && scalar.code <= 0xdfff { bytes += 6 - scalar.width }
+            i += scalar.width
+            continue
+        }
+        i += 1
+    }
+    return Ok(bytes)
+}
+
+fn push_json_escaped_str(vm: RegisterVm, buf: i64, s: String) -> Result[void, ScriptError] {
+    let n = unsafe { kovar_str_byte_len(s) }
+    try vm.realm.charge_work(1 + n / 16)
+    try reserve_json_write(vm, buf, try json_escaped_size(vm, s, n))
+    unsafe { kovar_buf_push_byte(buf, 34) }
+    let mut i = 0
+    let mut check_at = 0
     while i < n {
-        let ch = unsafe { kovar_str_byte_at(s, i) }
+        if i >= check_at {
+            try vm.realm.poll_interrupt()
+            check_at = i + 512
+        }
+        let ch = byte_at_known(s, n, i)
         if ch == 34 { unsafe { kovar_buf_push_str(buf, "\\\"") } }
         else if ch == 92 { unsafe { kovar_buf_push_str(buf, "\\\\") } }
         else if ch == 8 { unsafe { kovar_buf_push_str(buf, "\\b") } }
@@ -1334,7 +1549,7 @@ fn push_json_escaped_str(buf: i64, s: String) -> void {
                 let end = i + scalar.width
                 let mut j = i
                 while j < end {
-                    unsafe { kovar_buf_push_byte(buf, kovar_str_byte_at(s, j)) }
+                    unsafe { kovar_buf_push_byte(buf, byte_at_known(s, n, j)) }
                     j += 1
                 }
             }
@@ -1345,137 +1560,210 @@ fn push_json_escaped_str(buf: i64, s: String) -> void {
         i += 1
     }
     unsafe { kovar_buf_push_byte(buf, 34) }
+    return Ok(void)
 }
 
-pub fn exec_json_stringify(vm: RegisterVm, root_val: ScriptValue, replacer: ScriptValue) -> Result[ScriptValue, ScriptError] {
-    let mut val = root_val
-    if !replacer.is_nullish() && replacer.is_object() {
-        let robj = vm.realm.objects.iter_get(replacer.obj_id() as i64)
-        if robj.exotic_kind != 1 { // callable replacer
-            let holder = try vm.realm.alloc_ordinary()
-            let rargs = Vec[ScriptValue].with_capacity(2)
-            defer rargs.destroy()
-            rargs.push(ScriptValue.from_atom(0))
-            rargs.push(val)
-            val = try vm.call_value(replacer, ScriptValue.from_object(holder), rargs)
-        }
-    }
-    if val.is_undefined() || val.is_symbol() {
-        return Ok(ScriptValue.undefined())
-    }
-    let buf = unsafe { kovar_buf_new() }
-    defer { unsafe { kovar_buf_free(buf) } }
-    let ancestors = Vec[u32].new()
-    defer ancestors.destroy()
-    let wrote = try stringify_into(vm, buf, val, replacer, ancestors)
-    if !wrote {
-        return Ok(ScriptValue.undefined())
-    }
-    let out = unsafe { kovar_buf_as_str(buf) } ++ ""
-    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+struct JsonWriteFrame {
+    value: ScriptValue,
+    index: i64,
+    first: bool,
+    elements: Option[Vec[ScriptValue]],
+    props: Option[Vec[ShapeProp]],
 }
 
-fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptValue, ancestors: Vec[u32]) -> Result[bool, ScriptError] {
-    if val.is_null() {
-        unsafe { kovar_buf_push_str(buf, "null") }
-        return Ok(true)
+struct JsonWriter {
+    buf: i64,
+    replacer: ScriptValue,
+    stack: Vec[JsonWriteFrame],
+    ancestors: HashSet[u32],
+}
+
+enum JsonWriteAwait {
+    Start,
+    Root,
+    Property(JsonWriteFrame, u32),
+    Replaced(JsonWriteFrame, u32),
+}
+
+struct JsonStringify {
+    scratch: ArenaMgr,
+    writer: JsonWriter,
+    root: ScriptValue,
+    awaiting: Vec[JsonWriteAwait],
+}
+
+fn json_replacer_call(replacer: ScriptValue, holder: ScriptValue, key: u32, value: ScriptValue) -> NativeOperation {
+    let args = Vec[ScriptValue].with_capacity(2)
+    args.push(ScriptValue.from_atom(key))
+    args.push(value)
+    return NativeOperation.Call(NativeCallback { callee: replacer, receiver: holder, args: args })
+}
+
+pub fn start_json_stringify(vm: RegisterVm, root: ScriptValue, input_replacer: ScriptValue) -> Result[NativeStart, ScriptError] {
+    let replacer = if input_replacer.is_object() &&
+        vm.realm.objects.iter_get(input_replacer.obj_id() as i64).exotic_kind != EXOTIC_ARRAY {
+        input_replacer
+    } else { ScriptValue.undefined() }
+    let scratch = vm.realm.create_string_scratch()
+    let buf = with (mem: scratch) { unsafe { kovar_buf_new() } }
+    let stack = Vec[JsonWriteFrame].with_capacity(16)
+    let ancestors = HashSet[u32].with_capacity(16)
+    let writer = JsonWriter { buf: buf, replacer: replacer, stack: stack, ancestors: ancestors }
+    let awaiting = Vec[JsonWriteAwait].with_capacity(1)
+    awaiting.push(JsonWriteAwait.Start)
+    let job: dyn NativeContinuation = JsonStringify {
+        scratch: scratch, writer: writer, root: root, awaiting: awaiting,
     }
-    if val.is_bool() {
-        unsafe { kovar_buf_push_str(buf, if val.payload != 0 { "true" } else { "false" }) }
-        return Ok(true)
+    return Ok(NativeStart.Begin(job))
+}
+
+fn json_omits(vm: RegisterVm, value: ScriptValue) -> bool {
+    if value.is_undefined() || value.is_symbol() { return true }
+    if !value.is_object() { return false }
+    let kind = vm.realm.objects.iter_get(value.obj_id() as i64).exotic_kind
+    return kind == EXOTIC_CLOSURE || kind == EXOTIC_NATIVE_FN
+}
+
+impl JsonStringify {
+    fn write_root(self, vm: RegisterVm, root: ScriptValue) -> Result[NativeStep, ScriptError] {
+        if json_omits(vm, root) { return Ok(NativeStep.Done(ScriptValue.undefined())) }
+        try self.writer.write_value(vm, root)
+        return self.next(vm)
     }
-    if val.is_number() {
-        let d = val.as_f64()
-        if is_nan(d) || is_inf(d) {
-            unsafe { kovar_buf_push_str(buf, "null") }
-        } else {
-            unsafe { kovar_buf_push_str(buf, format_ts_number(d)) }
+
+    fn write_entry(self, vm: RegisterVm, mut frame: JsonWriteFrame, key: u32, value: ScriptValue) -> Result[void, ScriptError] {
+        let omit = json_omits(vm, value)
+        if let Some(_) = frame.elements {
+            self.writer.stack.push(frame)
+            if omit { return push_json_text(vm, self.writer.buf, "null") }
+            return self.writer.write_value(vm, value)
         }
-        return Ok(true)
+        if omit {
+            self.writer.stack.push(frame)
+            return Ok(void)
+        }
+        if !frame.first { try push_json_punctuation(vm, self.writer.buf, 44) }
+        try push_json_escaped_str(vm, self.writer.buf, vm.realm.atoms.resolve(key))
+        try push_json_punctuation(vm, self.writer.buf, 58)
+        frame.first = false
+        self.writer.stack.push(frame)
+        return self.writer.write_value(vm, value)
     }
-    if val.is_string() {
-        push_json_escaped_str(buf, vm.realm.atoms.resolve(val.atom_id()))
-        return Ok(true)
+
+    fn next(self, vm: RegisterVm) -> Result[NativeStep, ScriptError] {
+        while let Some(mut frame) = self.writer.stack.pop() {
+            try vm.realm.charge_work(1)
+            if let Some(elements) = frame.elements {
+                if frame.index < elements.len() {
+                    if frame.index > 0 { try push_json_punctuation(vm, self.writer.buf, 44) }
+                    let item = elements.iter_get(frame.index)
+                    let index = frame.index
+                    frame.index += 1
+                    if self.writer.replacer.is_undefined() {
+                        try self.write_entry(vm, frame, 0, item)
+                        continue
+                    }
+                    let key = vm.realm.atoms.intern(fmt_i64(index))
+                    let _ = self.awaiting.set(0, JsonWriteAwait.Replaced(frame, key))
+                    return Ok(NativeStep.Invoke(json_replacer_call(self.writer.replacer, frame.value, key, item)))
+                }
+                try push_json_punctuation(vm, self.writer.buf, 93)
+            } else if let Some(props) = frame.props {
+                while frame.index < props.len() {
+                    try vm.realm.charge_work(1)
+                    let prop = props.iter_get(frame.index)
+                    frame.index += 1
+                    if (prop.attrs & PROP_ENUMERABLE) == 0 || is_symbol_prop_key(prop.key) { continue }
+                    let _ = self.awaiting.set(0, JsonWriteAwait.Property(frame, prop.key))
+                    return Ok(NativeStep.Invoke(NativeOperation.Get(frame.value, prop.key)))
+                }
+                try push_json_punctuation(vm, self.writer.buf, 125)
+            }
+            let _ = self.writer.ancestors.remove(frame.value.obj_id())
+        }
+        let out = unsafe { kovar_buf_as_str(self.writer.buf) } ++ ""
+        return Ok(NativeStep.Done(ScriptValue.from_atom(vm.realm.atoms.intern(out))))
     }
-    if val.is_bigint() {
-        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Do not know how to serialize a BigInt (use JSON.rawJSON)"))
+}
+
+impl NativeContinuation for JsonStringify {
+    pub fn pin(self, roots: Vec[ScriptValue]) -> void {
+        roots.push(self.root)
+        roots.push(self.writer.replacer)
     }
-    if !val.is_object() {
-        return Ok(false)
+
+    pub fn resume(self, vm: RegisterVm, result: NativeCallbackResult) -> Result[NativeStep, ScriptError] {
+        let value = match result {
+            NativeCallbackResult.Value(value) => value,
+            NativeCallbackResult.Error(err) => { return Err(err) },
+        }
+        match self.awaiting.iter_get(0) {
+            JsonWriteAwait.Start => {
+                if self.writer.replacer.is_undefined() { return self.write_root(vm, self.root) }
+                let holder = ScriptValue.from_object(try vm.realm.alloc_ordinary())
+                let _ = self.awaiting.set(0, JsonWriteAwait.Root)
+                return Ok(NativeStep.Invoke(json_replacer_call(self.writer.replacer, holder, 0, self.root)))
+            },
+            JsonWriteAwait.Root => { return self.write_root(vm, value) },
+            JsonWriteAwait.Property(frame, key) => {
+                if !self.writer.replacer.is_undefined() {
+                    let _ = self.awaiting.set(0, JsonWriteAwait.Replaced(frame, key))
+                    return Ok(NativeStep.Invoke(json_replacer_call(self.writer.replacer, frame.value, key, value)))
+                }
+                try self.write_entry(vm, frame, key, value)
+            },
+            JsonWriteAwait.Replaced(frame, key) => { try self.write_entry(vm, frame, key, value) },
+        }
+        return self.next(vm)
     }
-    let obj = vm.realm.objects.iter_get(val.obj_id() as i64)
-    if obj.exotic_kind == EXOTIC_RAW_JSON {
-        unsafe { kovar_buf_push_str(buf, vm.realm.raw_jsons.iter_get(obj.exotic_idx as i64)) }
-        return Ok(true)
+
+    pub fn destroy(self) -> void {
+        let stack = self.writer.stack
+        let ancestors = self.writer.ancestors
+        let scratch = self.scratch
+        let awaiting = self.awaiting
+        stack.destroy()
+        ancestors.destroy()
+        awaiting.destroy()
+        scratch.destroy()
     }
-    //Callable objects serialize to undefined in JSON.
-    if obj.exotic_kind == 2 || obj.exotic_kind == 3 {
-        return Ok(false)
-    }
-    if ancestors.len() >= MAX_JSON_DEPTH {
-        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "JSON nesting limit exceeded"))
-    }
-    let mut current = 0
-    while current < ancestors.len() {
-        if ancestors.iter_get(current) == val.obj_id() {
+}
+
+impl JsonWriter {
+    fn write_value(self, vm: RegisterVm, value: ScriptValue) -> Result[void, ScriptError] {
+        if value.is_null() { return push_json_text(vm, self.buf, "null") }
+        if value.is_bool() { return push_json_text(vm, self.buf, if value.payload != 0 { "true" } else { "false" }) }
+        if value.is_number() {
+            let n = value.as_f64()
+            return push_json_text(vm, self.buf, if is_nan(n) || is_inf(n) { "null" } else { format_ts_number(n) })
+        }
+        if value.is_string() {
+            return push_json_escaped_str(vm, self.buf, vm.realm.atoms.resolve(value.atom_id()))
+        }
+        if value.is_bigint() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Do not know how to serialize a BigInt (use JSON.rawJSON)"))
+        }
+        if !value.is_object() { return push_json_text(vm, self.buf, "null") }
+        let id = value.obj_id()
+        let obj = vm.realm.objects.iter_get(id as i64)
+        if obj.exotic_kind == EXOTIC_RAW_JSON {
+            return push_json_text(vm, self.buf, vm.realm.raw_jsons.iter_get(obj.exotic_idx as i64))
+        }
+        if !self.ancestors.insert(id) {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot serialize a cyclic JSON value"))
         }
-        current += 1
-    }
-    ancestors.push(val.obj_id())
-    defer { let _ = ancestors.pop() }
-    if obj.exotic_kind == 1 { // Array
-        unsafe { kovar_buf_push_byte(buf, 91) }
-        let mut i = 0
-        while i < obj.elements.len() {
-            if i > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
-            let mut item = obj.elements.iter_get(i)
-            if !replacer.is_nullish() && replacer.is_object() && vm.realm.objects.iter_get(replacer.obj_id() as i64).exotic_kind != 1 {
-                let rargs = Vec[ScriptValue].with_capacity(2)
-                defer rargs.destroy()
-                rargs.push(ScriptValue.from_atom(vm.realm.atoms.intern(fmt_i64(i))))
-                rargs.push(item)
-                item = try vm.call_value(replacer, val, rargs)
-            }
-            let ok = try stringify_into(vm, buf, item, replacer, ancestors)
-            if !ok {
-                unsafe { kovar_buf_push_str(buf, "null") }
-            }
-            i += 1
+        let array = obj.exotic_kind == EXOTIC_ARRAY
+        try push_json_punctuation(vm, self.buf, if array { 91 } else { 123 })
+        let frame = JsonWriteFrame {
+            value: value, index: 0, first: true,
+            elements: if array { Some(obj.elements) } else { None },
+            props: if array { None } else { Some(vm.realm.shapes.shapes.iter_get(obj.shape_id as i64).props) },
         }
-        unsafe { kovar_buf_push_byte(buf, 93) }
-        return Ok(true)
+        vm.realm.pinned_roots.push(value)
+        self.stack.push(frame)
+        return Ok(void)
     }
 
-    // Ordinary object
-    unsafe { kovar_buf_push_byte(buf, 123) }
-    let shape = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64)
-    let mut first = true
-    let mut i = 0
-    while i < shape.props.len() {
-        let p = shape.props.iter_get(i)
-        if (p.attrs & PROP_ENUMERABLE) != 0 && !is_symbol_prop_key(p.key) {
-            let key_str = vm.realm.atoms.resolve(p.key)
-            let mut pval = try vm.get_prop_fast_or_slow(val, p.key, -1)
-            if !replacer.is_nullish() && replacer.is_object() && vm.realm.objects.iter_get(replacer.obj_id() as i64).exotic_kind != 1 {
-                let rargs = Vec[ScriptValue].with_capacity(2)
-                defer rargs.destroy()
-                rargs.push(ScriptValue.from_atom(p.key))
-                rargs.push(pval)
-                pval = try vm.call_value(replacer, val, rargs)
-            }
-            if !pval.is_undefined() && !pval.is_symbol() && !(pval.is_object() && (vm.realm.objects.iter_get(pval.obj_id() as i64).exotic_kind == 2 || vm.realm.objects.iter_get(pval.obj_id() as i64).exotic_kind == 3)) {
-                if !first { unsafe { kovar_buf_push_byte(buf, 44) } }
-                first = false
-                push_json_escaped_str(buf, key_str)
-                unsafe { kovar_buf_push_byte(buf, 58) }
-                let _ = try stringify_into(vm, buf, pval, replacer, ancestors)
-            }
-        }
-        i += 1
-    }
-    unsafe { kovar_buf_push_byte(buf, 125) }
-    return Ok(true)
 }
 
 // ============================================================================

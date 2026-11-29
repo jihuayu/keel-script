@@ -512,12 +512,23 @@ impl Realm {
         self.set_counter(CNT_MAX_TOTAL_BUFFER_BYTES, if max_total_buffer_bytes < 0 { 0 } else { max_total_buffer_bytes })
     }
 
-    pub fn reserve_string_bytes(self, bytes: i64) -> Result[void, ScriptError] {
-        try self.reserve_arena_bytes(bytes)
+    pub fn create_string_scratch(self) -> ArenaMgr {
+        // Scoped buffers retain prior backing allocations on growth. Allow
+        // their geometric growth and the trailing terminator in scratch.
+        let cap = self.counter(CNT_MAX_STRING_BYTES)
+        return ArenaMgr.create(cap.saturating_mul(4).saturating_add(4096))
+    }
+
+    pub fn check_string_size(self, bytes: i64) -> Result[void, ScriptError] {
         if bytes < 0 || bytes > self.counter(CNT_MAX_STRING_BYTES) {
             return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "maximum string byte length exceeded"))
         }
         return Ok(void)
+    }
+
+    pub fn reserve_string_bytes(self, bytes: i64) -> Result[void, ScriptError] {
+        try self.reserve_arena_bytes(bytes)
+        return self.check_string_size(bytes)
     }
 
     pub fn check_buffer_growth(self, added: i64) -> Result[void, ScriptError] {
