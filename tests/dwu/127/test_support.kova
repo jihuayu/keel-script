@@ -1,0 +1,534 @@
+//! Shared execution, mutation, and audit helpers for the DWU-127 suite.
+
+package dwu.precompile_test
+
+import std.bytes.{ByteBuffer}
+import std.fmt.{fmt_i64}
+import std.mem.{FrozenIsland}
+
+import bytecode.precompile.precompile.{
+    PrecompiledArtifact,
+    compile_artifact,
+    load_frozen_artifact,
+    verify_artifact,
+}
+import x.script.ts.{TsRuntime}
+import x.script.{ScriptError, ScriptModule}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
+pub const TEST_ISLAND_BUDGET: i64 = 1024 * 1024
+pub const ARTIFACT_HEADER_SIZE: i64 = 32
+pub const ARTIFACT_DIRECTORY_ENTRY_SIZE: i64 = 12
+pub const ARTIFACT_SECTION_COUNT: i64 = 6
+pub const ARTIFACT_INSTRUCTION_SIZE: i64 = 20
+
+pub struct LeakAudit {
+    pub bytes: i64,
+    pub handles: i64,
+}
+
+impl LeakAudit {
+    pub fn read() -> LeakAudit {
+        return LeakAudit {
+            bytes: unsafe { keel_rt_audit_live_bytes() },
+            handles: unsafe { keel_rt_audit_live_handles() },
+        }
+    }
+
+    pub fn unchanged(self, label: String) -> void {
+        let after = LeakAudit.read()
+        assert_msg(
+            after.bytes == self.bytes,
+            label ++ ": live bytes changed from " ++ fmt_i64(self.bytes) ++
+            " to " ++ fmt_i64(after.bytes),
+        )
+        assert_msg(
+            after.handles == self.handles,
+            label ++ ": live handles changed from " ++ fmt_i64(self.handles) ++
+            " to " ++ fmt_i64(after.handles),
+        )
+    }
+
+    pub fn same_as(self, other: LeakAudit) -> bool {
+        return self.bytes == other.bytes && self.handles == other.handles
+    }
+}
+
+pub fn clone_bytes(input: ByteBuffer) -> ByteBuffer {
+    return input.slice(0, input.len()) catch |_| {
+        assert_msg(false, "clone artifact bytes")
+        input
+    }
+}
+
+pub fn read_u8_at(input: ByteBuffer, index: i64) -> u8 {
+    return input.at(index) orelse {
+        assert_msg(false, "artifact byte index is out of range")
+        0
+    }
+}
+
+pub fn read_u16_at(input: ByteBuffer, index: i64) -> u16 {
+    return (read_u8_at(input, index) as u16) |
+    ((read_u8_at(input, index + 1) as u16) << 8)
+}
+
+pub fn read_u32_at(input: ByteBuffer, index: i64) -> u32 {
+    return (read_u8_at(input, index) as u32) |
+    ((read_u8_at(input, index + 1) as u32) << 8) |
+    ((read_u8_at(input, index + 2) as u32) << 16) |
+    ((read_u8_at(input, index + 3) as u32) << 24)
+}
+
+pub fn read_u64_at(input: ByteBuffer, index: i64) -> u64 {
+    return (read_u32_at(input, index) as u64) |
+    ((read_u32_at(input, index + 4) as u64) << 32)
+}
+
+pub fn read_i64_at(input: ByteBuffer, index: i64) -> i64 {
+    return read_u64_at(input, index) as i64
+}
+
+pub fn with_u8(input: ByteBuffer, index: i64, value: u8) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    copy.set(index, value) catch |_| {
+        assert_msg(false, "patch artifact byte")
+    }
+    return copy
+}
+
+pub fn with_u16(input: ByteBuffer, index: i64, value: u16) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    let mut offset = 0
+    while offset < 2 {
+        copy.set(index + offset, ((value >> ((offset * 8) as u16)) & 255) as u8) catch |_| {
+            assert_msg(false, "patch artifact u16")
+        }
+        offset += 1
+    }
+    return copy
+}
+
+pub fn with_u32(input: ByteBuffer, index: i64, value: u32) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    let mut offset = 0
+    while offset < 4 {
+        copy.set(index + offset, ((value >> ((offset * 8) as u32)) & 255) as u8) catch |_| {
+            assert_msg(false, "patch artifact u32")
+        }
+        offset += 1
+    }
+    return copy
+}
+
+pub fn with_u64(input: ByteBuffer, index: i64, value: u64) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    let mut offset = 0
+    while offset < 8 {
+        copy.set(index + offset, ((value >> ((offset * 8) as u64)) & 255) as u8) catch |_| {
+            assert_msg(false, "patch artifact u64")
+        }
+        offset += 1
+    }
+    return copy
+}
+
+pub fn with_i64(input: ByteBuffer, index: i64, value: i64) -> ByteBuffer {
+    return with_u64(input, index, value as u64)
+}
+
+pub fn with_copied_bytes(
+    input: ByteBuffer,
+    target: i64,
+    source: i64,
+    length: i64,
+) -> ByteBuffer {
+    let copy = clone_bytes(input)
+    let mut offset = 0
+    while offset < length {
+        copy.set(target + offset, read_u8_at(input, source + offset)) catch |_| {
+            assert_msg(false, "copy artifact bytes")
+        }
+        offset += 1
+    }
+    return copy
+}
+
+pub fn with_appended_byte(input: ByteBuffer, value: u8) -> ByteBuffer {
+    let output = ByteBuffer.with_capacity(input.len() + 1) catch |_| {
+        assert_msg(false, "allocate appended artifact")
+        return clone_bytes(input)
+    }
+    output.append_bytes(input) catch |_| {
+        assert_msg(false, "append artifact bytes")
+    }
+    output.push_byte(value) catch |_| {
+        assert_msg(false, "append artifact byte")
+    }
+    return output
+}
+
+pub fn truncated(input: ByteBuffer, length: i64) -> ByteBuffer {
+    if length < 0 || length > input.len() {
+        assert_msg(false, "truncate artifact")
+        return clone_bytes(input)
+    }
+    return input.slice(0, length) catch |_| {
+        assert_msg(false, "slice truncated artifact")
+        clone_bytes(input)
+    }
+}
+
+pub fn section_entry_offset(index: i64) -> i64 {
+    return ARTIFACT_HEADER_SIZE + index * ARTIFACT_DIRECTORY_ENTRY_SIZE
+}
+
+pub fn section_offset(input: ByteBuffer, index: i64) -> i64 {
+    return read_u32_at(input, section_entry_offset(index) + 4) as i64
+}
+
+pub fn section_size(input: ByteBuffer, index: i64) -> i64 {
+    return read_u32_at(input, section_entry_offset(index) + 8) as i64
+}
+
+pub fn section_end(input: ByteBuffer, index: i64) -> i64 {
+    return section_offset(input, index) + section_size(input, index)
+}
+
+pub fn section_padding_start(input: ByteBuffer, index: i64) -> i64 {
+    if index < 0 || index + 1 >= ARTIFACT_SECTION_COUNT {
+        return -1
+    }
+    let end = section_end(input, index)
+    let next = section_offset(input, index + 1)
+    return if next > end { end } else { -1 }
+}
+
+pub fn source_digest_offset(input: ByteBuffer) -> i64 {
+    let offset = section_offset(input, 0)
+    let name_length = read_u32_at(input, offset) as i64
+    return offset + 4 + name_length + 4
+}
+
+pub fn source_length_offset(input: ByteBuffer) -> i64 {
+    let digest_offset = source_digest_offset(input)
+    let digest_length = read_u32_at(input, digest_offset - 4) as i64
+    return digest_offset + digest_length
+}
+
+pub fn constant_count(input: ByteBuffer) -> i64 {
+    return read_u32_at(input, section_offset(input, 2)) as i64
+}
+
+pub fn first_constant_tag_offset(input: ByteBuffer) -> i64 {
+    return section_offset(input, 2) + 4
+}
+
+pub fn atom_count(input: ByteBuffer) -> i64 {
+    return read_u32_at(input, section_offset(input, 1)) as i64
+}
+
+pub fn atom_length_offset(input: ByteBuffer, index: i64) -> i64 {
+    let mut position = section_offset(input, 1) + 4
+    let mut current = 0
+    while current < index {
+        let length = read_u32_at(input, position) as i64
+        position += 4 + length
+        current += 1
+    }
+    return position
+}
+
+pub fn atom_data_offset(input: ByteBuffer, index: i64) -> i64 {
+    return atom_length_offset(input, index) + 4
+}
+
+pub fn atom_strings_end(input: ByteBuffer) -> i64 {
+    return atom_length_offset(input, atom_count(input))
+}
+
+pub fn atom_symbol_count_offset(input: ByteBuffer) -> i64 {
+    return atom_strings_end(input)
+}
+
+pub fn atom_symbol_length_offset(input: ByteBuffer, index: i64) -> i64 {
+    let mut position = atom_symbol_count_offset(input) + 4
+    let mut current = 0
+    while current < index {
+        let length = read_u32_at(input, position) as i64
+        position += 4 + length
+        current += 1
+    }
+    return position
+}
+
+pub fn atom_symbols_end(input: ByteBuffer) -> i64 {
+    let count = read_u32_at(input, atom_symbol_count_offset(input)) as i64
+    return atom_symbol_length_offset(input, count)
+}
+
+pub fn atom_global_count_offset(input: ByteBuffer) -> i64 {
+    return atom_symbols_end(input)
+}
+
+pub fn first_global_symbol_offset(input: ByteBuffer) -> i64 {
+    return atom_global_count_offset(input) + 4
+}
+
+pub fn first_global_symbol_id_offset(input: ByteBuffer) -> i64 {
+    let offset = first_global_symbol_offset(input)
+    let key_length = read_u32_at(input, offset) as i64
+    return offset + 4 + key_length
+}
+
+pub fn module_entry_offset(input: ByteBuffer) -> i64 {
+    let offset = section_offset(input, 5)
+    let name_length = read_u32_at(input, offset) as i64
+    return offset + 4 + name_length + 1
+}
+
+pub fn module_instantiate_flag_offset(input: ByteBuffer) -> i64 {
+    return module_entry_offset(input) + 4
+}
+
+pub fn module_ic_slots_offset(input: ByteBuffer) -> i64 {
+    let flag_offset = module_instantiate_flag_offset(input)
+    let has_instantiate = read_u8_at(input, flag_offset)
+    return flag_offset + 1 + if has_instantiate != 0 { 4 } else { 0 }
+}
+
+pub fn module_is_module_offset(input: ByteBuffer) -> i64 {
+    return module_entry_offset(input) - 1
+}
+
+fn skip_module_imports(input: ByteBuffer, start: i64) -> i64 {
+    let count = read_u32_at(input, start) as i64
+    return start + 4 + count * 14
+}
+
+fn skip_module_exports(input: ByteBuffer, start: i64) -> i64 {
+    let count = read_u32_at(input, start) as i64
+    return start + 4 + count * 8
+}
+
+pub fn module_line_count_offset(input: ByteBuffer) -> i64 {
+    let imports_start = module_ic_slots_offset(input) + 4
+    let exports_start = skip_module_imports(input, imports_start)
+    return skip_module_exports(input, exports_start)
+}
+
+pub fn first_function_offset(input: ByteBuffer) -> i64 {
+    return section_offset(input, 3) + 4
+}
+
+pub fn first_function_param_count_offset(input: ByteBuffer) -> i64 {
+    return first_function_offset(input) + 4
+}
+
+pub fn first_function_register_count_offset(input: ByteBuffer) -> i64 {
+    return first_function_offset(input) + 6
+}
+
+pub fn first_function_flags_offset(input: ByteBuffer) -> i64 {
+    return first_function_offset(input) + 8
+}
+
+pub fn first_function_ic_count_offset(input: ByteBuffer) -> i64 {
+    return first_function_offset(input) + 9
+}
+
+pub fn first_function_code_offset_offset(input: ByteBuffer) -> i64 {
+    return first_function_offset(input) + 13
+}
+
+pub fn first_function_instruction_count_offset(input: ByteBuffer) -> i64 {
+    return first_function_offset(input) + 17
+}
+
+pub fn first_function_upvalue_count_offset(input: ByteBuffer) -> i64 {
+    return first_function_offset(input) + 21
+}
+
+pub fn first_function_instruction_count(input: ByteBuffer) -> i64 {
+    return read_u32_at(input, first_function_instruction_count_offset(input)) as i64
+}
+
+pub fn first_function_code_offset(input: ByteBuffer) -> i64 {
+    return read_u32_at(input, first_function_code_offset_offset(input)) as i64
+}
+
+pub fn first_instruction_offset(input: ByteBuffer) -> i64 {
+    return section_offset(input, 4) +
+    first_function_code_offset(input) * ARTIFACT_INSTRUCTION_SIZE
+}
+
+pub fn last_instruction_offset(input: ByteBuffer) -> i64 {
+    return section_end(input, 4) - ARTIFACT_INSTRUCTION_SIZE
+}
+
+pub fn artifact_for(name: String, source: String) -> Result[PrecompiledArtifact, String] {
+    let artifact = compile_artifact(name, source) catch |error| {
+        return Err(error.format())
+    }
+    return Ok(artifact)
+}
+
+pub fn direct_to_string_named(name: String, source: String) -> Result[String, String] {
+    let runtime = TsRuntime.create() catch |error| {
+        return Err(error.format())
+    }
+    defer runtime.destroy()
+    let value = runtime.eval_named(name, source) catch |error| {
+        return Err(error.format())
+    }
+    let text = runtime.vm.lang.to_string_val(runtime.vm, value) catch |error| {
+        return Err(error.format())
+    }
+    return Ok("" ++ text)
+}
+
+pub fn direct_to_string(source: String) -> Result[String, String] {
+    return direct_to_string_named("<eval.ts>", source)
+}
+
+pub fn frozen_to_string(
+    runtime: TsRuntime,
+    frozen: FrozenIsland[ScriptModule],
+) -> Result[String, String] {
+    let value = runtime.eval_frozen_module(frozen.retain()) catch |error| {
+        return Err(error.format())
+    }
+    let text = runtime.vm.lang.to_string_val(runtime.vm, value) catch |error| {
+        return Err(error.format())
+    }
+    return Ok("" ++ text)
+}
+
+pub fn read_frozen(
+    frozen: FrozenIsland[ScriptModule],
+) -> Result[String, String] {
+    let runtime = TsRuntime.create() catch |error| {
+        return Err(error.format())
+    }
+    defer runtime.destroy()
+    return frozen_to_string(runtime, frozen.retain())
+}
+
+pub fn check_parity(name: String, source: String) -> Result[String, String] {
+    let direct = direct_to_string_named(name, source) catch |error| {
+        return Err("direct execution: " ++ error)
+    }
+    let artifact = compile_artifact(name, source) catch |error| {
+        return Err("artifact compilation: " ++ error.format())
+    }
+    defer artifact.destroy()
+    let frozen = load_frozen_artifact(artifact.bytes, TEST_ISLAND_BUDGET) catch |error| {
+        return Err("artifact publication: " ++ error.format())
+    }
+    defer frozen.destroy()
+    let runtime = TsRuntime.create() catch |error| {
+        return Err("runtime creation: " ++ error.format())
+    }
+    defer runtime.destroy()
+    let precompiled = frozen_to_string(runtime, frozen.retain()) catch |error| {
+        return Err("precompiled execution: " ++ error)
+    }
+    if precompiled != direct {
+        return Err(
+            "source/precompiled mismatch: direct=" ++ direct ++
+            " precompiled=" ++ precompiled,
+        )
+    }
+    return Ok(precompiled)
+}
+
+fn error_summary(error: ScriptError) -> String {
+    return error.name ++ ":" ++ error.message
+}
+
+pub fn check_error_parity(name: String, source: String) -> Result[String, String] {
+    let direct_runtime = TsRuntime.create() catch |error| {
+        return Err("direct runtime creation: " ++ error.format())
+    }
+    defer direct_runtime.destroy()
+    let direct = match direct_runtime.eval_named(name, source) {
+        Ok(_) => {
+            return Err("direct source completed successfully")
+        },
+        Err(error) => error_summary(error),
+    }
+    let artifact = compile_artifact(name, source) catch |error| {
+        return Err("artifact compilation: " ++ error.format())
+    }
+    defer artifact.destroy()
+    let frozen = load_frozen_artifact(artifact.bytes, TEST_ISLAND_BUDGET) catch |error| {
+        return Err("artifact publication: " ++ error.format())
+    }
+    defer frozen.destroy()
+    let runtime = TsRuntime.create() catch |error| {
+        return Err("precompiled runtime creation: " ++ error.format())
+    }
+    defer runtime.destroy()
+    let precompiled = match runtime.eval_frozen_module(frozen.retain()) {
+        Ok(_) => {
+            return Err("precompiled source completed successfully")
+        },
+        Err(error) => error_summary(error),
+    }
+    if direct != precompiled {
+        return Err(
+            "execution error mismatch: direct=" ++ direct ++
+            " precompiled=" ++ precompiled,
+        )
+    }
+    return Ok(precompiled)
+}
+
+pub fn expect_load_error(input: ByteBuffer, label: String) -> void {
+    match load_frozen_artifact(input, TEST_ISLAND_BUDGET) {
+        Ok(_) => {
+            assert_msg(false, label ++ ": invalid artifact became an island")
+        },
+        Err(_) => {},
+    }
+}
+
+pub fn expect_load_error_code(input: ByteBuffer, label: String, expected: String) -> void {
+    match load_frozen_artifact(input, TEST_ISLAND_BUDGET) {
+        Ok(_) => {
+            assert_msg(false, label ++ ": invalid artifact became an island")
+        },
+        Err(error) => {
+            assert_msg(
+                error.code() == expected,
+                label ++ ": got " ++ error.code() ++ ", expected " ++ expected,
+            )
+        },
+    }
+}
+
+pub fn expect_verify_error_code(input: ByteBuffer, label: String, expected: String) -> void {
+    match verify_artifact(input) {
+        Ok(_) => {
+            assert_msg(false, label ++ ": verifier accepted invalid artifact")
+        },
+        Err(error) => {
+            assert_msg(
+                error.code() == expected,
+                label ++ ": got " ++ error.code() ++ ", expected " ++ expected,
+            )
+        },
+    }
+}
+
+pub fn expect_compile_error(name: String, source: String, label: String) -> void {
+    match compile_artifact(name, source) {
+        Ok(artifact) => {
+            artifact.destroy()
+            assert_msg(false, label ++ ": invalid source compiled")
+        },
+        Err(_) => {},
+    }
+}

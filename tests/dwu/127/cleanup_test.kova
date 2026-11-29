@@ -1,0 +1,148 @@
+//! Failure cleanup acceptance tests.
+
+package dwu.precompile_test
+
+import std.bytes.{ByteBuffer}
+import std.fmt.{fmt_i64}
+
+import bytecode.precompile.precompile.{
+    PrecompiledArtifact,
+    compile_artifact,
+    load_frozen_artifact,
+    verify_artifact,
+}
+import test_support
+
+const CLEANUP_SOURCE: String = "const values = [1, 2, 3]; values.reduce((a: number, b: number) => a + b, 0);"
+
+fn cleanup_artifact() -> Result[PrecompiledArtifact, String] {
+    return artifact_for("<dwu-127-cleanup>", CLEANUP_SOURCE)
+}
+
+fn warm_artifact(bytes_input: ByteBuffer) -> void {
+    let frozen = load_frozen_artifact(bytes_input, TEST_ISLAND_BUDGET) catch |error| {
+        assert_msg(false, "warm artifact publication: " ++ error.format())
+        return
+    }
+    frozen.destroy()
+}
+
+fn test_rejection_cleanup() -> void {
+    let artifact = cleanup_artifact() catch |error| {
+        assert_msg(false, "compile cleanup fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    let bytes = artifact.bytes
+    warm_artifact(bytes)
+    let warm_prefix = truncated(bytes, 0)
+    expect_load_error(warm_prefix, "warm rejection")
+    warm_prefix.destroy()
+
+    let audit = LeakAudit.read()
+    let mut length: i64 = 0
+    while length < bytes.len() {
+        let prefix = truncated(bytes, length)
+        expect_load_error(prefix, "cleanup truncation " ++ fmt_i64(length))
+        prefix.destroy()
+        if !audit.same_as(LeakAudit.read()) {
+            assert_msg(false, "decode leak after truncation at " ++ fmt_i64(length))
+            return
+        }
+        length += 1
+    }
+
+    let bad_magic = with_u8(bytes, 0, 0)
+    expect_load_error(bad_magic, "cleanup bad magic")
+    bad_magic.destroy()
+
+    let bad_opcode = with_u8(bytes, last_instruction_offset(bytes), 255)
+    expect_load_error(bad_opcode, "cleanup bad opcode")
+    bad_opcode.destroy()
+
+    let bad_entry = with_u32(bytes, module_entry_offset(bytes), 4294967295)
+    expect_load_error(bad_entry, "cleanup bad entry point")
+    bad_entry.destroy()
+    audit.unchanged("rejected artifact cleanup")
+    println("rejected artifact cleanup ok")
+}
+
+fn test_verification_cleanup() -> void {
+    let artifact = cleanup_artifact() catch |error| {
+        assert_msg(false, "compile verification fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    match verify_artifact(artifact.bytes) {
+        Ok(report) => {
+            assert_msg(report.functions > 0, "verified report must contain functions")
+            assert_msg(report.instructions > 0, "verified report must contain instructions")
+        },
+        Err(error) => {
+            assert_msg(false, "warm verification: " ++ error.format())
+            return
+        },
+    }
+
+    let audit = LeakAudit.read()
+    let bad_opcode = with_u8(artifact.bytes, last_instruction_offset(artifact.bytes), 255)
+    expect_verify_error_code(bad_opcode, "verifier bad opcode", "invalid_opcode")
+    bad_opcode.destroy()
+    let bad_entry = with_u32(artifact.bytes, module_entry_offset(artifact.bytes), 4294967295)
+    expect_verify_error_code(bad_entry, "verifier bad entry", "invalid_entry_point")
+    bad_entry.destroy()
+    audit.unchanged("verification failure cleanup")
+    println("verification failure cleanup ok")
+}
+
+fn test_successful_lifecycle_cleanup() -> void {
+    let artifact = cleanup_artifact() catch |error| {
+        assert_msg(false, "compile lifecycle fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    warm_artifact(artifact.bytes)
+
+    let audit = LeakAudit.read()
+    let frozen = load_frozen_artifact(artifact.bytes, TEST_ISLAND_BUDGET) catch |error| {
+        assert_msg(false, "lifecycle publication: " ++ error.format())
+        return
+    }
+    frozen.destroy()
+    match verify_artifact(artifact.bytes) {
+        Ok(_) => {},
+        Err(error) => {
+            assert_msg(false, "lifecycle verification: " ++ error.format())
+        },
+    }
+    audit.unchanged("successful artifact lifecycle")
+
+    let compile_audit = LeakAudit.read()
+    let compiled = compile_artifact("<dwu-127-cleanup-roundtrip>", CLEANUP_SOURCE) catch |error| {
+        assert_msg(false, "lifecycle recompilation: " ++ error.format())
+        return
+    }
+    compiled.destroy()
+    compile_audit.unchanged("artifact compilation cleanup")
+    println("successful artifact lifecycle cleanup ok")
+}
+
+fn test_compile_failure_cleanup() -> void {
+    expect_compile_error("<dwu-127-syntax-warm>", "function (", "warm syntax failure")
+    let audit = LeakAudit.read()
+    expect_compile_error("<dwu-127-syntax-1>", "function (", "syntax failure one")
+    expect_compile_error(
+        "<dwu-127-syntax-2>",
+        "const value: = 1;",
+        "syntax failure two",
+    )
+    audit.unchanged("compile failure cleanup")
+    println("compile failure cleanup ok")
+}
+
+pub fn run_cleanup_tests() -> void {
+    test_rejection_cleanup()
+    test_verification_cleanup()
+    test_successful_lifecycle_cleanup()
+    test_compile_failure_cleanup()
+}

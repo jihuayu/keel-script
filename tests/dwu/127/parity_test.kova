@@ -1,0 +1,106 @@
+//! Source-versus-precompiled execution parity acceptance tests.
+
+package dwu.precompile_test
+
+import test_support
+
+fn expect_parity(name: String, source: String, expected: String) -> void {
+    let value = check_parity(name, source) catch |error| {
+        assert_msg(false, name ++ ": " ++ error)
+        return
+    }
+    assert_msg(
+        value == expected,
+        name ++ ": got " ++ value ++ ", expected " ++ expected,
+    )
+}
+
+pub fn run_parity_tests() -> void {
+    expect_parity(
+        "<dwu-127-loop>",
+        "let total = 0; for (let i = 1; i <= 10; i++) { if (i % 2 === 0) total += i; } total;",
+        "30",
+    )
+    expect_parity(
+        "<dwu-127-recursion>",
+        "function fib(n: number): number { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(10);",
+        "55",
+    )
+    expect_parity(
+        "<dwu-127-closure>",
+        "function makeAdder(start: number) { let value = start; return (step: number) => { value += step; return value; }; } const add = makeAdder(40); add(1); add(1);",
+        "42",
+    )
+    expect_parity(
+        "<dwu-127-strings-arrays>",
+        "const values = ['a', 'b', 'c']; values.push('d'); values.join('-') + ':' + values.length;",
+        "a-b-c-d:4",
+    )
+    expect_parity(
+        "<dwu-127-objects>",
+        "const source = { a: 2, b: 40 }; const { a, b } = source; const values = [a, b]; `${values[0]}:${b}`;",
+        "2:40",
+    )
+    expect_parity(
+        "<dwu-127-class>",
+        "class Counter { value: number; constructor(value: number) { this.value = value; } inc(): number { this.value += 1; return this.value; } } const counter = new Counter(40); counter.inc(); counter.inc();",
+        "42",
+    )
+    expect_parity(
+        "<dwu-127-types-erased>",
+        "type Pair<T> = { left: T; right: T }; interface Named { name: string } const pair: Pair<number> = { left: 20, right: 22 }; pair.left + pair.right;",
+        "42",
+    )
+    expect_parity(
+        "<dwu-127-nullish>",
+        "const value: number | null = null; const chosen = value ?? 42; chosen;",
+        "42",
+    )
+    expect_parity(
+        "<dwu-127-try-finally>",
+        "let value = 0; try { throw new Error('boom'); } catch (error) { value = 41; } finally { value += 1; } value;",
+        "42",
+    )
+    expect_parity(
+        "<dwu-127-implicit-undefined>",
+        "function noReturn() { let value = 1; } noReturn();",
+        "undefined",
+    )
+    expect_parity(
+        "<dwu-127-async>",
+        "async function compute(): Promise<number> { return await Promise.resolve(42); } await compute();",
+        "42",
+    )
+    expect_parity(
+        "<dwu-127-generator>",
+        "function* sequence() { yield 20; yield 22; } const iterator = sequence(); iterator.next().value + iterator.next().value;",
+        "42",
+    )
+    expect_parity(
+        "<dwu-127-spread-rest>",
+        "function sum(...values: number[]) { return values.reduce((left: number, right: number) => left + right, 0); } const base = [10, 11]; sum(...base, 21);",
+        "42",
+    )
+    expect_parity(
+        "<dwu-127-switch>",
+        "let result = ''; for (const value of [1, 2, 3]) { switch (value) { case 1: result += 'a'; break; case 2: result += 'b'; break; default: result += 'c'; } } result;",
+        "abc",
+    )
+    expect_parity(
+        "<dwu-127-optional-chain>",
+        "const data: any = { value: { answer: 42 } }; data?.value?.answer;",
+        "42",
+    )
+    let error_summary = check_error_parity(
+        "<dwu-127-error>",
+        "function fail() { throw new TypeError('expected failure'); } fail();",
+    ) catch |error| {
+        assert_msg(false, "execution error parity: " ++ error)
+        return
+    }
+    assert_msg(
+        error_summary == "TypeError:expected failure",
+        "execution error summary",
+    )
+    println("source/precompiled parity ok")
+}

@@ -1,0 +1,128 @@
+//! Frozen-island immutability and reuse acceptance tests.
+
+package dwu.precompile_test
+
+import std.fmt.{fmt_i64}
+
+import bytecode.precompile.precompile.{
+    compile_frozen_source,
+    load_frozen_artifact,
+}
+import test_support
+import x.script.ts.{TsRuntime}
+
+fn immutable_source() -> String {
+    return "const values = [20, 22]; values[0] + values[1];"
+}
+
+fn expect_value(
+    frozen_value: Result[String, String],
+    expected: String,
+    label: String,
+) -> void {
+    let value = frozen_value catch |error| {
+        assert_msg(false, label ++ ": " ++ error)
+        return
+    }
+    assert_msg(
+        value == expected,
+        label ++ ": got " ++ value ++ ", expected " ++ expected,
+    )
+}
+
+fn test_artifact_mutation_after_load() -> void {
+    let artifact = artifact_for("<dwu-127-immutable>", immutable_source()) catch |error| {
+        assert_msg(false, "compile immutability fixture: " ++ error)
+        return
+    }
+    let frozen = load_frozen_artifact(artifact.bytes, TEST_ISLAND_BUDGET) catch |error| {
+        artifact.destroy()
+        assert_msg(false, "publish immutability fixture: " ++ error.format())
+        return
+    }
+    defer frozen.destroy()
+
+    expect_value(
+        read_frozen(frozen.retain()),
+        "42",
+        "before artifact mutation",
+    )
+    let mut index = 0
+    while index < artifact.bytes.len() {
+        artifact.bytes.set(index, 0xa5) catch |_| {
+            assert_msg(false, "mutate artifact backing store")
+        }
+        index += 1
+    }
+    artifact.destroy()
+    expect_value(
+        read_frozen(frozen.retain()),
+        "42",
+        "after artifact mutation and destruction",
+    )
+    println("artifact mutation cannot change island ok")
+}
+
+fn test_single_call_source_pipeline() -> void {
+    let frozen = compile_frozen_source(
+        "<dwu-127-source-pipeline>",
+        immutable_source(),
+        TEST_ISLAND_BUDGET,
+    ) catch |error| {
+        assert_msg(false, "compile frozen source: " ++ error.format())
+        return
+    }
+    defer frozen.destroy()
+    expect_value(
+        read_frozen(frozen.retain()),
+        "42",
+        "single-call frozen source",
+    )
+    println("single-call source-to-island pipeline ok")
+}
+
+fn test_repeated_cross_runtime_execution() -> void {
+    let artifact = artifact_for("<dwu-127-reuse>", immutable_source()) catch |error| {
+        assert_msg(false, "compile reuse fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    let frozen = load_frozen_artifact(artifact.bytes, TEST_ISLAND_BUDGET) catch |error| {
+        assert_msg(false, "publish reuse fixture: " ++ error.format())
+        return
+    }
+    defer frozen.destroy()
+
+    let runtime = TsRuntime.create() catch |error| {
+        assert_msg(false, "create reuse runtime: " ++ error.format())
+        return
+    }
+    defer runtime.destroy()
+    expect_value(
+        frozen_to_string(runtime, frozen.retain()),
+        "42",
+        "first execution in runtime",
+    )
+    expect_value(
+        frozen_to_string(runtime, frozen.retain()),
+        "42",
+        "second execution in runtime",
+    )
+
+    let mut execution = 0
+    while execution < 3 {
+        expect_value(
+            read_frozen(frozen.retain()),
+            "42",
+            "fresh runtime execution " ++ fmt_i64(execution),
+        )
+        execution += 1
+    }
+    println("frozen island reuse across runtimes ok")
+}
+
+pub fn run_immutability_tests() -> void {
+    test_artifact_mutation_after_load()
+    test_single_call_source_pipeline()
+    test_repeated_cross_runtime_execution()
+}

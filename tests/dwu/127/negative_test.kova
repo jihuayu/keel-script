@@ -1,0 +1,595 @@
+//! Fail-closed artifact rejection acceptance tests.
+
+package dwu.precompile_test
+
+import std.bytes.{ByteBuffer}
+import std.fmt.{fmt_i64}
+
+import bytecode.precompile.precompile.{
+    PrecompiledArtifact,
+    load_frozen_artifact_with_limits,
+}
+import bytecode.verifier.verifier.{VerifierLimits}
+import test_support
+
+const BASIC_SOURCE: String = "let total = 0; for (let i = 1; i <= 10; i++) { total += i; } total;"
+
+fn basic_artifact() -> Result[PrecompiledArtifact, String] {
+    return artifact_for("<dwu-127-basic>", BASIC_SOURCE)
+}
+
+fn constant_artifact() -> Result[PrecompiledArtifact, String] {
+    return artifact_for(
+        "<dwu-127-constants>",
+        "const text = 'alpha'; text + 'beta';",
+    )
+}
+
+fn reject(input: ByteBuffer, label: String) -> void {
+    expect_load_error(input, label)
+    input.destroy()
+}
+
+fn reject_code(input: ByteBuffer, label: String, expected: String) -> void {
+    expect_load_error_code(input, label, expected)
+    input.destroy()
+}
+
+fn test_header_and_layout_rejection() -> void {
+    let artifact = basic_artifact() catch |error| {
+        assert_msg(false, "compile layout fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    let bytes = artifact.bytes
+
+    reject_code(with_u8(bytes, 0, 0), "bad magic", "bad_magic")
+    reject_code(with_u16(bytes, 4, 2), "bad major version", "unsupported_version")
+    reject_code(with_u16(bytes, 6, 1), "bad minor version", "unsupported_version")
+    reject_code(with_u32(bytes, 8, 1), "nonzero header flags", "invalid_header")
+    reject_code(with_u16(bytes, 12, 5), "bad section count", "invalid_header")
+    reject_code(with_u16(bytes, 14, 16), "bad directory entry size", "invalid_header")
+    reject_code(
+        with_u32(bytes, 16, (bytes.len() - 1) as u32),
+        "declared size below actual",
+        "trailing_garbage",
+    )
+    reject_code(
+        with_u32(bytes, 16, (bytes.len() + 1) as u32),
+        "declared size above actual",
+        "truncated",
+    )
+    reject_code(with_u32(bytes, 20, 31), "bad header size", "invalid_header")
+    reject_code(with_u32(bytes, 24, 96), "bad payload offset", "invalid_header")
+    reject_code(with_u32(bytes, 28, 1), "nonzero reserved header", "invalid_header")
+
+    reject_code(
+        with_u16(bytes, section_entry_offset(0), 0),
+        "bad section kind",
+        "invalid_directory",
+    )
+    reject_code(
+        with_u16(bytes, section_entry_offset(0) + 2, 1),
+        "nonzero section flags",
+        "invalid_directory",
+    )
+    reject_code(
+        with_u32(
+            bytes,
+            section_entry_offset(1) + 4,
+            (section_offset(bytes, 1) + 1) as u32,
+        ),
+        "misaligned section",
+        "section_misaligned",
+    )
+    reject_code(
+        with_u32(
+            bytes,
+            section_entry_offset(1) + 4,
+            section_offset(bytes, 0) as u32,
+        ),
+        "overlapping sections",
+        "section_overlap",
+    )
+    let first_end = section_end(bytes, 0)
+    let aligned_end = ((first_end + 7) / 8) * 8
+    reject_code(
+        with_u32(bytes, section_entry_offset(1) + 4, (aligned_end + 8) as u32),
+        "gapped sections",
+        "invalid_directory",
+    )
+    reject_code(
+        with_u32(
+            bytes,
+            section_entry_offset(0) + 4,
+            (((bytes.len() + 7) / 8) * 8 + 8) as u32,
+        ),
+        "section outside file",
+        "section_out_of_bounds",
+    )
+    reject_code(
+        with_u32(bytes, section_entry_offset(0) + 8, bytes.len() as u32),
+        "section size outside file",
+        "section_out_of_bounds",
+    )
+    reject_code(
+        with_appended_byte(bytes, 0),
+        "trailing appended byte",
+        "trailing_garbage",
+    )
+    reject_code(truncated(bytes, 31), "truncated header", "truncated")
+
+    let padding = section_padding_start(bytes, 0)
+    assert_msg(padding >= 0, "layout fixture must contain section padding")
+    reject_code(
+        with_u8(bytes, padding, 1),
+        "nonzero section padding",
+        "invalid_padding",
+    )
+    println("artifact header and layout rejection ok")
+}
+
+fn test_truncation_rejection() -> void {
+    let artifact = basic_artifact() catch |error| {
+        assert_msg(false, "compile truncation fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    let bytes = artifact.bytes
+    let mut length: i64 = 0
+    while length < bytes.len() {
+        let prefix = truncated(bytes, length)
+        expect_load_error(prefix, "truncation at " ++ fmt_i64(length))
+        prefix.destroy()
+        length += 1
+    }
+    println("artifact truncation rejection ok")
+}
+
+fn duplicate_atom_artifact(bytes: ByteBuffer) -> ByteBuffer {
+    let count = atom_count(bytes)
+    let mut left = 0
+    while left < count {
+        let left_length = read_u32_at(bytes, atom_length_offset(bytes, left)) as i64
+        let mut right = left + 1
+        while right < count {
+            let right_length = read_u32_at(bytes, atom_length_offset(bytes, right)) as i64
+            if left_length > 0 && left_length == right_length {
+                return with_copied_bytes(
+                    bytes,
+                    atom_data_offset(bytes, right),
+                    atom_data_offset(bytes, left),
+                    left_length,
+                )
+            }
+            right += 1
+        }
+        left += 1
+    }
+    assert_msg(false, "artifact table has no same-length atom pair")
+    return clone_bytes(bytes)
+}
+
+fn test_source_and_atom_rejection() -> void {
+    let artifact = basic_artifact() catch |error| {
+        assert_msg(false, "compile source/atom fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    let bytes = artifact.bytes
+    let source_offset = section_offset(bytes, 0)
+    let digest_offset = source_digest_offset(bytes)
+
+    reject_code(
+        with_u8(bytes, digest_offset, 65),
+        "uppercase source digest",
+        "invalid_header",
+    )
+    reject_code(
+        with_u8(bytes, digest_offset, 103),
+        "non-hex source digest",
+        "invalid_header",
+    )
+    reject_code(
+        with_u32(bytes, digest_offset - 4, 63),
+        "short source digest",
+        "invalid_header",
+    )
+    reject_code(
+        with_u32(bytes, source_offset, 4294967295),
+        "oversized source name",
+        "limit_exceeded",
+    )
+    reject_code(
+        with_i64(bytes, source_length_offset(bytes), 2 * 1024 * 1024 * 1024 * 1024),
+        "oversized source length",
+        "invalid_header",
+    )
+    let source_padding = section_padding_start(bytes, 0)
+    assert_msg(source_padding >= 0, "source fixture must leave padding")
+    reject_code(
+        with_u32(
+            bytes,
+            section_entry_offset(0) + 8,
+            (section_size(bytes, 0) + 1) as u32,
+        ),
+        "source section trailing byte",
+        "invalid_artifact",
+    )
+
+    reject_code(
+        with_u32(bytes, section_offset(bytes, 1), 4294967295),
+        "oversized atom count",
+        "limit_exceeded",
+    )
+    reject_code(
+        with_u32(bytes, atom_length_offset(bytes, 1), 4294967295),
+        "oversized atom length",
+        "limit_exceeded",
+    )
+    reject_code(
+        with_u8(bytes, atom_data_offset(bytes, 1), 255),
+        "invalid atom UTF-8",
+        "invalid_utf8",
+    )
+    reject(duplicate_atom_artifact(bytes), "duplicate atom string")
+    reject_code(
+        with_u32(bytes, atom_symbol_count_offset(bytes), 4294967295),
+        "oversized symbol count",
+        "limit_exceeded",
+    )
+    reject_code(
+        with_u32(bytes, atom_global_count_offset(bytes), 4294967295),
+        "oversized global count",
+        "limit_exceeded",
+    )
+    println("artifact source and atom rejection ok")
+}
+
+fn constant_payload_size(tag: u8) -> i64 {
+    if tag <= 3 {
+        return 0
+    }
+    if tag == 4 || tag == 5 || tag == 8 {
+        return 8
+    }
+    if tag == 6 || tag == 7 {
+        return 4
+    }
+    return -1
+}
+
+fn first_constant_with_tag(input: ByteBuffer, target: u8) -> i64 {
+    let count = constant_count(input)
+    let mut position = first_constant_tag_offset(input)
+    let mut index = 0
+    while index < count {
+        let tag = read_u8_at(input, position)
+        if tag == target {
+            return position
+        }
+        let payload_size = constant_payload_size(tag)
+        if payload_size < 0 {
+            return -1
+        }
+        position += 1 + payload_size
+        index += 1
+    }
+    return -1
+}
+
+fn test_constant_rejection() -> void {
+    let artifact = constant_artifact() catch |error| {
+        assert_msg(false, "compile constant fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    let bytes = artifact.bytes
+    assert_msg(constant_count(bytes) > 0, "constant fixture must contain constants")
+
+    reject_code(
+        with_u8(bytes, first_constant_tag_offset(bytes), 255),
+        "unknown constant tag",
+        "invalid_constant",
+    )
+    reject_code(
+        with_u32(bytes, section_offset(bytes, 2), 0),
+        "constant count hides trailing data",
+        "invalid_constant",
+    )
+    reject_code(
+        with_u32(bytes, section_offset(bytes, 2), (constant_count(bytes) + 1) as u32),
+        "constant count beyond section",
+        "truncated",
+    )
+    let string_offset = first_constant_with_tag(bytes, 6)
+    assert_msg(string_offset >= 0, "constant fixture must contain a string")
+    let bad_atom = with_u32(bytes, string_offset + 1, 4294967295)
+    expect_verify_error_code(bad_atom, "constant atom reference", "invalid_reference")
+    expect_load_error_code(bad_atom, "constant atom publication", "invalid_reference")
+    bad_atom.destroy()
+
+    let float_artifact = artifact_for(
+        "<dwu-127-constant-float>",
+        "const value = 1.5; value * 2;",
+    ) catch |error| {
+        assert_msg(false, "compile float fixture: " ++ error)
+        return
+    }
+    defer float_artifact.destroy()
+    let float_offset = first_constant_with_tag(float_artifact.bytes, 5)
+    assert_msg(float_offset >= 0, "float fixture must contain a float constant")
+    reject_code(
+        with_u64(
+            float_artifact.bytes,
+            float_offset + 1,
+            0x7ff0000000000001,
+        ),
+        "non-canonical NaN constant",
+        "invalid_constant",
+    )
+    println("artifact constant rejection ok")
+}
+
+fn test_function_and_bytecode_rejection() -> void {
+    let artifact = basic_artifact() catch |error| {
+        assert_msg(false, "compile function fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    let bytes = artifact.bytes
+
+    reject_code(
+        with_u8(bytes, first_function_flags_offset(bytes), 32),
+        "reserved function flags",
+        "invalid_artifact",
+    )
+    reject_code(
+        with_u32(bytes, first_function_upvalue_count_offset(bytes), 4294967295),
+        "oversized upvalue count",
+        "limit_exceeded",
+    )
+    reject_code(
+        with_u32(bytes, first_function_code_offset_offset(bytes), 1),
+        "bad function code offset",
+        "invalid_artifact",
+    )
+    reject_code(
+        with_u32(bytes, first_function_instruction_count_offset(bytes), 4294967295),
+        "oversized function code range",
+        "invalid_artifact",
+    )
+    reject_code(
+        with_u32(bytes, first_function_instruction_count_offset(bytes), 0),
+        "unclaimed function code",
+        "invalid_artifact",
+    )
+    reject_code(
+        with_u32(bytes, section_offset(bytes, 3), 0),
+        "empty function table leaves code unclaimed",
+        "invalid_artifact",
+    )
+    reject_code(
+        with_u32(bytes, first_function_offset(bytes), 4294967295),
+        "function name atom reference",
+        "invalid_reference",
+    )
+    reject_code(
+        with_u16(bytes, first_function_register_count_offset(bytes), 0),
+        "zero function register count",
+        "limit_exceeded",
+    )
+
+    let bad_parameters = clone_bytes(bytes)
+    bad_parameters.set(first_function_param_count_offset(bytes), 2) catch |_| {
+        assert_msg(false, "patch function parameter count")
+    }
+    bad_parameters.set(first_function_register_count_offset(bytes), 1) catch |_| {
+        assert_msg(false, "patch function register count")
+    }
+    reject_code(
+        bad_parameters,
+        "parameter count exceeds registers",
+        "invalid_function",
+    )
+    reject_code(
+        with_u32(bytes, first_function_ic_count_offset(bytes), 4294967295),
+        "function inline-cache count",
+        "invalid_inline_cache",
+    )
+
+    let last = last_instruction_offset(bytes)
+    reject_code(
+        with_u8(bytes, last, 255),
+        "unknown instruction opcode",
+        "invalid_opcode",
+    )
+    reject_code(
+        with_u8(bytes, last, 66),
+        "reserved instruction opcode",
+        "reserved_opcode",
+    )
+    reject_code(
+        with_u8(bytes, last, 0),
+        "reachable fallthrough",
+        "invalid_fallthrough",
+    )
+    reject_code(
+        with_u8(bytes, last + 1, 255),
+        "invalid instruction flags",
+        "invalid_flags",
+    )
+    reject_code(
+        with_u16(bytes, last + 2, 65535),
+        "invalid return register",
+        "invalid_operand",
+    )
+
+    let bad_jump = clone_bytes(bytes)
+    bad_jump.set(last, 8) catch |_| {
+        assert_msg(false, "patch jump opcode")
+    }
+    let mut imm_offset = 0
+    while imm_offset < 8 {
+        bad_jump.set(last + 8 + imm_offset, 0) catch |_| {
+            assert_msg(false, "clear jump immediate")
+        }
+        imm_offset += 1
+    }
+    bad_jump.set(last + 8, 255) catch |_| {
+        assert_msg(false, "patch jump immediate")
+    }
+    reject_code(bad_jump, "jump target outside function", "invalid_jump_target")
+
+    let code_padding = section_padding_start(bytes, 4)
+    if code_padding >= 0 {
+        reject_code(
+            with_u32(
+                bytes,
+                section_entry_offset(4) + 8,
+                (section_size(bytes, 4) + 1) as u32,
+            ),
+            "unaligned code section",
+            "invalid_artifact",
+        )
+    }
+    println("artifact function and bytecode rejection ok")
+}
+
+fn test_module_rejection() -> void {
+    let artifact = basic_artifact() catch |error| {
+        assert_msg(false, "compile module fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    let bytes = artifact.bytes
+
+    reject_code(
+        with_u32(bytes, module_entry_offset(bytes), 4294967295),
+        "module entry function",
+        "invalid_entry_point",
+    )
+    reject_code(
+        with_u8(bytes, module_is_module_offset(bytes), 2),
+        "module flag outside boolean range",
+        "invalid_artifact",
+    )
+    reject_code(
+        with_u8(bytes, module_instantiate_flag_offset(bytes), 2),
+        "instantiate flag outside boolean range",
+        "invalid_artifact",
+    )
+    let instantiate_flag = module_instantiate_flag_offset(bytes)
+    if read_u8_at(bytes, instantiate_flag) == 1 {
+        reject_code(
+            with_u32(bytes, instantiate_flag + 1, 4294967295),
+            "instantiate function",
+            "invalid_entry_point",
+        )
+    }
+    reject_code(
+        with_u32(bytes, module_line_count_offset(bytes), 0),
+        "empty line map",
+        "invalid_artifact",
+    )
+    reject_code(
+        with_u32(bytes, module_line_count_offset(bytes), 4294967295),
+        "oversized line map",
+        "limit_exceeded",
+    )
+    reject_code(
+        with_i64(bytes, module_line_count_offset(bytes) + 4, 1),
+        "line map does not start at zero",
+        "invalid_artifact",
+    )
+    reject_code(
+        with_u32(bytes, section_offset(bytes, 5), 4294967295),
+        "oversized module name",
+        "limit_exceeded",
+    )
+    let module_padding = section_padding_start(bytes, 5)
+    if module_padding >= 0 {
+        reject_code(
+            with_u32(
+                bytes,
+                section_entry_offset(5) + 8,
+                (section_size(bytes, 5) + 1) as u32,
+            ),
+            "module section trailing byte",
+            "invalid_artifact",
+        )
+    }
+    println("artifact module rejection ok")
+}
+
+fn expect_limits_code(
+    input: ByteBuffer,
+    limits: VerifierLimits,
+    label: String,
+    expected: String,
+) -> void {
+    match load_frozen_artifact_with_limits(input, TEST_ISLAND_BUDGET, limits) {
+        Ok(_) => {
+            assert_msg(false, label ++ ": invalid limits produced an island")
+        },
+        Err(error) => {
+            assert_msg(
+                error.code() == expected,
+                label ++ ": got " ++ error.code() ++ ", expected " ++ expected,
+            )
+        },
+    }
+}
+
+fn test_limit_rejection() -> void {
+    let artifact = basic_artifact() catch |error| {
+        assert_msg(false, "compile limit fixture: " ++ error)
+        return
+    }
+    defer artifact.destroy()
+    let bytes = artifact.bytes
+
+    let mut invalid = VerifierLimits.canonical()
+    invalid.max_file_bytes = 0
+    expect_limits_code(bytes, invalid, "zero file limit", "invalid_limits")
+
+    invalid.max_file_bytes = -1
+    expect_limits_code(bytes, invalid, "negative file limit", "invalid_limits")
+
+    let mut file_limit = VerifierLimits.canonical()
+    file_limit.max_file_bytes = bytes.len() - 1
+    expect_limits_code(bytes, file_limit, "file size limit", "limit_exceeded")
+
+    let mut atom_limit = VerifierLimits.canonical()
+    atom_limit.max_atoms = 0
+    expect_limits_code(bytes, atom_limit, "atom count limit", "limit_exceeded")
+
+    let mut function_limit = VerifierLimits.canonical()
+    function_limit.max_functions = 0
+    expect_limits_code(bytes, function_limit, "function count limit", "limit_exceeded")
+
+    let mut instruction_limit = VerifierLimits.canonical()
+    instruction_limit.max_instructions = 1
+    instruction_limit.max_function_instructions = 1
+    expect_limits_code(
+        bytes,
+        instruction_limit,
+        "instruction count limit",
+        "limit_exceeded",
+    )
+
+    let mut register_limit = VerifierLimits.canonical()
+    register_limit.max_registers = 1
+    expect_limits_code(bytes, register_limit, "register count limit", "limit_exceeded")
+    println("artifact limit rejection ok")
+}
+
+pub fn run_negative_tests() -> void {
+    test_header_and_layout_rejection()
+    test_truncation_rejection()
+    test_source_and_atom_rejection()
+    test_constant_rejection()
+    test_function_and_bytecode_rejection()
+    test_module_rejection()
+    test_limit_rejection()
+}
