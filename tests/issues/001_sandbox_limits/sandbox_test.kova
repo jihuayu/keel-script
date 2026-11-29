@@ -1,0 +1,311 @@
+package sandbox_limit_test
+
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.sync.{Completion}
+import std.task.{TaskMgr, cancel_current, monotonic_now_ns}
+import std.text.{contains}
+import x.script.{HostCallCtx, InterruptHandle, SandboxLimits, ScriptErrKind, ScriptError, ScriptValue}
+import x.script.ts.{TsRuntime}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+
+const INTERRUPT: Key[InterruptHandle] = Key[InterruptHandle] {}
+const READY: Key[Completion] = Key[Completion] {}
+const FINISHED: Key[Completion] = Key[Completion] {}
+
+fn expect_value(rt: TsRuntime, source: String, expected: ScriptValue) -> Result[void, ScriptError] {
+    let value = try rt.eval(source)
+    assert_msg(value.strict_eq(expected), source)
+    return Ok(void)
+}
+
+fn expect_error(rt: TsRuntime, source: String, kind: ScriptErrKind, detail: String) -> void {
+    match rt.eval(source) {
+        Err(err) => {
+            assert_msg(err.kind == kind, err.message)
+            assert_msg(contains(err.message, detail), err.message)
+        },
+        Ok(_) => assert_msg(false, source),
+    }
+}
+
+fn direct_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
+    try expect_value(rt,
+        "function descend(n: number) { if (!n) return 0; return descend(n - 1) + 1; } descend(550);",
+        ScriptValue.from_i64(550))
+    expect_error(rt, "descend(700);", ScriptErrKind.RangeError, "Maximum call stack size exceeded")
+    try expect_value(rt, "descend(3);", ScriptValue.from_i64(3))
+    return Ok(void)
+}
+
+fn array_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
+    try expect_value(rt,
+        "function dec(x) { return mapDepth(x - 1); } " ++
+        "function mapDepth(n) { if (!n) return 0; let a = [n].map(dec); return a[0] + 1; } mapDepth(280);",
+        ScriptValue.from_i64(280))
+    try expect_value(rt,
+        "let filterSteps = 550; function keep() { if (!--filterSteps) return true; " ++
+        "let list = [41].filter(keep); return list.length === 1; } let kept = [42].filter(keep); kept[0];",
+        ScriptValue.from_i64(42))
+    try expect_value(rt,
+        "let reduceSteps = 550; function addDepth(a) { if (!--reduceSteps) return a; " ++
+        "return [1].reduce(addDepth, a + 1); } [1].reduce(addDepth, 0);",
+        ScriptValue.from_i64(549))
+    try expect_value(rt,
+        "function ascending(a,b) { return a - b; } let sorted = [3,1,2].sort(ascending); sorted[0];",
+        ScriptValue.from_i64(1))
+    return Ok(void)
+}
+
+fn promise_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
+    try expect_value(rt,
+        "async function go(n) { if (!n) return 42; return await go(n - 1); } await go(550);",
+        ScriptValue.from_i64(42))
+    try expect_value(rt,
+        "let todo = 550; function nested() { if (!todo--) return 42; return Promise.try(nested); } await nested();",
+        ScriptValue.from_i64(42))
+    try expect_value(rt,
+        "let toDo = 550; function execute(resolve) { if (!--toDo) { resolve(42); return; } " ++
+        "let child = new Promise(execute); resolve(child); } await new Promise(execute);",
+        ScriptValue.from_i64(42))
+    return Ok(void)
+}
+
+fn proxy_recursion(rt: TsRuntime) -> Result[void, ScriptError] {
+    try expect_value(rt,
+        "function readDepth(t,k) { return t[k]; } let proxy = { answer: 42 }; let handler = { get: readDepth }; " ++
+        "for (let i = 0; i < 550; i++) { proxy = new Proxy(proxy, handler); } proxy.answer;",
+        ScriptValue.from_i64(42))
+    try expect_value(rt,
+        "function writeDepth(t,k,v) { t[k] = v; return true; } let target = { answer: 0 }; let chain = target; " ++
+        "let writer = { set: writeDepth }; for (let i = 0; i < 550; i++) { chain = new Proxy(chain, writer); } " ++
+        "chain.answer = 42; target.answer;",
+        ScriptValue.from_i64(42))
+    try expect_value(rt,
+        "function applyDepth(t,r,a) { return t(); } let wrapped = function() { return 42; }; " ++
+        "let handlerApply = { apply: applyDepth }; for (let i = 0; i < 550; i++) { wrapped = new Proxy(wrapped, handlerApply); } wrapped();",
+        ScriptValue.from_i64(42))
+    return Ok(void)
+}
+
+fn iterative_json(rt: TsRuntime) -> Result[void, ScriptError] {
+    try expect_value(rt,
+        "let nestedJson = 0; for (let i=0; i<550; i++) { nestedJson = [nestedJson]; } let text = JSON.stringify(nestedJson); " ++
+        "JSON.stringify(JSON.parse(text)) === text;",
+        ScriptValue.from_bool(true))
+    try expect_value(rt,
+        "function revive(k,v,c) { if (k === 'x') return c.source; return v; } " ++
+        "let parsed = JSON.parse('{\"x\":1e2,\"y\":[false,null]}',revive); parsed.x === '1e2';",
+        ScriptValue.from_bool(true))
+    try expect_value(rt,
+        "function replace(k,v) { if (k === 'x') return 42; return v; } " ++
+        "JSON.stringify({ x: 1, y: [false, null] }, replace) === '{\"x\":42,\"y\":[false,null]}';",
+        ScriptValue.from_bool(true))
+    expect_error(rt, "let cycle = []; cycle.push(cycle); JSON.stringify(cycle);", ScriptErrKind.TypeError, "cyclic JSON")
+    return Ok(void)
+}
+
+fn fiber_depth_case(entry: i64) -> Result[void, ScriptError] {
+    let results = ArenaMgr.create(2 * 1024 * 1024)
+    defer results.destroy()
+    let mut limits = SandboxLimits.default_limits()
+    limits.max_call_depth = 640
+    let rt = try TsRuntime.with_limits(limits, 24 * 1024 * 1024)
+    defer rt.destroy()
+    with (mem: results) {
+        let result = if entry == 0 { direct_recursion(rt) }
+                     else if entry == 1 { array_recursion(rt) }
+                     else if entry == 2 { promise_recursion(rt) }
+                     else if entry == 3 { proxy_recursion(rt) }
+                     else { iterative_json(rt) }
+        match result {
+            Ok(_) => {},
+            Err(err) => assert_msg(false, err.message),
+        }
+    }
+    return Ok(void)
+}
+
+fn byte_caps() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    expect_error(rt, "'x'.repeat(1 << 30);", ScriptErrKind.MemoryQuotaExceeded, "budget")
+    expect_error(rt, "new ArrayBuffer(1 << 30);", ScriptErrKind.MemoryQuotaExceeded, "ArrayBuffer byte limit")
+    expect_error(rt, "new Uint8Array(1 << 30);", ScriptErrKind.MemoryQuotaExceeded, "ArrayBuffer byte limit")
+    expect_error(rt, "let sparse = []; sparse[1 << 30] = 1;", ScriptErrKind.MemoryQuotaExceeded, "Array element storage")
+    rt.realm.set_byte_limits(256, 64)
+    expect_error(rt, "'世界'.repeat(43);", ScriptErrKind.MemoryQuotaExceeded, "string byte length")
+    expect_error(rt, "'w'.padStart(257, 'x');", ScriptErrKind.MemoryQuotaExceeded, "string byte length")
+    expect_error(rt, "'w'.padEnd(257, 'x');", ScriptErrKind.MemoryQuotaExceeded, "string byte length")
+    expect_error(rt, "let sample = 'a'.repeat(100); sample.replaceAll('a', 'xxxx');",
+        ScriptErrKind.MemoryQuotaExceeded, "string byte length")
+    expect_error(rt, "let large = 'x'.repeat(256); JSON.stringify(large);",
+        ScriptErrKind.MemoryQuotaExceeded, "string byte length")
+    let _ = try rt.eval("let live = new ArrayBuffer(40, { maxByteLength: 64 });")
+    expect_error(rt, "new ArrayBuffer(25);", ScriptErrKind.MemoryQuotaExceeded, "ArrayBuffer byte limit")
+    try expect_value(rt, "live.resize(56); live.byteLength;", ScriptValue.from_i64(56))
+    expect_error(rt, "new ArrayBuffer(9);", ScriptErrKind.MemoryQuotaExceeded, "ArrayBuffer byte limit")
+    try expect_value(rt, "live.resize(32); new ArrayBuffer(32).byteLength;", ScriptValue.from_i64(32))
+    let _ = try rt.eval("live = null;")
+    assert(rt.collect_gc() > 0)
+    try expect_value(rt, "new ArrayBuffer(64).byteLength;", ScriptValue.from_i64(64))
+    return Ok(void)
+}
+
+fn check_fuel(rt: TsRuntime, fuel: i64, source: String) -> void {
+    rt.realm.set_fuel(fuel)
+    expect_error(rt, source, ScriptErrKind.FuelExhausted, "fuel limit")
+}
+
+fn builtin_fuel() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    let _ = try rt.eval(
+        "let sample = 'a'.repeat(1024); let whitespace = ' '.repeat(4096) + '0'; " ++
+        "let descending = []; for (let i = 30; i > 0; i--) descending.push(i);")
+    check_fuel(rt, 120, "'a'.repeat(512);")
+    check_fuel(rt, 120, "'a'.padEnd(512, 'b');")
+    check_fuel(rt, 120, "sample.replace('z', 'b');")
+    check_fuel(rt, 120, "sample.replaceAll('a', 'b');")
+    check_fuel(rt, 120, "descending.sort();")
+    check_fuel(rt, 120, "JSON.parse(whitespace);")
+    check_fuel(rt, 15, "JSON.stringify(descending);")
+    check_fuel(rt, 120, "/z/.test(sample);")
+    rt.realm.set_fuel(1000)
+    try expect_value(rt, "/a+/.test('a');", ScriptValue.from_bool(true))
+    return Ok(void)
+}
+
+fn mark_ready(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let ready = context.get(READY) orelse { return Err(ScriptError.interrupted()) }
+    ready.complete()
+    return Ok(ScriptValue.undefined())
+}
+
+fn cancel_inside_task(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    cancel_current()
+    return Ok(ScriptValue.undefined())
+}
+
+fn expect_interrupt(rt: TsRuntime, source: String) -> void {
+    match rt.eval(source) {
+        Err(err) => assert_msg(err.is_interrupted(), err.message),
+        Ok(_) => assert_msg(false, "interruption crossed a guest catch block"),
+    }
+    assert(rt.realm.get_global_by_name("caught").strict_eq(ScriptValue.from_i64(0)))
+    assert(rt.realm.active_frames.is_empty())
+}
+
+fn dispatch_interrupt_case(external: bool) -> Result[void, ScriptError] {
+    let scratch = ArenaMgr.create(1024 * 1024)
+    defer scratch.destroy()
+    let mut limits = SandboxLimits.default_limits()
+    limits.fuel = 1000000000
+    let handle: Option[InterruptHandle] = if external { context.get(INTERRUPT) } else { None }
+    let rt = try TsRuntime.with_interrupt(limits, 16 * 1024 * 1024, handle)
+    defer rt.destroy()
+    let _ = try rt.register_fn("mark", if external { mark_ready } else { cancel_inside_task })
+    with (mem: scratch) {
+        expect_interrupt(rt, "let caught = 0; try { mark(); while (true) {} } catch { caught = 1; } finally { caught = 2; }")
+    }
+    if external {
+        let finished = context.get(FINISHED) orelse { return Err(ScriptError.interrupted()) }
+        finished.complete()
+    }
+    return Ok(void)
+}
+
+fn interrupt_from_sibling() -> void {
+    let ready = context.get(READY) orelse { assert(false); return }
+    let done = context.get(FINISHED) orelse { assert(false); return }
+    let token = context.get(INTERRUPT) orelse { assert(false); return }
+    match ready.wait() {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    let started = monotonic_now_ns()
+    token.request()
+    match done.wait() {
+        Ok(_) => {},
+        Err(_) => assert(false),
+    }
+    assert_msg(monotonic_now_ns() - started < 5000000, "interrupt handling exceeded 5 ms")
+}
+
+fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    let result = if entry < 5 { fiber_depth_case(entry) } else { dispatch_interrupt_case(entry == 6) }
+    match result {
+        Ok(_) => {},
+        Err(err) => assert_msg(false, err.message),
+    }
+}
+
+fn spawn_case(mgr: TaskMgr, entry: i64) -> void {
+    match mgr.spawn(entry, 0) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "test task admission failed"),
+    }
+}
+
+fn run_fiber_cases() -> void {
+    let mgr = TaskMgr.local(8)
+    defer mgr.destroy()
+    let mut entry = 0
+    while entry < 6 { spawn_case(mgr, entry); entry += 1 }
+    assert(mgr.join(0))
+}
+
+fn run_external_interrupt() -> void {
+    let token = InterruptHandle.create()
+    defer token.destroy()
+    let ready = Completion.create()
+    defer ready.destroy()
+    let finished = Completion.create()
+    defer finished.destroy()
+    let mgr = TaskMgr.local(2)
+    defer mgr.destroy()
+    match mgr.spawn(move || {
+        with (INTERRUPT: token, READY: ready, FINISHED: finished) {
+            keel_vthread_entry(6, 0)
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "running task admission failed"),
+    }
+    match mgr.spawn(move || {
+        with (INTERRUPT: token, READY: ready, FINISHED: finished) {
+            interrupt_from_sibling()
+        }
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "interrupt task admission failed"),
+    }
+    assert(mgr.join(0))
+}
+
+fn run_budget_cases() -> void {
+    let results = ArenaMgr.create(2 * 1024 * 1024)
+    defer results.destroy()
+    with (mem: results) {
+        match byte_caps() {
+            Ok(_) => {},
+            Err(err) => assert_msg(false, err.message),
+        }
+        match builtin_fuel() {
+            Ok(_) => {},
+            Err(err) => assert_msg(false, err.message),
+        }
+    }
+}
+
+fn main() -> i64 {
+    run_fiber_cases()
+    println("heap frames, native continuations, and iterative JSON passed on fibers")
+    run_external_interrupt()
+    println("task cancellation and the external interrupt passed")
+    run_budget_cases()
+    println("builtin byte caps and fuel passed")
+    assert_msg(unsafe { keel_rt_audit_live_bytes() } == 0, "live allocation bytes remained after test cleanup")
+    return 0
+}
