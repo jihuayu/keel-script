@@ -10,6 +10,7 @@ import compiler
 import builtins_ids
 import builtins_collections
 import regexp
+import native_continuations
 import semantics
 
 import x.script.{
@@ -60,7 +61,7 @@ impl TsRuntime {
             try arena.evacuate(installed)
             realm.configure_arena_budget(arena, arena_budget_bytes)
             let lang: dyn LangSemantics = TsSemantics { dummy: 0 }
-            let vm = RegisterVm.create(realm, lang)
+            let vm = RegisterVm.with_native_hook(realm, lang, Some(ts_native_continuation))
             TsRuntime { string_arena: arena, realm: realm, vm: vm }
         }
         return Ok(runtime)

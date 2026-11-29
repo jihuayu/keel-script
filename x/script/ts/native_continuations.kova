@@ -1,0 +1,250 @@
+//! TypeScript builtins that resume after running guest callbacks.
+
+package x.script.ts
+
+import builtins_ids
+import builtins_collections
+import semantics
+import x.script.{
+    ATOM_PROMISE, ATOM_THEN, ATOM_VALUE, EXOTIC_ARRAY,
+    NativeCallback, NativeCallbackResult, NativeContinuation, NativeFnCell, NativeStart,
+    NativeStep, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
+}
+import std.collections.{Vec}
+
+struct ArrayCallbackState {
+    index: i64,
+    acc: ScriptValue,
+    item: ScriptValue,
+}
+
+struct ArrayCallback {
+    bid: i64,
+    receiver: ScriptValue,
+    callback: ScriptValue,
+    this_arg: ScriptValue,
+    snapshot: Vec[ScriptValue],
+    output: ScriptValue,
+    state: Vec[ArrayCallbackState],
+    length: i64,
+    backwards: bool,
+    find_last: bool,
+    reduce: bool,
+}
+
+impl ArrayCallback {
+    fn next(self, vm: RegisterVm, mut state: ArrayCallbackState) -> Result[NativeStep, ScriptError] {
+        if state.index < 0 || state.index >= self.length {
+            let value = if self.reduce { state.acc }
+                        else if !self.output.is_undefined() { self.output }
+                        else if self.bid == BI_ARR_SOME { ScriptValue.from_bool(false) }
+                        else if self.bid == BI_ARR_EVERY { ScriptValue.from_bool(true) }
+                        else if self.bid == BI_ARR_FIND_INDEX || self.bid == BI_ARR_FIND_LAST_INDEX { ScriptValue.from_i64(-1) }
+                        else { ScriptValue.undefined() }
+            return Ok(NativeStep.Done(value))
+        }
+        try vm.realm.charge_work(1)
+        let index_value = ScriptValue.from_i64(state.index)
+        state.item = if self.find_last { try vm.lang.get_elem(vm, self.receiver, index_value) }
+                     else { self.snapshot.iter_get(state.index) }
+        let args = Vec[ScriptValue].with_capacity(if self.reduce { 4 } else { 3 })
+        if self.reduce { args.push(state.acc) }
+        args.push(state.item)
+        args.push(index_value)
+        args.push(self.receiver)
+        let _ = self.state.set(0, state)
+        return Ok(NativeStep.Call(NativeCallback { callee: self.callback, receiver: self.this_arg, args: args }))
+    }
+}
+
+impl NativeContinuation for ArrayCallback {
+    pub fn pin(self, roots: Vec[ScriptValue]) -> void {
+        roots.push(self.receiver)
+        roots.push(self.callback)
+        roots.push(self.this_arg)
+        roots.push(self.output)
+        roots.extend(self.snapshot)
+    }
+
+    pub fn resume(self, vm: RegisterVm, result: NativeCallbackResult) -> Result[NativeStep, ScriptError] {
+        let value = match result {
+            NativeCallbackResult.Value(value) => value,
+            NativeCallbackResult.Error(err) => { return Err(err) },
+        }
+        let mut state = self.state.iter_get(0)
+        if self.reduce {
+            state.acc = value
+        } else if !self.output.is_undefined() {
+            let elements = vm.realm.objects.iter_get(self.output.obj_id() as i64).elements
+            if self.bid == BI_ARR_MAP {
+                elements.push(value)
+            } else if self.bid == BI_ARR_FILTER {
+                if vm.lang.is_truthy(vm.realm, value) { elements.push(state.item) }
+            } else if value.is_object() && vm.realm.objects.iter_get(value.obj_id() as i64).exotic_kind == EXOTIC_ARRAY {
+                let mapped = vm.realm.objects.iter_get(value.obj_id() as i64).elements
+                try vm.realm.charge_work(mapped.len())
+                elements.extend(mapped)
+            } else {
+                elements.push(value)
+            }
+        } else {
+            let truthy = vm.lang.is_truthy(vm.realm, value)
+            if self.bid == BI_ARR_SOME && truthy { return Ok(NativeStep.Done(ScriptValue.from_bool(true))) }
+            if self.bid == BI_ARR_EVERY && !truthy { return Ok(NativeStep.Done(ScriptValue.from_bool(false))) }
+            if (self.bid == BI_ARR_FIND || self.bid == BI_ARR_FIND_LAST) && truthy { return Ok(NativeStep.Done(state.item)) }
+            if (self.bid == BI_ARR_FIND_INDEX || self.bid == BI_ARR_FIND_LAST_INDEX) && truthy {
+                return Ok(NativeStep.Done(ScriptValue.from_i64(state.index)))
+            }
+        }
+        state.index += if self.backwards { -1 } else { 1 }
+        return self.next(vm, state)
+    }
+
+    pub fn destroy(self) -> void {
+        let snapshot = self.snapshot
+        let state = self.state
+        snapshot.destroy()
+        state.destroy()
+    }
+}
+
+fn start_array_callback(vm: RegisterVm, bid: i64, receiver: ScriptValue, args: Vec[ScriptValue]) -> Result[NativeStart, ScriptError] {
+    if !receiver.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Array method called on non-object"))
+    }
+    let cb = arg_at(args, 0)
+    if !is_callable_obj(vm.realm, cb) {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Array method requires a callback function"))
+    }
+    let elements = vm.realm.objects.iter_get(receiver.obj_id() as i64).elements
+    let len = elements.len()
+    let find_last = bid == BI_ARR_FIND_LAST || bid == BI_ARR_FIND_LAST_INDEX
+    let backwards = find_last || bid == BI_ARR_REDUCE_RIGHT
+    let reduce = bid == BI_ARR_REDUCE || bid == BI_ARR_REDUCE_RIGHT
+    let mut index = if backwards { len - 1 } else { 0 }
+    let mut acc = ScriptValue.undefined()
+    if reduce {
+        if args.len() >= 2 {
+            acc = arg_at(args, 1)
+        } else {
+            if len == 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Reduce of empty array with no initial value"))
+            }
+            acc = elements.iter_get(index)
+            index += if backwards { -1 } else { 1 }
+        }
+    }
+    try vm.realm.charge_work(if find_last { 1 } else { len })
+    let output = if bid == BI_ARR_MAP || bid == BI_ARR_FILTER || bid == BI_ARR_FLAT_MAP {
+        ScriptValue.from_object(try vm.realm.alloc_array(len))
+    } else { ScriptValue.undefined() }
+    let snapshot = if find_last { Vec[ScriptValue].new() } else { elements.clone() }
+    errdefer snapshot.destroy()
+    let state = Vec[ArrayCallbackState].with_capacity(1)
+    errdefer state.destroy()
+    let first = ArrayCallbackState { index: index, acc: acc, item: ScriptValue.undefined() }
+    state.push(first)
+    let continuation = ArrayCallback {
+        bid: bid, receiver: receiver, callback: cb,
+        this_arg: if reduce { ScriptValue.undefined() } else { arg_at(args, 1) },
+        snapshot: snapshot, output: output, state: state, length: len,
+        backwards: backwards, find_last: find_last, reduce: reduce,
+    }
+    return match try continuation.next(vm, first) {
+        NativeStep.Done(value) => {
+            continuation.destroy()
+            Ok(NativeStart.Done(value))
+        },
+        NativeStep.Call(callback) => {
+            let pending: dyn NativeContinuation = continuation
+            Ok(NativeStart.Call(callback, pending))
+        },
+    }
+}
+
+struct PromiseCallback {
+    bid: i64,
+    promise: ScriptValue,
+    reject: ScriptValue,
+    value: ScriptValue,
+}
+
+impl NativeContinuation for PromiseCallback {
+    pub fn pin(self, roots: Vec[ScriptValue]) -> void {
+        roots.push(self.promise)
+        roots.push(self.reject)
+        roots.push(self.value)
+    }
+
+    pub fn resume(self, vm: RegisterVm, result: NativeCallbackResult) -> Result[NativeStep, ScriptError] {
+        if self.bid == BI_PROMISE_TRY {
+            match result {
+                NativeCallbackResult.Value(value) => { try vm.resolve_promise(self.promise.obj_id(), value) },
+                NativeCallbackResult.Error(err) => { try reject_promise_with_error(vm, self.promise.obj_id(), err) },
+            }
+            return Ok(NativeStep.Done(self.promise))
+        }
+        if self.bid == BI_PROMISE_CTOR || self.bid == BI_PROMISE_THENABLE_JOB {
+            if let NativeCallbackResult.Error(err) = result { try reject_from_callback_error(vm, self.reject, err) }
+            let value = if self.bid == BI_PROMISE_CTOR { self.promise } else { ScriptValue.undefined() }
+            return Ok(NativeStep.Done(value))
+        }
+        if let NativeCallbackResult.Error(err) = result { return Err(err) }
+        if self.bid == BI_PROMISE_FINALLY_ERR_FN { return Err(vm.error_from_js_val(self.value)) }
+        return Ok(NativeStep.Done(self.value))
+    }
+
+    pub fn destroy(self) -> void {}
+}
+
+fn start_promise_callback(vm: RegisterVm, bid: i64, aux: ScriptValue, args: Vec[ScriptValue]) -> Result[NativeStart, ScriptError] {
+    let mut state = PromiseCallback {
+        bid: bid, promise: ScriptValue.undefined(), reject: ScriptValue.undefined(), value: ScriptValue.undefined(),
+    }
+    let mut callee = arg_at(args, 0)
+    let mut receiver = ScriptValue.undefined()
+    if bid == BI_PROMISE_FINALLY_ERR_FN || bid == BI_PROMISE_FINALLY_OK_FN {
+        state.value = arg_at(args, 0)
+        callee = aux
+        if !is_callable_obj(vm.realm, callee) {
+            if bid == BI_PROMISE_FINALLY_ERR_FN { return Err(vm.error_from_js_val(state.value)) }
+            return Ok(NativeStart.Done(state.value))
+        }
+    }
+    let callback_args = Vec[ScriptValue].new()
+    errdefer callback_args.destroy()
+    if bid == BI_PROMISE_CTOR || bid == BI_PROMISE_THENABLE_JOB {
+        if bid == BI_PROMISE_CTOR {
+            state.promise = ScriptValue.from_object(try vm.alloc_promise_object())
+        } else {
+            state.promise = try vm.get_prop_fast_or_slow(aux, ATOM_PROMISE, -1)
+            receiver = try vm.get_prop_fast_or_slow(aux, ATOM_VALUE, -1)
+            callee = try vm.get_prop_fast_or_slow(aux, ATOM_THEN, -1)
+        }
+        let resolvers = try make_promise_resolvers(vm, state.promise.obj_id())
+        state.reject = resolvers.reject
+        callback_args.push(resolvers.resolve)
+        callback_args.push(resolvers.reject)
+    } else if bid == BI_PROMISE_TRY {
+        state.promise = ScriptValue.from_object(try vm.alloc_promise_object())
+        let mut i = 1
+        while i < args.len() {
+            callback_args.push(args.iter_get(i))
+            i += 1
+        }
+    }
+    let continuation: dyn NativeContinuation = state
+    return Ok(NativeStart.Call(NativeCallback { callee: callee, receiver: receiver, args: callback_args }, continuation))
+}
+
+pub fn ts_native_continuation(vm: RegisterVm, nf: NativeFnCell, recv: ScriptValue, args: Vec[ScriptValue], construct: bool) -> Result[Option[NativeStart], ScriptError] {
+    let bid = nf.builtin_id
+    if bid == BI_PROMISE_CTOR || (!construct && (bid == BI_PROMISE_TRY || bid == BI_PROMISE_THENABLE_JOB ||
+        bid == BI_PROMISE_FINALLY_OK_FN || bid == BI_PROMISE_FINALLY_ERR_FN)) {
+        return Ok(Some(try start_promise_callback(vm, bid, nf.aux_val, args)))
+    }
+    if !construct && ((bid >= BI_ARR_FOR_EACH && bid <= BI_ARR_FIND_LAST_INDEX) || bid == BI_ARR_FLAT_MAP) {
+        return Ok(Some(try start_array_callback(vm, bid, recv, args)))
+    }
+    return Ok(None)
+}

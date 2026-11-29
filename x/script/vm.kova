@@ -632,13 +632,21 @@ impl RegisterVm {
         return Ok(CallStart.Frame(frame))
     }
 
+    pub fn run_native(self, start: NativeStart) -> Result[ScriptValue, ScriptError] {
+        return self.finish_call(RegisterVm.native_call_start(start))
+    }
+
+    fn native_call_start(start: NativeStart) -> CallStart {
+        return match start {
+            NativeStart.Done(value) => CallStart.Value(value),
+            NativeStart.Call(callback, continuation) => CallStart.Native(callback, continuation),
+        }
+    }
+
     fn prepare_builtin(self, nf: NativeFnCell, receiver: ScriptValue, args: Vec[ScriptValue], construct: bool) -> Result[CallStart, ScriptError] {
         if let Some(hook) = self.native_hooks.first() {
             if let Some(start) = try hook(self, nf, receiver, args, construct) {
-                return match start {
-                    NativeStart.Done(value) => Ok(CallStart.Value(value)),
-                    NativeStart.Call(callback, continuation) => Ok(CallStart.Native(callback, continuation)),
-                }
+                return Ok(RegisterVm.native_call_start(start))
             }
         }
         if construct {

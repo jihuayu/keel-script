@@ -5,6 +5,7 @@ package x.script.ts
 import builtins_collections
 import regexp
 import builtins_ids
+import native_continuations
 import compiler
 import x.script.{
     ATOM_CAUSE, ATOM_CONSTRUCTOR, ATOM_DEFAULT, ATOM_DONE, ATOM_EMPTY, ATOM_ERROR,
@@ -887,18 +888,7 @@ impl LangSemantics for TsSemantics {
         if builtin_id == BI_SET_CTOR { return alloc_map_like(vm, true, false, arg_at(args, 0)) }
         if builtin_id == BI_WEAKSET_CTOR { return alloc_map_like(vm, true, true, arg_at(args, 0)) }
         if builtin_id == BI_PROMISE_CTOR {
-            let executor = arg_at(args, 0)
-            let pid = try vm.alloc_promise_object()
-            let resolvers = try make_promise_resolvers(vm, pid)
-            let eargs = Vec[ScriptValue].with_capacity(2)
-            defer eargs.destroy()
-            eargs.push(resolvers.resolve)
-            eargs.push(resolvers.reject)
-            let exec_res = vm.call_value(executor, ScriptValue.undefined(), eargs)
-            if let Err(err) = exec_res {
-                try reject_from_callback_error(vm, resolvers.reject, err)
-            }
-            return Ok(ScriptValue.from_object(pid))
+            return vm.run_native(try start_promise_callback(vm, builtin_id, nf_cell.aux_val, args))
         }
         if builtin_id == BI_ARRAY_BUFFER_CTOR {
             let blen = try js_to_index(vm, arg_at(args, 0))
@@ -2037,112 +2027,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
         return Ok(ScriptValue.from_object(out_id))
     }
 
-    // Higher-order Array methods (`forEach`, `map`, `filter`, `reduce`, `reduceRight`, `some`, `every`, `find`, `findIndex`, `findLast`, `findLastIndex`, `flatMap`)
-    let cb = arg_at(args, 0)
-    let this_arg = arg_at(args, 1)
-    if !is_callable_obj(vm.realm, cb) {
-        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Array method requires a callback function"))
-    }
-
-    if bid == BI_ARR_FIND_LAST || bid == BI_ARR_FIND_LAST_INDEX {
-        let mut i = len - 1
-        while i >= 0 {
-            let item = try sem.get_elem(vm, this_val, ScriptValue.from_i64(i))
-            let cargs = Vec[ScriptValue].with_capacity(3)
-            defer cargs.destroy()
-            cargs.push(item)
-            cargs.push(ScriptValue.from_i64(i))
-            cargs.push(this_val)
-            let ok = try vm.call_value(cb, this_arg, cargs)
-            if sem.is_truthy(vm.realm, ok) {
-                return Ok(if bid == BI_ARR_FIND_LAST { item } else { ScriptValue.from_i64(i) })
-            }
-            i -= 1
-        }
-        return Ok(if bid == BI_ARR_FIND_LAST { ScriptValue.undefined() } else { ScriptValue.from_i64(-1) })
-    }
-
-    let snap = obj.elements.clone()
-    defer snap.destroy()
-
-    if bid == BI_ARR_REDUCE || bid == BI_ARR_REDUCE_RIGHT {
-        let is_right = bid == BI_ARR_REDUCE_RIGHT
-        let mut acc = ScriptValue.undefined()
-        let mut i: i64 = if is_right { snap.len() - 1 } else { 0 }
-        if args.len() >= 2 {
-            acc = arg_at(args, 1)
-        } else {
-            if snap.len() == 0 {
-                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Reduce of empty array with no initial value"))
-            }
-            acc = snap.iter_get(i)
-            i = if is_right { i - 1 } else { i + 1 }
-        }
-        while if is_right { i >= 0 } else { i < snap.len() } {
-            let cargs = Vec[ScriptValue].with_capacity(4)
-            defer cargs.destroy()
-            cargs.push(acc)
-            cargs.push(snap.iter_get(i))
-            cargs.push(ScriptValue.from_i64(i))
-            cargs.push(this_val)
-            acc = try vm.call_value(cb, ScriptValue.undefined(), cargs)
-            i = if is_right { i - 1 } else { i + 1 }
-        }
-        return Ok(acc)
-    }
-
-    let out_arr = if bid == BI_ARR_MAP || bid == BI_ARR_FILTER || bid == BI_ARR_FLAT_MAP {
-        try vm.realm.alloc_array(snap.len())
-    } else {
-        0 as u32
-    }
-
-    let mut i = 0
-    while i < snap.len() {
-        let item = snap.iter_get(i)
-        let cargs = Vec[ScriptValue].with_capacity(3)
-        defer cargs.destroy()
-        cargs.push(item)
-        cargs.push(ScriptValue.from_i64(i))
-        cargs.push(this_val)
-        let r = try vm.call_value(cb, this_arg, cargs)
-
-        if bid == BI_ARR_MAP {
-            let mut o = vm.realm.objects.iter_get(out_arr as i64)
-            o.elements.push(r)
-            vm.realm.update_object(out_arr, o)
-        } else if bid == BI_ARR_FILTER {
-            if sem.is_truthy(vm.realm, r) {
-                let mut o = vm.realm.objects.iter_get(out_arr as i64)
-                o.elements.push(item)
-                vm.realm.update_object(out_arr, o)
-            }
-        } else if bid == BI_ARR_FLAT_MAP {
-            let mut o = vm.realm.objects.iter_get(out_arr as i64)
-            if r.is_object() && vm.realm.objects.iter_get(r.obj_id() as i64).exotic_kind == EXOTIC_ARRAY {
-                o.elements.extend(vm.realm.objects.iter_get(r.obj_id() as i64).elements)
-            } else {
-                o.elements.push(r)
-            }
-            vm.realm.update_object(out_arr, o)
-        } else if bid == BI_ARR_SOME {
-            if sem.is_truthy(vm.realm, r) { return Ok(ScriptValue.from_bool(true)) }
-        } else if bid == BI_ARR_EVERY {
-            if !sem.is_truthy(vm.realm, r) { return Ok(ScriptValue.from_bool(false)) }
-        } else if bid == BI_ARR_FIND {
-            if sem.is_truthy(vm.realm, r) { return Ok(item) }
-        } else if bid == BI_ARR_FIND_INDEX {
-            if sem.is_truthy(vm.realm, r) { return Ok(ScriptValue.from_i64(i)) }
-        }
-        i += 1
-    }
-    if bid == BI_ARR_MAP || bid == BI_ARR_FILTER || bid == BI_ARR_FLAT_MAP {
-        return Ok(ScriptValue.from_object(out_arr))
-    }
-    if bid == BI_ARR_SOME { return Ok(ScriptValue.from_bool(false)) }
-    if bid == BI_ARR_EVERY { return Ok(ScriptValue.from_bool(true)) }
-    if bid == BI_ARR_FIND_INDEX { return Ok(ScriptValue.from_i64(-1)) }
-    return Ok(ScriptValue.undefined())
+    return vm.run_native(try start_array_callback(vm, bid, this_val, args))
 }
 
 struct FlattenFrame {
@@ -2855,19 +2740,7 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
         return Ok(ScriptValue.undefined())
     }
     if bid == BI_PROMISE_THENABLE_JOB {
-        let state = nf_cell.aux_val
-        let value = try vm.get_prop_fast_or_slow(state, ATOM_VALUE, -1)
-        let then = try vm.get_prop_fast_or_slow(state, ATOM_THEN, -1)
-        let promise = try vm.get_prop_fast_or_slow(state, ATOM_PROMISE, -1)
-        let resolvers = try make_promise_resolvers(vm, promise.obj_id())
-        let args = Vec[ScriptValue].with_capacity(2)
-        defer args.destroy()
-        args.push(resolvers.resolve)
-        args.push(resolvers.reject)
-        if let Err(err) = vm.call_value(then, value, args) {
-            try reject_from_callback_error(vm, resolvers.reject, err)
-        }
-        return Ok(ScriptValue.undefined())
+        return vm.run_native(try start_promise_callback(vm, bid, nf_cell.aux_val, args))
     }
     if bid == BI_PROMISE_RESOLVE {
         return Ok(ScriptValue.from_object(try wrap_ts_promise(vm, arg_at(args, 0))))
@@ -2888,19 +2761,7 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
         return Ok(ScriptValue.from_object(out_id))
     }
     if bid == BI_PROMISE_TRY {
-        // ES2025 `Promise.try(fn, ...args)`
-        let pid = try vm.alloc_promise_object()
-        let cb = arg_at(args, 0)
-        let rest = Vec[ScriptValue].new()
-        defer rest.destroy()
-        let mut i = 1
-        while i < args.len() { rest.push(args.iter_get(i)); i += 1 }
-        let call_res = vm.call_value(cb, ScriptValue.undefined(), rest)
-        match call_res {
-            Ok(val) => { try vm.resolve_promise(pid, val) },
-            Err(err) => { try reject_promise_with_error(vm, pid, err) },
-        }
-        return Ok(ScriptValue.from_object(pid))
+        return vm.run_native(try start_promise_callback(vm, bid, nf_cell.aux_val, args))
     }
     if bid == BI_PROMISE_THEN || bid == BI_PROMISE_CATCH || bid == BI_PROMISE_FINALLY {
         if !this_val.is_object() || vm.realm.objects.iter_get(this_val.obj_id() as i64).exotic_kind != EXOTIC_PROMISE {
@@ -2923,16 +2784,7 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
         return Ok(ScriptValue.from_object(child_id))
     }
     if bid == BI_PROMISE_FINALLY_OK_FN || bid == BI_PROMISE_FINALLY_ERR_FN {
-        let on_fin = nf_cell.aux_val
-        if is_callable_obj(vm.realm, on_fin) {
-            let empty = Vec[ScriptValue].new()
-            let _ = try vm.call_value(on_fin, ScriptValue.undefined(), empty)
-            empty.destroy()
-        }
-        if bid == BI_PROMISE_FINALLY_ERR_FN {
-            return Err(vm.error_from_js_val(arg_at(args, 0)))
-        }
-        return Ok(arg_at(args, 0))
+        return vm.run_native(try start_promise_callback(vm, bid, nf_cell.aux_val, args))
     }
     if bid == BI_PROMISE_ALL || bid == BI_PROMISE_ALL_SETTLED || bid == BI_PROMISE_RACE || bid == BI_PROMISE_ANY {
         let pid = try vm.alloc_promise_object()
@@ -2948,6 +2800,7 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
                         },
                         Err(e) => {
                             items.destroy()
+                            if e.is_interrupted() { return Err(e) }
                             let je = try vm.error_to_js_val(e)
                             try vm.settle_promise(pid, false, je)
                             return Ok(ScriptValue.from_object(pid))
@@ -2957,6 +2810,7 @@ fn dispatch_promise_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
             },
             Err(e) => {
                 items.destroy()
+                if e.is_interrupted() { return Err(e) }
                 let je = try vm.error_to_js_val(e)
                 try vm.settle_promise(pid, false, je)
                 return Ok(ScriptValue.from_object(pid))
