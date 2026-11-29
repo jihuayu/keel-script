@@ -22,6 +22,9 @@ import builtins.atomics.{
 }
 import vm.shared_memory.{SharedBlock, SharedBuffer}
 
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+
 fn must_block(byte_length: i64) -> SharedBlock {
     return match SharedBlock.create(byte_length, byte_length) {
         Ok(block) => block,
@@ -647,8 +650,9 @@ test "queue teardown detaches pending jobs from later drains" {
 }
 
 test "queue teardown reclaims discarded waitAsync results safely" {
+    let bytes_before = unsafe { keel_rt_audit_live_bytes() }
+    let handles_before = unsafe { keel_rt_audit_live_handles() }
     let block = must_block(4)
-    defer { let _ = block.release(1) }
     let buffer = block.buffer(1)
     let view = view_on_buffer(buffer, 1)
     let queue = WaitAsyncMicrotaskQueue.create()
@@ -674,14 +678,76 @@ test "queue teardown reclaims discarded waitAsync results safely" {
     assert_eq(block.waiter_count(), 0)
     assert_eq(block.ref_count(), 1)
     assert_eq(drainer.len(), 0)
+    assert_eq(block.release(1), 0)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes_before)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before)
 
     // A stale handle can be queried and destroyed after the queue frees its state.
     assert_msg(queued.poll() == WaitAsyncStatus.Abandoned, "settled handle is stale")
+    let queued_alias = queued
     queued.destroy()
+    queued_alias.destroy()
     assert_msg(discarded.status() == WaitAsyncStatus.Abandoned,
-        "discarded result retires as abandoned",
+        "discarded handle is stale",
     )
     // `discarded` deliberately remains undestroyed across queue teardown.
+}
+
+test "last promise destruction is safe while queue teardown waits for an observer" {
+    let block = must_block(4)
+    defer { let _ = block.release(1) }
+    let view = view_on_buffer(block.buffer(1), 1)
+    let queue = WaitAsyncMicrotaskQueue.create()
+    let promise = must_promise(
+        wait_async(view, 0, AtomicsValue.integer(0), AtomicsValue.undefined(), queue),
+        "teardown race promise",
+    )
+    let observers = TaskMgr.isolated(1, 8)
+    defer observers.destroy()
+    let teardown = TaskMgr.isolated(1, 8)
+    defer teardown.destroy()
+    let entered = Completion.create()
+    defer entered.destroy()
+    let parked = Completion.create()
+    defer parked.destroy()
+    let resume = Mutex[bool].create(false)
+    defer resume.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+
+    match observers.spawn(move || {
+        entered.complete()
+        assert_msg(promise.await_result() == WaitAsyncStatus.Abandoned, "observer sees cancellation")
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "observer spawn"),
+    }
+    assert_msg(entered.wait_until(deadline) == Ok(void), "observer entered")
+    match observers.spawn(move || {
+        // Occupy the only worker once the observer has suspended.
+        parked.complete()
+        while !resume.get() && monotonic_now_ns() < deadline {}
+        assert_msg(resume.get(), "teardown race did not release the observer")
+    }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "marker spawn"),
+    }
+    assert_msg(parked.wait_until(deadline) == Ok(void), "observer is suspended")
+
+    match teardown.spawn(move || { queue.destroy() }) {
+        Ok(_) => {},
+        Err(_) => assert_msg(false, "teardown spawn"),
+    }
+    while block.waiter_count() != 0 && monotonic_now_ns() < deadline {}
+    assert_eq(block.waiter_count(), 0)
+    assert_msg(promise.status() == WaitAsyncStatus.Abandoned, "queue has entered teardown")
+    let promise_alias = promise
+    promise.destroy()
+    resume.set(true)
+    assert_msg(observers.join(deadline), "observer joined")
+    assert_msg(teardown.join(deadline), "teardown joined")
+    promise_alias.destroy()
+    assert_eq(block.waiter_count(), 0)
+    assert_eq(block.ref_count(), 1)
 }
 
 test "waitAsync handles sticky task cancellation and keeps it set" {
