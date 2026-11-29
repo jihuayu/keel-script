@@ -1053,10 +1053,169 @@ function runGenerated(options, identity, repo) {
   }
 }
 
+function replayLimit(value, label, maximum) {
+  if (!Number.isSafeInteger(value) || value <= 0 || value > maximum) {
+    fail(`replay limit ${label} must be a positive integer <= ${maximum}`);
+  }
+  return value;
+}
+
+function replayLimits(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    fail("replay manifest is missing its resource limits");
+  }
+  return {
+    maxBytes: replayLimit(value.maxBytes, "maxBytes", HARD_LIMITS.maxBytes),
+    budgetSteps: replayLimit(
+      value.budgetSteps,
+      "budgetSteps",
+      HARD_LIMITS.budgetSteps,
+    ),
+    budgetMs: replayLimit(value.budgetMs, "budgetMs", HARD_LIMITS.budgetMs),
+  };
+}
+
+function validateReplayManifest(manifest, limits) {
+  if (!TARGETS.includes(manifest.target)) {
+    fail(`replay target is unsupported: ${manifest.target}`);
+  }
+  if (typeof manifest.caseId !== "string" || manifest.caseId === "") {
+    fail("replay manifest is missing its case id");
+  }
+  if (typeof manifest.seed !== "string") {
+    fail("replay manifest seed is invalid");
+  }
+  if (!Number.isSafeInteger(manifest.caseIndex) || manifest.caseIndex < -1) {
+    fail("replay manifest case index is invalid");
+  }
+  if (typeof manifest.origin !== "string") {
+    fail("replay manifest origin is invalid");
+  }
+  if (
+    manifest.expected !== null &&
+    !["accept", "reject", "limit"].includes(manifest.expected)
+  ) {
+    fail("replay manifest expected status is invalid");
+  }
+  if (
+    manifest.expectedCode !== null &&
+    typeof manifest.expectedCode !== "string"
+  ) {
+    fail("replay manifest expected code is invalid");
+  }
+  const failure = manifest.failure;
+  if (
+    failure === null ||
+    typeof failure !== "object" ||
+    Array.isArray(failure) ||
+    typeof failure.class !== "string" ||
+    failure.class === "" ||
+    typeof failure.detail !== "string" ||
+    typeof failure.signature !== "string" ||
+    !/^[0-9a-f]{64}$/.test(failure.signature)
+  ) {
+    fail("replay manifest failure record is invalid");
+  }
+  if (
+    manifest.syntheticFault !== undefined &&
+    manifest.syntheticFault !== "" &&
+    manifest.syntheticFault !== "synthetic-stop"
+  ) {
+    fail(`unsupported replay synthetic fault: ${manifest.syntheticFault}`);
+  }
+  if (
+    manifest.toolchain === null ||
+    typeof manifest.toolchain !== "object" ||
+    Array.isArray(manifest.toolchain)
+  ) {
+    fail("replay manifest is missing its toolchain identity");
+  }
+  const input = manifest.input;
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    fail("replay manifest is missing its input record");
+  }
+  if (input.file !== "input.bin") {
+    fail("replay input must be the contained file input.bin");
+  }
+  if (!Number.isSafeInteger(input.bytes) || input.bytes < 0) {
+    fail("replay input length is invalid");
+  }
+  if (input.bytes > limits.maxBytes) {
+    fail("replay input exceeds the validated maxBytes limit");
+  }
+  if (
+    typeof input.sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(input.sha256)
+  ) {
+    fail("replay input digest is invalid");
+  }
+}
+
+function readReplayInput(caseDir, manifest, limits) {
+  const inputPath = path.join(caseDir, "input.bin");
+  let inputStat;
+  try {
+    inputStat = fs.lstatSync(inputPath);
+  } catch (error) {
+    fail(`replay input is missing: ${inputPath}: ${error.message}`);
+  }
+  if (!inputStat.isFile()) {
+    fail("replay input is not a regular file");
+  }
+  if (inputStat.size !== manifest.input.bytes) {
+    fail("replay input bytes do not match the preserved artifact");
+  }
+  if (inputStat.size > limits.maxBytes) {
+    fail(`replay input exceeds the validated maxBytes limit`);
+  }
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  let fd;
+  try {
+    fd = fs.openSync(inputPath, flags);
+  } catch (error) {
+    fail(`cannot open replay input: ${error.message}`);
+  }
+  try {
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.size !== manifest.input.bytes) {
+      fail("replay input changed while opening");
+    }
+    if (opened.size > limits.maxBytes) {
+      fail("replay input exceeds the validated maxBytes limit");
+    }
+    const input = Buffer.alloc(opened.size);
+    let offset = 0;
+    while (offset < input.length) {
+      const read = fs.readSync(fd, input, offset, input.length - offset, null);
+      if (read === 0) break;
+      offset += read;
+    }
+    if (offset !== input.length) {
+      fail("replay input was truncated while reading");
+    }
+    const extra = Buffer.alloc(1);
+    if (fs.readSync(fd, extra, 0, 1, null) !== 0) {
+      fail("replay input changed while reading");
+    }
+    if (sha256(input) !== manifest.input.sha256) {
+      fail("replay input bytes do not match the preserved artifact");
+    }
+    return input;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function readReplay(caseDir) {
   const manifestPath = path.join(caseDir, "manifest.json");
-  if (!fs.existsSync(manifestPath)) {
-    fail(`replay case is missing manifest.json: ${caseDir}`);
+  let manifestStat;
+  try {
+    manifestStat = fs.lstatSync(manifestPath);
+  } catch (error) {
+    fail(`replay case is missing manifest.json: ${caseDir}: ${error.message}`);
+  }
+  if (!manifestStat.isFile()) {
+    fail("replay manifest is not a regular file");
   }
   let manifest;
   try {
@@ -1064,21 +1223,16 @@ function readReplay(caseDir) {
   } catch (error) {
     fail(`invalid replay manifest: ${error.message}`);
   }
+  if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)) {
+    fail("replay manifest is not an object");
+  }
   if (manifest.schema !== CASE_SCHEMA) {
     fail(`unsupported replay schema: ${manifest.schema}`);
   }
-  const inputPath = path.join(caseDir, manifest.input.file);
-  if (!fs.existsSync(inputPath)) {
-    fail(`replay input is missing: ${inputPath}`);
-  }
-  const input = fs.readFileSync(inputPath);
-  if (
-    input.length !== manifest.input.bytes ||
-    sha256(input) !== manifest.input.sha256
-  ) {
-    fail("replay input bytes do not match the preserved artifact");
-  }
-  return { manifest, input };
+  const limits = replayLimits(manifest.limits);
+  validateReplayManifest(manifest, limits);
+  const input = readReplayInput(caseDir, manifest, limits);
+  return { manifest, input, limits };
 }
 
 function identityMismatches(saved, current) {
@@ -1098,7 +1252,7 @@ function identityMismatches(saved, current) {
 }
 
 function runReplay(options, identity, repo) {
-  const { manifest, input } = readReplay(options.replay);
+  const { manifest, input, limits: savedLimits } = readReplay(options.replay);
   const currentRepo = repo;
   const mismatches = identityMismatches(manifest.toolchain, identity);
   if (manifest.repo?.commit !== currentRepo.commit) {
@@ -1110,12 +1264,7 @@ function runReplay(options, identity, repo) {
     console.error("REPLAY identity mismatches:");
     for (const mismatch of mismatches) console.error(`  ${mismatch}`);
   }
-  const limits = {
-    ...options,
-    maxBytes: manifest.limits.maxBytes,
-    budgetSteps: manifest.limits.budgetSteps,
-    budgetMs: manifest.limits.budgetMs,
-  };
+  const limits = { ...options, ...savedLimits };
   const entry = {
     id: manifest.caseId,
     target: manifest.target,
