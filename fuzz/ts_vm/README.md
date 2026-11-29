@@ -68,9 +68,10 @@ Replay requires a contained regular `input.bin`, validates the saved limits
 against the hard caps, and verifies worker, toolchain, and repository
 provenance before reporting `REPLAY exact=true`. The worker always runs
 before any recorded synthetic fault is applied, and a synthetic marker is
-only recorded when injection actually occurred. `manifest.json` is read only
-from a bounded regular file, and preserved inputs remain replayable up to the
-hard byte cap even when the saved worker limit is lower.
+only recorded when injection actually occurred. Replay reads up to 1 MiB from
+a regular `manifest.json`. Runs require `--max-bytes` to cover every selected
+corpus fixture. Older corpus bundles can still replay with their saved worker
+limit when the preserved input fits the hard byte cap.
 
 ## Bounds
 

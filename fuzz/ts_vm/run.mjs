@@ -1294,7 +1294,7 @@ function replayLimits(value) {
   };
 }
 
-function validateReplayManifest(manifest, limits) {
+function validateReplayManifest(manifest, maxInputBytes) {
   if (!TARGETS.includes(manifest.target)) {
     fail(`replay target is unsupported: ${manifest.target}`);
   }
@@ -1359,8 +1359,8 @@ function validateReplayManifest(manifest, limits) {
   if (!Number.isSafeInteger(input.bytes) || input.bytes < 0) {
     fail("replay input length is invalid");
   }
-  if (input.bytes > HARD_LIMITS.maxBytes) {
-    fail("replay input exceeds the hard maxBytes limit");
+  if (input.bytes > maxInputBytes) {
+    fail(`replay input exceeds ${maxInputBytes} bytes`);
   }
   if (
     typeof input.sha256 !== "string" ||
@@ -1370,59 +1370,16 @@ function validateReplayManifest(manifest, limits) {
   }
 }
 
-function readReplayInput(caseDir, manifest, maximum) {
-  const inputPath = path.join(caseDir, "input.bin");
-  let inputStat;
-  try {
-    inputStat = fs.lstatSync(inputPath);
-  } catch (error) {
-    fail(`replay input is missing: ${inputPath}: ${error.message}`);
-  }
-  if (!inputStat.isFile()) {
-    fail("replay input is not a regular file");
-  }
-  if (inputStat.size !== manifest.input.bytes) {
+function readReplayInput(caseDir, record, maxInputBytes) {
+  const input = readBoundedRegularFile(
+    path.join(caseDir, "input.bin"),
+    maxInputBytes,
+    "replay input",
+  );
+  if (input.length !== record.bytes || sha256(input) !== record.sha256) {
     fail("replay input bytes do not match the preserved artifact");
   }
-  if (inputStat.size > maximum) {
-    fail(`replay input exceeds ${maximum} bytes`);
-  }
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-  let fd;
-  try {
-    fd = fs.openSync(inputPath, flags);
-  } catch (error) {
-    fail(`cannot open replay input: ${error.message}`);
-  }
-  try {
-    const opened = fs.fstatSync(fd);
-    if (!opened.isFile() || opened.size !== manifest.input.bytes) {
-      fail("replay input changed while opening");
-    }
-    if (opened.size > maximum) {
-      fail(`replay input exceeds ${maximum} bytes`);
-    }
-    const input = Buffer.alloc(opened.size);
-    let offset = 0;
-    while (offset < input.length) {
-      const read = fs.readSync(fd, input, offset, input.length - offset, null);
-      if (read === 0) break;
-      offset += read;
-    }
-    if (offset !== input.length) {
-      fail("replay input was truncated while reading");
-    }
-    const extra = Buffer.alloc(1);
-    if (fs.readSync(fd, extra, 0, 1, null) !== 0) {
-      fail("replay input changed while reading");
-    }
-    if (sha256(input) !== manifest.input.sha256) {
-      fail("replay input bytes do not match the preserved artifact");
-    }
-    return input;
-  } finally {
-    fs.closeSync(fd);
-  }
+  return input;
 }
 
 function readReplay(caseDir) {
@@ -1445,12 +1402,11 @@ function readReplay(caseDir) {
     fail(`unsupported replay schema: ${manifest.schema}`);
   }
   const limits = replayLimits(manifest.limits);
-  validateReplayManifest(manifest, limits);
-  const input = readReplayInput(
-    caseDir,
-    manifest,
-    Math.max(limits.maxBytes, manifest.input.bytes),
-  );
+  // Older corpus bundles may contain the full fixture with a lower worker limit.
+  const corpus = typeof manifest.origin === "string" && manifest.origin.startsWith("corpus:");
+  const maxInputBytes = corpus ? HARD_LIMITS.maxBytes : limits.maxBytes;
+  validateReplayManifest(manifest, maxInputBytes);
+  const input = readReplayInput(caseDir, manifest.input, maxInputBytes);
   return { manifest, input, limits };
 }
 
