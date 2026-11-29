@@ -1469,7 +1469,7 @@ impl RegisterVm {
                 return Ok(CallStart.Pending(FrameOperation.Call(acc.getter, recv, Vec[ScriptValue].new()), None))
             }
             if obj.exotic_kind != EXOTIC_MODULE_NAMESPACE {
-                let inherited = self.prepare_proto_get(self.realm.shapes.get_proto(obj.shape_id), recv, key)
+                let inherited = try self.prepare_proto_get(self.realm.shapes.get_proto(obj.shape_id), recv, key)
                 if let CallStart.Pending(operation, continuation) = inherited {
                     return Ok(CallStart.Pending(operation, continuation))
                 }
@@ -1478,24 +1478,25 @@ impl RegisterVm {
         return Ok(CallStart.Value(try self.lang.get_prop_slow(self, recv, key)))
     }
 
-    fn prepare_proto_get(self, start: i64, recv: ScriptValue, key: u32) -> CallStart {
+    fn prepare_proto_get(self, start: i64, recv: ScriptValue, key: u32) -> Result[CallStart, ScriptError] {
         let mut current = start
         while current >= 0 {
+            try self.realm.charge_work(1)
             let obj = self.realm.objects.iter_get(current)
             if let Some(prop) = self.realm.shapes.find_prop(obj.shape_id, key) {
                 let value = obj.slots.iter_get(prop.slot as i64)
-                if (prop.attrs & PROP_ACCESSOR) == 0 { return CallStart.Value(value) }
+                if (prop.attrs & PROP_ACCESSOR) == 0 { return Ok(CallStart.Value(value)) }
                 let getter = obj.accessors.iter_get(value.payload).getter
-                if getter.is_undefined() { return CallStart.Value(ScriptValue.undefined()) }
-                return CallStart.Pending(FrameOperation.Call(getter, recv, Vec[ScriptValue].new()), None)
+                if getter.is_undefined() { return Ok(CallStart.Value(ScriptValue.undefined())) }
+                return Ok(CallStart.Pending(FrameOperation.Call(getter, recv, Vec[ScriptValue].new()), None))
             }
             current = self.realm.shapes.get_proto(obj.shape_id)
         }
-        return CallStart.Value(ScriptValue.undefined())
+        return Ok(CallStart.Value(ScriptValue.undefined()))
     }
 
     pub fn get_proto_property(self, start: i64, recv: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError] {
-        return self.finish_call(self.prepare_proto_get(start, recv, key))
+        return self.finish_call(try self.prepare_proto_get(start, recv, key))
     }
 
     pub fn set_prop_fast_or_slow(self, recv: ScriptValue, key: u32, val: ScriptValue, ic_slot: i64) -> Result[void, ScriptError] {
@@ -1535,7 +1536,7 @@ impl RegisterVm {
                         return Ok(CallStart.Value(ScriptValue.undefined()))
                     }
                 }
-                if let Some(setter) = self.find_setter(oid, key) {
+                if let Some(setter) = try self.find_setter(oid, key) {
                     if setter.is_nullish() {
                         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot set property which has only a getter"))
                     }
@@ -1549,20 +1550,21 @@ impl RegisterVm {
         return Ok(CallStart.Value(ScriptValue.undefined()))
     }
 
-    fn find_setter(self, oid: u32, key: u32) -> Option[ScriptValue] {
+    fn find_setter(self, oid: u32, key: u32) -> Result[Option[ScriptValue], ScriptError] {
         let mut current = oid as i64
         while current >= 0 {
+            try self.realm.charge_work(1)
             let obj = self.realm.objects.iter_get(current)
             if let Some(prop) = self.realm.shapes.find_prop(obj.shape_id, key) {
-                if (prop.attrs & PROP_ACCESSOR) == 0 { return None }
+                if (prop.attrs & PROP_ACCESSOR) == 0 { return Ok(None) }
                 let accessor = obj.accessors.iter_get(obj.slots.iter_get(prop.slot as i64).payload)
                 let setter = accessor.setter
-                if setter.is_undefined() { return Some(ScriptValue.null()) }
-                return Some(setter)
+                if setter.is_undefined() { return Ok(Some(ScriptValue.null())) }
+                return Ok(Some(setter))
             }
             current = self.realm.shapes.get_proto(obj.shape_id)
         }
-        return None
+        return Ok(None)
     }
 
     pub fn has_property(self, recv: ScriptValue, key: u32) -> Result[bool, ScriptError] {
@@ -2230,6 +2232,6 @@ impl RegisterVm {
         } else {
             -1
         }
-        return Ok(self.prepare_proto_get(holder, this_val, key))
+        return self.prepare_proto_get(holder, this_val, key)
     }
 }

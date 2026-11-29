@@ -553,6 +553,7 @@ impl LangSemantics for TsSemantics {
         // Prototype setter check!
         let mut proto = vm.realm.shapes.get_proto(obj.shape_id)
         while proto >= 0 {
+            try vm.realm.charge_work(1)
             let pobj = vm.realm.objects.iter_get(proto)
             if let Some(pprop) = vm.realm.shapes.find_prop(pobj.shape_id, key) {
                 if (pprop.attrs & PROP_ACCESSOR) != 0 {

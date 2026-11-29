@@ -359,6 +359,13 @@ fn array_prototype_limits() -> Result[void, ScriptError] {
         "let originalLength = lengthArray.length; lengthArray.length = 1; " ++
         "originalLength === 3 && lengthArray.length === 1 && lengthGets === 0 && lengthSets === 0;",
         ScriptValue.from_bool(true))
+    let _ = try rt.eval(
+        "let cyclicArray = []; " ++
+        "let cyclicProto = { get other() { return 1; }, set other(value) {} }; " ++
+        "Object.setPrototypeOf(cyclicArray, cyclicProto); " ++
+        "Object.setPrototypeOf(cyclicProto, cyclicArray);")
+    check_fuel(rt, 64, "cyclicArray.missing;")
+    check_fuel(rt, 64, "cyclicArray.missing = 1;")
     return Ok(void)
 }
 
