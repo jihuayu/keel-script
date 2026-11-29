@@ -646,19 +646,14 @@ fn test_duration_arithmetic() -> void {
         assert_msg(false, err.format())
         return
     }
-    let minimum_days = large_negative.add(negative_hours) catch |err| {
-        assert_msg(false, "balance to the minimum day field: " ++ err.format())
-        return
+    assert_eq(large_negative.negated().to_string(), "P9223372036854775807D")
+    assert_eq(large_negative.abs().days, 9223372036854775807)
+    match large_negative.add(negative_hours) {
+        Ok(_) => assert_msg(false, "balancing to i64::MIN days must overflow"),
+        Err(err) => assert_msg(err.kind == TemporalErrorKind.OutOfRange, err.format()),
     }
-    assert_eq(minimum_days.days, -9223372036854775808)
-    assert_eq(minimum_days.format(), "-P9223372036854775808D")
-    let reparsed = Duration.from_string(minimum_days.to_string()) catch |err| {
-        assert_msg(false, err.format())
-        return
-    }
-    assert_msg(reparsed.equals(minimum_days), "minimum day field round-trips")
-    match minimum_days.add(negative_hours) {
-        Ok(_) => assert_msg(false, "a day field below the minimum must overflow"),
+    match large_negative.subtract(negative_hours.negated()) {
+        Ok(_) => assert_msg(false, "subtracting to i64::MIN days must overflow"),
         Err(err) => assert_msg(err.kind == TemporalErrorKind.OutOfRange, err.format()),
     }
     match large_negative.abs().subtract(negative_hours) {
@@ -726,11 +721,18 @@ fn test_instant_difference_range() -> void {
         assert_msg(false, "minimum difference endpoint: " ++ err.format())
         return
     }
-    let smallest = start.until_with_largest(minimum, DurationUnit.Nanosecond) catch |err| {
-        assert_msg(false, "minimum i64 difference: " ++ err.format())
+    assert_nanosecond_difference_overflow(start, minimum)
+    let lower_bound = Instant.from_epoch_nanoseconds(-9223372036854775807) catch |err| {
+        assert_msg(false, "supported difference endpoint: " ++ err.format())
         return
     }
-    assert_eq(smallest.nanoseconds, -9223372036854775808)
+    let smallest = start.until_with_largest(lower_bound, DurationUnit.Nanosecond) catch |err| {
+        assert_msg(false, "smallest supported nanosecond difference: " ++ err.format())
+        return
+    }
+    assert_eq(smallest.nanoseconds, -9223372036854775807)
+    assert_eq(smallest.negated().nanoseconds, 9223372036854775807)
+    assert_eq(smallest.abs().nanoseconds, 9223372036854775807)
 }
 
 fn test_maximum_instant() -> void {
@@ -806,8 +808,12 @@ fn test_duration_grammar() -> void {
         Ok(_) => assert_msg(false, "a component above i64::MAX must reject"),
         Err(err) => assert_eq(err.kind, TemporalErrorKind.InvalidDuration),
     }
-    match Duration.from_string("-P9223372036854775809D") {
-        Ok(_) => assert_msg(false, "a component below i64::MIN must reject"),
+    match Duration.from_string("-P9223372036854775808D") {
+        Ok(_) => assert_msg(false, "i64::MIN days must reject"),
+        Err(err) => assert_eq(err.kind, TemporalErrorKind.InvalidDuration),
+    }
+    match Duration.from_string("-PT9223372036854775808.5S") {
+        Ok(_) => assert_msg(false, "i64::MIN seconds with a fraction must reject"),
         Err(err) => assert_eq(err.kind, TemporalErrorKind.InvalidDuration),
     }
     match Duration.from_string("PT18446744073709551616H") {

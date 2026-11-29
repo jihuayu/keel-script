@@ -1078,8 +1078,8 @@ fn largest_subday_unit(duration: Duration) -> DurationUnit {
     return DurationUnit.Nanosecond
 }
 
-const MIN_DURATION_FIELD: i128 = -9223372036854775808
 const MAX_DURATION_FIELD: i128 = 9223372036854775807
+const MIN_DURATION_FIELD: i128 = -MAX_DURATION_FIELD
 
 fn checked_duration_field(value: i128) -> Result[i64, TemporalError] {
     if value < MIN_DURATION_FIELD || value > MAX_DURATION_FIELD {
