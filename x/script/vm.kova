@@ -64,12 +64,15 @@ pub struct RegisterVm {
     pub open_upvals: Vec[u32],
     pub call_depth: Vec[i64],
     trace_frames: Vec[TraceFrame],
+    dispatch_ticks: Vec[i64],
 }
 
 impl RegisterVm {
     pub fn create(realm: Realm, lang: dyn LangSemantics) -> RegisterVm {
         let cd = Vec[i64].with_capacity(1)
         cd.push(0)
+        let ticks = Vec[i64].with_capacity(1)
+        ticks.push(0)
         return RegisterVm {
             realm: realm,
             lang: lang,
@@ -77,6 +80,7 @@ impl RegisterVm {
             open_upvals: Vec[u32].with_capacity(32),
             call_depth: cd,
             trace_frames: Vec[TraceFrame].with_capacity(16),
+            dispatch_ticks: ticks,
         }
     }
 
@@ -89,6 +93,8 @@ impl RegisterVm {
         open_upvals.destroy()
         call_depth.destroy()
         trace_frames.destroy()
+        let ticks = self.dispatch_ticks
+        ticks.destroy()
     }
 
     fn depth(self) -> i64 {
@@ -247,6 +253,7 @@ impl RegisterVm {
     }
 
     pub fn eval_module(self, mod_idx: u32) -> Result[ScriptValue, ScriptError] {
+        try self.realm.poll_interrupt()
         try self.link_module(mod_idx)
         try self.instantiate_linked_module(mod_idx)
         let stack = Vec[u32].new()
@@ -449,7 +456,7 @@ impl RegisterVm {
             Ok(result) => { return self.settle_promise(id, true, result) },
             Err(err) => {
                 self.fail_module(mod_idx, err)
-                if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                if err.is_fatal() {
                     return Err(err)
                 }
                 return self.reject_promise_with_error(id, err)
@@ -622,6 +629,7 @@ impl RegisterVm {
     }
 
     fn reject_promise_with_error(self, promise_obj_id: u32, err: ScriptError) -> Result[void, ScriptError] {
+        if err.is_interrupted() { return Err(err) }
         let reason = try self.error_to_js_val(err)
         let mut rejection = RegisterVm.snapshot_error(err, reason)
         // Once materialized, the quota error is a catchable JS RangeError.
@@ -716,7 +724,7 @@ impl RegisterVm {
 
     pub fn drain_microtasks(self) -> Result[void, ScriptError] {
         while let Some(job) = self.realm.pop_microtask() {
-            try self.realm.consume_fuel(1)
+            try self.realm.charge_work(1)
             if job.resume_module >= 0 {
                 try self.resume_module_evaluation(job)
                 continue
@@ -875,7 +883,7 @@ impl RegisterVm {
                 }
             },
             Err(err) => {
-                if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                if err.is_fatal() {
                     return Err(err)
                 }
                 try self.reject_promise_with_error(promise_id, err)
@@ -1171,7 +1179,7 @@ impl RegisterVm {
     }
 
     fn combine_disposal_error(self, err: ScriptError, previous: Option[ScriptError]) -> Result[ScriptError, ScriptError] {
-        if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+        if err.is_fatal() {
             return Err(err)
         }
         let new_js = try self.error_to_js_val(err)
@@ -1214,7 +1222,7 @@ impl RegisterVm {
                 },
                 Err(err) => {
                     if entry.is_async && !entry.await_result {
-                        if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                        if err.is_fatal() {
                             return Err(err)
                         }
                         let rejected = try self.alloc_promise_object()
@@ -1286,7 +1294,7 @@ impl RegisterVm {
     fn check_iterator_close(self, result: Result[Option[ScriptValue], ScriptError], preserve_throw: bool) -> Result[void, ScriptError] {
         match result {
             Err(err) => {
-                if !preserve_throw || err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                if !preserve_throw || err.is_fatal() {
                     return Err(err)
                 }
             },
@@ -1657,7 +1665,7 @@ impl RegisterVm {
                 pending_err = None
                 let already_annotated = pending_err_annotated
                 pending_err_annotated = false
-                if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                if err.is_fatal() {
                     self.set_depth(cur_depth)
                     self.cleanup_frame_stack(base, frame)
                     return Err(err)
@@ -1680,6 +1688,14 @@ impl RegisterVm {
                 continue
             }
 
+            let tick = (self.dispatch_ticks.iter_get(0) + 1) & 255
+            let _ = self.dispatch_ticks.set(0, tick)
+            if tick == 0 {
+                if let Err(err) = self.realm.poll_interrupt() {
+                    pending_err = Some(err)
+                    continue
+                }
+            }
             let ins = code.iter_get(frame.pc)
             frame.pc += 1
             if trace_index < self.trace_frames.len() {
@@ -2395,7 +2411,7 @@ impl RegisterVm {
 
     fn drain_iter_into_array(self, arr_id: u32, iter_v: ScriptValue) -> Result[void, ScriptError] {
         while true {
-            try self.realm.consume_fuel(1)
+            try self.realm.charge_work(1)
             let step = try self.lang.iter_next(self, iter_v)
             if step.done { break }
             let mut obj = self.realm.objects.iter_get(arr_id as i64)

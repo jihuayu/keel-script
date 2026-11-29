@@ -13,7 +13,7 @@ import regexp
 import semantics
 
 import x.script.{
-    HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits, ScriptError, ScriptModule,
+    HostCallback, InterruptHandle, LangSemantics, Realm, RegisterVm, SandboxLimits, ScriptError, ScriptModule,
     ScriptValue, copy_frozen_module, freeze_module,
 }
 import std.collections.{Vec}
@@ -47,10 +47,14 @@ impl TsRuntime {
     }
 
     pub fn with_limits(limits: SandboxLimits, arena_budget_bytes: i64) -> Result[TsRuntime, ScriptError] {
+        return TsRuntime.with_interrupt(limits, arena_budget_bytes, None)
+    }
+
+    pub fn with_interrupt(limits: SandboxLimits, arena_budget_bytes: i64, interrupt: Option[InterruptHandle]) -> Result[TsRuntime, ScriptError] {
         let arena = ArenaMgr.create(arena_budget_bytes)
         errdefer arena.destroy()
         let runtime = with (mem: arena) {
-            let mut realm = Realm.create(limits)
+            let mut realm = Realm.with_interrupt(limits, interrupt)
             errdefer realm.destroy()
             let installed = install_ts_intrinsics(realm)
             try arena.evacuate(installed)

@@ -50,7 +50,7 @@ pub fn alloc_map_like(vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: Scr
     if !init_arg.is_nullish() {
         let iter_v = try vm.lang.get_iterator(vm, init_arg, false)
         while true {
-            try vm.realm.consume_fuel(1)
+            try vm.realm.charge_work(1)
             let step = try vm.lang.iter_next(vm, iter_v)
             if step.done { break }
             if is_set {
@@ -176,7 +176,7 @@ pub fn exec_set_algebra(vm: RegisterVm, bid: i64, set: OrderedMapCell, other: Se
     if scan_receiver {
         let mut i = 0
         while i < set.entries.len() {
-            try vm.realm.consume_fuel(1)
+            try vm.realm.charge_work(1)
             let entry = set.entries.iter_get(i)
             i += 1
             if !entry.alive { continue }
@@ -192,7 +192,7 @@ pub fn exec_set_algebra(vm: RegisterVm, bid: i64, set: OrderedMapCell, other: Se
         if bid == BI_SET_UNION || bid == BI_SET_DIFFERENCE || bid == BI_SET_SYM_DIFFERENCE {
             let mut i = 0
             while i < set.entries.len() {
-                try vm.realm.consume_fuel(1)
+                try vm.realm.charge_work(1)
                 let entry = set.entries.iter_get(i)
                 if entry.alive { try map_cell_put(vm, output.obj_id(), entry.key, entry.key) }
                 i += 1
@@ -201,7 +201,7 @@ pub fn exec_set_algebra(vm: RegisterVm, bid: i64, set: OrderedMapCell, other: Se
         let iter = try set_like_keys(vm, other)
         let next = try vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)
         while true {
-            try vm.realm.consume_fuel(1)
+            try vm.realm.charge_work(1)
             let step = try step_script_iterator(vm, iter, next)
             if step.done { break }
             let key = step.value
@@ -550,7 +550,7 @@ pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[Sc
     let unit = bits_to_f64(0x7fd0000000000000)
     let mut carry: i128 = 0
     while true {
-        try vm.realm.consume_fuel(1)
+        try vm.realm.charge_work(1)
         let step = try vm.lang.iter_next(vm, iter)
         if step.done { break }
         if !step.value.is_number() {
@@ -616,7 +616,7 @@ pub fn alloc_array_buffer(vm: RegisterVm, byte_len: i64, max_len: i64, resizable
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid ArrayBuffer length"))
     }
     try vm.realm.reserve_arena_bytes(byte_len)
-    try vm.realm.consume_fuel(1 + byte_len / 4096)
+    try vm.realm.charge_work(1 + byte_len / 4096)
     let bidx = vm.realm.buffers.len() as u32
     let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)
     let bytes = Vec[u8].with_capacity(byte_len)

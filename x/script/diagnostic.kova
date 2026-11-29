@@ -173,6 +173,20 @@ pub struct ScriptError {
 }
 
 impl ScriptError {
+    pub fn interrupted() -> ScriptError {
+        return ScriptError.runtime(ScriptErrKind.HostError, "Interrupted", "script execution interrupted")
+    }
+
+    pub fn is_interrupted(self) -> bool {
+        return self.kind == ScriptErrKind.HostError && self.name == "Interrupted"
+    }
+
+    pub fn is_fatal(self) -> bool {
+        return self.kind == ScriptErrKind.FuelExhausted ||
+            self.kind == ScriptErrKind.MemoryQuotaExceeded ||
+            self.is_interrupted()
+    }
+
     pub fn syntax(file: String, line: i64, col: i64, message: String) -> ScriptError {
         return ScriptError {
             kind: ScriptErrKind.SyntaxError,

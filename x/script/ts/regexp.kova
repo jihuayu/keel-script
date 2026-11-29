@@ -815,7 +815,7 @@ fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, stic
             }
             i += 1
         }
-        try vm.realm.consume_fuel(cost)
+        try vm.realm.charge_work(cost)
         if scalar < 0 || (next.active.len() == 0 && (begin >= 0 || sticky)) { break }
         let tmp = current
         current = next

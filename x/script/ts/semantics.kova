@@ -316,7 +316,7 @@ impl LangSemantics for TsSemantics {
                 let rs = try self.to_string_val(vm, rp)
                 let result_bytes = unsafe { kovar_str_byte_len(ls) + kovar_str_byte_len(rs) }
                 try vm.realm.reserve_arena_bytes(result_bytes)
-                try vm.realm.consume_fuel(1 + result_bytes / 4096)
+                try vm.realm.charge_work(1 + result_bytes / 4096)
                 return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ls ++ rs)))
             }
             if lp.is_bigint() && rp.is_bigint() {
@@ -858,7 +858,7 @@ impl LangSemantics for TsSemantics {
                     return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid array length"))
                 }
                 try vm.realm.reserve_arena_bytes(array_bytes)
-                try vm.realm.consume_fuel(1 + len / 64)
+                try vm.realm.charge_work(1 + len / 64)
                 let aid = try vm.realm.alloc_array(len)
                 let mut aobj = vm.realm.objects.iter_get(aid as i64)
                 let mut i = 0
@@ -1726,7 +1726,8 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
                     idx += 1
                 }
             },
-            Err(_) => {
+            Err(err) => {
+                if err.is_interrupted() { return Err(err) }
                 let len_v = try vm.get_prop_fast_or_slow(src, ATOM_LENGTH, -1)
                 let len = (try js_to_number(vm, len_v)) as i64
                 let mut idx: i64 = 0
@@ -2019,7 +2020,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
         if s < 0 { s = if len + s < 0 { 0 } else { len + s } }
         if e < 0 { e = if len + e < 0 { 0 } else { len + e } }
         if e > len { e = len }
-        if e > s { try vm.realm.consume_fuel(e - s) }
+        if e > s { try vm.realm.charge_work(e - s) }
         let mut i = s
         while i < e { let _ = obj.elements.set(i, fill_v); i += 1 }
         return Ok(this_val)
@@ -2152,7 +2153,7 @@ fn flatten_into(vm: RegisterVm, out_id: u32, elems: Vec[ScriptValue], depth: i64
     stack.push(FlattenFrame { elements: elems, index: 0, depth: depth })
     while let Some(mut frame) = stack.pop() {
         while frame.index < frame.elements.len() {
-            try vm.realm.consume_fuel(1)
+            try vm.realm.charge_work(1)
             let val = frame.elements.iter_get(frame.index)
             frame.index += 1
             if frame.depth > 0 && val.is_object() {
@@ -2222,7 +2223,7 @@ fn exec_array_from_async(vm: RegisterVm, items: ScriptValue, map_fn: ScriptValue
 }
 
 fn reject_promise_with_error(vm: RegisterVm, promise: u32, err: ScriptError) -> Result[void, ScriptError] {
-    if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+    if err.is_fatal() {
         return Err(err)
     }
     let reason = try vm.error_to_js_val(err)
@@ -2454,7 +2455,7 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
         try vm.realm.reserve_arena_bytes(result_bytes)
-        try vm.realm.consume_fuel(cnt)
+        try vm.realm.charge_work(cnt)
         let buf = unsafe { kovar_buf_new() }
         defer { unsafe { kovar_buf_free(buf) } }
         let mut i = 0
@@ -2481,7 +2482,7 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid string length"))
         }
         try vm.realm.reserve_arena_bytes(result_bytes)
-        try vm.realm.consume_fuel(1 + result_bytes / 16)
+        try vm.realm.charge_work(1 + result_bytes / 16)
         let buf = unsafe { kovar_buf_new() }
         defer { unsafe { kovar_buf_free(buf) } }
         if bid == BI_STR_PAD_END { unsafe { kovar_buf_push_str(buf, s) } }
@@ -2754,7 +2755,7 @@ fn make_promise_resolvers(vm: RegisterVm, promise: u32) -> Result[PromiseResolve
 }
 
 fn reject_from_callback_error(vm: RegisterVm, reject: ScriptValue, err: ScriptError) -> Result[void, ScriptError] {
-    if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+    if err.is_fatal() {
         return Err(err)
     }
     let args = Vec[ScriptValue].with_capacity(1)
@@ -3403,7 +3404,7 @@ fn match_global_regexp(vm: RegisterVm, recv: ScriptValue, regex: RegExpCell, tex
     let mut result: Option[u32] = None
     let mut from = 0
     while from <= end_offset {
-        try vm.realm.consume_fuel(1)
+        try vm.realm.charge_work(1)
         let found = (try exec_regexp_match_first(vm, regex.pattern, regex.flags, text, from, sticky, groups)) orelse { break }
         let aid = result orelse { try vm.realm.alloc_array(4) }
         result = Some(aid)
@@ -3445,7 +3446,7 @@ fn construct_typed_array(vm: RegisterVm, kind: u8, args: Vec[ScriptValue]) -> Re
         let count = if is_nan(length) || length <= 0.0 { 0 } else { try js_to_index(vm, ScriptValue.from_f64(length)) }
         let mut i = 0
         while i < count {
-            try vm.realm.consume_fuel(1)
+            try vm.realm.charge_work(1)
             let item = try vm.lang.get_elem(vm, source, ScriptValue.from_i64(i))
             numbers.push(try js_to_number(vm, item))
             i += 1
@@ -3456,7 +3457,7 @@ fn construct_typed_array(vm: RegisterVm, kind: u8, args: Vec[ScriptValue]) -> Re
         let iter = try vm.call_value(method, source, empty)
         let next = try vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)
         while true {
-            try vm.realm.consume_fuel(1)
+            try vm.realm.charge_work(1)
             let step = try step_script_iterator(vm, iter, next)
             if step.done { break }
             numbers.push(try js_to_number(vm, step.value))
@@ -3548,7 +3549,7 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         }
         if new_len > ab.bytes.len() {
             try vm.realm.reserve_arena_bytes(new_len - ab.bytes.len())
-            try vm.realm.consume_fuel(1 + (new_len - ab.bytes.len()) / 4096)
+            try vm.realm.charge_work(1 + (new_len - ab.bytes.len()) / 4096)
         }
         while ab.bytes.len() > new_len { let _ = ab.bytes.pop() }
         while ab.bytes.len() < new_len { ab.bytes.push(0) }
@@ -3649,7 +3650,10 @@ fn dispatch_reflect_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, args: Ve
         let pk = try sem.to_prop_key(vm, arg_at(args, 1))
         return match vm.set_prop_fast_or_slow(target, pk, arg_at(args, 2), -1) {
             Ok(_) => Ok(ScriptValue.from_bool(true)),
-            Err(_) => Ok(ScriptValue.from_bool(false)),
+            Err(err) => {
+                if err.is_interrupted() { return Err(err) }
+                Ok(ScriptValue.from_bool(false))
+            },
         }
     }
     if bid == BI_REFLECT_HAS {
@@ -3661,7 +3665,10 @@ fn dispatch_reflect_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, args: Ve
         let pk = try sem.to_prop_key(vm, arg_at(args, 1))
         return match sem.delete_prop(vm, target, pk) {
             Ok(ok) => Ok(ScriptValue.from_bool(ok)),
-            Err(_) => Ok(ScriptValue.from_bool(false)),
+            Err(err) => {
+                if err.is_interrupted() { return Err(err) }
+                Ok(ScriptValue.from_bool(false))
+            },
         }
     }
     if bid == BI_REFLECT_OWN_KEYS {

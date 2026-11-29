@@ -4,11 +4,13 @@ package x.script
 
 import atom
 import diagnostic
+import host
 import opcode
 import shape
 import value
 import std.collections.{Handle, HashMap, TaggedSlotMap, Vec}
 import std.mem.{ArenaMgr}
+import std.task.{is_canceled}
 
 pub const OBJ_EXTENSIBLE: u16 = 1
 pub const OBJ_SEALED: u16 = 2
@@ -393,10 +395,15 @@ pub struct Realm {
     pub pinned_roots: Vec[ScriptValue],
     pub active_frames: Vec[ActiveFrameRoots],
     pub arena: Option[ArenaMgr],
+    interrupt: Option[InterruptHandle],
 }
 
 impl Realm {
     pub fn create(limits: SandboxLimits) -> Realm {
+        return Realm.with_interrupt(limits, None)
+    }
+
+    pub fn with_interrupt(limits: SandboxLimits, interrupt: Option[InterruptHandle]) -> Realm {
         let counters = Vec[i64].with_capacity(CNT_COUNT)
         let mut i = 0
         while i < CNT_COUNT {
@@ -438,6 +445,7 @@ impl Realm {
             pinned_roots: Vec[ScriptValue].with_capacity(16),
             active_frames: Vec[ActiveFrameRoots].with_capacity(16),
             arena: None,
+            interrupt: interrupt,
         }
     }
 
@@ -455,6 +463,23 @@ impl Realm {
 
     pub fn remaining_fuel(self) -> i64 {
         return self.counter(CNT_FUEL)
+    }
+
+    pub fn poll_interrupt(self) -> Result[void, ScriptError] {
+        let requested = match self.interrupt {
+            Some(handle) => handle.is_requested(),
+            None => false,
+        }
+        if requested || is_canceled() {
+            return Err(ScriptError.interrupted())
+        }
+        return Ok(void)
+    }
+
+    pub fn charge_work(self, units: i64) -> Result[void, ScriptError] {
+        try self.poll_interrupt()
+        if units > 0 { return self.consume_fuel(units) }
+        return Ok(void)
     }
 
     pub fn consume_fuel(self, steps: i64) -> Result[void, ScriptError] {
