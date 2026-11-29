@@ -614,10 +614,11 @@ pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[Sc
 
 pub fn resize_buffer_bytes(vm: RegisterVm, bytes: Vec[u8], byte_len: i64) -> Result[Vec[u8], ScriptError] {
     if byte_len == bytes.len() { return Ok(bytes) }
-    if byte_len > bytes.capacity() {
-        try vm.realm.check_buffer_growth(byte_len - bytes.capacity())
-    }
     try vm.realm.charge_work(1 + byte_len / 16)
+    // Both backing stores are live until the copy commits.
+    try vm.realm.check_buffer_growth(byte_len)
+    vm.realm.account_buffer_bytes(byte_len)
+    errdefer vm.realm.account_buffer_bytes(-byte_len)
     let out = Vec[u8].try_owned_with_capacity(byte_len) orelse {
         return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "ArrayBuffer allocation failed"))
     }
@@ -628,8 +629,9 @@ pub fn resize_buffer_bytes(vm: RegisterVm, bytes: Vec[u8], byte_len: i64) -> Res
         out.push(if i < bytes.len() { bytes.iter_get(i) } else { 0 })
         i += 1
     }
-    vm.realm.account_buffer_bytes(out.capacity() - bytes.capacity())
+    let old_capacity = bytes.capacity()
     bytes.destroy()
+    vm.realm.account_buffer_bytes(-old_capacity)
     return Ok(out)
 }
 
