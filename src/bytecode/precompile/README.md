@@ -35,8 +35,12 @@ aligned, contiguous, and padded with zero bytes.
 | code | fixed-size instruction records |
 | module | module flags, entry points, imports, exports, line map |
 
+Strings in the atoms section use the script runtime's WTF-8 representation,
+which preserves lone UTF-16 surrogate code units. Source and module metadata
+use strict UTF-8.
+
 The decoder rejects bad magic, unsupported versions, invalid geometry, section
-overlap or gaps, nonzero padding, trailing data, truncation, invalid UTF-8,
+overlap or gaps, nonzero padding, trailing data, truncation, malformed strings,
 duplicate atoms, invalid references, malformed constants, invalid function
 metadata, and invalid line maps before verification.
 

@@ -37,6 +37,16 @@ pub fn run_parity_tests() -> void {
         "a-b-c-d:4",
     )
     expect_parity(
+        "<dwu-127-lone-surrogate>",
+        "const text = '\\uD800'; [text.length, text.charCodeAt(0)].join(',');",
+        "1,55296",
+    )
+    expect_parity(
+        "<dwu-127-runtime-string>",
+        "const text = 'abcdefghijklmnopqrstuvwxyzé\\uD800\\u{1F600}\\uDFFF'; [text.length, text.charCodeAt(26), text.charCodeAt(27), text.charCodeAt(28), text.charCodeAt(29), text.charCodeAt(30)].join(',');",
+        "31,233,55296,55357,56832,57343",
+    )
+    expect_parity(
         "<dwu-127-objects>",
         "const source = { a: 2, b: 40 }; const { a, b } = source; const values = [a, b]; `${values[0]}:${b}`;",
         "2:40",

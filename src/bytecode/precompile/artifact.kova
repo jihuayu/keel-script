@@ -4,7 +4,9 @@ package bytecode.precompile
 
 import std.bytes.{ByteBuffer, BytesErr}
 import std.collections.{HashMap, Vec}
+import std.err.{isolate}
 import std.fmt.{fmt_i64}
+import std.internal.rt.{keel_buf_free, keel_buf_new}
 import std.text.{byte_at, byte_len}
 
 import bytecode.verifier.verifier.{VerifierLimits}
@@ -28,6 +30,10 @@ import x.script.{
     UpvalDesc,
     check_is_ascii,
 }
+
+extern "c" fn keel_buf_push_span(buffer: i64, data: *mut u8, length: usize) -> void
+extern "c" fn keel_buf_byte_len(buffer: i64) -> usize
+extern "c" fn keel_buf_take_text_value(buffer: i64) -> i64
 
 pub const ARTIFACT_MAGIC_0: u8 = 0x4b
 pub const ARTIFACT_MAGIC_1: u8 = 0x50
@@ -67,6 +73,11 @@ const FUNC_GENERATOR: u8 = 4
 const FUNC_CONSTRUCTOR: u8 = 8
 const FUNC_DERIVED_CTOR: u8 = 16
 const FUNC_FLAG_MASK: u8 = 31
+
+enum ArtifactStringEncoding {
+    Utf8,
+    Wtf8,
+}
 
 struct ArtifactReader {
     input: ByteBuffer,
@@ -135,14 +146,12 @@ impl ArtifactReader {
         return Ok((try self.read_u64()) as i64)
     }
 
-    fn read_string(mut self, length: i64, maximum: i64) -> Result[String, ArtifactError] {
-        if length < 0 {
-            return Err(artifact_error(
-                ArtifactErrorKind.IntegerOverflow,
-                "negative string length",
-                self.position,
-            ))
-        }
+    fn read_length_string(
+        mut self,
+        maximum: i64,
+        encoding: ArtifactStringEncoding,
+    ) -> Result[String, ArtifactError] {
+        let length = (try self.read_u32()) as i64
         if length > maximum {
             return Err(artifact_error(
                 ArtifactErrorKind.LimitExceeded,
@@ -164,16 +173,14 @@ impl ArtifactReader {
             return Err(bytes_error(error, start))
         }
         defer bytes.destroy()
-        let text = bytes.to_str() catch |error| {
-            return Err(bytes_error(error, start))
+        let text = match encoding {
+            ArtifactStringEncoding.Utf8 => bytes.to_str() catch |error| {
+                return Err(bytes_error(error, start))
+            },
+            ArtifactStringEncoding.Wtf8 => try decode_runtime_string(bytes, start),
         }
         self.position = start + length
         return Ok(text)
-    }
-
-    fn read_length_string(mut self, maximum: i64) -> Result[String, ArtifactError] {
-        let length = (try self.read_u32()) as i64
-        return self.read_string(length, maximum)
     }
 }
 
@@ -226,6 +233,69 @@ fn bytes_error(error: BytesErr, offset: i64) -> ArtifactError {
             offset,
         ),
     }
+}
+
+// Use UTF-8's shortest forms and scalar bounds, while accepting the runtime's
+// three-byte encoding of UTF-16 surrogate code units.
+fn valid_wtf8(bytes: ByteBuffer) -> bool {
+    let mut index = 0
+    let mut continuation = 0
+    let mut low = 0x80
+    let mut high = 0xbf
+    while index < bytes.len() {
+        let byte = (bytes.at(index) orelse { return false }) as i64
+        index += 1
+        if continuation > 0 {
+            if byte < low || byte > high {
+                return false
+            }
+            continuation -= 1
+            low = 0x80
+            high = 0xbf
+        } else if byte >= 0xc2 && byte <= 0xdf {
+            continuation = 1
+        } else if byte >= 0xe0 && byte <= 0xef {
+            continuation = 2
+            low = if byte == 0xe0 { 0xa0 } else { 0x80 }
+        } else if byte >= 0xf0 && byte <= 0xf4 {
+            continuation = 3
+            low = if byte == 0xf0 { 0x90 } else { 0x80 }
+            high = if byte == 0xf4 { 0x8f } else { 0xbf }
+        } else if byte > 0x7f {
+            return false
+        }
+    }
+    return continuation == 0
+}
+
+fn decode_runtime_string(bytes: ByteBuffer, offset: i64) -> Result[String, ArtifactError] {
+    match bytes.to_str() {
+        Ok(text) => { return Ok(text) },
+        Err(BytesErr.InvalidText) => {},
+        Err(error) => { return Err(bytes_error(error, offset)) },
+    }
+    if !valid_wtf8(bytes) {
+        return Err(artifact_error(
+            ArtifactErrorKind.InvalidUtf8,
+            "artifact runtime string is not valid WTF-8",
+            offset,
+        ))
+    }
+
+    // Use the length-aware text snapshot also used by std.json so the copied
+    // String retains its exact bytes and outlives the temporary buffer.
+    let text = isolate(|| -> String {
+        let buffer = unsafe { keel_buf_new() }
+        assert_msg(buffer != 0, "allocating artifact string buffer")
+        defer { unsafe { keel_buf_free(buffer) } }
+        let length = bytes.len() as usize
+        unsafe { keel_buf_push_span(buffer, bytes.as_mut_ptr(), length) }
+        assert_msg(unsafe { keel_buf_byte_len(buffer) } == length, "copying artifact string")
+        return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+    }) catch |_| {
+        return Err(bytes_error(BytesErr.OutOfMemory, offset))
+    }
+    return Ok(text)
 }
 
 fn checked_add(left: i64, right: i64, offset: i64) -> Result[i64, ArtifactError] {
@@ -481,8 +551,8 @@ fn validate_source(
 ) -> Result[void, ArtifactError] {
     let mut reader = try section_reader(input, section)
     let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
-    let _name = try reader.read_length_string(maximum)
-    let digest = try reader.read_length_string(64)
+    let _name = try reader.read_length_string(maximum, ArtifactStringEncoding.Utf8)
+    let digest = try reader.read_length_string(64, ArtifactStringEncoding.Utf8)
     if !valid_sha256_hex(digest) {
         return Err(artifact_error(
             ArtifactErrorKind.InvalidHeader,
@@ -527,7 +597,7 @@ fn decode_string_list(
     errdefer output.destroy()
     let mut index = 0
     while index < count {
-        output.push(try reader.read_length_string(maximum))
+        output.push(try reader.read_length_string(maximum, ArtifactStringEncoding.Wtf8))
         index += 1
     }
     return Ok(output)
@@ -830,7 +900,7 @@ fn decode_module(
 ) -> Result[ModuleSection, ArtifactError] {
     let mut reader = try section_reader(input, section)
     let maximum = minimum(limits.max_file_bytes, ARTIFACT_MAX_STRING_BYTES)
-    let name = try reader.read_length_string(maximum)
+    let name = try reader.read_length_string(maximum, ArtifactStringEncoding.Utf8)
     let is_module = try reader.read_u8()
     if is_module > 1 {
         return Err(artifact_error(
@@ -1042,7 +1112,7 @@ fn decode_module_body(
         errdefer global_sym_map.destroy()
         let mut global_index = 0
         while global_index < global_count {
-            let key = try reader.read_length_string(maximum)
+            let key = try reader.read_length_string(maximum, ArtifactStringEncoding.Wtf8)
             let symbol = (try reader.read_u32()) as i64
             if symbol < 0 || symbol >= symbols.len() {
                 return Err(artifact_error(
@@ -1212,8 +1282,15 @@ fn put_length_string(
         ))
     }
     try put_u32(output, length as u32)
+    let start = output.len()
     output.append_str(text) catch |error| {
-        return Err(bytes_error(error, output.len()))
+        return Err(bytes_error(error, start))
+    }
+    // append_str uses a C string. Include any bytes from the first NUL onward.
+    let mut index = output.len() - start
+    while index < length {
+        try put_u8(output, byte_at(text, index) as u8)
+        index += 1
     }
     return Ok(void)
 }

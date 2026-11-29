@@ -200,6 +200,17 @@ fn test_source_and_atom_rejection() -> void {
         "oversized source name",
         "limit_exceeded",
     )
+    // The same ED A0 80 bytes that encode an atom's surrogate are invalid in metadata.
+    reject_code(
+        with_u32(bytes, source_offset + 4, 0x4180a0ed),
+        "surrogate in source name",
+        "invalid_utf8",
+    )
+    reject_code(
+        with_u32(bytes, section_offset(bytes, 5) + 4, 0x4180a0ed),
+        "surrogate in module name",
+        "invalid_utf8",
+    )
     reject_code(
         with_i64(bytes, source_length_offset(bytes), 2 * 1024 * 1024 * 1024 * 1024),
         "oversized source length",
@@ -229,7 +240,17 @@ fn test_source_and_atom_rejection() -> void {
     )
     reject_code(
         with_u8(bytes, atom_data_offset(bytes, 1), 255),
-        "invalid atom UTF-8",
+        "invalid atom WTF-8 lead byte",
+        "invalid_utf8",
+    )
+    reject_code(
+        with_u32(bytes, atom_data_offset(bytes, 1), 0x414180c0),
+        "overlong atom WTF-8 sequence",
+        "invalid_utf8",
+    )
+    reject_code(
+        with_u32(bytes, atom_data_offset(bytes, 1), 0x808090f4),
+        "atom code point above U+10FFFF",
         "invalid_utf8",
     )
     reject(duplicate_atom_artifact(bytes), "duplicate atom string")
