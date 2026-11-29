@@ -201,6 +201,35 @@ test("maps interfaces, type aliases, generics, assertions, and parameter propert
   }
 });
 
+test("positional APIs accept TextIndex as the original text argument", () => {
+  const original = "const value: number = 1;";
+  const erasures = exactErasures(original, [": number"]);
+  const generated = applyErasures(original, erasures);
+  const options: EmitSourceMapOptions = {
+    generatedText: generated,
+    originalText: original,
+    erasures,
+    sourceName: "input.ts",
+  };
+  const fromOptions = emitSourceMap(options);
+  const positional = emitSourceMap(
+    new TextIndex(generated),
+    new TextIndex(original),
+    erasures,
+    options,
+  );
+  assert.equal(positional.mappings, fromOptions.mappings);
+  assert.deepEqual(positional.sources, fromOptions.sources);
+
+  const composed = composeEmissionMappings(
+    new TextIndex(generated),
+    new TextIndex(original),
+    erasures,
+    options,
+  );
+  assert.equal(encodeMappings(composed), fromOptions.mappings);
+});
+
 test("maps multiline annotations and erased enum blocks", () => {
   const original = [
     "enum Direction { Up, Down }",

@@ -99,7 +99,7 @@ function normalizeArguments(
   let options: EmitSourceMapOptions;
   if (isPositionalOptions(generatedOrOptions)) {
     options = generatedOrOptions;
-  } else if (isPlainRecord(originalText)) {
+  } else if (isPlainRecord(originalText) && !isTextIndex(originalText)) {
     options = {
       ...(originalText as EmitSourceMapOptions),
       generatedText: generatedOrOptions,
