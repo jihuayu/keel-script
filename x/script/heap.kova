@@ -8,7 +8,10 @@ import opcode
 import shape
 import value
 import std.collections.{Handle, HashMap, TaggedSlotMap, Vec}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, FrozenIsland, __alloc_state, __free_state}
+
+extern "c" fn kovar_island_get_root(handle: *mut void) -> *mut void
+extern "c" fn kovar_island_release_frozen(handle: *mut void) -> void
 
 pub const OBJ_EXTENSIBLE: u16 = 1
 pub const OBJ_SEALED: u16 = 2
@@ -233,6 +236,7 @@ pub struct SuspendedCell {
 
 pub struct MapPair {
     pub alive: bool,
+    pub hash_next: i32,
     pub key: ScriptValue,
     pub val: ScriptValue,
 }
@@ -241,6 +245,7 @@ pub struct OrderedMapCell {
     pub is_set: bool,
     pub is_weak: bool,
     pub entries: Vec[MapPair],
+    pub buckets: Vec[i32],
     pub live_len: i64,
 }
 
@@ -387,6 +392,9 @@ pub struct Realm {
     pub externals: TaggedSlotMap[ExternalResourceTag, i64],
     pub pinned_roots: Vec[ScriptValue],
     pub active_frames: Vec[ActiveFrameRoots],
+    pub retained_islands: Vec[*mut void],
+    pub frozen_mod_cache: HashMap[i64, u32],
+    pub bit_scratch: i64,
     pub arena: Option[ArenaMgr],
 }
 
@@ -432,6 +440,9 @@ impl Realm {
             externals: TaggedSlotMap[ExternalResourceTag, i64].with_capacity(8),
             pinned_roots: Vec[ScriptValue].with_capacity(16),
             active_frames: Vec[ActiveFrameRoots].with_capacity(16),
+            retained_islands: Vec[*mut void].with_capacity(4),
+            frozen_mod_cache: HashMap[i64, u32].with_capacity(4),
+            bit_scratch: __alloc_state(8),
             arena: None,
         }
     }
@@ -742,6 +753,32 @@ impl Realm {
         return Ok(idx)
     }
 
+    // Zero-copy mount of an immutable FrozenIsland[ScriptModule]. Retains one share
+    // for the lifetime of the Realm and caches `(root_addr -> mod_idx)` so repeated
+    // evaluations skip deep cloning, atom re-interning, and IC re-allocation.
+    pub fn register_or_get_frozen_module(self, move frozen: FrozenIsland[ScriptModule]) -> Result[i64, ScriptError] {
+        let FrozenIsland { handle: raw_handle } = move frozen
+        let root_ptr = unsafe { kovar_island_get_root(raw_handle) }
+        unsafe { ptr_store[*mut void](self.bit_scratch, 0, root_ptr) }
+        let root_key = unsafe { ptr_load[i64](self.bit_scratch, 0) }
+        if let Some(existing_idx) = self.frozen_mod_cache.get(root_key) {
+            unsafe { kovar_island_release_frozen(raw_handle) }
+            // Encode cache hit in bit 32: `(1 << 32) | existing_idx`
+            return Ok(((1 as i64) << 32) | (existing_idx as i64))
+        }
+        let module_view = unsafe { *(root_ptr as *mut ScriptModule) }
+        let midx = match self.register_module_owned(module_view, false) {
+            Ok(idx) => idx,
+            Err(err) => {
+                unsafe { kovar_island_release_frozen(raw_handle) }
+                return Err(err)
+            },
+        }
+        self.retained_islands.push(raw_handle)
+        let _ = self.frozen_mod_cache.insert(root_key, midx)
+        return Ok(midx as i64)
+    }
+
     pub fn remap_atom(self, mod_idx: u32, local_key: u32) -> u32 {
         if is_symbol_prop_key(local_key) {
             return local_key
@@ -842,8 +879,10 @@ impl Realm {
             self.push_mark_val(work, ScriptValue.from_object(frame.susp_obj as u32))
         }
         // Open upvalues point into these live register ranges.
+        // When `frame.count < 0`, scan all active registers from `frame.base` to `frame.regs.len()`.
+        let limit = if frame.count < 0 { frame.regs.len() - frame.base } else { frame.count }
         let mut i = 0
-        while i < frame.count {
+        while i < limit {
             self.push_mark_val(work, frame.regs.iter_get(frame.base + i))
             i += 1
         }
@@ -972,6 +1011,7 @@ impl Realm {
                                 alive: false,
                                 key: ScriptValue.undefined(),
                                 val: ScriptValue.undefined(),
+                                hash_next: pair.hash_next,
                             })
                             mc.live_len -= 1
                         }
@@ -1187,6 +1227,9 @@ impl Realm {
         let externals = self.externals
         let pinned_roots = self.pinned_roots
         let active_frames = self.active_frames
+        let retained_islands = self.retained_islands
+        let frozen_mod_cache = self.frozen_mod_cache
+        let bit_scratch = self.bit_scratch
 
         atoms.destroy()
         shapes.destroy()
@@ -1243,8 +1286,11 @@ impl Realm {
         suspended.destroy()
         i = 0
         while i < maps.len() {
-            let entries = maps.iter_get(i).entries
+            let cell = maps.iter_get(i)
+            let entries = cell.entries
+            let buckets = cell.buckets
             entries.destroy()
+            buckets.destroy()
             i += 1
         }
         maps.destroy()
@@ -1300,5 +1346,16 @@ impl Realm {
         externals.destroy()
         pinned_roots.destroy()
         active_frames.destroy()
+        i = 0
+        while i < retained_islands.len() {
+            let raw_h = retained_islands.iter_get(i)
+            unsafe { kovar_island_release_frozen(raw_h) }
+            i += 1
+        }
+        retained_islands.destroy()
+        frozen_mod_cache.destroy()
+        if bit_scratch != 0 {
+            __free_state(bit_scratch)
+        }
     }
 }

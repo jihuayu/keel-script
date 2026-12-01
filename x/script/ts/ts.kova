@@ -123,11 +123,18 @@ impl TsRuntime {
     }
 
     // Pass a retained share to keep using the same frozen module in other realms.
+    // Mounts the FrozenIsland zero-copy in the Realm and reuses pre-linked atoms & ICs on repeat runs.
     pub fn eval_frozen_module(self, move frozen: FrozenIsland[ScriptModule]) -> Result[ScriptValue, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
-            let module = copy_frozen_module(move frozen)
-            self.run_module(module)
+            let packed = try self.realm.register_or_get_frozen_module(move frozen)
+            let midx = (packed & 0xffffffff) as u32
+            let was_cached = (packed >> 32) != 0
+            if was_cached {
+                self.vm.rerun_cached_module(midx)
+            } else {
+                self.vm.eval_module(midx)
+            }
         }
         return match result {
             Ok(value) => Ok(value),

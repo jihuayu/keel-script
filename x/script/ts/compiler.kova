@@ -8,17 +8,18 @@ import parser
 import type_stripper
 import x.script.{
     ATOM_DEFAULT, ATOM_LENGTH, ATOM_NEXT, ATOM_PROTOTYPE, ATOM_RAW, AtomTable,
-    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_STRICT, BIN_MOD, BIN_MUL,
-    BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
+    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_STRICT, BIN_GE, BIN_GT,
+    BIN_LE, BIN_LT, BIN_MOD, BIN_MUL, BIN_NE_STRICT, BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
     CompiledFunc, ExportBinding, ImportBinding, Instr, LineMap,
-    OP_AWAIT, OP_ARR_PUSH, OP_ARR_SLICE_REST, OP_ARR_SPREAD, OP_BINARY,
+    OP_ADD_LOCAL_INT, OP_AWAIT, OP_ARR_PUSH, OP_ARR_SLICE_REST, OP_ARR_SPREAD, OP_BINARY,
     OP_CALL, OP_CALL_METHOD, OP_CALL_SPREAD, OP_CHECK_TDZ, OP_CLASS_EXTENDS,
     OP_CLOSE_UPVALS, OP_CLOSURE, OP_CONSTRUCT, OP_CONSTRUCT_SPREAD, OP_COPY_DATA_PROPS,
     OP_DEF_GLOBAL, OP_DEF_PRIVATE, OP_DEFINE_ACCESSOR, OP_DEFINE_PROP,
     OP_DELETE_ELEM, OP_DELETE_PROP,
     OP_GET_ASYNC_ITER, OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_ITER, OP_GET_PRIVATE, OP_GET_PROP_IC,
     OP_GET_SUPER_PROP, OP_GET_THIS, OP_GET_UPVAL, OP_HAS_PRIVATE,
-    OP_END_FINALLY, OP_ITER_CLOSE, OP_ITER_NEXT, OP_ITER_UNPACK, OP_JUMP, OP_JUMP_UNWIND, OP_JUMP_IF_FALSE, OP_JUMP_IF_NOT_UNDEF,
+    OP_END_FINALLY, OP_INC_LOCAL_INT, OP_ITER_CLOSE, OP_ITER_NEXT, OP_ITER_UNPACK,
+    OP_JMP_IF_FALSE_BIN, OP_JMP_IF_FALSE_INT_IMM, OP_JUMP, OP_JUMP_UNWIND, OP_JUMP_IF_FALSE, OP_JUMP_IF_NOT_UNDEF,
     OP_JUMP_IF_NULLISH, OP_JUMP_IF_TRUE, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT,
     OP_LOAD_NULL, OP_LOAD_UNDEF, OP_LOAD_UNINIT, OP_LOOP_BACKEDGE, OP_MOVE,
     OP_NEW_ARR, OP_NEW_OBJ, OP_NEW_REGEXP, OP_OBJ_SPREAD,
@@ -578,10 +579,65 @@ impl ModuleCompiler {
         })
     }
 
+    fn find_initialized_local_reg(self, name: String, require_mutable: bool) -> i32 {
+        let f = self.active_frames.iter_get(self.top_idx())
+        let mut i = f.locals.len() - 1
+        while i >= 0 {
+            let lv = f.locals.iter_get(i)
+            if lv.name == name {
+                if !lv.initialized { return -1 }
+                if require_mutable && lv.is_const { return -1 }
+                return lv.reg as i32
+            }
+            i -= 1
+        }
+        return -1
+    }
+
+    fn expr_is_local_mutation_free(self, expr_id: i32) -> bool {
+        if expr_id < 0 { return true }
+        let ex = self.ast.exprs.iter_get(expr_id as i64)
+        let k = ex.kind
+        if k == EX_UNDEF || k == EX_NULL || k == EX_BOOL || k == EX_INT || k == EX_FLOAT || k == EX_BIGINT || k == EX_STRING || k == EX_IDENT || k == EX_THIS {
+            return true
+        }
+        if k == EX_MEMBER || k == EX_PRIVATE_MEMBER {
+            return self.expr_is_local_mutation_free(ex.a)
+        }
+        if k == EX_UNARY {
+            return self.expr_is_local_mutation_free(ex.a)
+        }
+        if k == EX_BINARY || k == EX_LOGICAL {
+            return self.expr_is_local_mutation_free(ex.a) && self.expr_is_local_mutation_free(ex.b)
+        }
+        return false
+    }
+
+    fn compile_readonly_expr(self, expr_id: i32) -> Result[u16, ScriptError] {
+        let ex = self.ast.exprs.iter_get(expr_id as i64)
+        if ex.kind == EX_IDENT {
+            let lreg = self.find_initialized_local_reg(ex.text, false)
+            if lreg >= 0 {
+                return Ok(lreg as u16)
+            }
+        }
+        return self.compile_expr(expr_id)
+    }
+
     fn finish_active_func(self) -> u32 {
         let f = self.active_frames.pop() orelse {
             return 0
         }
+        let mut has_rest = false
+        let mut ci = 0
+        while ci < f.code.len() {
+            if f.code.iter_get(ci).op == OP_REST_ARGS {
+                has_rest = true
+                break
+            }
+            ci += 1
+        }
+        peephole_optimize_code(f.code)
         let id = self.funcs.len() as u32
         self.funcs.push(CompiledFunc {
             name_atom: f.name_atom,
@@ -592,6 +648,7 @@ impl ModuleCompiler {
             is_generator: f.is_generator,
             is_constructor: f.is_constructor,
             is_derived_ctor: f.is_derived_ctor,
+            needs_rest_args: has_rest,
             ic_count: 0,
             code: f.code,
             upvals: f.upvals,
@@ -870,6 +927,7 @@ impl ModuleCompiler {
         if st.kind == ST_FOR {
             self.enter_block_scope()
             let prev_disp = self.active_frames.iter_get(self.top_idx()).dispose_depth
+            let funcs_before = self.funcs.len()
             let mut first_loop_reg: i32 = -1
             if st.a >= 0 {
                 let init_st = self.ast.stmts.iter_get(st.a as i64)
@@ -884,7 +942,7 @@ impl ModuleCompiler {
                     }
                 }
                 try self.compile_stmt(st.a, false)
-                if first_loop_reg >= 0 {
+                if first_loop_reg >= 0 && self.funcs.len() > funcs_before {
                     let _ = self.emit(OP_CLOSE_UPVALS, first_loop_reg as u16, 0, 0, 0, st.offset)
                 }
             }
@@ -899,8 +957,8 @@ impl ModuleCompiler {
             let cont_pc = self.cur_pc()
             self.patch_loop_continues(cont_pc)
 
-            // Close captured bindings before the update mutates the registers.
-            if first_loop_reg >= 0 {
+            // Only emit OP_CLOSE_UPVALS if an inner closure was compiled inside this loop!
+            if first_loop_reg >= 0 && self.funcs.len() > funcs_before {
                 let _ = self.emit(OP_CLOSE_UPVALS, first_loop_reg as u16, 0, 0, 0, st.offset)
             }
 
@@ -2404,8 +2462,12 @@ impl ModuleCompiler {
             return Ok(dst)
         }
         if ex.kind == EX_BINARY {
-            let lr = try self.compile_expr(ex.a)
-            let rr = try self.compile_expr(ex.b)
+            let lr = if self.expr_is_local_mutation_free(ex.b) {
+                try self.compile_readonly_expr(ex.a)
+            } else {
+                try self.compile_expr(ex.a)
+            }
+            let rr = try self.compile_readonly_expr(ex.b)
             let dst = self.alloc_reg()
             let _ = self.emit(OP_BINARY, dst, lr, rr, ex.op as i64, off)
             return Ok(dst)
@@ -2519,7 +2581,11 @@ impl ModuleCompiler {
     fn compile_property_reference(self, ex: ExprNode, exits: Option[Vec[i64]], deleting: bool) -> Result[ExprReference, ScriptError] {
         let recv = match exits {
             Some(_) => (try self.compile_reference(ex.a, exits)).value_reg,
-            None => try self.compile_expr(ex.a),
+            None => if ex.kind == EX_MEMBER || ex.kind == EX_PRIVATE_MEMBER {
+                try self.compile_readonly_expr(ex.a)
+            } else {
+                try self.compile_expr(ex.a)
+            },
         }
         let dst = self.alloc_reg()
         self.emit_optional_guard(ex, recv, exits)
@@ -2612,10 +2678,24 @@ impl ModuleCompiler {
     fn compile_update_expr(self, ex: ExprNode) -> Result[u16, ScriptError] {
         let off = ex.offset
         let is_prefix = (ex.flags & 2) != 0
+        let target = self.ast.exprs.iter_get(ex.a as i64)
+        if target.kind == EX_IDENT {
+            let lreg = self.find_initialized_local_reg(target.text, true)
+            if lreg >= 0 {
+                let delta: i64 = if ex.op == TK_INC { 1 } else { -1 }
+                if is_prefix {
+                    let _ = self.emit(OP_INC_LOCAL_INT, lreg as u16, 65535, 0, delta, off)
+                    return Ok(lreg as u16)
+                }
+                let old_num_r = self.alloc_reg()
+                let _ = self.emit(OP_INC_LOCAL_INT, lreg as u16, old_num_r, 0, delta, off)
+                return Ok(old_num_r)
+            }
+        }
+
         let bop = if ex.op == TK_INC { BIN_ADD } else { BIN_SUB }
         let one_r = self.alloc_reg()
         let _ = self.emit(OP_LOAD_INT, one_r, 0, 0, 1, off)
-        let target = self.ast.exprs.iter_get(ex.a as i64)
 
         if target.kind == EX_IDENT {
             let old_r = self.alloc_reg()
@@ -2740,6 +2820,16 @@ impl ModuleCompiler {
         // Compound arithmetic/bitwise assignment (`+=`, `-=`, etc.)
         let bop = self.assign_op_to_bin(ex.op)
         if lhs.kind == EX_IDENT {
+            let lreg = self.find_initialized_local_reg(lhs.text, true)
+            if lreg >= 0 && self.expr_is_local_mutation_free(ex.b) {
+                let rr = try self.compile_readonly_expr(ex.b)
+                if bop == BIN_ADD {
+                    let _ = self.emit(OP_ADD_LOCAL_INT, lreg as u16, rr, 0, 0, off)
+                } else {
+                    let _ = self.emit(OP_BINARY, lreg as u16, lreg as u16, rr, bop as i64, off)
+                }
+                return Ok(lreg as u16)
+            }
             let old_r = self.alloc_reg()
             try self.emit_load_named_var(lhs.text, old_r, off)
             let rr = try self.compile_expr(ex.b)
@@ -2785,6 +2875,91 @@ impl ModuleCompiler {
     }
 }
 
+fn is_fusible_cmp_bop(bop: u16) -> bool {
+    return bop == BIN_LT || bop == BIN_LE || bop == BIN_GT || bop == BIN_GE || bop == BIN_EQ_STRICT || bop == BIN_NE_STRICT
+}
+
+fn mark_jump_target(targets: Vec[u8], pc: i64, n: i64) -> void {
+    if pc >= 0 && pc < n {
+        let _ = targets.set(pc, 1)
+    }
+}
+
+// In-place peephole superinstruction pass. Never shifts instruction PCs so all
+// jump targets, loop backedges, try/catch/finally PCs, and source spans remain exact.
+fn peephole_optimize_code(code: Vec[Instr]) -> void {
+    let n = code.len()
+    if n < 2 { return }
+    let targets = Vec[u8].with_capacity(n)
+    defer targets.destroy()
+    let mut i = 0
+    while i < n {
+        targets.push(0)
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let ins = code.iter_get(i)
+        let op = ins.op
+        if op == OP_JUMP || op == OP_LOOP_BACKEDGE || op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE || op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF || op == OP_JUMP_UNWIND {
+            mark_jump_target(targets, ins.imm, n)
+        } else if op == OP_PUSH_TRY {
+            if ins.b != 65535 { mark_jump_target(targets, ins.b as i64, n) }
+            if ins.c != 65535 { mark_jump_target(targets, ins.c as i64, n) }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i + 1 < n {
+        // Pattern A (3->1): OP_LOAD_INT(rk, imm=K) + OP_BINARY(rc, lhs, rk, cmp) + OP_JUMP_IF_FALSE(rc, target)
+        if i + 2 < n {
+            let i0 = code.iter_get(i)
+            let i1 = code.iter_get(i + 1)
+            let i2 = code.iter_get(i + 2)
+            let bop = i1.imm as u16
+            if i0.op == OP_LOAD_INT && i1.op == OP_BINARY && i2.op == OP_JUMP_IF_FALSE &&
+               targets.iter_get(i + 1) == 0 && targets.iter_get(i + 2) == 0 &&
+               is_fusible_cmp_bop(bop) && i1.c == i0.a && i1.b != i0.a && i2.a == i1.a &&
+               i0.imm >= -2147483648 && i0.imm <= 2147483647 && i2.imm >= 0 && i2.imm <= 2147483647 {
+                let imm_packed: i64 = ((i2.imm & 0x7fffffff) << 32) | ((i0.imm as u32) as i64)
+                let fused = Instr {
+                    op: OP_JMP_IF_FALSE_INT_IMM,
+                    flags: 3,
+                    a: bop,
+                    b: i1.b,
+                    c: 0,
+                    imm: imm_packed,
+                    span_offset: i1.span_offset,
+                }
+                let _ = code.set(i, fused)
+                i += 3
+                continue
+            }
+        }
+        // Pattern B (2->1): OP_BINARY(rc, lhs, rhs, cmp) + OP_JUMP_IF_FALSE(rc, target)
+        let b0 = code.iter_get(i)
+        let b1 = code.iter_get(i + 1)
+        let bop2 = b0.imm as u16
+        if b0.op == OP_BINARY && b1.op == OP_JUMP_IF_FALSE &&
+           targets.iter_get(i + 1) == 0 && is_fusible_cmp_bop(bop2) && b1.a == b0.a {
+            let fused2 = Instr {
+                op: OP_JMP_IF_FALSE_BIN,
+                flags: 2,
+                a: bop2,
+                b: b0.b,
+                c: b0.c,
+                imm: b1.imm,
+                span_offset: b0.span_offset,
+            }
+            let _ = code.set(i, fused2)
+            i += 2
+            continue
+        }
+        i += 1
+    }
+}
+
 // Evacuate a compiled ScriptModule out of the temporary parse ArenaMgr into owned heap containers
 // (and into the caller's active string arena if present), allowing O(1) parse_arena.destroy().
 fn evacuate_compiled_module(raw: ScriptModule) -> ScriptModule {
@@ -2809,6 +2984,7 @@ fn evacuate_compiled_module(raw: ScriptModule) -> ScriptModule {
             is_generator: f.is_generator,
             is_constructor: f.is_constructor,
             is_derived_ctor: f.is_derived_ctor,
+            needs_rest_args: f.needs_rest_args,
             ic_count: f.ic_count,
             code: f.code.clone(),
             upvals: f.upvals.clone(),

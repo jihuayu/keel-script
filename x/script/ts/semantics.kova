@@ -2072,9 +2072,10 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
             acc = snap.iter_get(i)
             i = if is_right { i - 1 } else { i + 1 }
         }
+        let cargs = Vec[ScriptValue].with_capacity(4)
+        defer cargs.destroy()
         while if is_right { i >= 0 } else { i < snap.len() } {
-            let cargs = Vec[ScriptValue].with_capacity(4)
-            defer cargs.destroy()
+            cargs.clear()
             cargs.push(acc)
             cargs.push(snap.iter_get(i))
             cargs.push(ScriptValue.from_i64(i))
@@ -2091,11 +2092,12 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
         0 as u32
     }
 
+    let cargs = Vec[ScriptValue].with_capacity(3)
+    defer cargs.destroy()
     let mut i = 0
     while i < snap.len() {
         let item = snap.iter_get(i)
-        let cargs = Vec[ScriptValue].with_capacity(3)
-        defer cargs.destroy()
+        cargs.clear()
         cargs.push(item)
         cargs.push(ScriptValue.from_i64(i))
         cargs.push(this_val)
@@ -3119,6 +3121,7 @@ fn dispatch_map_set_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
         let obj = vm.realm.objects.iter_get(oid as i64)
         let mut mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
         mc.entries.clear()
+        mc.buckets.clear()
         mc.live_len = 0
         let _ = vm.realm.maps.set(obj.exotic_idx as i64, mc)
         return Ok(ScriptValue.undefined())

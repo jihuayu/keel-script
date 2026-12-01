@@ -15,17 +15,24 @@ import vm
 import std.collections.{HashMap, Vec}
 import std.mem.{FrozenIsland, MutIsland}
 
-// Copy every buffer into the active manager. Bytecode uses numeric atom IDs,
-// so preserve the exact ordering of the source table, including symbols.
-fn copy_module(module: ScriptModule) -> ScriptModule {
+// Copy module buffers into the target manager. When `keep_atom_map` is false
+// (e.g., freezing into an immutable `FrozenIsland`), skip building the compile-time
+// reverse atom lookup HashMap because runtime execution only indexes `atoms.strings` by ID.
+fn copy_module_impl(module: ScriptModule, keep_atom_map: bool) -> ScriptModule {
     let src_atoms = module.atoms
     let strings = Vec[String].with_capacity(src_atoms.strings.len())
-    let names = HashMap[String, i64].with_capacity(src_atoms.strings.len())
+    let names = if keep_atom_map {
+        HashMap[String, i64].with_capacity(src_atoms.strings.len())
+    } else {
+        HashMap[String, i64].new()
+    }
     let mut i = 0
     while i < src_atoms.strings.len() {
         let name = "" ++ src_atoms.strings.iter_get(i)
         strings.push(name)
-        let _ = names.insert(name, i)
+        if keep_atom_map {
+            let _ = names.insert(name, i)
+        }
         i += 1
     }
     let symbols = Vec[String].with_capacity(src_atoms.sym_descriptions.len())
@@ -74,21 +81,24 @@ fn copy_module(module: ScriptModule) -> ScriptModule {
     }
 }
 
-// The caller owns the input module. The island owns a deep copy of its buffers.
+fn copy_module(module: ScriptModule) -> ScriptModule {
+    return copy_module_impl(module, true)
+}
+
+// The caller owns the input module. The island owns a slimmed deep copy of its buffers.
 pub fn freeze_module(budget_bytes: i64, module: ScriptModule) -> FrozenIsland[ScriptModule] {
     using let island = MutIsland[ScriptModule].create(budget_bytes, module)
     island.with_mut(|root: ref mut ScriptModule| -> void {
-        *root = copy_module(module)
+        *root = copy_module_impl(module, false)
     })
     return freeze(move island)
 }
 
 fn copy_into(slot: Vec[ScriptModule], source: ScriptModule) -> void {
-    slot.push(copy_module(source))
+    slot.push(copy_module_impl(source, false))
 }
 
-// Put a realm-owned copy in the current arena. The transfer consumes one
-// frozen share, so the realm can continue to run closures after it is released.
+// Put a realm-owned copy in the current arena when an explicit deep copy is requested.
 pub fn copy_frozen_module(move frozen: FrozenIsland[ScriptModule]) -> ScriptModule {
     defer frozen.destroy()
     let slot = Vec[ScriptModule].with_capacity(1)

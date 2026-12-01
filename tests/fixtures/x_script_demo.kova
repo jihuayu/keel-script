@@ -10,6 +10,7 @@ import x.script.{
     CNT_GC_RUNS, CNT_IC_HITS, CNT_LIVE_OBJECTS,
     HostCallCtx, IterStepResult, LangSemantics, NativeFnCell, Realm, RegisterVm,
     SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
+    bits_to_f64, f64_to_bits, is_neg_zero_f64,
 }
 import x.script.ts.{TsRuntime, compile_frozen_ts, compile_ts_module, eval_ts_sandboxed}
 
@@ -835,6 +836,87 @@ fn numeric_json_regexp() -> Result[void, ScriptError] {
     return Ok(void)
 }
 
+
+fn perf_p1_p4_regressions() -> Result[void, ScriptError] {
+    // P4: Exact IEEE-754 binary64 <-> i64 bit pattern round-trips (zero-libm & scratch).
+    assert_msg(f64_to_bits(0.0) == 0, "P4 +0.0 bits")
+    assert_msg(f64_to_bits(-0.0) == (((1 as u64) << 63) as i64), "P4 -0.0 bits")
+    assert_msg(is_neg_zero_f64(bits_to_f64(((1 as u64) << 63) as i64)), "P4 -0.0 round-trip")
+    assert_msg(!is_neg_zero_f64(bits_to_f64(0)), "P4 +0.0 round-trip")
+    assert_msg(f64_to_bits(1.0) == 0x3ff0000000000000, "P4 1.0 bits")
+    assert_msg(f64_to_bits(-2.5) == ((((1 as u64) << 63) | 0x4004000000000000) as i64), "P4 -2.5 bits")
+    assert_msg(f64_to_bits(bits_to_f64(1)) == 1, "P4 min positive subnormal 5e-324 round-trip")
+    assert_msg(f64_to_bits(bits_to_f64(0x000fffffffffffff)) == 0x000fffffffffffff, "P4 max subnormal round-trip")
+    assert_msg(f64_to_bits(bits_to_f64(0x0010000000000000)) == 0x0010000000000000, "P4 min normal round-trip")
+    assert_msg(f64_to_bits(bits_to_f64(0x1ff0000000000000)) == 0x1ff0000000000000, "P4 2^-512 round-trip")
+    assert_msg(f64_to_bits(bits_to_f64(0x3fe0000000000000)) == 0x3fe0000000000000, "P4 0.5 round-trip")
+    assert_msg(f64_to_bits(bits_to_f64(0x7fefffffffffffff)) == 0x7fefffffffffffff, "P4 DBL_MAX round-trip")
+    assert_msg(f64_to_bits(1.0 / 0.0) == 0x7ff0000000000000, "P4 +Inf bits")
+    assert_msg(f64_to_bits(-1.0 / 0.0) == ((((1 as u64) << 63) | 0x7ff0000000000000) as i64), "P4 -Inf bits")
+    assert_msg(f64_to_bits(0.0 / 0.0) == 0x7ff8000000000000, "P4 canonical NaN bits")
+
+    // P1 + P3 + P4 runtime checks: deep synchronous recursion (> SAFE_NATIVE_CALL_DEPTH=16),
+    // pooled frame unwinding, rest args vs non-rest args, peephole superinstructions, and flat Map/Set buckets.
+    let lim = SandboxLimits { fuel: 5000000, max_call_depth: 128, max_objects: 65536 }
+    let rt = try TsRuntime.with_limits(lim, 16 * 1024 * 1024)
+    defer rt.destroy()
+
+    let deep_res = try rt.eval_to_string(
+        "function fib(n: number): number { return n < 2 ? n : fib(n - 1) + fib(n - 2); }\n" ++
+        "function sumDown(n: number): number { return n <= 0 ? 0 : n + sumDown(n - 1); }\n" ++
+        "function unwindDeep(n: number): number {\n" ++
+        "  if (n === 0) throw new Error('deep-boom');\n" ++
+        "  return 1 + unwindDeep(n - 1);\n" ++
+        "}\n" ++
+        "let caught = '';\n" ++
+        "try { unwindDeep(40); } catch (e: any) { caught = e.message; }\n" ++
+        "function withRest(a: number, ...rest: number[]): number { return a + rest.length * 10 + (rest[1] ?? 0); }\n" ++
+        "[fib(18), sumDown(80), caught, withRest(5, 7, 9, 11)].join(':');"
+    )
+    assert_msg(deep_res == "2584:3240:deep-boom:44", "P1 pooled synchronous call frames, unwinding, and selective rest args")
+
+    let super_res = try rt.eval_to_string(
+        "let s = 0; for (let i = 1; i <= 100; i++) { s += i; }\n" ++
+        "let f = 0.5; for (let k = 1; k <= 16; k++) { f = f * 1.5 + k * 0.25 - 0.125; }\n" ++
+        "let strNum: any = '41'; const post = strNum++; const pre = ++strNum;\n" ++
+        "const m = new Map<any, any>(); const st = new Set<any>();\n" ++
+        "m.set(-0, 'zero'); m.set(0, 'poszero'); m.set(NaN, 'nan1'); m.set(0 / 0, 'nan2');\n" ++
+        "for (let i = 0; i < 300; i++) { m.set('k' + i, i * 3); st.add(i); }\n" ++
+        "for (let i = 0; i < 150; i += 2) { m.delete('k' + i); st.delete(i); }\n" ++
+        "[s, f > 1000, post, pre, m.get(0), m.get(NaN), m.size, st.size, m.get('k299'), st.has(299), st.has(2)].join(':');"
+    )
+    assert_msg(super_res == "5050:true:41:43:poszero:nan2:227:225:897:true:false", "P3+P4 superinstructions, float scratch, and flat Map/Set hash buckets")
+
+    // P2: Zero-copy FrozenIsland mount retains island share across caller drop and warms ICs on repeat runs.
+    let fmod = try compile_frozen_ts(
+        "<p2-zero-copy>",
+        "const cfg = { weight: 7, bias: 5 };\n" ++
+        "function p2Closure(x: number): number { return x * cfg.weight + cfg.bias; }\n" ++
+        "let acc = 0; for (let i = 0; i < 50; i++) acc += cfg.weight + cfg.bias; acc;",
+        4 * 1024 * 1024,
+    )
+    let first_v = try rt.eval_frozen_module(move fmod)
+    assert_msg(first_v.is_int() && first_v.payload == 600, "P2 initial zero-copy FrozenIsland eval")
+    let after_drop = try rt.eval_to_string("p2Closure(6);")
+    assert_msg(after_drop == "47", "P2 closure survives after caller moves FrozenIsland into Realm")
+
+    let fmod2 = try compile_frozen_ts(
+        "<p2-cached-rerun>",
+        "const box = { a: 3, b: 4 }; box.a * 10 + box.b;",
+        4 * 1024 * 1024,
+    )
+    defer fmod2.destroy()
+    let v1 = try rt.eval_frozen_module(fmod2.retain())
+    let hits1 = rt.realm.counter(CNT_IC_HITS)
+    let v2 = try rt.eval_frozen_module(fmod2.retain())
+    let hits2 = rt.realm.counter(CNT_IC_HITS)
+    let v3 = try rt.eval_frozen_module(fmod2.retain())
+    let hits3 = rt.realm.counter(CNT_IC_HITS)
+    assert_msg(v1.payload == 34 && v2.payload == 34 && v3.payload == 34, "P2 cached FrozenIsland rerun values")
+    assert_msg(hits2 > hits1 && hits3 > hits2, "P2 cached FrozenIsland rerun preserves warm IC hits")
+    return Ok(void)
+}
+
 fn run() -> Result[void, ScriptError] {
     let baseline = Audit.read()
     try rule_plugin()
@@ -866,6 +948,8 @@ fn run() -> Result[void, ScriptError] {
     try promises_binary()
     baseline.unchanged()
     try numeric_json_regexp()
+    baseline.unchanged()
+    try perf_p1_p4_regressions()
     baseline.unchanged()
     return Ok(void)
 }

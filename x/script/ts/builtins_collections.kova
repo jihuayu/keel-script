@@ -16,7 +16,7 @@ import x.script.{
     TYPED_FLOAT16, TYPED_UINT8,
     ArrayBufferCell, IterStepResult, IteratorCell, MapPair, OrderedMapCell, RegExpCell,
     RegisterVm, ScriptErrKind, ScriptError, ScriptValue, TypedViewCell,
-    bits_to_f64, f16_bits_to_f64, f64_to_bits, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
+    bits_to_f64, f16_bits_to_f64, f64_to_bits, is_neg_zero_f64, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
     utf8_next,
 }
 import std.collections.{HashMap, Vec}
@@ -25,8 +25,6 @@ import std.json.{JsonBuilder}
 import std.internal.rt.{byte_slice_raw, kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_buf_push_str, kovar_str_byte_at, kovar_str_byte_len}
 import std.math.{abs_f64, is_inf, is_nan}
 import std.mem.{ArenaMgr}
-
-extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
 
 // ============================================================================
 // 1. Ordered Map / WeakMap / Set / WeakSet + ES2025 Set Algebra + ES2026 Upsert
@@ -44,6 +42,7 @@ pub fn alloc_map_like(vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: Scr
         is_set: is_set,
         is_weak: is_weak,
         entries: Vec[MapPair].new(),
+        buckets: Vec[i32].new(),
         live_len: 0,
     })
     let map_val = ScriptValue.from_object(oid)
@@ -73,16 +72,77 @@ pub fn check_weak_key(vm: RegisterVm, key: ScriptValue) -> Result[void, ScriptEr
     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid value used as weak collection key"))
 }
 
-pub fn map_find_index(mc: OrderedMapCell, key: ScriptValue) -> i64 {
+fn canonicalize_map_key(key: ScriptValue) -> ScriptValue {
+    if key.is_number() {
+        if key.is_int() { return key }
+        let d = key.as_f64()
+        if is_nan(d) {
+            return ScriptValue { tag: 4, flags: 0, extra: 0, aux: 0, payload: 0x7ff8000000000000 }
+        }
+        if d == 0.0 {
+            return ScriptValue.from_i64(0)
+        }
+        return ScriptValue.from_f64(d)
+    }
+    return key
+}
+
+fn hash_map_key(k: ScriptValue) -> u64 {
+    let raw: u64 = ((k.tag as u64) << 56) ^ ((k.aux as u64) << 24) ^ (k.payload as u64)
+    let mixed: u64 = (raw ^ (raw >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    return mixed ^ (mixed >> 27)
+}
+
+pub fn map_find_index(mc: OrderedMapCell, raw_key: ScriptValue) -> i64 {
+    let key = canonicalize_map_key(raw_key)
+    let blen = mc.buckets.len()
+    if blen == 0 {
+        let mut i = 0
+        while i < mc.entries.len() {
+            let p = mc.entries.iter_get(i)
+            if p.alive && p.key.same_value_zero(key) {
+                return i
+            }
+            i += 1
+        }
+        return -1
+    }
+    let slot = (hash_map_key(key) & ((blen - 1) as u64)) as i64
+    let mut cur = mc.buckets.iter_get(slot) as i64
+    while cur >= 0 {
+        let p = mc.entries.iter_get(cur)
+        if p.alive && p.key.same_value_zero(key) {
+            return cur
+        }
+        cur = p.hash_next as i64
+    }
+    return -1
+}
+
+fn map_rehash(vm: RegisterVm, mc: OrderedMapCell, new_cap: i64) -> Result[void, ScriptError] {
+    try vm.realm.reserve_arena_bytes(new_cap * 4 + 128)
+    let old_len = mc.buckets.len()
+    let mut bi = 0
+    while bi < old_len {
+        let _ = mc.buckets.set(bi, -1)
+        bi += 1
+    }
+    while mc.buckets.len() < new_cap {
+        mc.buckets.push(-1)
+    }
+    let mask = (new_cap - 1) as u64
     let mut i = 0
     while i < mc.entries.len() {
         let p = mc.entries.iter_get(i)
-        if p.alive && p.key.same_value_zero(key) {
-            return i
+        if p.alive {
+            let b = (hash_map_key(p.key) & mask) as i64
+            let prev = mc.buckets.iter_get(b)
+            let _ = mc.entries.set(i, MapPair { alive: true, hash_next: prev, key: p.key, val: p.val })
+            let _ = mc.buckets.set(b, i as i32)
         }
         i += 1
     }
-    return -1
+    return Ok(void)
 }
 
 pub fn map_cell_put(vm: RegisterVm, obj_id: u32, mut key: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
@@ -94,16 +154,29 @@ pub fn map_cell_put(vm: RegisterVm, obj_id: u32, mut key: ScriptValue, val: Scri
     if mc.is_weak {
         try check_weak_key(vm, key)
     }
-    // Canonicalize -0.0 to +0.0 per Map/Set specification.
-    if key.is_number() && key.as_f64() == 0.0 {
-        key = ScriptValue.from_i64(0)
-    }
+    key = canonicalize_map_key(key)
     let idx = map_find_index(mc, key)
     if idx >= 0 {
         let existing = mc.entries.iter_get(idx)
-        let _ = mc.entries.set(idx, MapPair { alive: true, key: existing.key, val: val })
+        let _ = mc.entries.set(idx, MapPair { alive: true, hash_next: existing.hash_next, key: existing.key, val: val })
     } else {
-        mc.entries.push(MapPair { alive: true, key: key, val: val })
+        let elen = mc.entries.len()
+        if elen >= 4 && (elen & (elen - 1)) == 0 {
+            try vm.realm.reserve_arena_bytes(elen * 80 + 256)
+        }
+        if elen >= 8 && (mc.buckets.len() == 0 || elen >= mc.buckets.len()) {
+            let next_cap = if mc.buckets.len() == 0 { 16 } else { mc.buckets.len() * 2 }
+            try map_rehash(vm, mc, next_cap)
+        }
+        let blen = mc.buckets.len()
+        if blen > 0 {
+            let b = (hash_map_key(key) & ((blen - 1) as u64)) as i64
+            let prev = mc.buckets.iter_get(b)
+            mc.entries.push(MapPair { alive: true, hash_next: prev, key: key, val: val })
+            let _ = mc.buckets.set(b, elen as i32)
+        } else {
+            mc.entries.push(MapPair { alive: true, hash_next: -1, key: key, val: val })
+        }
         mc.live_len += 1
     }
     let _ = vm.realm.maps.set(obj.exotic_idx as i64, mc)
@@ -129,7 +202,8 @@ pub fn map_cell_delete(vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[
     let mut mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
     let idx = map_find_index(mc, key)
     if idx < 0 { return Ok(false) }
-    let _ = mc.entries.set(idx, MapPair { alive: false, key: ScriptValue.undefined(), val: ScriptValue.undefined() })
+    let old_pair = mc.entries.iter_get(idx)
+    let _ = mc.entries.set(idx, MapPair { alive: false, hash_next: old_pair.hash_next, key: ScriptValue.undefined(), val: ScriptValue.undefined() })
     mc.live_len -= 1
     let _ = vm.realm.maps.set(obj.exotic_idx as i64, mc)
     return Ok(true)
@@ -566,7 +640,7 @@ pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[Sc
             if x > 0.0 { saw_pos_inf = true } else { saw_neg_inf = true }
             continue
         }
-        if !(x == 0.0 && (unsafe { copysign(1.0, x) } < 0.0)) {
+        if !is_neg_zero_f64(x) {
             all_neg_zero = false
         }
         if x == 0.0 { continue }
