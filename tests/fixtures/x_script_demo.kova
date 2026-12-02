@@ -308,7 +308,7 @@ fn concurrent_frozen() -> Result[void, ScriptError] {
 fn check_script(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
     let condition = args.iter_get(0)
     let label = args.iter_get(1)
-    assert_msg(condition.is_bool() && condition.payload != 0, ctx.realm.atoms.resolve(label.atom_id()))
+    assert_msg(condition.is_bool() && condition.payload != 0, ctx.realm.resolve_str(label))
     return Ok(ScriptValue.undefined())
 }
 

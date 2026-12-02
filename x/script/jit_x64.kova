@@ -35,6 +35,10 @@ pub fn is_jit_supported_ins(ins: Instr, allow_self_call: bool, self_global_atom:
     if op == OP_GET_PROP_IC || op == OP_SET_PROP_IC {
         return ins.c != 65535
     }
+    if op == OP_CALL_METHOD_IC {
+        let ic_rel = (ins.imm >> 32) & 0xffff
+        return ins.a < 4096 && ins.b < 4096 && ins.c < 4096 && ic_rel < 65535
+    }
     if op == OP_BINARY {
         let bop = ins.imm as u16
         if bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL || bop == BIN_DIV ||
@@ -96,6 +100,58 @@ pub fn patch_i32_le(buf: Vec[u8], offset: i64, val: i32) -> void {
     let _ = buf.set(offset + 1, ((u >> 8) & 0xff) as u8)
     let _ = buf.set(offset + 2, ((u >> 16) & 0xff) as u8)
     let _ = buf.set(offset + 3, ((u >> 24) & 0xff) as u8)
+}
+
+@pure @no_alloc @no_suspend
+pub fn jit_reg_is_int(mask: u64, reg: u16) -> bool {
+    return reg < 64 && ((mask >> (reg as u64)) & 1) != 0
+}
+
+@pure @no_alloc @no_suspend
+pub fn jit_mark_reg_int(mask: u64, reg: u16) -> u64 {
+    return if reg < 64 { mask | ((1 as u64) << (reg as u64)) } else { mask }
+}
+
+@pure @no_alloc @no_suspend
+pub fn jit_clear_reg_int(mask: u64, reg: u16) -> u64 {
+    return if reg < 64 { mask & ~((1 as u64) << (reg as u64)) } else { mask }
+}
+
+pub fn build_jit_jump_targets(code: Vec[Instr], osr_pcs: Vec[i64]) -> Vec[u8] {
+    let n = code.len()
+    let targets = Vec[u8].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        targets.push(0)
+        i += 1
+    }
+    if n > 0 { let _ = targets.set(0, 1) }
+    i = 0
+    while i < osr_pcs.len() {
+        let p = osr_pcs.iter_get(i)
+        if p >= 0 && p < n { let _ = targets.set(p, 1) }
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let ins = code.iter_get(i)
+        let op = ins.op
+        if op == OP_JUMP || op == OP_LOOP_BACKEDGE || op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE ||
+           op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF {
+            if ins.imm >= 0 && ins.imm < n { let _ = targets.set(ins.imm, 1) }
+        } else if op == OP_JMP_IF_FALSE_BIN {
+            if ins.imm >= 0 && ins.imm < n { let _ = targets.set(ins.imm, 1) }
+            let tp = i + (ins.flags as i64)
+            if tp >= 0 && tp < n && tp != i + 1 { let _ = targets.set(tp, 1) }
+        } else if op == OP_JMP_IF_FALSE_INT_IMM {
+            let fp = (ins.imm >> 32) & 0x7fffffff
+            if fp >= 0 && fp < n { let _ = targets.set(fp, 1) }
+            let tp = i + (ins.flags as i64)
+            if tp >= 0 && tp < n && tp != i + 1 { let _ = targets.set(tp, 1) }
+        }
+        i += 1
+    }
+    return targets
 }
 
 fn emit_side_exit_x64(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], bail_pc: i64) -> void {
@@ -378,7 +434,7 @@ pub fn emit_x64_byte_code(
                 }
             }
         } else if ins.op == OP_BINARY || ins.op == OP_ADD_LOCAL_INT || ins.op == OP_INC_LOCAL_INT ||
-                  ins.op == OP_GET_PROP_IC || ins.op == OP_GET_ELEM || ins.op == OP_SET_ELEM || ins.op == OP_CALL {
+                  ins.op == OP_GET_PROP_IC || ins.op == OP_GET_ELEM || ins.op == OP_SET_ELEM || ins.op == OP_CALL || ins.op == OP_CALL_METHOD_IC {
             has_hot_ops = true
         }
         scan_i += 1
@@ -446,10 +502,16 @@ pub fn emit_x64_byte_code(
 
     let frame_rcount = (func.reg_count as i64) + 2
     let frame_stride_bytes = (frame_rcount * 16) as i32
+    let jump_targets = build_jit_jump_targets(code, osr_pcs)
+    defer jump_targets.destroy()
+    let mut known_int_mask: u64 = 0
 
     let mut pc: i64 = 0
     while pc < code_len {
         let _ = pc_offsets.set(pc, buf.len())
+        if jump_targets.iter_get(pc) != 0 {
+            known_int_mask = 0
+        }
         let ins = code.iter_get(pc)
         let op = ins.op
 
@@ -473,13 +535,16 @@ pub fn emit_x64_byte_code(
             emit_store_const_cell_x64(buf, ins.a, TAG_BOOL as i64, if ins.b != 0 { 1 } else { 0 })
         } else if op == OP_LOAD_INT {
             emit_store_const_cell_x64(buf, ins.a, TAG_INT as i64, ins.imm)
+            known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
         } else if op == OP_LOAD_CONST {
+            known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
             if ins.imm >= 0 && ins.imm < constants.len() {
                 let cv = constants.iter_get(ins.imm)
                 if cv.tag == TAG_INT || cv.tag == TAG_FLOAT || cv.tag == TAG_BOOL ||
                    cv.tag == TAG_NULL || cv.tag == TAG_UNDEFINED {
                     let hdr = (cv.tag as i64) | ((cv.aux as i64) << 32)
                     emit_store_const_cell_x64(buf, ins.a, hdr, cv.payload)
+                    if cv.tag == TAG_INT { known_int_mask = jit_mark_reg_int(known_int_mask, ins.a) }
                 } else if cv.tag == TAG_STRING {
                     let remapped = atom_remap.get(cv.atom_id() as i64) orelse cv.atom_id()
                     let hdr = (TAG_STRING as i64) | ((remapped as i64) << 32)
@@ -496,29 +561,51 @@ pub fn emit_x64_byte_code(
                 emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.b as i32) * 16 + 8)
                 emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16)
                 emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+                if jit_reg_is_int(known_int_mask, ins.b) {
+                    known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
+                } else {
+                    known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
+                }
             }
         } else if op == OP_INC_LOCAL_INT {
-            emit_guard_tag_x64(buf, lbl_fixups, ins.a, TAG_INT, pc)
-            emit_load_payload_rcx(buf, ins.a)
-            emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xc8)
-            emit_u8(buf, 0x48); emit_u8(buf, 0x81); emit_u8(buf, 0xc0)
-            emit_i32_le(buf, ins.imm as i32)
-            emit_guard_i32_rax(buf, lbl_fixups, pc)
-            if ins.b != 65535 {
+            if !jit_reg_is_int(known_int_mask, ins.a) {
+                emit_guard_tag_x64(buf, lbl_fixups, ins.a, TAG_INT, pc)
+            }
+            if ins.b == 65535 {
+                emit_load_payload_rax(buf, ins.a)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x81); emit_u8(buf, 0xc0)
+                emit_i32_le(buf, ins.imm as i32)
+                emit_guard_i32_rax(buf, lbl_fixups, pc)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x83)
+                emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+            } else {
+                emit_load_payload_rcx(buf, ins.a)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xc8)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x81); emit_u8(buf, 0xc0)
+                emit_i32_le(buf, ins.imm as i32)
+                emit_guard_i32_rax(buf, lbl_fixups, pc)
                 emit_u8(buf, 0x48); emit_u8(buf, 0xc7); emit_u8(buf, 0x83)
                 emit_i32_le(buf, (ins.b as i32) * 16); emit_i32_le(buf, TAG_INT as i32)
                 emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x8b)
                 emit_i32_le(buf, (ins.b as i32) * 16 + 8)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x83)
+                emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+                known_int_mask = jit_mark_reg_int(known_int_mask, ins.b)
             }
-            emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x83)
-            emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+            known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
         } else if op == OP_ADD_LOCAL_INT {
-            emit_cmp_tag_rbx(buf, ins.a, TAG_INT)
-            let jne_float1 = buf.len()
-            emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
-            emit_cmp_tag_rbx(buf, ins.b, TAG_INT)
-            let jne_float2 = buf.len()
-            emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
+            let mut jne_float1: i64 = -1
+            if !jit_reg_is_int(known_int_mask, ins.a) {
+                emit_cmp_tag_rbx(buf, ins.a, TAG_INT)
+                jne_float1 = buf.len()
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
+            }
+            let mut jne_float2: i64 = -1
+            if !jit_reg_is_int(known_int_mask, ins.b) {
+                emit_cmp_tag_rbx(buf, ins.b, TAG_INT)
+                jne_float2 = buf.len()
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
+            }
 
             emit_load_payload_rax(buf, ins.a)
             emit_u8(buf, 0x48); emit_u8(buf, 0x03); emit_u8(buf, 0x83)
@@ -533,8 +620,8 @@ pub fn emit_x64_byte_code(
             emit_u8(buf, 0xe9); emit_i32_le(buf, 0)
 
             let float_path_pos = buf.len()
-            patch_i32_le(buf, jne_float1 + 2, (float_path_pos - (jne_float1 + 6)) as i32)
-            patch_i32_le(buf, jne_float2 + 2, (float_path_pos - (jne_float2 + 6)) as i32)
+            if jne_float1 >= 0 { patch_i32_le(buf, jne_float1 + 2, (float_path_pos - (jne_float1 + 6)) as i32) }
+            if jne_float2 >= 0 { patch_i32_le(buf, jne_float2 + 2, (float_path_pos - (jne_float2 + 6)) as i32) }
             patch_i32_le(buf, jne_float3 + 2, (float_path_pos - (jne_float3 + 6)) as i32)
 
             emit_load_num_xmm_x64(buf, lbl_fixups, ins.a, 0, pc)
@@ -544,8 +631,12 @@ pub fn emit_x64_byte_code(
 
             let done_add_pos = buf.len()
             patch_i32_le(buf, jmp_done_add + 1, (done_add_pos - (jmp_done_add + 5)) as i32)
+            known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
         } else if op == OP_JMP_IF_FALSE_INT_IMM {
-            emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_INT, pc)
+            if !jit_reg_is_int(known_int_mask, ins.b) {
+                emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_INT, pc)
+            }
+            known_int_mask = jit_mark_reg_int(known_int_mask, ins.b)
             let rhs_i32 = ((ins.imm & 0xffffffff) as u32) as i32
             let target_pc = (ins.imm >> 32) & 0x7fffffff
             let true_pc = pc + (ins.flags as i64)
@@ -562,6 +653,7 @@ pub fn emit_x64_byte_code(
             emit_jcc_pc_x64(buf, pc_fixups, inv_cc, target_pc)
             if true_pc != pc + 1 {
                 emit_jmp_pc_x64(buf, pc_fixups, true_pc)
+                known_int_mask = 0
             }
         } else if op == OP_JMP_IF_FALSE_BIN {
             let bop = ins.a
@@ -1126,6 +1218,46 @@ pub fn emit_x64_byte_code(
             emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x4a); emit_u8(buf, 8)
             emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16)
             emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+        } else if op == OP_CALL_METHOD_IC {
+            let ic_rel = (ins.imm >> 32) & 0xffff
+            let ic_idx = ic_base + ic_rel
+            if ic_idx < 0 || ic_idx >= 1048576 {
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+            } else {
+                let packed: i64 = (ic_idx & 0xfffff) |
+                                  (((ins.a as i64) & 0xfff) << 20) |
+                                  (((ins.b as i64) & 0xfff) << 32) |
+                                  (((ins.c as i64) & 0xfff) << 44) |
+                                  (((ins.flags as i64) & 0xff) << 56)
+                // Guard `[r15 + 152] != 0`
+                emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x87); emit_i32_le(buf, 152)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc0)
+                emit_u8(buf, 0x75); emit_u8(buf, 10)
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+                if is_win64 {
+                    // mov rcx, r15; mov rdx, rbx; movabs r8, packed
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xf9)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xda)
+                    emit_u8(buf, 0x49); emit_u8(buf, 0xb8); emit_i64_le(buf, packed)
+                } else {
+                    // mov rdi, r15; mov rsi, rbx; movabs rdx, packed
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xff)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xde)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0xba); emit_i64_le(buf, packed)
+                }
+                // call rax
+                emit_u8(buf, 0xff); emit_u8(buf, 0xd0)
+                // test rax, rax; jg +10; side_exit
+                emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc0)
+                emit_u8(buf, 0x7f); emit_u8(buf, 10)
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+                // add r13, 1 (CNT_IC_HITS); sub r12, rax (CNT_FUEL); jl fuel_err
+                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xc5); emit_u8(buf, 0x01)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x29); emit_u8(buf, 0xc4)
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_i32_le(buf, 0)
+            }
         } else if op == OP_RETURN {
             emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x57); emit_u8(buf, 64)
             emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16)
@@ -1138,6 +1270,18 @@ pub fn emit_x64_byte_code(
             emit_i32_le(buf, 0)
         } else {
             emit_side_exit_x64(buf, lbl_fixups, pc)
+        }
+        if op != OP_NOP && op != OP_LOAD_INT && op != OP_LOAD_CONST && op != OP_MOVE &&
+           op != OP_INC_LOCAL_INT && op != OP_ADD_LOCAL_INT && op != OP_JMP_IF_FALSE_INT_IMM &&
+           op != OP_CHECK_TDZ && op != OP_CLOSE_UPVALS && op != OP_SET_PROP_IC && op != OP_SET_ELEM &&
+           op != OP_JUMP_IF_TRUE && op != OP_JUMP_IF_FALSE && op != OP_JUMP_IF_NULLISH && op != OP_JUMP_IF_NOT_UNDEF {
+            if op == OP_JUMP || op == OP_LOOP_BACKEDGE || op == OP_JMP_IF_FALSE_BIN || op == OP_RETURN {
+                known_int_mask = 0
+            } else if op == OP_BINARY && (ins.imm as u16) >= BIN_BIT_OR && (ins.imm as u16) <= BIN_SAR {
+                known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
+            } else {
+                known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
+            }
         }
         pc += 1
     }

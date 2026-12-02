@@ -423,7 +423,7 @@ impl LangSemantics for ColorlessRuleLang {
     }
 
     pub fn to_string_val(self, vm: RegisterVm, val: ScriptValue) -> Result[String, ScriptError] {
-        if val.is_string() { return Ok(vm.realm.atoms.resolve(val.atom_id())) }
+        if val.is_string() { return Ok(vm.realm.resolve_str(val)) }
         if val.is_int() { return Ok(fmt_i64(val.payload)) }
         if val.is_float() { return Ok(format_f64_js(val.as_f64())) }
         if val.is_bool() { return Ok(if val.payload != 0 { "true" } else { "false" }) }
@@ -440,13 +440,13 @@ impl LangSemantics for ColorlessRuleLang {
         if op == BIN_ADD && (lhs.is_string() || rhs.is_string()) {
             let ls = try self.to_string_val(vm, lhs)
             let rs = try self.to_string_val(vm, rhs)
-            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ls ++ rs)))
+            return Ok(vm.realm.alloc_str(ls ++ rs))
         }
         if op == BIN_EQ_STRICT || op == BIN_EQ_LOOSE {
-            return Ok(ScriptValue.from_bool(lhs.strict_eq(rhs)))
+            return Ok(ScriptValue.from_bool(vm.realm.strict_eq_val(lhs, rhs)))
         }
         if op == BIN_NE_STRICT || op == BIN_NE_LOOSE {
-            return Ok(ScriptValue.from_bool(!lhs.strict_eq(rhs)))
+            return Ok(ScriptValue.from_bool(!vm.realm.strict_eq_val(lhs, rhs)))
         }
         if lhs.is_number() && rhs.is_number() {
             let a = lhs.as_f64()
@@ -740,7 +740,7 @@ fn verify_colorless_auto_await_mode(reg: HostRegistry, tracker: Mutex[ParallelTr
     let compiled = try compile_ts_module("<workflow.rule>", colorless_src)
     let closed_before = read_closed_count(tracker)
     let res_val = try rt.eval_compiled(compiled)
-    let res_str = rt.realm.atoms.resolve(res_val.atom_id())
+    let res_str = rt.realm.resolve_str(res_val)
     // Math check:
     //   acct starts at 300, deposit(50) -> 350 (tx=1).
     //   icAcc: sum_{i=0..19} (350 + i) = 350*20 + 190 = 7190.

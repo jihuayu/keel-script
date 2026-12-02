@@ -164,12 +164,18 @@ impl JitTable {
             invoke_hook: jit_invoke_impl,
             destroy_hook: active_destroy_hook,
         })
+        let cbuf = __alloc_state(224)
+        let mut zi = 0
+        while zi < 28 {
+            unsafe { ptr_store[i64](cbuf, zi, 0) }
+            zi += 1
+        }
         return JitTable {
             hot_counts: HashMap[i64, i64].with_capacity(16),
             entries: HashMap[i64, JitCompiledEntry].with_capacity(16),
             allocated_pages: Vec[i64].with_capacity(16),
             hooks: hooks,
-            exec_ctx_buf: __alloc_state(112),
+            exec_ctx_buf: cbuf,
             ret_slot_buf: __alloc_state(16),
             compiled_in: true,
         }
@@ -288,6 +294,31 @@ pub fn jit_read_return_val(table: JitTable) -> ScriptValue {
     return sv
 }
 
+pub fn jit_set_method_ctx(
+    table: JitTable,
+    maps_ptr: i64,
+    rx_dfa_ptr: i64,
+    regexps_ptr: i64,
+    atoms_strs_ptr: i64,
+    eph_strs_ptr: i64,
+    shapes_epoch: i64,
+    method_ic_fn_addr: i64
+) -> void {
+    if !compile_enable_jit() || !table.compiled_in || table.exec_ctx_buf == 0 {
+        return
+    }
+    let buf = table.exec_ctx_buf
+    unsafe {
+        ptr_store[i64](buf, 13, maps_ptr)
+        ptr_store[i64](buf, 14, rx_dfa_ptr)
+        ptr_store[i64](buf, 15, regexps_ptr)
+        ptr_store[i64](buf, 16, atoms_strs_ptr)
+        ptr_store[i64](buf, 17, eph_strs_ptr)
+        ptr_store[i64](buf, 18, shapes_epoch)
+        ptr_store[i64](buf, 19, method_ic_fn_addr)
+    }
+}
+
 pub fn jit_prepare_batch_ctx(
     table: JitTable,
     code_addr: usize,
@@ -330,6 +361,18 @@ pub fn jit_call_prepared(
     unsafe { ptr_store[usize](fn_cast_scratch, 0, code_addr) }
     let jit_fn = unsafe { ptr_load[JitEntryFn](fn_cast_scratch, 0) }
     return unsafe { jit_fn(regs_ptr, counters_ptr, table.exec_ctx_buf, 0) }
+}
+
+pub fn jit_lookup_cached_addr(table: JitTable, mod_idx: u32, func_idx: u32) -> usize {
+    if !compile_enable_jit() || !table.compiled_in {
+        return 0
+    }
+    if let Some(existing) = table.entries.get(jit_func_key(mod_idx, func_idx)) {
+        if !existing.unjittable && existing.compiled {
+            return existing.code_addr
+        }
+    }
+    return 0
 }
 
 pub fn jit_compile_function(

@@ -16,6 +16,7 @@ import std.task.{SpawnErr, TaskMgr, TaskScope}
 
 extern "c" fn kovar_island_get_root(handle: *mut void) -> *mut void
 extern "c" fn kovar_island_release_frozen(handle: *mut void) -> void
+extern "c" fn keel_str_data(s_ptr: i64) -> i64
 
 pub const OBJ_EXTENSIBLE: u16 = 1
 pub const OBJ_SEALED: u16 = 2
@@ -167,6 +168,7 @@ pub struct ClosureCell {
     pub jit_code_addr: usize = 0,
     pub jit_rcount: i32 = 0,
     pub jit_pcount: i32 = 0,
+    pub alive: bool = true,
 }
 
 pub struct NativeFnCell {
@@ -193,9 +195,24 @@ pub struct PromiseReaction {
     pub resume_module: i64,
 }
 
+impl PromiseReaction {
+    @pure @no_alloc @no_suspend
+    pub fn empty() -> PromiseReaction {
+        return PromiseReaction {
+            on_fulfilled: ScriptValue.undefined(),
+            on_rejected: ScriptValue.undefined(),
+            child_promise: -1,
+            resume_susp_obj: -1,
+            resume_module: -1,
+        }
+    }
+}
+
 pub struct PromiseCell {
     pub state: u8,
+    pub has_first_rx: bool = false,
     pub result: ScriptValue,
+    pub first_rx: PromiseReaction,
     pub reactions: Vec[PromiseReaction],
 }
 
@@ -604,10 +621,17 @@ pub struct Realm {
     pub objects: Vec[HeapObject],
     pub free_objects: Vec[u32],
     pub closures: Vec[ClosureCell],
+    pub free_closures: Vec[u32],
     pub native_fns: Vec[NativeFnCell],
     pub upvalues: Vec[UpvalueCell],
     pub promises: Vec[PromiseCell],
+    pub free_promises: Vec[u32],
     pub suspended: Vec[SuspendedCell],
+    pub free_suspended: Vec[u32],
+    pub ephemeral_strs: Vec[String],
+    pub ephemeral_ascii: Vec[u8],
+    pub ephemeral_marks: Vec[u8],
+    pub free_ephemeral_strs: Vec[u32],
     pub maps: Vec[OrderedMapCell],
     pub buffers: Vec[ArrayBufferCell],
     pub views: Vec[TypedViewCell],
@@ -672,6 +696,11 @@ impl Realm {
         let _ = counters.set(CNT_ASYNC_CAPACITY, 128)
         let async_ptr_cell = Vec[i64].with_capacity(1)
         async_ptr_cell.push(0)
+        let scratch_mem = __alloc_state(48)
+        unsafe {
+            ptr_store[i64](scratch_mem, 0, 0)
+            ptr_store[i64](scratch_mem, 1, 0)
+        }
         return Realm {
             atoms: AtomTable.create(),
             shapes: ShapeTable.create(),
@@ -679,10 +708,17 @@ impl Realm {
             objects: Vec[HeapObject].with_capacity(288),
             free_objects: Vec[u32].with_capacity(16),
             closures: Vec[ClosureCell].with_capacity(16),
+            free_closures: Vec[u32].with_capacity(16),
             native_fns: Vec[NativeFnCell].with_capacity(256),
             upvalues: Vec[UpvalueCell].with_capacity(16),
             promises: Vec[PromiseCell].with_capacity(16),
+            free_promises: Vec[u32].with_capacity(16),
             suspended: Vec[SuspendedCell].with_capacity(8),
+            free_suspended: Vec[u32].with_capacity(8),
+            ephemeral_strs: Vec[String].with_capacity(32),
+            ephemeral_ascii: Vec[u8].with_capacity(32),
+            ephemeral_marks: Vec[u8].with_capacity(32),
+            free_ephemeral_strs: Vec[u32].with_capacity(16),
             maps: Vec[OrderedMapCell].with_capacity(8),
             buffers: Vec[ArrayBufferCell].with_capacity(8),
             views: Vec[TypedViewCell].with_capacity(8),
@@ -716,7 +752,7 @@ impl Realm {
             rx_cache: HashMap[i64, i32].with_capacity(8),
             rx_scratch: Vec[Vec[i64]].with_capacity(10),
             rx_dfa: Vec[Vec[i32]].with_capacity(8),
-            bit_scratch: __alloc_state(8),
+            bit_scratch: scratch_mem,
             arena: None,
         }
     }
@@ -796,6 +832,174 @@ impl Realm {
         return Ok(void)
     }
 
+    @no_suspend
+    pub fn empty_vec[T](self) -> Vec[T] {
+        return unsafe { ptr_load[Vec[T]](self.bit_scratch, 1) }
+    }
+
+    @no_suspend
+    pub fn vec_has_buf[T](self, v: Vec[T]) -> bool {
+        unsafe { ptr_store[Vec[T]](self.bit_scratch, 0, v) }
+        return unsafe { ptr_load[i64](self.bit_scratch, 0) != 0 }
+    }
+
+    // Pin `s` into `bit_scratch + 16` (24-byte `keel_str_t` slot) and return its contiguous UTF-8 byte pointer.
+        pub fn raw_str_bytes(self, s: String) -> i64 {
+        let slot = self.bit_scratch + 16
+        unsafe {
+            ptr_store[String](slot, 0, s)
+            return keel_str_data(slot)
+        }
+    }
+
+    pub fn alloc_str(self, s: String) -> ScriptValue {
+        let blen = unsafe { kovar_str_byte_len(s) }
+        if blen == 0 {
+            return ScriptValue.from_atom(ATOM_EMPTY)
+        }
+        if let Some(reused) = self.free_ephemeral_strs.pop() {
+            let idx = reused as i64
+            let _ = self.ephemeral_strs.set(idx, s)
+            let _ = self.ephemeral_ascii.set(idx, 0)
+            let _ = self.ephemeral_marks.set(idx, 0)
+            return ScriptValue.from_ephemeral_str(reused, blen)
+        }
+        let id = self.ephemeral_strs.len() as u32
+        self.ephemeral_strs.push(s)
+        self.ephemeral_ascii.push(0)
+        self.ephemeral_marks.push(0)
+        return ScriptValue.from_ephemeral_str(id, blen)
+    }
+
+    pub fn alloc_ascii_str(self, s: String) -> ScriptValue {
+        let blen = unsafe { kovar_str_byte_len(s) }
+        if blen == 0 {
+            return ScriptValue.from_atom(ATOM_EMPTY)
+        }
+        if let Some(reused) = self.free_ephemeral_strs.pop() {
+            let idx = reused as i64
+            let _ = self.ephemeral_strs.set(idx, s)
+            let _ = self.ephemeral_ascii.set(idx, 1)
+            let _ = self.ephemeral_marks.set(idx, 0)
+            return ScriptValue.from_ephemeral_str(reused, blen)
+        }
+        let id = self.ephemeral_strs.len() as u32
+        self.ephemeral_strs.push(s)
+        self.ephemeral_ascii.push(1)
+        self.ephemeral_marks.push(0)
+        return ScriptValue.from_ephemeral_str(id, blen)
+    }
+
+    pub fn resolve_str(self, val: ScriptValue) -> String {
+        if val.flags == 0 {
+            return self.atoms.resolve(val.aux)
+        }
+        return self.ephemeral_strs.get(val.aux as i64) orelse ""
+    }
+
+    pub fn is_str_ascii(self, val: ScriptValue) -> bool {
+        if val.flags == 0 {
+            return self.atoms.is_ascii(val.aux)
+        }
+        let idx = val.aux as i64
+        let st = self.ephemeral_ascii.get(idx) orelse 0
+        if st == 1 { return true }
+        if st == 2 { return false }
+        let asc = check_is_ascii(self.ephemeral_strs.get(idx) orelse "")
+        let _ = self.ephemeral_ascii.set(idx, if asc { 1 } else { 2 })
+        return asc
+    }
+
+    pub fn str_to_atom(self, val: ScriptValue) -> u32 {
+        if val.flags == 0 {
+            return val.aux
+        }
+        let idx = val.aux as i64
+        let s = self.ephemeral_strs.get(idx) orelse ""
+        if (self.ephemeral_ascii.get(idx) orelse 0) == 1 {
+            return self.atoms.intern_known_ascii(s)
+        }
+        return self.atoms.intern(s)
+    }
+
+    pub fn str_eq(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.flags == b.flags && a.aux == b.aux {
+            return true
+        }
+        if a.flags == 0 && b.flags == 0 {
+            return false
+        }
+        if a.flags != 0 && b.flags != 0 && a.payload != b.payload {
+            return false
+        }
+        let sa = self.resolve_str(a)
+        if a.flags == 0 && b.flags != 0 && unsafe { kovar_str_byte_len(sa) } != b.payload {
+            return false
+        }
+        let sb = self.resolve_str(b)
+        if b.flags == 0 && a.flags != 0 && unsafe { kovar_str_byte_len(sb) } != a.payload {
+            return false
+        }
+        return sa == sb
+    }
+
+    pub fn strict_eq_val(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.tag == TAG_STRING && b.tag == TAG_STRING {
+            return self.str_eq(a, b)
+        }
+        return a.strict_eq(b)
+    }
+
+    pub fn same_value_val(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.tag == TAG_STRING && b.tag == TAG_STRING {
+            return self.str_eq(a, b)
+        }
+        return a.same_value(b)
+    }
+
+    pub fn same_value_zero_val(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.tag == TAG_STRING && b.tag == TAG_STRING {
+            return self.str_eq(a, b)
+        }
+        return a.same_value_zero(b)
+    }
+
+    pub fn alloc_closure_cell(self, cell: ClosureCell) -> u32 {
+        if let Some(reused) = self.free_closures.pop() {
+            let old = self.closures.iter_get(reused as i64)
+            if self.vec_has_buf(old.upvals) {
+                let old_uv = old.upvals
+                old_uv.destroy()
+            }
+            if self.vec_has_buf(old.bound_args) {
+                let old_ba = old.bound_args
+                old_ba.destroy()
+            }
+            let _ = self.closures.set(reused as i64, cell)
+            return reused
+        }
+        let idx = self.closures.len() as u32
+        self.closures.push(cell)
+        return idx
+    }
+
+    pub fn ensure_obj_slots(self, obj_id: u32, mut obj: HeapObject, init_cap: i64) -> HeapObject {
+        if !self.vec_has_buf(obj.slots) {
+            obj.slots = Vec[ScriptValue].with_capacity(if init_cap > 0 { init_cap } else { 4 })
+            let _ = self.objects.set(obj_id as i64, obj)
+        }
+        return obj
+    }
+
+    pub fn ensure_obj_private(self, obj_id: u32, mut obj: HeapObject) -> HeapObject {
+        if !self.vec_has_buf(obj.private_keys) {
+            obj.private_keys = Vec[u32].with_capacity(2)
+            obj.private_vals = Vec[ScriptValue].with_capacity(2)
+            let _ = self.objects.set(obj_id as i64, obj)
+        }
+        return obj
+    }
+
     pub fn alloc_object_with_proto(self, proto_obj: i64, exotic_kind: u16, exotic_idx: u32) -> Result[u32, ScriptError] {
         let live = self.counter(CNT_LIVE_OBJECTS)
         let max_objs = self.counter(CNT_MAX_OBJECTS)
@@ -813,11 +1017,19 @@ impl Realm {
             old.shape_id = shape_id
             old.exotic_kind = exotic_kind
             old.exotic_idx = exotic_idx
-            old.slots.clear()
-            old.accessors.clear()
-            old.elements.clear()
-            old.private_keys.clear()
-            old.private_vals.clear()
+            if self.vec_has_buf(old.slots) { old.slots.clear() }
+            if self.vec_has_buf(old.accessors) { old.accessors.clear() }
+            if exotic_kind == EXOTIC_ARRAY {
+                if self.vec_has_buf(old.elements) {
+                    old.elements.clear()
+                } else {
+                    old.elements = Vec[ScriptValue].with_capacity(4)
+                }
+            } else if self.vec_has_buf(old.elements) {
+                old.elements.clear()
+            }
+            if self.vec_has_buf(old.private_keys) { old.private_keys.clear() }
+            if self.vec_has_buf(old.private_vals) { old.private_vals.clear() }
             let _ = self.objects.set(reused as i64, old)
             return Ok(reused)
         }
@@ -828,11 +1040,11 @@ impl Realm {
             shape_id: shape_id,
             exotic_kind: exotic_kind,
             exotic_idx: exotic_idx,
-            slots: Vec[ScriptValue].new(),
-            accessors: Vec[AccessorPair].new(),
-            elements: Vec[ScriptValue].new(),
-            private_keys: Vec[u32].new(),
-            private_vals: Vec[ScriptValue].new(),
+            slots: self.empty_vec[ScriptValue](),
+            accessors: self.empty_vec[AccessorPair](),
+            elements: if exotic_kind == EXOTIC_ARRAY { Vec[ScriptValue].with_capacity(4) } else { self.empty_vec[ScriptValue]() },
+            private_keys: self.empty_vec[u32](),
+            private_vals: self.empty_vec[ScriptValue](),
         }
         let id = self.objects.len() as u32
         self.objects.push(obj)
@@ -844,9 +1056,16 @@ impl Realm {
     }
 
     pub fn alloc_ordinary_with_cap(self, slot_cap: i64) -> Result[u32, ScriptError] {
+        if slot_cap <= 0 {
+            return self.alloc_ordinary()
+        }
         let id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
-        if slot_cap > 0 {
-            self.objects.iter_get(id as i64).slots.reserve(slot_cap)
+        let mut obj = self.objects.iter_get(id as i64)
+        if self.vec_has_buf(obj.slots) {
+            obj.slots.reserve(slot_cap)
+        } else {
+            obj.slots = Vec[ScriptValue].with_capacity(slot_cap)
+            let _ = self.objects.set(id as i64, obj)
         }
         return Ok(id)
     }
@@ -866,16 +1085,24 @@ impl Realm {
             old.shape_id = shape_id
             old.exotic_kind = EXOTIC_ORDINARY
             old.exotic_idx = 0
-            old.slots.clear()
-            if slot_cap > 0 { old.slots.reserve(slot_cap) }
-            old.accessors.clear()
-            old.elements.clear()
-            old.private_keys.clear()
-            old.private_vals.clear()
+            if slot_cap > 0 {
+                if self.vec_has_buf(old.slots) {
+                    old.slots.clear()
+                    old.slots.reserve(slot_cap)
+                } else {
+                    old.slots = Vec[ScriptValue].with_capacity(slot_cap)
+                }
+            } else if self.vec_has_buf(old.slots) {
+                old.slots.clear()
+            }
+            if self.vec_has_buf(old.accessors) { old.accessors.clear() }
+            if self.vec_has_buf(old.elements) { old.elements.clear() }
+            if self.vec_has_buf(old.private_keys) { old.private_keys.clear() }
+            if self.vec_has_buf(old.private_vals) { old.private_vals.clear() }
             let _ = self.objects.set(reused as i64, old)
             return Ok(reused)
         }
-        let slots = if slot_cap > 0 { Vec[ScriptValue].with_capacity(slot_cap) } else { Vec[ScriptValue].new() }
+        let slots = if slot_cap > 0 { Vec[ScriptValue].with_capacity(slot_cap) } else { self.empty_vec[ScriptValue]() }
         let obj = HeapObject {
             alive: 1,
             gc_mark: 0,
@@ -884,10 +1111,10 @@ impl Realm {
             exotic_kind: EXOTIC_ORDINARY,
             exotic_idx: 0,
             slots: slots,
-            accessors: Vec[AccessorPair].new(),
-            elements: Vec[ScriptValue].new(),
-            private_keys: Vec[u32].new(),
-            private_vals: Vec[ScriptValue].new(),
+            accessors: self.empty_vec[AccessorPair](),
+            elements: self.empty_vec[ScriptValue](),
+            private_keys: self.empty_vec[u32](),
+            private_vals: self.empty_vec[ScriptValue](),
         }
         let id = self.objects.len() as u32
         self.objects.push(obj)
@@ -895,10 +1122,52 @@ impl Realm {
     }
 
     pub fn alloc_array(self, cap: i64) -> Result[u32, ScriptError] {
-        let id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ARRAY), EXOTIC_ARRAY, 0)
-        if cap > 0 {
-            self.objects.iter_get(id as i64).elements.reserve(cap)
+        let live = self.counter(CNT_LIVE_OBJECTS)
+        let max_objs = self.counter(CNT_MAX_OBJECTS)
+        if max_objs > 0 && live >= max_objs {
+            return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm object quota exceeded"))
         }
+        let proto_obj = self.counter(CNT_PROTO_ARRAY)
+        self.mark_prototype_obj(proto_obj)
+        let shape_id = self.shapes.new_root(proto_obj)
+        self.set_counter(CNT_LIVE_OBJECTS, live + 1)
+        let init_cap = if cap > 0 { cap } else { 4 }
+        if let Some(reused) = self.free_objects.pop() {
+            let mut old = self.objects.iter_get(reused as i64)
+            old.alive = 1
+            old.gc_mark = 0
+            old.flags = OBJ_EXTENSIBLE
+            old.shape_id = shape_id
+            old.exotic_kind = EXOTIC_ARRAY
+            old.exotic_idx = 0
+            if self.vec_has_buf(old.slots) { old.slots.clear() }
+            if self.vec_has_buf(old.accessors) { old.accessors.clear() }
+            if self.vec_has_buf(old.elements) {
+                old.elements.clear()
+                if cap > 0 { old.elements.reserve(cap) }
+            } else {
+                old.elements = Vec[ScriptValue].with_capacity(init_cap)
+            }
+            if self.vec_has_buf(old.private_keys) { old.private_keys.clear() }
+            if self.vec_has_buf(old.private_vals) { old.private_vals.clear() }
+            let _ = self.objects.set(reused as i64, old)
+            return Ok(reused)
+        }
+        let obj = HeapObject {
+            alive: 1,
+            gc_mark: 0,
+            flags: OBJ_EXTENSIBLE,
+            shape_id: shape_id,
+            exotic_kind: EXOTIC_ARRAY,
+            exotic_idx: 0,
+            slots: self.empty_vec[ScriptValue](),
+            accessors: self.empty_vec[AccessorPair](),
+            elements: Vec[ScriptValue].with_capacity(init_cap),
+            private_keys: self.empty_vec[u32](),
+            private_vals: self.empty_vec[ScriptValue](),
+        }
+        let id = self.objects.len() as u32
+        self.objects.push(obj)
         return Ok(id)
     }
 
@@ -916,6 +1185,7 @@ impl Realm {
         let proto_obj = self.counters.iter_get(CNT_PROTO_FUNCTION)
         let shape_id = self.shapes.new_root(proto_obj)
         self.counters.set(CNT_LIVE_OBJECTS, self.counters.iter_get(CNT_LIVE_OBJECTS) + 1)
+        let empty_sv = self.empty_vec[ScriptValue]()
         let obj = HeapObject {
             alive: 1,
             gc_mark: 0,
@@ -923,11 +1193,11 @@ impl Realm {
             shape_id: shape_id,
             exotic_kind: EXOTIC_NATIVE_FN,
             exotic_idx: fn_idx,
-            slots: Vec[ScriptValue].new(),
-            accessors: Vec[AccessorPair].new(),
-            elements: Vec[ScriptValue].new(),
-            private_keys: Vec[u32].new(),
-            private_vals: Vec[ScriptValue].new(),
+            slots: empty_sv,
+            accessors: self.empty_vec[AccessorPair](),
+            elements: empty_sv,
+            private_keys: self.empty_vec[u32](),
+            private_vals: empty_sv,
         }
         let id = self.objects.len() as u32
         self.objects.push(obj)
@@ -956,10 +1226,18 @@ impl Realm {
     pub fn define_intrinsic_prop(self, obj_id: u32, key: u32, val: ScriptValue, attrs: u8) -> Result[void, ScriptError] {
         let mut obj = self.objects.iter_get(obj_id as i64)
         let mut sh = self.shapes.shapes.iter_get(obj.shape_id as i64)
+        let mut changed = false
         if sh.props.len() == 0 {
             let next_id = self.shapes.alloc_unique_shape(obj.shape_id, 8)
             obj.shape_id = next_id
             sh = self.shapes.shapes.iter_get(next_id as i64)
+            changed = true
+        }
+        if !self.vec_has_buf(obj.slots) {
+            obj.slots = Vec[ScriptValue].with_capacity(8)
+            changed = true
+        }
+        if changed {
             let _ = self.objects.set(obj_id as i64, obj)
         }
         let slot = sh.props.len() as u32
@@ -1039,6 +1317,9 @@ impl Realm {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot add property to non-extensible object"))
         }
         let next_shape = self.shapes.transition_add(obj.shape_id, key, attrs)
+        if !self.vec_has_buf(obj.slots) {
+            obj.slots = Vec[ScriptValue].with_capacity(4)
+        }
         obj.slots.push(val)
         obj.shape_id = next_shape
         self.update_object(obj_id, obj)
@@ -1066,9 +1347,15 @@ impl Realm {
             PROP_ACCESSOR | PROP_ENUMERABLE | PROP_CONFIGURABLE)
     }
 
-    fn add_accessor(self, obj_id: u32, obj: HeapObject, key: u32, pair: AccessorPair, attrs: u8) -> Result[void, ScriptError] {
-        try self.define_own_prop(obj_id, key, ScriptValue.from_i64(obj.accessors.len()), attrs)
-        obj.accessors.push(pair)
+    fn add_accessor(self, obj_id: u32, _obj: HeapObject, key: u32, pair: AccessorPair, attrs: u8) -> Result[void, ScriptError] {
+        let mut cur = self.objects.iter_get(obj_id as i64)
+        if !self.vec_has_buf(cur.accessors) {
+            cur.accessors = Vec[AccessorPair].with_capacity(2)
+            self.update_object(obj_id, cur)
+        }
+        let acc_len = cur.accessors.len()
+        try self.define_own_prop(obj_id, key, ScriptValue.from_i64(acc_len), attrs)
+        cur.accessors.push(pair)
         return Ok(void)
     }
 
@@ -1110,7 +1397,7 @@ impl Realm {
             if was_accessor { pair = obj.accessors.iter_get(old_value.payload) }
             let getter = desc.getter orelse pair.getter
             let setter = desc.setter orelse pair.setter
-            if locked && (!pair.getter.same_value(getter) || !pair.setter.same_value(setter)) {
+            if locked && (!self.same_value_val(pair.getter, getter) || !self.same_value_val(pair.setter, setter)) {
                 return Err(invalid)
             }
             pair = AccessorPair { getter: getter, setter: setter }
@@ -1124,7 +1411,7 @@ impl Realm {
 
         let value = desc.value orelse (if was_accessor { ScriptValue.undefined() } else { old_value })
         if locked && (old_attrs & PROP_WRITABLE) == 0 &&
-            ((attrs & PROP_WRITABLE) != 0 || !value.same_value(old_value)) {
+            ((attrs & PROP_WRITABLE) != 0 || !self.same_value_val(value, old_value)) {
             return Err(invalid)
         }
         return self.define_own_prop(obj_id, key, value, attrs)
@@ -1598,6 +1885,11 @@ impl Realm {
                     worklist.push(oid)
                 }
             }
+        } else if val.tag == TAG_STRING && val.flags != 0 {
+            let sid = val.aux as i64
+            if sid >= 0 && sid < self.ephemeral_marks.len() {
+                let _ = self.ephemeral_marks.set(sid, 1)
+            }
         }
     }
 
@@ -1813,16 +2105,62 @@ impl Realm {
                 } else {
                     if obj.exotic_kind == EXOTIC_HOST_OBJECT {
                         self.finalize_host_object_cell(obj.exotic_idx)
+                    } else if obj.exotic_kind == EXOTIC_CLOSURE {
+                        let cidx = obj.exotic_idx as i64
+                        let mut cl = self.closures.iter_get(cidx)
+                        if cl.alive {
+                            cl.alive = false
+                            if self.vec_has_buf(cl.upvals) { cl.upvals.clear() }
+                            if self.vec_has_buf(cl.bound_args) { cl.bound_args.clear() }
+                            let _ = self.closures.set(cidx, cl)
+                            self.free_closures.push(obj.exotic_idx)
+                        }
+                    } else if obj.exotic_kind == EXOTIC_PROMISE {
+                        let pidx = obj.exotic_idx as i64
+                        let mut pr = self.promises.iter_get(pidx)
+                        pr.has_first_rx = false
+                        pr.result = ScriptValue.undefined()
+                        if self.vec_has_buf(pr.reactions) { pr.reactions.clear() }
+                        let _ = self.promises.set(pidx, pr)
+                        self.free_promises.push(obj.exotic_idx)
+                    } else if obj.exotic_kind == EXOTIC_SUSPENDED {
+                        let sidx = obj.exotic_idx as i64
+                        let mut sp = self.suspended.iter_get(sidx)
+                        sp.status = SUSP_DONE
+                        sp.this_val = ScriptValue.undefined()
+                        sp.dispose_work = None
+                        sp.async_promise_obj = -1
+                        if self.vec_has_buf(sp.regs) { sp.regs.clear() }
+                        if self.vec_has_buf(sp.upvals) { sp.upvals.clear() }
+                        if self.vec_has_buf(sp.try_stack) { sp.try_stack.clear() }
+                        if self.vec_has_buf(sp.dispose_stack) { sp.dispose_stack.clear() }
+                        let _ = self.suspended.set(sidx, sp)
+                        self.free_suspended.push(obj.exotic_idx)
                     }
-                    obj.slots.clear()
-                    obj.accessors.clear()
-                    obj.elements.clear()
-                    obj.private_keys.clear()
-                    obj.private_vals.clear()
+                    if self.vec_has_buf(obj.slots) { obj.slots.clear() }
+                    if self.vec_has_buf(obj.accessors) { obj.accessors.clear() }
+                    if self.vec_has_buf(obj.elements) { obj.elements.clear() }
+                    if self.vec_has_buf(obj.private_keys) { obj.private_keys.clear() }
+                    if self.vec_has_buf(obj.private_vals) { obj.private_vals.clear() }
                     obj.alive = 0
                     let _ = self.objects.set(i, obj)
                     self.free_objects.push(i as u32)
                     reclaimed += 1
+                }
+            }
+            i += 1
+        }
+        // Sweep unmarked ephemeral strings back into `free_ephemeral_strs`.
+        i = 0
+        while i < self.ephemeral_strs.len() {
+            let asc_state = self.ephemeral_ascii.iter_get(i)
+            if asc_state != 3 {
+                if self.ephemeral_marks.iter_get(i) != 0 {
+                    let _ = self.ephemeral_marks.set(i, 0)
+                } else {
+                    let _ = self.ephemeral_strs.set(i, "")
+                    let _ = self.ephemeral_ascii.set(i, 3)
+                    self.free_ephemeral_strs.push(i as u32)
                 }
             }
             i += 1
@@ -1898,6 +2236,17 @@ impl Realm {
         } else if obj.exotic_kind == EXOTIC_PROMISE {
             let pr = self.promises.iter_get(eidx)
             self.push_mark_val(work, pr.result)
+            if pr.has_first_rx {
+                let rx0 = pr.first_rx
+                self.push_mark_val(work, rx0.on_fulfilled)
+                self.push_mark_val(work, rx0.on_rejected)
+                if rx0.child_promise >= 0 {
+                    self.push_mark_val(work, ScriptValue.from_object(rx0.child_promise as u32))
+                }
+                if rx0.resume_susp_obj >= 0 {
+                    self.push_mark_val(work, ScriptValue.from_object(rx0.resume_susp_obj as u32))
+                }
+            }
             let mut ri = 0
             while ri < pr.reactions.len() {
                 let rx = pr.reactions.iter_get(ri)
@@ -2016,10 +2365,17 @@ impl Realm {
         let objects = self.objects
         let free_objects = self.free_objects
         let closures = self.closures
+        let free_closures = self.free_closures
         let native_fns = self.native_fns
         let upvalues = self.upvalues
         let promises = self.promises
+        let free_promises = self.free_promises
         let suspended = self.suspended
+        let free_suspended = self.free_suspended
+        let ephemeral_strs = self.ephemeral_strs
+        let ephemeral_ascii = self.ephemeral_ascii
+        let ephemeral_marks = self.ephemeral_marks
+        let free_ephemeral_strs = self.free_ephemeral_strs
         let maps = self.maps
         let buffers = self.buffers
         let views = self.views
@@ -2085,6 +2441,7 @@ impl Realm {
             i += 1
         }
         closures.destroy()
+        free_closures.destroy()
         native_fns.destroy()
         upvalues.destroy()
         i = 0
@@ -2094,6 +2451,7 @@ impl Realm {
             i += 1
         }
         promises.destroy()
+        free_promises.destroy()
         i = 0
         while i < suspended.len() {
             let sp = suspended.iter_get(i)
@@ -2108,6 +2466,11 @@ impl Realm {
             i += 1
         }
         suspended.destroy()
+        free_suspended.destroy()
+        ephemeral_strs.destroy()
+        ephemeral_ascii.destroy()
+        ephemeral_marks.destroy()
+        free_ephemeral_strs.destroy()
         i = 0
         while i < maps.len() {
             let cell = maps.iter_get(i)

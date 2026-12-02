@@ -168,7 +168,7 @@ impl FromScript for String {
         if !val.is_string() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected string argument"))
         }
-        return Ok("" ++ vm.realm.atoms.resolve(val.atom_id()))
+        return Ok("" ++ vm.realm.resolve_str(val))
     }
     pub fn ts_input_type() -> String { return "string" }
 }
@@ -177,7 +177,7 @@ impl IntoScript for String {
     pub fn into_script(vm: RegisterVm, val: String) -> Result[ScriptValue, ScriptError] {
         let n = unsafe { kovar_str_byte_len(val) }
         try vm.realm.reserve_arena_bytes(n)
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("" ++ val)))
+        return Ok(vm.realm.alloc_str("" ++ val))
     }
     pub fn ts_return_type() -> String { return "string" }
 }
@@ -2104,7 +2104,7 @@ impl PolyglotRuntime {
                 if !spec_v.is_string() {
                     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "module specifier must be a string"))
                 }
-                let spec = vm.realm.atoms.resolve(spec_v.atom_id())
+                let spec = vm.realm.resolve_str(spec_v)
                 if let Some(ns) = resolve_host_module_namespace(vm.realm, spec) {
                     return Ok(ns)
                 }

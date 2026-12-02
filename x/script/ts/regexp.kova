@@ -1308,17 +1308,19 @@ pub fn exec_regexp_dfa_test_only(
         return Err(ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
     }
     let _ = vm.realm.counters.set(0, cur_f)
-    let accept_end = dfa.iter_get(1)
-    let accept_any = dfa.iter_get(2)
+    let dptr = vec_raw_data_ptr(dfa, vm.realm.bit_scratch)
+    let tptr = vm.realm.raw_str_bytes(text)
+    let accept_end = unsafe { ptr_load[i32](dptr, 1) }
+    let accept_any = unsafe { ptr_load[i32](dptr, 2) }
     let mut st: i32 = 0
     let mut i: i64 = 0
     if accept_any == 0 {
         while i < len {
-            let b = unsafe { kovar_str_byte_at(text, i) }
+            let b = unsafe { ptr_load[u8](tptr, i) } as i64
             if b >= 128 {
                 return Ok(None)
             }
-            st = dfa.iter_get(3 + ((st as i64) << 7) + b)
+            st = unsafe { ptr_load[i32](dptr, 3 + ((st as i64) << 7) + b) }
             if st < 0 {
                 return Ok(Some(false))
             }
@@ -1330,11 +1332,11 @@ pub fn exec_regexp_dfa_test_only(
         if (accept_any & ((1 as i32) << st)) != 0 {
             return Ok(Some(true))
         }
-        let b = unsafe { kovar_str_byte_at(text, i) }
+        let b = unsafe { ptr_load[u8](tptr, i) } as i64
         if b >= 128 {
             return Ok(None)
         }
-        st = dfa.iter_get(3 + ((st as i64) << 7) + b)
+        st = unsafe { ptr_load[i32](dptr, 3 + ((st as i64) << 7) + b) }
         if st < 0 {
             return Ok(Some(false))
         }

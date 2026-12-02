@@ -35,7 +35,7 @@ import x.script.{
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
     ClosureCell, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
-    is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
+    check_is_ascii, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, push_utf16_prefix,
     symbol_to_prop_key, utf16_code_unit_at, utf16_is_well_formed, utf16_len,
     utf16_prefix_byte_len, utf16_slice, utf16_to_well_formed,
 }
@@ -160,7 +160,7 @@ pub fn js_to_number(vm: RegisterVm, val: ScriptValue) -> Result[f64, ScriptError
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot convert a BigInt value to a number"))
     }
     if val.is_string() {
-        let s = trim(vm.realm.atoms.resolve(val.atom_id()))
+        let s = trim(vm.realm.resolve_str(val))
         if s == "" { return Ok(0.0) }
         if s == "Infinity" || s == "+Infinity" { return Ok(1.0 / 0.0) }
         if s == "-Infinity" { return Ok(-1.0 / 0.0) }
@@ -203,7 +203,8 @@ impl LangSemantics for TsSemantics {
             return d != 0.0 && !is_nan(d)
         }
         if val.tag == TAG_STRING {
-            return val.atom_id() != ATOM_EMPTY && realm.atoms.resolve(val.atom_id()) != ""
+            if val.flags != 0 { return val.payload != 0 }
+            return val.aux != ATOM_EMPTY && realm.atoms.resolve(val.aux) != ""
         }
         return true
     }
@@ -222,7 +223,7 @@ impl LangSemantics for TsSemantics {
 
     pub fn to_string_val(self, vm: RegisterVm, val: ScriptValue) -> Result[String, ScriptError] {
         if val.tag == TAG_STRING {
-            return Ok(vm.realm.atoms.resolve(val.atom_id()))
+            return Ok(vm.realm.resolve_str(val))
         }
         if val.tag == TAG_UNDEFINED { return Ok("undefined") }
         if val.tag == TAG_NULL { return Ok("null") }
@@ -255,7 +256,7 @@ impl LangSemantics for TsSemantics {
             return Ok(symbol_to_prop_key(val.aux))
         }
         if val.is_string() {
-            return Ok(val.atom_id())
+            return Ok(vm.realm.str_to_atom(val))
         }
         let s = try self.to_string_val(vm, val)
         return Ok(vm.realm.atoms.intern(s))
@@ -295,8 +296,8 @@ impl LangSemantics for TsSemantics {
     }
 
     pub fn binary_op(self, vm: RegisterVm, op: u16, lhs: ScriptValue, rhs: ScriptValue) -> Result[ScriptValue, ScriptError] {
-        if op == BIN_EQ_STRICT { return Ok(ScriptValue.from_bool(lhs.strict_eq(rhs))) }
-        if op == BIN_NE_STRICT { return Ok(ScriptValue.from_bool(!lhs.strict_eq(rhs))) }
+        if op == BIN_EQ_STRICT { return Ok(ScriptValue.from_bool(vm.realm.strict_eq_val(lhs, rhs))) }
+        if op == BIN_NE_STRICT { return Ok(ScriptValue.from_bool(!vm.realm.strict_eq_val(lhs, rhs))) }
         if op == BIN_EQ_LOOSE { return Ok(ScriptValue.from_bool(try loose_eq(vm, lhs, rhs))) }
         if op == BIN_NE_LOOSE { return Ok(ScriptValue.from_bool(!(try loose_eq(vm, lhs, rhs)))) }
 
@@ -321,7 +322,7 @@ impl LangSemantics for TsSemantics {
                 let result_bytes = unsafe { kovar_str_byte_len(ls) + kovar_str_byte_len(rs) }
                 try vm.realm.reserve_arena_bytes(result_bytes)
                 try vm.realm.consume_fuel(1 + result_bytes / 4096)
-                return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ls ++ rs)))
+                return Ok(vm.realm.alloc_str(ls ++ rs))
             }
             if lp.is_bigint() && rp.is_bigint() {
                 return Ok(ScriptValue.from_bigint(lp.payload + rp.payload))
@@ -335,8 +336,8 @@ impl LangSemantics for TsSemantics {
             let lp = if lhs.is_object() { try js_to_primitive(vm, lhs, false) } else { lhs }
             let rp = if rhs.is_object() { try js_to_primitive(vm, rhs, false) } else { rhs }
             if lp.is_string() && rp.is_string() {
-                let ls = vm.realm.atoms.resolve(lp.atom_id())
-                let rs = vm.realm.atoms.resolve(rp.atom_id())
+                let ls = vm.realm.resolve_str(lp)
+                let rs = vm.realm.resolve_str(rp)
                 let cmp = compare_strings_lex(ls, rs)
                 let res = if op == BIN_LT { cmp < 0 }
                           else if op == BIN_LE { cmp <= 0 }
@@ -430,8 +431,11 @@ impl LangSemantics for TsSemantics {
         // Primitive auto-boxing (`"abc".length`, `"abc".slice`, `(10).toString`, `true.toString`)
         if !recv.is_object() {
             if recv.is_string() && key == ATOM_LENGTH {
-                let s = vm.realm.atoms.resolve(recv.atom_id())
-                let ulen = utf16_len(s, vm.realm.atoms.is_ascii(recv.atom_id()))
+                if recv.flags != 0 && vm.realm.is_str_ascii(recv) {
+                    return Ok(ScriptValue.from_i64(recv.payload))
+                }
+                let s = vm.realm.resolve_str(recv)
+                let ulen = utf16_len(s, vm.realm.is_str_ascii(recv))
                 return Ok(ScriptValue.from_i64(ulen))
             }
             let proto_slot = if recv.is_string() { CNT_PROTO_STRING }
@@ -659,12 +663,12 @@ impl LangSemantics for TsSemantics {
                     return Ok(typed_array_read(vm, recv.obj_id(), i))
                 }
             } else if recv.is_string() {
-                let s = vm.realm.atoms.resolve(recv.atom_id())
-                let asc = vm.realm.atoms.is_ascii(recv.atom_id())
-                let ulen = utf16_len(s, asc)
+                let s = vm.realm.resolve_str(recv)
+                let asc = vm.realm.is_str_ascii(recv)
+                let ulen = if recv.flags != 0 && asc { recv.payload } else { utf16_len(s, asc) }
                 if i < ulen {
                     let ch = utf16_slice(s, asc, i, i + 1)
-                    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ch)))
+                    return Ok(vm.realm.alloc_str(ch))
                 }
                 return Ok(ScriptValue.undefined())
             }
@@ -749,7 +753,7 @@ impl LangSemantics for TsSemantics {
             return alloc_iterator_obj(vm, IteratorCell {
                 kind: ITER_STRING_CHARS, done: false, index: 0, step_count: 0, limit: 0,
                 target: iterable, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
-                sources: Vec[ScriptValue].new(),
+                sources: vm.realm.empty_vec[ScriptValue](),
             })
         }
         if !iterable.is_object() {
@@ -780,7 +784,7 @@ impl LangSemantics for TsSemantics {
             return alloc_iterator_obj(vm, IteratorCell {
                 kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
                 target: iterable, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
-                sources: Vec[ScriptValue].new(),
+                sources: vm.realm.empty_vec[ScriptValue](),
             })
         }
         if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
@@ -796,7 +800,7 @@ impl LangSemantics for TsSemantics {
             return alloc_iterator_obj(vm, IteratorCell {
                 kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
                 target: ScriptValue.from_object(arr_id), fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(),
-                sources: Vec[ScriptValue].new(),
+                sources: vm.realm.empty_vec[ScriptValue](),
             })
         }
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Object is not iterable"))
@@ -982,12 +986,12 @@ impl LangSemantics for TsSemantics {
             let a0 = if argc >= 1 { vm.reg_stack.iter_get(arg_base) } else { ScriptValue.undefined() }
             if builtin_id == BI_MAP_GET {
                 if mc.is_weak && !a0.is_object() && !a0.is_symbol() { return Some(Ok(ScriptValue.undefined())) }
-                let idx = map_find_index(mc, a0)
+                let idx = map_find_index_vm(vm, mc, a0)
                 return Some(Ok(if idx >= 0 { mc.entries.iter_get(idx).val } else { ScriptValue.undefined() }))
             }
             if builtin_id == BI_MAP_HAS || builtin_id == BI_SET_HAS {
                 if mc.is_weak && !a0.is_object() && !a0.is_symbol() { return Some(Ok(ScriptValue.from_bool(false))) }
-                return Some(Ok(ScriptValue.from_bool(map_find_index(mc, a0) >= 0)))
+                return Some(Ok(ScriptValue.from_bool(map_find_index_vm(vm, mc, a0) >= 0)))
             }
             if builtin_id == BI_MAP_SET {
                 let a1 = if argc >= 2 { vm.reg_stack.iter_get(arg_base + 1) } else { ScriptValue.undefined() }
@@ -1099,7 +1103,7 @@ impl LangSemantics for TsSemantics {
         if builtin_id == BI_JSON_PARSE && argc == 1 {
             let a0 = vm.reg_stack.iter_get(arg_base)
             if a0.is_string() {
-                return Some(exec_json_parse(vm, vm.realm.atoms.resolve(a0.atom_id()), ScriptValue.undefined()))
+                return Some(exec_json_parse(vm, vm.realm.resolve_str(a0), ScriptValue.undefined()))
             }
         }
         if builtin_id == BI_JSON_STRINGIFY && argc == 1 {
@@ -1185,12 +1189,12 @@ impl LangSemantics for TsSemantics {
                 let bargs = orig.bound_args.clone()
                 let mut i = 1
                 while i < args.len() { bargs.push(args.iter_get(i)); i += 1 }
-                let cidx = vm.realm.closures.len() as u32
-                vm.realm.closures.push(ClosureCell {
+                let cidx = vm.realm.alloc_closure_cell(ClosureCell {
                     mod_idx: orig.mod_idx, func_idx: orig.func_idx, upvals: orig.upvals.clone(),
                     has_bound_this: true,
                     bound_this: if orig.has_bound_this { orig.bound_this } else { bthis },
                     bound_args: bargs, home_obj: orig.home_obj, super_ctor: orig.super_ctor,
+                    alive: true,
                 })
                 let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_FUNCTION), EXOTIC_CLOSURE, cidx)
                 return Ok(ScriptValue.from_object(oid))
@@ -1283,7 +1287,7 @@ impl LangSemantics for TsSemantics {
             if !arg_at(args, 0).is_string() {
                 return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "RegExp.escape requires a string argument"))
             }
-            return Ok(exec_regexp_escape(vm, vm.realm.atoms.resolve(arg_at(args, 0).atom_id())))
+            return Ok(exec_regexp_escape(vm, vm.realm.resolve_str(arg_at(args, 0))))
         }
         if builtin_id == BI_REGEXP_TEST || builtin_id == BI_REGEXP_EXEC {
             return exec_regexp_builtin(self, vm, builtin_id, this_val, args)
@@ -1343,7 +1347,7 @@ fn compare_strings_lex(a: String, b: String) -> i64 {
 
 fn loose_eq(vm: RegisterVm, a: ScriptValue, b: ScriptValue) -> Result[bool, ScriptError] {
     if a.tag == b.tag || (a.is_number() && b.is_number()) {
-        return Ok(a.strict_eq(b))
+        return Ok(vm.realm.strict_eq_val(a, b))
     }
     if a.is_nullish() && b.is_nullish() {
         return Ok(true)
@@ -1543,8 +1547,9 @@ fn has_own_property(vm: RegisterVm, value: ScriptValue, key: u32) -> bool {
     if !is_symbol_prop_key(key) {
         let index = parse_array_index(vm.realm.atoms.resolve(key))
         if value.is_string() {
-            let atom = value.atom_id()
-            return key == ATOM_LENGTH || (index >= 0 && index < utf16_len(vm.realm.atoms.resolve(atom), vm.realm.atoms.is_ascii(atom)))
+            let asc = vm.realm.is_str_ascii(value)
+            let ulen = if value.flags != 0 && asc { value.payload } else { utf16_len(vm.realm.resolve_str(value), asc) }
+            return key == ATOM_LENGTH || (index >= 0 && index < ulen)
         }
         if value.is_object() {
             let obj = vm.realm.objects.iter_get(value.obj_id() as i64)
@@ -1563,8 +1568,8 @@ fn has_own_property(vm: RegisterVm, value: ScriptValue, key: u32) -> bool {
 
 fn indexed_property_count(vm: RegisterVm, val: ScriptValue) -> i64 {
     if val.is_string() {
-        let atom = val.atom_id()
-        return utf16_len(vm.realm.atoms.resolve(atom), vm.realm.atoms.is_ascii(atom))
+        let asc = vm.realm.is_str_ascii(val)
+        return if val.flags != 0 && asc { val.payload } else { utf16_len(vm.realm.resolve_str(val), asc) }
     }
     if val.is_object() {
         let obj = vm.realm.objects.iter_get(val.obj_id() as i64)
@@ -1625,7 +1630,7 @@ fn dispatch_object_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         return Ok(ScriptValue.from_object(try vm.realm.alloc_ordinary()))
     }
     if bid == BI_OBJECT_IS {
-        return Ok(ScriptValue.from_bool(a0.same_value(arg_at(args, 1))))
+        return Ok(ScriptValue.from_bool(vm.realm.same_value_val(a0, arg_at(args, 1))))
     }
     if bid == BI_OBJECT_HAS_OWN || bid == BI_OBJECT_HAS_OWN_PROP {
         let value = if bid == BI_OBJECT_HAS_OWN { a0 } else { this_val }
@@ -1645,8 +1650,8 @@ fn dispatch_object_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         if this_val.is_object() {
             let tag_v = try vm.get_prop_fast_or_slow(this_val, symbol_to_prop_key(SYM_TO_STRING_TAG), -1)
             if tag_v.is_string() {
-                let tag_s = vm.realm.atoms.resolve(tag_v.atom_id())
-                return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object " ++ tag_s ++ "]")))
+                let tag_s = vm.realm.resolve_str(tag_v)
+                return Ok(vm.realm.alloc_str("[object " ++ tag_s ++ "]"))
             }
         }
         return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object Object]")))
@@ -1960,19 +1965,19 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
     if bid == BI_ARR_VALUES {
         return alloc_iterator_obj(vm, IteratorCell {
             kind: ITER_ARRAY_VALUES, done: false, index: 0, step_count: 0, limit: 0,
-            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: vm.realm.empty_vec[ScriptValue](),
         })
     }
     if bid == BI_ARR_KEYS {
         return alloc_iterator_obj(vm, IteratorCell {
             kind: ITER_ARRAY_KEYS, done: false, index: 0, step_count: 0, limit: 0,
-            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: vm.realm.empty_vec[ScriptValue](),
         })
     }
     if bid == BI_ARR_ENTRIES {
         return alloc_iterator_obj(vm, IteratorCell {
             kind: ITER_ARRAY_ENTRIES, done: false, index: 0, step_count: 0, limit: 0,
-            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: vm.realm.empty_vec[ScriptValue](),
         })
     }
 
@@ -2110,7 +2115,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
     if bid == BI_ARR_JOIN {
         let sep = if arg_at(args, 0).is_undefined() { "," } else { try sem.to_string_val(vm, arg_at(args, 0)) }
         let joined = try array_join_helper(vm, oid, sep)
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(joined)))
+        return Ok(vm.realm.alloc_str(joined))
     }
     if bid == BI_ARR_INDEX_OF || bid == BI_ARR_INCLUDES {
         let needle = arg_at(args, 0)
@@ -2119,7 +2124,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
         let mut i = from
         while i < len {
             let item = obj.elements.iter_get(i)
-            let eq = if bid == BI_ARR_INCLUDES { item.same_value_zero(needle) } else { item.strict_eq(needle) }
+            let eq = if bid == BI_ARR_INCLUDES { vm.realm.same_value_zero_val(item, needle) } else { vm.realm.strict_eq_val(item, needle) }
             if eq {
                 return Ok(if bid == BI_ARR_INCLUDES { ScriptValue.from_bool(true) } else { ScriptValue.from_i64(i) })
             }
@@ -2133,7 +2138,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
         if i < 0 { i = len + i }
         if i >= len { i = len - 1 }
         while i >= 0 {
-            if obj.elements.iter_get(i).strict_eq(needle) {
+            if vm.realm.strict_eq_val(obj.elements.iter_get(i), needle) {
                 return Ok(ScriptValue.from_i64(i))
             }
             i -= 1
@@ -2533,10 +2538,11 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
     if bid == BI_STRING_CTOR {
         if args.len() == 0 { return Ok(ScriptValue.from_atom(ATOM_EMPTY)) }
         let a0 = arg_at(args, 0)
+        if a0.is_string() { return Ok(a0) }
         if a0.is_symbol() {
-            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("Symbol(" ++ vm.realm.atoms.symbol_desc(a0.aux) ++ ")")))
+            return Ok(vm.realm.alloc_str("Symbol(" ++ vm.realm.atoms.symbol_desc(a0.aux) ++ ")"))
         }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(try sem.to_string_val(vm, a0))))
+        return Ok(vm.realm.alloc_str(try sem.to_string_val(vm, a0)))
     }
     if bid == BI_STRING_FROM_CHAR_CODE || bid == BI_STRING_FROM_CODE_POINT {
         let buf = unsafe { kovar_buf_new() }
@@ -2547,7 +2553,7 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
             push_utf8_codepoint(buf, if bid == BI_STRING_FROM_CHAR_CODE { cp & 0xffff } else { cp })
             i += 1
         }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
+        return Ok(vm.realm.alloc_str(unsafe { kovar_buf_as_str(buf) } ++ ""))
     }
     if bid == BI_STRING_RAW {
         let tmpl = arg_at(args, 0)
@@ -2565,25 +2571,25 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
             }
             i += 1
         }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
+        return Ok(vm.realm.alloc_str(unsafe { kovar_buf_as_str(buf) } ++ ""))
     }
 
-    let s = try sem.to_string_val(vm, this_val)
-    let sid = vm.realm.atoms.intern(s)
-    let asc = vm.realm.atoms.is_ascii(sid)
-    let ulen = utf16_len(s, asc)
+    let self_sv = if this_val.is_string() { this_val } else { vm.realm.alloc_str(try sem.to_string_val(vm, this_val)) }
+    let s = vm.realm.resolve_str(self_sv)
+    let asc = vm.realm.is_str_ascii(self_sv)
+    let ulen = if self_sv.flags != 0 && asc { self_sv.payload } else { utf16_len(s, asc) }
 
     if bid == BI_STR_ITER {
         return alloc_iterator_obj(vm, IteratorCell {
             kind: ITER_STRING_CHARS, done: false, index: 0, step_count: 0, limit: 0,
-            target: ScriptValue.from_atom(sid), fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+            target: self_sv, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: vm.realm.empty_vec[ScriptValue](),
         })
     }
     if bid == BI_STR_IS_WELL_FORMED {
         return Ok(ScriptValue.from_bool(utf16_is_well_formed(s, asc)))
     }
     if bid == BI_STR_TO_WELL_FORMED {
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(utf16_to_well_formed(s, asc))))
+        return Ok(vm.realm.alloc_str(utf16_to_well_formed(s, asc)))
     }
     if bid == BI_STR_CHAR_AT || bid == BI_STR_AT {
         let mut idx = if arg_at(args, 0).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
@@ -2591,7 +2597,7 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         if idx < 0 || idx >= ulen {
             return Ok(if bid == BI_STR_AT { ScriptValue.undefined() } else { ScriptValue.from_atom(ATOM_EMPTY) })
         }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(utf16_slice(s, asc, idx, idx + 1))))
+        return Ok(vm.realm.alloc_str(utf16_slice(s, asc, idx, idx + 1)))
     }
     if bid == BI_STR_CHAR_CODE_AT || bid == BI_STR_CODE_POINT_AT {
         let idx = if arg_at(args, 0).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
@@ -2620,7 +2626,7 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         }
         if st > ulen { st = ulen }
         if en > ulen { en = ulen }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(utf16_slice(s, asc, st, en))))
+        return Ok(vm.realm.alloc_str(utf16_slice(s, asc, st, en)))
     }
     if bid == BI_STR_INDEX_OF {
         let needle = try sem.to_string_val(vm, arg_at(args, 0))
@@ -2643,11 +2649,11 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let needle = try sem.to_string_val(vm, arg_at(args, 0))
         return Ok(ScriptValue.from_bool(ends_with(s, needle)))
     }
-    if bid == BI_STR_TRIM { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(trim(s)))) }
-    if bid == BI_STR_TRIM_START { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(trim_start(s)))) }
-    if bid == BI_STR_TRIM_END { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(trim_end(s)))) }
-    if bid == BI_STR_TO_LOWER { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(to_lower(s)))) }
-    if bid == BI_STR_TO_UPPER { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(to_upper(s)))) }
+    if bid == BI_STR_TRIM { return Ok(vm.realm.alloc_str(trim(s))) }
+    if bid == BI_STR_TRIM_START { return Ok(vm.realm.alloc_str(trim_start(s))) }
+    if bid == BI_STR_TRIM_END { return Ok(vm.realm.alloc_str(trim_end(s))) }
+    if bid == BI_STR_TO_LOWER { return Ok(vm.realm.alloc_str(to_lower(s))) }
+    if bid == BI_STR_TO_UPPER { return Ok(vm.realm.alloc_str(to_upper(s))) }
     if bid == BI_STR_REPEAT {
         let count_number = try js_to_number(vm, arg_at(args, 0))
         if is_inf(count_number) {
@@ -2678,15 +2684,15 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         defer { unsafe { kovar_buf_free(buf) } }
         let mut i = 0
         while i < cnt { unsafe { kovar_buf_push_str(buf, s) }; i += 1 }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
+        return Ok(vm.realm.alloc_str(unsafe { kovar_buf_as_str(buf) } ++ ""))
     }
     if bid == BI_STR_PAD_START || bid == BI_STR_PAD_END {
         let target_len = (try js_to_number(vm, arg_at(args, 0))) as i64
-        if target_len <= ulen { return Ok(ScriptValue.from_atom(sid)) }
+        if target_len <= ulen { return Ok(self_sv) }
         let pad_s = if arg_at(args, 1).is_undefined() { " " } else { try sem.to_string_val(vm, arg_at(args, 1)) }
-        let pad_asc = vm.realm.atoms.is_ascii(vm.realm.atoms.intern(pad_s))
+        let pad_asc = check_is_ascii(pad_s)
         let pad_ul = utf16_len(pad_s, pad_asc)
-        if pad_ul == 0 { return Ok(ScriptValue.from_atom(sid)) }
+        if pad_ul == 0 { return Ok(self_sv) }
         let needed = target_len - ulen
         let full_cycles = needed / pad_ul
         let remainder_units = needed % pad_ul
@@ -2711,13 +2717,13 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         }
         push_utf16_prefix(buf, pad_s, pad_asc, remainder_units)
         if bid == BI_STR_PAD_START { unsafe { kovar_buf_push_str(buf, s) } }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
+        return Ok(vm.realm.alloc_str(unsafe { kovar_buf_as_str(buf) } ++ ""))
     }
     if bid == BI_STR_SPLIT {
         let out_id = try vm.realm.alloc_array(4)
         if arg_at(args, 0).is_undefined() {
             let mut o = vm.realm.objects.iter_get(out_id as i64)
-            o.elements.push(ScriptValue.from_atom(sid))
+            o.elements.push(self_sv)
             vm.realm.update_object(out_id, o)
             return Ok(ScriptValue.from_object(out_id))
         }
@@ -2728,7 +2734,7 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         if sep_len == 0 {
             let mut i = 0
             while i < ulen {
-                o.elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(utf16_slice(s, asc, i, i + 1))))
+                o.elements.push(vm.realm.alloc_str(utf16_slice(s, asc, i, i + 1)))
                 i += 1
             }
             vm.realm.update_object(out_id, o)
@@ -2738,11 +2744,11 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         while cur <= slen {
             match find_byte_offset(s, sep, cur) {
                 Some(found) => {
-                    o.elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(byte_slice_raw(s, cur, found))))
+                    o.elements.push(vm.realm.alloc_str(byte_slice_raw(s, cur, found)))
                     cur = found + sep_len
                 },
                 None => {
-                    o.elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(byte_slice_raw(s, cur, slen))))
+                    o.elements.push(vm.realm.alloc_str(byte_slice_raw(s, cur, slen)))
                     break
                 },
             }
@@ -2756,14 +2762,14 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let slen = unsafe { kovar_str_byte_len(s) }
         let nlen = unsafe { kovar_str_byte_len(search) }
         if nlen == 0 {
-            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(rep ++ s)))
+            return Ok(vm.realm.alloc_str(rep ++ s))
         }
         if bid == BI_STR_REPLACE {
             if let Some(off) = find_byte_offset(s, search, 0) {
                 let out = byte_slice_raw(s, 0, off) ++ rep ++ byte_slice_raw(s, off + nlen, slen)
-                return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+                return Ok(vm.realm.alloc_str(out))
             }
-            return Ok(ScriptValue.from_atom(sid))
+            return Ok(self_sv)
         }
         let buf = unsafe { kovar_buf_new() }
         defer { unsafe { kovar_buf_free(buf) } }
@@ -2783,7 +2789,7 @@ fn dispatch_string_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
                 },
             }
         }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(unsafe { kovar_buf_as_str(buf) } ++ "")))
+        return Ok(vm.realm.alloc_str(unsafe { kovar_buf_as_str(buf) } ++ ""))
     }
     if bid == BI_STR_MATCH {
         let a0 = arg_at(args, 0)
@@ -2826,12 +2832,12 @@ fn dispatch_scalar_and_math_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, 
         let radix = if args.len() >= 1 && !a0.is_undefined() { (try js_to_number(vm, a0)) as i64 } else { 10 }
         let d = try js_to_number(vm, this_val)
         if radix == 10 || is_nan(d) || is_inf(d) {
-            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(format_ts_number(d))))
+            return Ok(vm.realm.alloc_ascii_str(format_ts_number(d)))
         }
         if radix < 2 || radix > 36 {
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "toString() radix must be between 2 and 36"))
         }
-        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(format_int_radix(d as i64, radix))))
+        return Ok(vm.realm.alloc_ascii_str(format_int_radix(d as i64, radix)))
     }
     if bid == BI_BOOLEAN_CTOR {
         return Ok(ScriptValue.from_bool(sem.is_truthy(vm.realm, a0)))
@@ -2841,7 +2847,7 @@ fn dispatch_scalar_and_math_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, 
         if a0.is_int() { return Ok(ScriptValue.from_bigint(a0.payload)) }
         if a0.is_bool() { return Ok(ScriptValue.from_bigint(a0.payload)) }
         if a0.is_string() {
-            let s = trim(vm.realm.atoms.resolve(a0.atom_id()))
+            let s = trim(vm.realm.resolve_str(a0))
             let v = parse_f64_str(s) as i64
             return Ok(ScriptValue.from_bigint(v))
         }
@@ -3372,7 +3378,7 @@ fn dispatch_map_set_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val
                     else { ITER_MAP_ENTRIES }
         return alloc_iterator_obj(vm, IteratorCell {
             kind: ikind, done: false, index: 0, step_count: 0, limit: 0,
-            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: vm.realm.empty_vec[ScriptValue](),
         })
     }
     if bid == BI_MAP_FOR_EACH || bid == BI_SET_FOR_EACH {
@@ -3476,7 +3482,7 @@ fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_va
                    else { ITER_HELPER_FLAT_MAP }
         return alloc_iterator_obj(vm, IteratorCell {
             kind: kind, done: false, index: 0, step_count: 0, limit: 0,
-            target: this_val, fn_val: cb, inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+            target: this_val, fn_val: cb, inner_iter: ScriptValue.undefined(), sources: vm.realm.empty_vec[ScriptValue](),
         })
     }
     if bid == BI_ITER_TAKE || bid == BI_ITER_DROP {
@@ -3488,7 +3494,7 @@ fn dispatch_iterator_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_va
         return alloc_iterator_obj(vm, IteratorCell {
             kind: if bid == BI_ITER_TAKE { ITER_HELPER_TAKE } else { ITER_HELPER_DROP },
             done: false, index: 0, step_count: 0, limit: lim,
-            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+            target: this_val, fn_val: ScriptValue.undefined(), inner_iter: ScriptValue.undefined(), sources: vm.realm.empty_vec[ScriptValue](),
         })
     }
     if bid == BI_ITER_TO_ARRAY {
@@ -3573,7 +3579,7 @@ fn ensure_regexp_cell_compiled(vm: RegisterVm, ridx: u32) -> Result[RegExpCell, 
 
 fn exec_regexp_test_fast(sem: TsSemantics, vm: RegisterVm, recv: ScriptValue, ridx: u32, arg0: ScriptValue) -> Result[ScriptValue, ScriptError] {
     let cell = try ensure_regexp_cell_compiled(vm, ridx)
-    let text = if arg0.is_string() { vm.realm.atoms.resolve(arg0.atom_id()) } else { try sem.to_string_val(vm, arg0) }
+    let text = if arg0.is_string() { vm.realm.resolve_str(arg0) } else { try sem.to_string_val(vm, arg0) }
     let stateful = (cell.flags_mask & 3) != 0
     if !stateful {
         if let Some(dfa_res) = try exec_regexp_dfa_test_only(vm, cell.compiled_idx, text) {
@@ -3642,18 +3648,18 @@ fn exec_regexp_value(vm: RegisterVm, builtin: i64, recv: ScriptValue, regex: Reg
 fn regexp_result_array(vm: RegisterVm, found: RegExpMatch, text: String) -> Result[ScriptValue, ScriptError] {
     let aid = try vm.realm.alloc_array(1 + found.groups.len())
     let elements = vm.realm.objects.iter_get(aid as i64).elements
-    elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(regexp_match_text(text, found.start, found.end))))
+    elements.push(vm.realm.alloc_str(regexp_match_text(text, found.start, found.end)))
     let mut i = 0
     while i < found.groups.len() {
         let span = found.groups.iter_get(i)
         let value = if span.start < 0 || span.end < 0 { ScriptValue.undefined() }
-            else { ScriptValue.from_atom(vm.realm.atoms.intern(regexp_match_text(text, span.start, span.end))) }
+            else { vm.realm.alloc_str(regexp_match_text(text, span.start, span.end)) }
         elements.push(value)
         i += 1
     }
     let index = regexp_index(text, found.start)
     try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("index"), ScriptValue.from_i64(index), PROP_DEFAULT)
-    try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("input"), ScriptValue.from_atom(vm.realm.atoms.intern(text)), PROP_DEFAULT)
+    try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("input"), vm.realm.alloc_str(text), PROP_DEFAULT)
     try vm.realm.define_own_prop(aid, vm.realm.atoms.intern("groups"), ScriptValue.undefined(), PROP_DEFAULT)
     return Ok(ScriptValue.from_object(aid))
 }
@@ -3673,7 +3679,7 @@ fn match_global_regexp(vm: RegisterVm, recv: ScriptValue, regex: RegExpCell, tex
         let aid = result orelse { try vm.realm.alloc_array(4) }
         result = Some(aid)
         let elements = vm.realm.objects.iter_get(aid as i64).elements
-        elements.push(ScriptValue.from_atom(vm.realm.atoms.intern(regexp_match_text(text, found.start, found.end))))
+        elements.push(vm.realm.alloc_str(regexp_match_text(text, found.start, found.end)))
         from = if found.end > found.start { found.end }
             else { advance_regexp_offset(text, found.end, unicode) }
     }
@@ -3744,7 +3750,7 @@ fn base64_url_alphabet(vm: RegisterVm, options: ScriptValue) -> Result[bool, Scr
     let alphabet = try vm.get_prop_fast_or_slow(options, vm.realm.atoms.intern("alphabet"), -1)
     if alphabet.is_undefined() { return Ok(false) }
     if alphabet.is_string() {
-        let name = vm.realm.atoms.resolve(alphabet.atom_id())
+        let name = vm.realm.resolve_str(alphabet)
         if name == "base64" { return Ok(false) }
         if name == "base64url" { return Ok(true) }
     }
@@ -3757,7 +3763,7 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         if !text.is_string() {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Uint8Array decoding requires a string"))
         }
-        let string = vm.realm.atoms.resolve(text.atom_id())
+        let string = vm.realm.resolve_str(text)
         if bid == BI_UINT8_FROM_HEX { return uint8_from_hex(vm, string) }
         let options = arg_at(args, 1)
         let url_safe = try base64_url_alphabet(vm, options)
@@ -3768,7 +3774,7 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
                 if !last_chunk.is_string() {
                     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid Base64 lastChunkHandling"))
                 }
-                mode = vm.realm.atoms.resolve(last_chunk.atom_id())
+                mode = vm.realm.resolve_str(last_chunk)
                 if mode != "loose" && mode != "strict" && mode != "stop-before-partial" {
                     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid Base64 lastChunkHandling"))
                 }

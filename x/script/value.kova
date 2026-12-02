@@ -21,6 +21,10 @@ pub const TAG_OBJECT: u8 = 8
 pub const TAG_EXTERNAL: u8 = 9
 pub const TAG_UNINITIALIZED: u8 = 10
 
+// String storage mode flag in `ScriptValue.flags` when `tag == TAG_STRING`:
+// 0 = interned Atom ID in `Realm.atoms`; 1 = non-interned heap slot in `Realm.ephemeral_strs`.
+pub const STR_FLAG_EPHEMERAL: u8 = 1
+
 @pure @no_alloc @no_suspend
 fn is_nan_f64(v: f64) -> bool {
     return v != v
@@ -335,6 +339,16 @@ impl ScriptValue {
     }
 
     @pure @no_alloc @no_suspend
+    pub fn from_ephemeral_str(str_id: u32, byte_len: i64) -> ScriptValue {
+        return ScriptValue { tag: TAG_STRING, flags: STR_FLAG_EPHEMERAL, extra: 0, aux: str_id, payload: byte_len }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn is_ephemeral_str(self) -> bool {
+        return self.tag == TAG_STRING && self.flags != 0
+    }
+
+    @pure @no_alloc @no_suspend
     pub fn from_symbol(sym_id: u32) -> ScriptValue {
         return ScriptValue { tag: TAG_SYMBOL, flags: 0, extra: 0, aux: sym_id, payload: sym_id as i64 }
     }
@@ -452,7 +466,7 @@ impl ScriptValue {
         if self.tag == TAG_UNDEFINED || self.tag == TAG_NULL {
             return true
         }
-        return self.payload == other.payload && self.aux == other.aux
+        return self.flags == other.flags && self.payload == other.payload && self.aux == other.aux
     }
 
     @pure @no_alloc @no_suspend

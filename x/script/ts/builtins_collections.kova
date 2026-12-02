@@ -19,12 +19,16 @@ import x.script.{
     bits_to_f64, f16_bits_to_f64, f64_to_bits, is_neg_zero_f64, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
     utf8_next,
 }
+import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
 import std.internal.rt.{byte_slice_raw, kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_buf_push_i64, kovar_buf_push_str, kovar_str_byte_at, kovar_str_byte_len}
 import std.math.{abs_f64, is_inf, is_nan}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
+
+extern "c" fn keel_typed_buf_set_len(handle: i64, new_len: i64) -> void
+extern "c" fn keel_str_data(s_ptr: i64) -> i64
 
 // ============================================================================
 // 1. Ordered Map / WeakMap / Set / WeakSet + ES2025 Set Algebra + ES2026 Upsert
@@ -41,8 +45,8 @@ pub fn alloc_map_like(vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: Scr
     vm.realm.maps.push(OrderedMapCell {
         is_set: is_set,
         is_weak: is_weak,
-        entries: Vec[MapPair].new(),
-        buckets: Vec[i32].new(),
+        entries: vm.realm.empty_vec[MapPair](),
+        buckets: vm.realm.empty_vec[i32](),
         live_len: 0,
     })
     let map_val = ScriptValue.from_object(oid)
@@ -72,7 +76,10 @@ pub fn check_weak_key(vm: RegisterVm, key: ScriptValue) -> Result[void, ScriptEr
     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid value used as weak collection key"))
 }
 
-fn canonicalize_map_key(key: ScriptValue) -> ScriptValue {
+pub fn canonicalize_map_key_realm(vm: RegisterVm, key: ScriptValue) -> ScriptValue {
+    if key.tag == 5 && key.flags != 0 {
+        return ScriptValue.from_atom(vm.realm.str_to_atom(key))
+    }
     if key.tag == 4 {
         let d = key.as_f64()
         if is_nan(d) {
@@ -86,7 +93,7 @@ fn canonicalize_map_key(key: ScriptValue) -> ScriptValue {
     return key
 }
 
-fn hash_map_key_u32(k: ScriptValue) -> u32 {
+pub fn hash_map_key_u32(k: ScriptValue) -> u32 {
     let raw: u64 = ((k.tag as u64) << 56) ^ ((k.aux as u64) << 24) ^ (k.payload as u64)
     let mixed: u64 = (raw ^ (raw >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
     return (mixed ^ (mixed >> 27)) as u32
@@ -139,34 +146,48 @@ pub fn map_find_index_with_hash(mc: OrderedMapCell, key: ScriptValue, h: u32) ->
     return -1
 }
 
-pub fn map_find_index(mc: OrderedMapCell, raw_key: ScriptValue) -> i64 {
-    let key = if raw_key.tag == 4 { canonicalize_map_key(raw_key) } else { raw_key }
+pub fn map_find_index_vm(vm: RegisterVm, mc: OrderedMapCell, raw_key: ScriptValue) -> i64 {
+    let key = if raw_key.tag == 4 || (raw_key.tag == 5 && raw_key.flags != 0) {
+        canonicalize_map_key_realm(vm, raw_key)
+    } else {
+        raw_key
+    }
     return map_find_index_with_hash(mc, key, hash_map_key_u32(key))
 }
 
-fn map_rehash(vm: RegisterVm, mc: OrderedMapCell, new_cap: i64) -> Result[void, ScriptError] {
+pub fn map_rehash(vm: RegisterVm, mc: OrderedMapCell, new_cap: i64) -> Result[void, ScriptError] {
     try vm.realm.reserve_arena_bytes(new_cap * 4 + 128)
-    let old_len = mc.buckets.len()
-    let mut bi = 0
-    while bi < old_len {
-        let _ = mc.buckets.set(bi, -1)
-        bi += 1
-    }
-    while mc.buckets.len() < new_cap {
-        mc.buckets.push(-1)
-    }
-    let mask = new_cap - 1
-    let mut i = 0
-    let elen = mc.entries.len()
-    while i < elen {
-        let mut p = mc.entries.iter_get(i)
-        if p.alive {
-            let b = (p.hash as i64) & mask
-            p.hash_next = mc.buckets.iter_get(b)
-            let _ = mc.entries.set(i, p)
-            let _ = mc.buckets.set(b, i as i32)
+    mc.buckets.reserve(new_cap)
+    let scratch = vm.realm.bit_scratch
+    unsafe {
+        ptr_store[Vec[i32]](scratch, 0, mc.buckets)
+        let bh = ptr_load[i64](scratch, 0)
+        keel_typed_buf_set_len(bh, new_cap)
+        let bdata = ptr_load[i64](bh, 0)
+        let words = new_cap >> 1
+        let mut w = 0
+        while w < words {
+            ptr_store[i64](bdata, w, -1)
+            w += 1
         }
-        i += 1
+        let mask = new_cap - 1
+        let elen = mc.entries.len()
+        if elen > 0 {
+            ptr_store[Vec[MapPair]](scratch, 0, mc.entries)
+            let eh = ptr_load[i64](scratch, 0)
+            let edata = ptr_load[i64](eh, 0)
+            let mut i = 0
+            while i < elen {
+                let mut p = ptr_load[MapPair](edata, i)
+                if p.alive {
+                    let b = (p.hash as i64) & mask
+                    p.hash_next = ptr_load[i32](bdata, b)
+                    ptr_store[MapPair](edata, i, p)
+                    ptr_store[i32](bdata, b, i as i32)
+                }
+                i += 1
+            }
+        }
     }
     return Ok(void)
 }
@@ -176,10 +197,21 @@ pub fn map_cell_put_idx(vm: RegisterVm, map_idx: i64, mut key: ScriptValue, val:
     if mc.is_weak {
         try check_weak_key(vm, key)
     }
-    if key.tag == 4 {
-        key = canonicalize_map_key(key)
+    if key.tag == 4 || (key.tag == 5 && key.flags != 0) {
+        key = canonicalize_map_key_realm(vm, key)
     }
     let h = hash_map_key_u32(key)
+    if !vm.realm.vec_has_buf(mc.entries) {
+        mc.entries = Vec[MapPair].with_capacity(16)
+        mc.buckets = Vec[i32].with_capacity(32)
+        try map_rehash(vm, mc, 32)
+        let b = (h as i64) & 31
+        mc.entries.push(MapPair { alive: true, hash_next: -1, hash: h, key: key, val: val })
+        let _ = mc.buckets.set(b, 0)
+        mc.live_len = 1
+        let _ = vm.realm.maps.set(map_idx, mc)
+        return Ok(void)
+    }
     let idx = map_find_index_with_hash(mc, key, h)
     if idx >= 0 {
         let mut existing = mc.entries.iter_get(idx)
@@ -192,19 +224,18 @@ pub fn map_cell_put_idx(vm: RegisterVm, map_idx: i64, mut key: ScriptValue, val:
         try vm.realm.reserve_arena_bytes(elen * 80 + 256)
     }
     let mut blen = mc.buckets.len()
-    if elen >= 8 && (blen == 0 || elen >= blen) {
-        let next_cap = if blen == 0 { 64 } else { blen * 4 }
+    if blen == 0 || elen >= blen {
+        let next_cap = if blen == 0 { 32 } else { blen * 4 }
+        if !vm.realm.vec_has_buf(mc.buckets) {
+            mc.buckets = Vec[i32].with_capacity(next_cap)
+        }
         try map_rehash(vm, mc, next_cap)
         blen = next_cap
     }
-    if blen > 0 {
-        let b = (h as i64) & (blen - 1)
-        let prev = mc.buckets.iter_get(b)
-        mc.entries.push(MapPair { alive: true, hash_next: prev, hash: h, key: key, val: val })
-        let _ = mc.buckets.set(b, elen as i32)
-    } else {
-        mc.entries.push(MapPair { alive: true, hash_next: -1, hash: h, key: key, val: val })
-    }
+    let b = (h as i64) & (blen - 1)
+    let prev = mc.buckets.iter_get(b)
+    mc.entries.push(MapPair { alive: true, hash_next: prev, hash: h, key: key, val: val })
+    let _ = mc.buckets.set(b, elen as i32)
     mc.live_len += 1
     let _ = vm.realm.maps.set(map_idx, mc)
     return Ok(void)
@@ -224,7 +255,7 @@ pub fn map_cell_get(vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[Opt
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
     }
     let mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
-    let idx = map_find_index(mc, key)
+    let idx = map_find_index_vm(vm, mc, key)
     if idx < 0 { return Ok(None) }
     return Ok(Some(mc.entries.iter_get(idx).val))
 }
@@ -235,7 +266,7 @@ pub fn map_cell_delete(vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
     }
     let mut mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
-    let idx = map_find_index(mc, key)
+    let idx = map_find_index_vm(vm, mc, key)
     if idx < 0 { return Ok(false) }
     let old_pair = mc.entries.iter_get(idx)
     let _ = mc.entries.set(idx, MapPair { alive: false, hash_next: old_pair.hash_next, key: ScriptValue.undefined(), val: ScriptValue.undefined() })
@@ -314,7 +345,7 @@ pub fn exec_set_algebra(vm: RegisterVm, bid: i64, set: OrderedMapCell, other: Se
             let step = try step_script_iterator(vm, iter, next)
             if step.done { break }
             let key = step.value
-            let present = map_find_index(set, key) >= 0
+            let present = map_find_index_vm(vm, set, key) >= 0
             if (bid == BI_SET_IS_SUPERSET_OF && !present) || (bid == BI_SET_IS_DISJOINT_FROM && present) {
                 try close_iterator(vm, iter)
                 return Ok(ScriptValue.from_bool(false))
@@ -370,7 +401,7 @@ pub fn iterator_from_value(vm: RegisterVm, value: ScriptValue) -> Result[ScriptV
     let next = try vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)
     return alloc_iterator_obj(vm, IteratorCell {
         kind: ITER_WRAPPED, done: false, index: 0, step_count: 0, limit: 0,
-        target: iter, fn_val: next, inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+        target: iter, fn_val: next, inner_iter: ScriptValue.undefined(), sources: vm.realm.empty_vec[ScriptValue](),
     })
 }
 
@@ -424,7 +455,7 @@ pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepRes
     }
 
     if it.kind == ITER_STRING_CHARS {
-        let s = vm.realm.atoms.resolve(it.target.atom_id())
+        let s = vm.realm.resolve_str(it.target)
         let slen = unsafe { kovar_str_byte_len(s) }
         if it.index >= slen {
             it.done = true
@@ -435,7 +466,7 @@ pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepRes
         let ch_str = byte_slice_raw(s, it.index, it.index + step.width)
         it.index += step.width
         let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
-        return Ok(IterStepResult { value: ScriptValue.from_atom(vm.realm.atoms.intern(ch_str)), done: false })
+        return Ok(IterStepResult { value: vm.realm.alloc_str(ch_str), done: false })
     }
 
     if it.kind == ITER_MAP_ENTRIES || it.kind == ITER_MAP_KEYS || it.kind == ITER_MAP_VALUES || it.kind == ITER_SET_VALUES {
@@ -973,7 +1004,7 @@ pub fn uint8_to_hex(vm: RegisterVm, view_oid: u32) -> Result[ScriptValue, Script
         i += 1
     }
     let out = unsafe { kovar_buf_as_str(buf) } ++ ""
-    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+    return Ok(vm.realm.alloc_str(out))
 }
 
 fn b64_decode_char(ch: i64, url_safe: bool) -> i64 {
@@ -1104,7 +1135,7 @@ pub fn uint8_to_base64(vm: RegisterVm, view_oid: u32, url_safe: bool, omit_paddi
         }
     }
     let out = unsafe { kovar_buf_as_str(buf) } ++ ""
-    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+    return Ok(vm.realm.alloc_str(out))
 }
 
 // ============================================================================
@@ -1121,8 +1152,9 @@ struct JsonParsedNode {
 
 struct JsonParseState {
     text: String,
+    raw_ptr: i64,
     len: i64,
-    pos: Vec[i64],
+    pos_ptr: i64,
     sources: Option[HashMap[i64, JsonParsedNode]],
     key_starts: Vec[i64],
     key_lens: Vec[i64],
@@ -1136,18 +1168,29 @@ fn json_source_key(holder: u32, key: u32) -> i64 {
 }
 
 impl JsonParseState {
-    fn cur(self) -> i64 { return self.pos.iter_get(0) }
-    fn set_cur(self, p: i64) -> void { let _ = self.pos.set(0, p) }
+    @no_suspend
+    fn cur(self) -> i64 { return unsafe { ptr_load[i64](self.pos_ptr, 0) } }
+    @no_suspend
+    fn set_cur(self, p: i64) -> void { unsafe { ptr_store[i64](self.pos_ptr, 0, p) } }
 
+    @no_suspend
     fn at(self, p: i64) -> i64 {
         if p >= self.len { return -1 }
-        return unsafe { kovar_str_byte_at(self.text, p) }
+        return (unsafe { ptr_load[u8](self.raw_ptr, p) }) as i64
     }
 
+    @no_suspend
+    fn byte_unchecked(self, p: i64) -> i64 {
+        return (unsafe { ptr_load[u8](self.raw_ptr, p) }) as i64
+    }
+
+    @no_suspend
     fn skip_ws(self) -> void {
         let mut p = self.cur()
-        while p < self.len {
-            let b = unsafe { kovar_str_byte_at(self.text, p) }
+        let raw = self.raw_ptr
+        let n = self.len
+        while p < n {
+            let b = (unsafe { ptr_load[u8](raw, p) }) as i64
             if b == 32 || b == 9 || b == 10 || b == 13 { p += 1 } else { break }
         }
         self.set_cur(p)
@@ -1176,7 +1219,7 @@ fn parse_json_number(st: JsonParseState, start: i64) -> Result[JsonParsedNode, S
         int_digits = 1
     } else {
         while p < st.len {
-            let d = unsafe { kovar_str_byte_at(st.text, p) }
+            let d = st.byte_unchecked(p)
             if d < 48 || d > 57 { break }
             if int_digits < 11 {
                 int_acc = int_acc * 10 + (d - 48)
@@ -1219,7 +1262,7 @@ fn parse_json_key_atom(vm: RegisterVm, st: JsonParseState) -> Result[u32, Script
     let content_start = st.cur() + 1
     let mut p = content_start
     while p < st.len {
-        let ch = unsafe { kovar_str_byte_at(st.text, p) }
+        let ch = st.byte_unchecked(p)
         if ch == 34 {
             let klen = p - content_start
             st.set_cur(p + 1)
@@ -1231,8 +1274,8 @@ fn parse_json_key_atom(vm: RegisterVm, st: JsonParseState) -> Result[u32, Script
                     let mut eq = true
                     let mut bi = 0
                     while bi < klen {
-                        if unsafe { kovar_str_byte_at(st.text, content_start + bi) } !=
-                           unsafe { kovar_str_byte_at(st.text, cstart + bi) } {
+                        if st.byte_unchecked(content_start + bi) !=
+                           st.byte_unchecked(cstart + bi) {
                             eq = false
                             break
                         }
@@ -1272,30 +1315,30 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Unexpected end of JSON input"))
     }
     if ch == 110 && start + 4 <= st.len &&
-       unsafe { kovar_str_byte_at(st.text, start + 1) } == 117 &&
-       unsafe { kovar_str_byte_at(st.text, start + 2) } == 108 &&
-       unsafe { kovar_str_byte_at(st.text, start + 3) } == 108 {
+       st.byte_unchecked(start + 1) == 117 &&
+       st.byte_unchecked(start + 2) == 108 &&
+       st.byte_unchecked(start + 3) == 108 {
         st.set_cur(start + 4)
         return Ok(JsonParsedNode { val: ScriptValue.null(), start: start, end: start + 4 })
     }
     if ch == 116 && start + 4 <= st.len &&
-       unsafe { kovar_str_byte_at(st.text, start + 1) } == 114 &&
-       unsafe { kovar_str_byte_at(st.text, start + 2) } == 117 &&
-       unsafe { kovar_str_byte_at(st.text, start + 3) } == 101 {
+       st.byte_unchecked(start + 1) == 114 &&
+       st.byte_unchecked(start + 2) == 117 &&
+       st.byte_unchecked(start + 3) == 101 {
         st.set_cur(start + 4)
         return Ok(JsonParsedNode { val: ScriptValue.from_bool(true), start: start, end: start + 4 })
     }
     if ch == 102 && start + 5 <= st.len &&
-       unsafe { kovar_str_byte_at(st.text, start + 1) } == 97 &&
-       unsafe { kovar_str_byte_at(st.text, start + 2) } == 108 &&
-       unsafe { kovar_str_byte_at(st.text, start + 3) } == 115 &&
-       unsafe { kovar_str_byte_at(st.text, start + 4) } == 101 {
+       st.byte_unchecked(start + 1) == 97 &&
+       st.byte_unchecked(start + 2) == 108 &&
+       st.byte_unchecked(start + 3) == 115 &&
+       st.byte_unchecked(start + 4) == 101 {
         st.set_cur(start + 5)
         return Ok(JsonParsedNode { val: ScriptValue.from_bool(false), start: start, end: start + 5 })
     }
     if ch == 34 {
         let value = try parse_json_string(st)
-        return Ok(JsonParsedNode { val: ScriptValue.from_atom(vm.realm.atoms.intern(value)), start: start, end: st.cur() })
+        return Ok(JsonParsedNode { val: vm.realm.alloc_str(value), start: start, end: st.cur() })
     }
     if ch == 45 || json_digit(ch) {
         return parse_json_number(st, start)
@@ -1421,7 +1464,7 @@ fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
     let content_start = st.cur() + 1
     let mut scan = content_start
     while scan < st.len {
-        let ch = unsafe { kovar_str_byte_at(st.text, scan) }
+        let ch = st.byte_unchecked(scan)
         if ch == 34 {
             st.set_cur(scan + 1)
             if scan == content_start { return Ok("") }
@@ -1439,7 +1482,7 @@ fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
     }
     let mut p = scan
     while p < st.len {
-        let ch = unsafe { kovar_str_byte_at(st.text, p) }
+        let ch = st.byte_unchecked(p)
         if ch == 34 {
             st.set_cur(p + 1)
             return Ok(unsafe { kovar_buf_as_str(buf) } ++ "")
@@ -1450,7 +1493,7 @@ fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
         if ch == 92 {
             p += 1
             if p >= st.len { break }
-            let esc = unsafe { kovar_str_byte_at(st.text, p) }
+            let esc = st.byte_unchecked(p)
             if esc == 34 || esc == 92 || esc == 47 { unsafe { kovar_buf_push_byte(buf, esc) }; p += 1 }
             else if esc == 98 { unsafe { kovar_buf_push_byte(buf, 8) }; p += 1 }
             else if esc == 102 { unsafe { kovar_buf_push_byte(buf, 12) }; p += 1 }
@@ -1518,9 +1561,9 @@ fn apply_json_reviver(vm: RegisterVm, st: JsonParseState, reviver: ScriptValue, 
     let context_id = try vm.realm.alloc_ordinary()
     if let Some(sources) = st.sources {
         if let Some(node) = sources.get(json_source_key(holder.obj_id(), key)) {
-            if node.end > node.start && value.same_value(node.val) {
+            if node.end > node.start && vm.realm.same_value_val(value, node.val) {
                 let text = byte_slice_raw(st.text, node.start, node.end)
-                try vm.realm.define_own_prop(context_id, ATOM_SOURCE, ScriptValue.from_atom(vm.realm.atoms.intern(text)), PROP_DEFAULT)
+                try vm.realm.define_own_prop(context_id, ATOM_SOURCE, vm.realm.alloc_str(text), PROP_DEFAULT)
             }
         }
     }
@@ -1533,9 +1576,13 @@ fn apply_json_reviver(vm: RegisterVm, st: JsonParseState, reviver: ScriptValue, 
 }
 
 pub fn exec_json_parse(vm: RegisterVm, text: String, reviver: ScriptValue) -> Result[ScriptValue, ScriptError] {
-    let pos = Vec[i64].with_capacity(1)
-    defer pos.destroy()
-    pos.push(0)
+    let pin_mem = __alloc_state(32)
+    defer __free_state(pin_mem)
+    unsafe {
+        ptr_store[i64](pin_mem, 0, 0)
+        ptr_store[String](pin_mem + 8, 0, text)
+    }
+    let raw_ptr = unsafe { keel_str_data(pin_mem + 8) }
     let sources: Option[HashMap[i64, JsonParsedNode]] = if reviver.is_undefined() { None } else { Some(HashMap[i64, JsonParsedNode].new()) }
     defer { if let Some(map) = sources { map.destroy() } }
     let key_starts = Vec[i64].with_capacity(16)
@@ -1549,7 +1596,7 @@ pub fn exec_json_parse(vm: RegisterVm, text: String, reviver: ScriptValue) -> Re
     let spec_shape = Vec[u32].with_capacity(1)
     defer spec_shape.destroy()
     let st = JsonParseState {
-        text: text, len: unsafe { kovar_str_byte_len(text) }, pos: pos, sources: sources,
+        text: text, raw_ptr: raw_ptr, len: unsafe { kovar_str_byte_len(text) }, pos_ptr: pin_mem, sources: sources,
         key_starts: key_starts, key_lens: key_lens, key_atoms: key_atoms,
         spec_keys: spec_keys, spec_shape: spec_shape,
     }
@@ -1568,23 +1615,19 @@ pub fn exec_json_parse(vm: RegisterVm, text: String, reviver: ScriptValue) -> Re
 }
 
 pub fn exec_json_raw_json(vm: RegisterVm, raw: String) -> Result[ScriptValue, ScriptError] {
-    let pos = Vec[i64].with_capacity(1)
-    defer pos.destroy()
-    pos.push(0)
-    let key_starts = Vec[i64].new()
-    defer key_starts.destroy()
-    let key_lens = Vec[i64].new()
-    defer key_lens.destroy()
-    let key_atoms = Vec[u32].new()
-    defer key_atoms.destroy()
-    let spec_keys = Vec[u32].new()
-    defer spec_keys.destroy()
-    let spec_shape = Vec[u32].new()
-    defer spec_shape.destroy()
+    let pin_mem = __alloc_state(32)
+    defer __free_state(pin_mem)
+    unsafe {
+        ptr_store[i64](pin_mem, 0, 0)
+        ptr_store[String](pin_mem + 8, 0, raw)
+    }
+    let raw_ptr = unsafe { keel_str_data(pin_mem + 8) }
+    let empty_i64 = vm.realm.empty_vec[i64]()
+    let empty_u32 = vm.realm.empty_vec[u32]()
     let st = JsonParseState {
-        text: raw, len: unsafe { kovar_str_byte_len(raw) }, pos: pos, sources: None,
-        key_starts: key_starts, key_lens: key_lens, key_atoms: key_atoms,
-        spec_keys: spec_keys, spec_shape: spec_shape,
+        text: raw, raw_ptr: raw_ptr, len: unsafe { kovar_str_byte_len(raw) }, pos_ptr: pin_mem, sources: None,
+        key_starts: empty_i64, key_lens: empty_i64, key_atoms: empty_u32,
+        spec_keys: empty_u32, spec_shape: empty_u32,
     }
     st.skip_ws()
     let first = st.at(0)
@@ -1670,6 +1713,262 @@ fn push_json_escaped_str(buf: i64, s: String) -> void {
     unsafe { kovar_buf_push_byte(buf, 34) }
 }
 
+@no_suspend
+fn raw_copy_bytes(dst: i64, src: i64, n: i64) -> void {
+    let mut i: i64 = 0
+    while i + 8 <= n {
+        let w = unsafe { ptr_load[u64](src + i, 0) }
+        unsafe { ptr_store[u64](dst + i, 0, w) }
+        i += 8
+    }
+    while i < n {
+        let b = unsafe { ptr_load[u8](src + i, 0) }
+        unsafe { ptr_store[u8](dst + i, 0, b) }
+        i += 1
+    }
+}
+
+@no_suspend
+fn raw_write_i64_ascii(dst: i64, mut pos: i64, val: i64) -> i64 {
+    if val >= 0 && val < 10 {
+        unsafe { ptr_store[u8](dst, pos, (48 + val) as u8) }
+        return pos + 1
+    }
+    if val >= 10 && val < 100 {
+        let hi = val / 10
+        let lo = val - hi * 10
+        unsafe {
+            ptr_store[u8](dst, pos, (48 + hi) as u8)
+            ptr_store[u8](dst, pos + 1, (48 + lo) as u8)
+        }
+        return pos + 2
+    }
+    let mut u: u64 = 0
+    if val < 0 {
+        unsafe { ptr_store[u8](dst, pos, 45) }
+        pos += 1
+        u = (0 as u64).wrapping_sub(val as u64)
+    } else {
+        u = val as u64
+    }
+    let start = pos
+    while u > 0 {
+        let q = u / 10
+        let rem = (u - q * 10) as u8
+        unsafe { ptr_store[u8](dst, pos, 48 + rem) }
+        pos += 1
+        u = q
+    }
+    let mut l = start
+    let mut r = pos - 1
+    while l < r {
+        let tl = unsafe { ptr_load[u8](dst, l) }
+        let tr = unsafe { ptr_load[u8](dst, r) }
+        unsafe {
+            ptr_store[u8](dst, l, tr)
+            ptr_store[u8](dst, r, tl)
+        }
+        l += 1
+        r -= 1
+    }
+    return pos
+}
+
+fn try_fast_stringify_scalar_obj_array(vm: RegisterVm, arr_oid: u32) -> Option[ScriptValue] {
+    let aobj = vm.realm.objects.iter_get(arr_oid as i64)
+    if aobj.exotic_kind != 1 { return None }
+    let elems = aobj.elements
+    let elen = elems.len()
+    if elen == 0 {
+        return Some(vm.realm.alloc_ascii_str("[]"))
+    }
+    let first_item = elems.iter_get(0)
+    if first_item.tag != 8 || first_item.aux == arr_oid { return None }
+    let fobj = vm.realm.objects.iter_get(first_item.aux as i64)
+    if fobj.exotic_kind != 0 { return None }
+    let fsid = fobj.shape_id
+    let mut fshape = vm.realm.shapes.shapes.iter_get(fsid as i64)
+    if fshape.json_fast_ok == 0 {
+        let mut can_bake = true
+        let mut pi = 0
+        while pi < fshape.props.len() {
+            let sp = fshape.props.iter_get(pi)
+            if (sp.attrs & PROP_ACCESSOR) != 0 || (sp.attrs & PROP_ENUMERABLE) == 0 || is_symbol_prop_key(sp.key) || (sp.slot as i64) != pi {
+                can_bake = false
+                break
+            }
+            pi += 1
+        }
+        if can_bake && fshape.props.len() > 0 && fshape.props.len() <= 16 {
+            pi = 0
+            while pi < fshape.props.len() {
+                let sp = fshape.props.iter_get(pi)
+                let kbuf = unsafe { kovar_buf_new() }
+                push_json_escaped_str(kbuf, vm.realm.atoms.resolve(sp.key))
+                unsafe { kovar_buf_push_byte(kbuf, 58) }
+                let baked = (unsafe { kovar_buf_as_str(kbuf) }) ++ ""
+                unsafe { kovar_buf_free(kbuf) }
+                fshape.json_key_prefixes.push(baked)
+                pi += 1
+            }
+            fshape.json_fast_ok = 1
+        } else {
+            fshape.json_fast_ok = -1
+        }
+        let _ = vm.realm.shapes.shapes.set(fsid as i64, fshape)
+    }
+    if fshape.json_fast_ok != 1 { return None }
+    let nprops = fshape.props.len()
+    let prefixes = fshape.json_key_prefixes
+
+    // Pin prefix byte pointers and check ASCII-ness once
+    let mut prefixes_ascii = true
+    let pref_Hold = __alloc_state(nprops * 24)
+    defer __free_state(pref_Hold)
+    let pref_ptrs = __alloc_state(nprops * 16)
+    defer __free_state(pref_ptrs)
+    let mut total_pref_bytes: i64 = 0
+    let mut pi = 0
+    while pi < nprops {
+        let ps = prefixes.iter_get(pi)
+        let plen = unsafe { kovar_str_byte_len(ps) }
+        let slot = pref_Hold + pi * 24
+        unsafe { ptr_store[String](slot, 0, ps) }
+        let pptr = unsafe { keel_str_data(slot) }
+        unsafe {
+            ptr_store[i64](pref_ptrs, pi * 2, pptr)
+            ptr_store[i64](pref_ptrs, pi * 2 + 1, plen)
+        }
+        let mut bi = 0
+        while bi < plen {
+            if (unsafe { ptr_load[u8](pptr, bi) }) >= 128 {
+                prefixes_ascii = false
+                break
+            }
+            bi += 1
+        }
+        total_pref_bytes += plen
+        pi += 1
+    }
+
+    let cap = elen * (total_pref_bytes + nprops * 22 + 4) + 32
+    let b = match Bytes.owned_with_capacity(cap) {
+        Ok(v) => v,
+        Err(_) => { return None }
+    }
+    unsafe { ptr_store[*mut u8](vm.realm.bit_scratch, 0, b.as_mut_ptr()) }
+    let mut raw = unsafe { ptr_load[i64](vm.realm.bit_scratch, 0) }
+    let mut cur_cap = b.capacity()
+    let mut pos: i64 = 0
+    unsafe { ptr_store[u8](raw, 0, 91) }
+    pos = 1
+
+    let mut idx = 0
+    while idx < elen {
+        let cur_it = elems.iter_get(idx)
+        if cur_it.tag != 8 || cur_it.aux == arr_oid {
+            b.destroy()
+            return None
+        }
+        let cobj = vm.realm.objects.iter_get(cur_it.aux as i64)
+        if cobj.exotic_kind != 0 || cobj.shape_id != fsid {
+            b.destroy()
+            return None
+        }
+        let cslots = cobj.slots
+        if cslots.len() < nprops {
+            b.destroy()
+            return None
+        }
+        // Only handle scalar int/bool/null slots in ultra-fast buffer path; bail cleanly to general path on strings/objects/floats
+        let mut si = 0
+        while si < nprops {
+            let st = cslots.iter_get(si).tag
+            if st != 3 && st != 2 && st != 1 {
+                b.destroy()
+                return None
+            }
+            si += 1
+        }
+        if pos + total_pref_bytes + nprops * 24 + 8 >= cur_cap {
+            b.set_len(pos)
+            if let Err(_) = b.reserve(cur_cap) {
+                b.destroy()
+                return None
+            }
+            unsafe { ptr_store[*mut u8](vm.realm.bit_scratch, 0, b.as_mut_ptr()) }
+            raw = unsafe { ptr_load[i64](vm.realm.bit_scratch, 0) }
+            cur_cap = b.capacity()
+        }
+        if idx > 0 {
+            unsafe { ptr_store[u8](raw, pos, 44) }
+            pos += 1
+        }
+        unsafe { ptr_store[u8](raw, pos, 123) }
+        pos += 1
+        si = 0
+        while si < nprops {
+            if si > 0 {
+                unsafe { ptr_store[u8](raw, pos, 44) }
+                pos += 1
+            }
+            let pptr = unsafe { ptr_load[i64](pref_ptrs, si * 2) }
+            let plen = unsafe { ptr_load[i64](pref_ptrs, si * 2 + 1) }
+            raw_copy_bytes(raw + pos, pptr, plen)
+            pos += plen
+            let sv = cslots.iter_get(si)
+            let st = sv.tag
+            if st == 3 {
+                pos = raw_write_i64_ascii(raw, pos, sv.payload)
+            } else if st == 2 {
+                if sv.payload != 0 {
+                    unsafe {
+                        ptr_store[u8](raw, pos, 116)
+                        ptr_store[u8](raw, pos + 1, 114)
+                        ptr_store[u8](raw, pos + 2, 117)
+                        ptr_store[u8](raw, pos + 3, 101)
+                    }
+                    pos += 4
+                } else {
+                    unsafe {
+                        ptr_store[u8](raw, pos, 102)
+                        ptr_store[u8](raw, pos + 1, 97)
+                        ptr_store[u8](raw, pos + 2, 108)
+                        ptr_store[u8](raw, pos + 3, 115)
+                        ptr_store[u8](raw, pos + 4, 101)
+                    }
+                    pos += 5
+                }
+            } else {
+                unsafe {
+                    ptr_store[u8](raw, pos, 110)
+                    ptr_store[u8](raw, pos + 1, 117)
+                    ptr_store[u8](raw, pos + 2, 108)
+                    ptr_store[u8](raw, pos + 3, 108)
+                }
+                pos += 4
+            }
+            si += 1
+        }
+        unsafe { ptr_store[u8](raw, pos, 125) }
+        pos += 1
+        idx += 1
+    }
+    unsafe { ptr_store[u8](raw, pos, 93) }
+    pos += 1
+
+    b.set_len(pos)
+    let out_str = match b.to_str() {
+        Ok(s) => s,
+        Err(_) => {
+            b.destroy()
+            return None
+        }
+    }
+    b.destroy()
+    return Some(if prefixes_ascii { vm.realm.alloc_ascii_str(out_str) } else { vm.realm.alloc_str(out_str) })
+}
+
 pub fn exec_json_stringify(vm: RegisterVm, root_val: ScriptValue, replacer: ScriptValue) -> Result[ScriptValue, ScriptError] {
     let mut val = root_val
     if !replacer.is_nullish() && replacer.is_object() {
@@ -1686,16 +1985,21 @@ pub fn exec_json_stringify(vm: RegisterVm, root_val: ScriptValue, replacer: Scri
     if val.is_undefined() || val.is_symbol() {
         return Ok(ScriptValue.undefined())
     }
+    if replacer.is_undefined() && val.tag == 8 {
+        if let Some(fast_str) = try_fast_stringify_scalar_obj_array(vm, val.aux) {
+            return Ok(fast_str)
+        }
+    }
     let buf = unsafe { kovar_buf_new() }
     defer { unsafe { kovar_buf_free(buf) } }
-    let ancestors = Vec[u32].new()
+    let ancestors = if val.is_object() { Vec[u32].with_capacity(8) } else { vm.realm.empty_vec[u32]() }
     defer ancestors.destroy()
     let wrote = try stringify_into(vm, buf, val, replacer, ancestors)
     if !wrote {
         return Ok(ScriptValue.undefined())
     }
     let out = unsafe { kovar_buf_as_str(buf) } ++ ""
-    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+    return Ok(vm.realm.alloc_str(out))
 }
 
 fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptValue, ancestors: Vec[u32]) -> Result[bool, ScriptError] {
@@ -1721,7 +2025,7 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
         return Ok(true)
     }
     if val.is_string() {
-        push_json_escaped_str(buf, vm.realm.atoms.resolve(val.atom_id()))
+        push_json_escaped_str(buf, vm.realm.resolve_str(val))
         return Ok(true)
     }
     if val.is_bigint() {
@@ -1825,7 +2129,7 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
                             } else if st == 2 {
                                 unsafe { kovar_buf_push_str(buf, if sv.payload != 0 { "true" } else { "false" }) }
                             } else if st == 5 {
-                                push_json_escaped_str(buf, vm.realm.atoms.resolve(sv.atom_id()))
+                                push_json_escaped_str(buf, vm.realm.resolve_str(sv))
                             } else {
                                 unsafe { kovar_buf_push_str(buf, "null") }
                             }
@@ -1931,7 +2235,7 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
                     } else if st == 2 {
                         unsafe { kovar_buf_push_str(buf, if sv.payload != 0 { "true" } else { "false" }) }
                     } else if st == 5 {
-                        push_json_escaped_str(buf, vm.realm.atoms.resolve(sv.atom_id()))
+                        push_json_escaped_str(buf, vm.realm.resolve_str(sv))
                     } else {
                         unsafe { kovar_buf_push_str(buf, "null") }
                     }
@@ -2029,7 +2333,7 @@ pub fn exec_regexp_escape(vm: RegisterVm, input: String) -> ScriptValue {
         i += scalar.width
     }
     let out = unsafe { kovar_buf_as_str(buf) } ++ ""
-    return ScriptValue.from_atom(vm.realm.atoms.intern(out))
+    return vm.realm.alloc_str(out)
 }
 
 // Translate ECMAScript literal escapes to the equivalent std.regex tokens.
