@@ -7,7 +7,7 @@ import regexp
 import builtins_ids
 import compiler
 import x.script.{
-    ATOM_CAUSE, ATOM_CONSTRUCTOR, ATOM_DEFAULT, ATOM_DONE, ATOM_EMPTY, ATOM_ERROR,
+    ASYNC_MODE_PROMISE, ATOM_CAUSE, ATOM_CONSTRUCTOR, ATOM_DEFAULT, ATOM_DONE, ATOM_EMPTY, ATOM_ERROR,
     ATOM_LENGTH, ATOM_MESSAGE, ATOM_NAME, ATOM_NEXT, ATOM_PROMISE, ATOM_PROTOTYPE,
     ATOM_RAW, ATOM_RAW_JSON, ATOM_REJECT, ATOM_RESOLVE, ATOM_RETURN, ATOM_SOURCE,
     ATOM_SUPPRESSED, ATOM_THEN, ATOM_THROW, ATOM_TO_STRING, ATOM_VALUE, ATOM_VALUE_OF,
@@ -19,7 +19,7 @@ import x.script.{
     CNT_PROTO_NUMBER, CNT_PROTO_OBJECT, CNT_PROTO_PROMISE, CNT_PROTO_REGEXP,
     CNT_PROTO_SET, CNT_PROTO_STRING, CNT_PROTO_UINT8ARRAY, CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
     EXOTIC_ARRAY, EXOTIC_ARRAY_BUFFER, EXOTIC_CLOSURE, EXOTIC_ERROR, EXOTIC_ITERATOR,
-    EXOTIC_MAP, EXOTIC_NATIVE_FN, EXOTIC_ORDINARY, EXOTIC_PROMISE, EXOTIC_PROXY,
+    EXOTIC_HOST_OBJECT, EXOTIC_MAP, EXOTIC_NATIVE_FN, EXOTIC_ORDINARY, EXOTIC_PROMISE, EXOTIC_PROXY,
     EXOTIC_RAW_JSON, EXOTIC_REGEXP, EXOTIC_TYPED_ARRAY,
     ITER_ARRAY_ENTRIES, ITER_ARRAY_KEYS, ITER_ARRAY_VALUES, ITER_GENERATOR,
     ITER_HELPER_CONCAT, ITER_HELPER_DROP, ITER_HELPER_FILTER, ITER_HELPER_MAP, ITER_HELPER_TAKE,
@@ -187,6 +187,10 @@ fn is_callable_obj(realm: Realm, val: ScriptValue) -> bool {
 impl LangSemantics for TsSemantics {
     pub fn lang_name(self) -> String {
         return "typescript"
+    }
+
+    pub fn async_call_mode(self) -> u8 {
+        return ASYNC_MODE_PROMISE
     }
 
     pub fn is_truthy(self, realm: Realm, val: ScriptValue) -> bool {
@@ -477,7 +481,7 @@ impl LangSemantics for TsSemantics {
         if obj.exotic_kind == EXOTIC_ARRAY_BUFFER && !is_symbol_prop_key(key) {
             let kname = vm.realm.atoms.resolve(key)
             let ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
-            if kname == "byteLength" { return Ok(ScriptValue.from_i64(if ab.detached { 0 } else { ab.bytes.len() })) }
+            if kname == "byteLength" { return Ok(ScriptValue.from_i64(ab.byte_len())) }
             if kname == "maxByteLength" { return Ok(ScriptValue.from_i64(if ab.detached { 0 } else { ab.max_byte_len })) }
             if kname == "resizable" { return Ok(ScriptValue.from_bool(ab.resizable)) }
             if kname == "detached" { return Ok(ScriptValue.from_bool(ab.detached)) }
@@ -1045,8 +1049,10 @@ impl LangSemantics for TsSemantics {
                             else if builtin_id == BI_ARR_SOME { 5 }
                             else if builtin_id == BI_ARR_FIND { 6 }
                             else { 7 }
-            if let Some(batch_res) = vm.run_dense_array_hof(mode, this_val, cb, arg1, argc >= 2, arg1) {
-                return Some(batch_res)
+            match vm.run_dense_array_hof(mode, this_val, cb, arg1, argc >= 2, arg1) {
+                Some(Ok(v)) => { return Some(Ok(v)) },
+                Some(Err(e)) => { return Some(Err(e)) },
+                None => {},
             }
         }
 
@@ -1603,6 +1609,19 @@ fn dispatch_object_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         return Ok(ScriptValue.from_bool(has_own_property(vm, value, key)))
     }
     if bid == BI_OBJECT_TO_STRING {
+        if this_val.is_undefined() {
+            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object Undefined]")))
+        }
+        if this_val.is_null() {
+            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object Null]")))
+        }
+        if this_val.is_object() {
+            let tag_v = try vm.get_prop_fast_or_slow(this_val, symbol_to_prop_key(SYM_TO_STRING_TAG), -1)
+            if tag_v.is_string() {
+                let tag_s = vm.realm.atoms.resolve(tag_v.atom_id())
+                return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object " ++ tag_s ++ "]")))
+            }
+        }
         return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object Object]")))
     }
     if bid == BI_OBJECT_KEYS || bid == BI_OBJECT_VALUES || bid == BI_OBJECT_ENTRIES {
@@ -3755,8 +3774,8 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let length = arg_at(args, 0)
         let requested = if length.is_undefined() { -1 } else { try js_to_index(vm, length) }
         let mut ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
-        if ab.detached {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot transfer a detached ArrayBuffer"))
+        if ab.detached || ab.borrowed_ptr != 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot transfer a detached or host-borrowed ArrayBuffer"))
         }
         let target_len = if requested < 0 { ab.bytes.len() } else { requested }
         let new_buf_id = try alloc_array_buffer(vm, target_len, ab.max_byte_len, ab.resizable)
@@ -3780,7 +3799,7 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         if ab.detached {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot slice a detached ArrayBuffer"))
         }
-        let blen = ab.bytes.len()
+        let blen = ab.byte_len()
         let mut s = if arg_at(args, 0).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
         let mut e = if arg_at(args, 1).is_undefined() { blen } else { (try js_to_number(vm, arg_at(args, 1))) as i64 }
         if s < 0 { s = if blen + s < 0 { 0 } else { blen + s } }
@@ -3794,8 +3813,8 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         }
         let dst = vm.realm.buffers.iter_get(vm.realm.objects.iter_get(new_id as i64).exotic_idx as i64)
         let mut i = 0
-        while i < cnt && s + i < src.bytes.len() {
-            let _ = dst.bytes.set(i, src.bytes.iter_get(s + i))
+        while i < cnt && s + i < src.byte_len() {
+            let _ = dst.bytes.set(i, src.read_u8(s + i))
             i += 1
         }
         return Ok(ScriptValue.from_object(new_id))

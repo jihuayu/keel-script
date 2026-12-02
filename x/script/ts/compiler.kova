@@ -1729,7 +1729,7 @@ impl ModuleCompiler {
                     if m.kind == CM_GET || m.kind == CM_SET {
                         let _ = self.emit(OP_DEFINE_ACCESSOR, holder, key_r, fn_r, if m.kind == CM_SET { 1 } else { 0 }, cls.offset)
                     } else {
-                        let _ = self.emit(OP_DEFINE_PROP, holder, key_r, fn_r, PROP_METHOD as i64, cls.offset)
+                        let _ = self.emit(OP_DEFINE_PROP, holder, key_r, fn_r, 5, cls.offset)
                     }
                 }
             }

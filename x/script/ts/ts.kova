@@ -13,7 +13,7 @@ import regexp
 import semantics
 
 import x.script.{
-    CNT_JIT_COMPILES, CNT_JIT_EXECS, HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits,
+    CNT_JIT_COMPILES, CNT_JIT_EXECS, HostCallback, HostRegistry, LangSemantics, Realm, RegisterVm, SandboxLimits,
     ScriptError, ScriptModule, ScriptValue, copy_frozen_module, freeze_module, jit_compiled_in,
 }
 import std.collections.{Vec}
@@ -100,6 +100,21 @@ impl TsRuntime {
         with (mem: arena) {
             let resolved = resolve_module_specifier(".", specifier)
             let _ = self.realm.module_sources.insert(resolved, "" ++ source)
+        }
+    }
+
+    pub fn configure_async_pool(self, workers: i64, capacity: i64) -> void {
+        self.realm.configure_async_pool(workers, capacity)
+    }
+
+    pub fn install_registry(self, reg: HostRegistry) -> Result[void, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            reg.install_into(self.realm)
+        }
+        return match result {
+            Ok(_) => Ok(void),
+            Err(err) => Err(copy_error(err)),
         }
     }
 

@@ -718,7 +718,7 @@ pub fn alloc_typed_array_view(vm: RegisterVm, kind: u8, buffer: u32, offset: i64
     if bytes.detached {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot construct TypedArray on detached ArrayBuffer"))
     }
-    let remaining = bytes.bytes.len() - offset
+    let remaining = bytes.byte_len() - offset
     let auto_len = length < 0 && bytes.resizable
     if offset % elem_size != 0 || remaining < 0 || length > remaining / elem_size ||
         (length < 0 && !auto_len && remaining % elem_size != 0) {
@@ -749,7 +749,7 @@ pub fn typed_array_in_bounds(vm: RegisterVm, view_oid: u32) -> bool {
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
     let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
-    let remaining = ab.bytes.len() - tv.byte_offset
+    let remaining = ab.byte_len() - tv.byte_offset
     return !ab.detached && remaining >= 0 && (tv.auto_len || tv.elem_len <= remaining / esz)
 }
 
@@ -761,7 +761,7 @@ pub fn typed_array_len(vm: RegisterVm, view_oid: u32) -> i64 {
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
     let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
-    return (ab.bytes.len() - tv.byte_offset) / esz
+    return (ab.byte_len() - tv.byte_offset) / esz
 }
 
 fn round_to_float16(value: f64) -> u16 {
@@ -794,11 +794,11 @@ pub fn typed_array_read(vm: RegisterVm, view_oid: u32, index: i64) -> ScriptValu
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
     if tv.kind == TYPED_UINT8 {
-        return ScriptValue.from_i64(ab.bytes.iter_get(tv.byte_offset + index) as i64)
+        return ScriptValue.from_i64(ab.read_u8(tv.byte_offset + index) as i64)
     }
     let off = tv.byte_offset + index * 2
-    let lo = ab.bytes.iter_get(off) as u16
-    let hi = ab.bytes.iter_get(off + 1) as u16
+    let lo = ab.read_u8(off) as u16
+    let hi = ab.read_u8(off + 1) as u16
     return ScriptValue.from_f64(f16_bits_to_f64(lo | (hi << 8)))
 }
 
@@ -811,9 +811,16 @@ pub fn typed_array_write(vm: RegisterVm, view_oid: u32, index: i64, num: f64) ->
     let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+    if ab.immutable {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot mutate immutable borrowed host ArrayBuffer"))
+    }
     if tv.kind == TYPED_UINT8 {
         let byte_v = if is_nan(num) || abs_f64(num) >= 9223372036854775808.0 { 0 as u8 } else { ((num as i64) & 0xff) as u8 }
-        let _ = ab.bytes.set(tv.byte_offset + index, byte_v)
+        if ab.borrowed_ptr != 0 {
+            unsafe { ptr_store[u8](ab.borrowed_ptr, tv.byte_offset + index, byte_v) }
+        } else {
+            let _ = ab.bytes.set(tv.byte_offset + index, byte_v)
+        }
         return Ok(void)
     }
     let h16 = round_to_float16(num)

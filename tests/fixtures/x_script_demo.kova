@@ -7,7 +7,7 @@ import std.task.{TaskMgr, TaskScope}
 import std.text.{contains}
 import std.time.{monotonic_now_ns}
 import x.script.{
-    CNT_GC_RUNS, CNT_IC_HITS, CNT_LIVE_OBJECTS,
+    ASYNC_MODE_AUTO_AWAIT, CNT_GC_RUNS, CNT_IC_HITS, CNT_LIVE_OBJECTS,
     HostCallCtx, IterStepResult, LangSemantics, NativeFnCell, Realm, RegisterVm,
     SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
     bits_to_f64, f64_to_bits, is_neg_zero_f64,
@@ -48,6 +48,8 @@ fn unsupported_rule_operation() -> ScriptError {
 
 impl LangSemantics for RuleSemantics {
     pub fn lang_name(self) -> String { return "rules" }
+
+    pub fn async_call_mode(self) -> u8 { return ASYNC_MODE_AUTO_AWAIT }
 
     pub fn is_truthy(self, _realm: Realm, value: ScriptValue) -> bool {
         return !value.is_nullish() && (!value.is_bool() || value.payload != 0)
@@ -1010,7 +1012,7 @@ fn perf_p5_and_jit_regressions() -> Result[void, ScriptError] {
     }, 4 * 1024 * 1024)
     defer low_fuel_rt.destroy()
     match low_fuel_rt.eval("let k = 0; while (true) { k = k + 1; }") {
-        Ok(_) => return fail_check("infinite JIT loop must exhaust fuel"),
+        Ok(_) => { return fail_check("infinite JIT loop must exhaust fuel") },
         Err(e) => {
             if e.kind != ScriptErrKind.FuelExhausted {
                 return fail_check("expected FuelExhausted from JIT loop")
@@ -1027,7 +1029,7 @@ fn perf_p5_and_jit_regressions() -> Result[void, ScriptError] {
     }, 4 * 1024 * 1024)
     defer shallow_rt.destroy()
     match shallow_rt.eval("function dive(n) { if (n <= 0) return 0; return 1 + dive(n - 1); } dive(200)") {
-        Ok(_) => return fail_check("deep recursive JIT call must hit max_call_depth"),
+        Ok(_) => { return fail_check("deep recursive JIT call must hit max_call_depth") },
         Err(e) => {
             if e.kind != ScriptErrKind.RangeError {
                 return fail_check("expected RangeError on recursive JIT stack overflow")
@@ -1060,10 +1062,10 @@ fn perf_p5_and_jit_regressions() -> Result[void, ScriptError] {
         "const re = /^item_([0-9]+)$/; let ok = 0; " ++
         "for (let i = 0; i < 50; i = i + 1) { if (re.test('item_42') && !re.test('bad!')) ok = ok + 1; } " ++
         "const cap = re.exec('item_77')[1]; " ++
-        "const rows = JSON.parse('[{"id":1,"tag":"a"},{"id":2,"tag":"b"},{"extra":true,"id":3,"tag":"c"}]'); " ++
+        "const rows = JSON.parse('[{\"id\":1,\"tag\":\"a\"},{\"id\":2,\"tag\":\"b\"},{\"extra\":true,\"id\":3,\"tag\":\"c\"}]'); " ++
         "ok + ':' + cap + ':' + JSON.stringify(rows[2])"
     )
-    if rx_json != "50:77:{"extra":true,"id":3,"tag":"c"}" {
+    if rx_json != "50:77:{\"extra\":true,\"id\":3,\"tag\":\"c\"}" {
         return fail_check("RegExp cache / JSON shape speculation failed: " ++ rx_json)
     }
 
