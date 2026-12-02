@@ -35,7 +35,6 @@ fn copy_error(err: ScriptError) -> ScriptError {
     }
 }
 
-@pure @no_alloc @no_suspend
 pub fn is_jit_compiled_in() -> bool {
     return jit_compiled_in()
 }
@@ -53,6 +52,22 @@ impl TsRuntime {
 
     pub fn without_jit() -> Result[TsRuntime, ScriptError] {
         return TsRuntime.with_limits(SandboxLimits.without_jit(), 16 * 1024 * 1024)
+    }
+
+    pub fn with_limits_stripped(limits: SandboxLimits, arena_budget_bytes: i64) -> Result[TsRuntime, ScriptError] {
+        let arena = ArenaMgr.create(arena_budget_bytes)
+        errdefer arena.destroy()
+        let runtime = with (mem: arena) {
+            let mut realm = Realm.create_stripped(limits)
+            errdefer realm.destroy()
+            let installed = install_ts_intrinsics(realm)
+            try arena.evacuate(installed)
+            realm.configure_arena_budget(arena, arena_budget_bytes)
+            let lang: dyn LangSemantics = TsSemantics { dummy: 0 }
+            let vm = RegisterVm.create(realm, lang)
+            TsRuntime { string_arena: arena, realm: realm, vm: vm }
+        }
+        return Ok(runtime)
     }
 
     pub fn with_limits(limits: SandboxLimits, arena_budget_bytes: i64) -> Result[TsRuntime, ScriptError] {

@@ -67,6 +67,8 @@ pub struct JitExecCtx {
     pub max_depth: i64,
     pub reg_end_ptr: i64,
     pub ret_val_ptr: i64,
+    pub self_closure_oid: i64,
+    pub has_open_upvals: i64,
 }
 
 pub struct JitCompiledEntry {
@@ -80,45 +82,57 @@ pub struct JitCompiledEntry {
     pub frame_rcount: i64,
 }
 
+pub type JitCompileHook = fn(
+    JitTable, i64, CompiledFunc, Vec[ScriptValue], Vec[u32], i64, bool, u32, u32
+) -> Option[JitCompiledEntry]
+
+pub type JitInvokeHook = fn(
+    JitTable, JitCompiledEntry, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64
+) -> i64
+
+pub type JitDestroyHook = fn(Vec[i64], i64, i64) -> void
+
+pub struct JitDriverHooks {
+    pub compile_hook: JitCompileHook,
+    pub invoke_hook: JitInvokeHook,
+    pub destroy_hook: JitDestroyHook,
+}
+
 pub struct JitTable {
     pub hot_counts: HashMap[i64, i64],
     pub entries: HashMap[i64, JitCompiledEntry],
     pub allocated_pages: Vec[i64],
+    pub hooks: Vec[JitDriverHooks],
     pub exec_ctx_buf: i64,
     pub ret_slot_buf: i64,
+    pub compiled_in: bool,
 }
 
-@pure @no_alloc @no_suspend
 pub fn jit_compiled_in() -> bool {
     return compile_enable_jit()
 }
 
 @cfg(target_os: "linux", target_arch: "x86_64")
-@pure @no_alloc @no_suspend
 pub fn jit_arch_supported() -> bool {
     return true
 }
 
 @cfg(target_os: "macos", target_arch: "x86_64")
-@pure @no_alloc @no_suspend
 pub fn jit_arch_supported() -> bool {
     return true
 }
 
 @cfg(target_os: "linux", target_arch: "aarch64")
-@pure @no_alloc @no_suspend
 pub fn jit_arch_supported() -> bool {
     return true
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
-@pure @no_alloc @no_suspend
 pub fn jit_arch_supported() -> bool {
     return true
 }
 
 @cfg(target_os: "windows")
-@pure @no_alloc @no_suspend
 pub fn jit_arch_supported() -> bool {
     return false
 }
@@ -133,7 +147,7 @@ fn alloc_wx_code(bytes: Vec[u8]) -> Option[JitCompiledEntry] {
     }
     // PROT_READ | PROT_WRITE = 3, MAP_PRIVATE | MAP_ANONYMOUS = 0x22 (34)
     let addr = unsafe { mmap(0, cap, 3, 34, -1, 0) }
-    if addr == 0 || addr == (0xffffffffffffffff as usize) {
+    if addr == 0 || addr == ((-1) as usize) {
         return None
     }
     let mut i = 0
@@ -169,7 +183,7 @@ fn alloc_wx_code(bytes: Vec[u8]) -> Option[JitCompiledEntry] {
     }
     // MAP_PRIVATE | MAP_ANON = 0x1002
     let addr = unsafe { mmap(0, cap, 3, 0x1002, -1, 0) }
-    if addr == 0 || addr == (0xffffffffffffffff as usize) {
+    if addr == 0 || addr == ((-1) as usize) {
         return None
     }
     let mut i = 0
@@ -204,7 +218,7 @@ fn alloc_wx_code(bytes: Vec[u8]) -> Option[JitCompiledEntry] {
     }
     // MAP_PRIVATE | MAP_ANON | MAP_JIT = 0x1802, PROT_READ | PROT_WRITE | PROT_EXEC = 7 with pthread_jit_write_protect_np
     let addr = unsafe { mmap(0, cap, 7, 0x1802, -1, 0) }
-    if addr == 0 || addr == (0xffffffffffffffff as usize) {
+    if addr == 0 || addr == ((-1) as usize) {
         return None
     }
     unsafe { pthread_jit_write_protect_np(0) }
@@ -251,23 +265,66 @@ fn free_wx_code(addr: usize, cap: usize) -> void {
 @cfg(target_os: "windows")
 fn free_wx_code(_addr: usize, _cap: usize) -> void {}
 
+fn noop_compile_hook(
+    _table: JitTable, _key: i64, _func: CompiledFunc, _constants: Vec[ScriptValue],
+    _atom_remap: Vec[u32], _ic_base: i64, _allow_self_call: bool, _self_global_atom: u32, _self_closure_oid: u32
+) -> Option[JitCompiledEntry] {
+    return None
+}
+
+fn noop_invoke_hook(
+    _table: JitTable, _entry: JitCompiledEntry, _regs_ptr: i64, _reg_end_ptr: i64,
+    _counters_ptr: i64, _objects_ptr: i64, _obj_stride: i64, _consts_ptr: i64,
+    _ics_ptr: i64, _cur_depth: i64, _max_depth: i64, start_pc: i64, _cur_self_oid: i64, _has_open_uv: i64, _fn_cast_scratch: i64
+) -> i64 {
+    return start_pc
+}
+
+fn noop_destroy_hook(_pages: Vec[i64], _exec_ctx_buf: i64, _ret_slot_buf: i64) -> void {}
+
+fn active_destroy_hook(pages: Vec[i64], exec_ctx_buf: i64, ret_slot_buf: i64) -> void {
+    let mut i = 0
+    while i + 1 < pages.len() {
+        let addr = pages.iter_get(i) as usize
+        let cap = pages.iter_get(i + 1) as usize
+        free_wx_code(addr, cap)
+        i += 2
+    }
+    if exec_ctx_buf != 0 { __free_state(exec_ctx_buf) }
+    if ret_slot_buf != 0 { __free_state(ret_slot_buf) }
+}
+
 impl JitTable {
-    pub fn create() -> JitTable {
-        if !compile_enable_jit() {
-            return JitTable {
-                hot_counts: HashMap[i64, i64].new(),
-                entries: HashMap[i64, JitCompiledEntry].new(),
-                allocated_pages: Vec[i64].new(),
-                exec_ctx_buf: 0,
-                ret_slot_buf: 0,
-            }
+    pub fn create_stripped() -> JitTable {
+        return JitTable {
+            hot_counts: HashMap[i64, i64].new(),
+            entries: HashMap[i64, JitCompiledEntry].new(),
+            allocated_pages: Vec[i64].new(),
+            hooks: Vec[JitDriverHooks].new(),
+            exec_ctx_buf: 0,
+            ret_slot_buf: 0,
+            compiled_in: false,
         }
+    }
+
+    pub fn create() -> JitTable {
+        if !compile_enable_jit() || !jit_arch_supported() {
+            return JitTable.create_stripped()
+        }
+        let hooks = Vec[JitDriverHooks].with_capacity(1)
+        hooks.push(JitDriverHooks {
+            compile_hook: jit_compile_function_impl,
+            invoke_hook: jit_invoke_impl,
+            destroy_hook: active_destroy_hook,
+        })
         return JitTable {
             hot_counts: HashMap[i64, i64].with_capacity(16),
             entries: HashMap[i64, JitCompiledEntry].with_capacity(16),
             allocated_pages: Vec[i64].with_capacity(16),
-            exec_ctx_buf: __alloc_state(80),
+            hooks: hooks,
+            exec_ctx_buf: __alloc_state(96),
             ret_slot_buf: __alloc_state(16),
+            compiled_in: true,
         }
     }
 
@@ -275,17 +332,13 @@ impl JitTable {
         let hot_counts = self.hot_counts
         let entries = self.entries
         let pages = self.allocated_pages
-        if compile_enable_jit() {
-            let mut i = 0
-            while i + 1 < pages.len() {
-                let addr = pages.iter_get(i) as usize
-                let cap = pages.iter_get(i + 1) as usize
-                free_wx_code(addr, cap)
-                i += 2
-            }
-            if self.exec_ctx_buf != 0 { __free_state(self.exec_ctx_buf) }
-            if self.ret_slot_buf != 0 { __free_state(self.ret_slot_buf) }
+        let hooks = self.hooks
+        if self.compiled_in && hooks.len() > 0 {
+            let h = hooks.iter_get(0)
+            let dhook = h.destroy_hook
+            dhook(pages, self.exec_ctx_buf, self.ret_slot_buf)
         }
+        hooks.destroy()
         hot_counts.destroy()
         entries.destroy()
         pages.destroy()
@@ -611,6 +664,45 @@ fn emit_store_xmm0_canonical_x64(buf: Vec[u8], dst: u16) -> void {
     let _ = buf.set(jmp_end_pos + 1, (end_pos - (jmp_end_pos + 2)) as u8)
 }
 
+
+fn is_jit_supported_ins(ins: Instr, allow_self_call: bool, self_global_atom: u32, atom_remap: Vec[u32]) -> bool {
+    let op = ins.op
+    if op == OP_NOP || op == OP_LOAD_UNDEF || op == OP_LOAD_NULL || op == OP_LOAD_BOOL ||
+       op == OP_LOAD_UNINIT || op == OP_CHECK_TDZ || op == OP_CLOSE_UPVALS ||
+       op == OP_LOAD_INT || op == OP_LOAD_CONST || op == OP_MOVE ||
+       op == OP_INC_LOCAL_INT || op == OP_ADD_LOCAL_INT ||
+       op == OP_JMP_IF_FALSE_INT_IMM || op == OP_JMP_IF_FALSE_BIN ||
+       op == OP_LOOP_BACKEDGE || op == OP_JUMP || op == OP_JUMP_IF_FALSE ||
+       op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF ||
+       op == OP_GET_ELEM || op == OP_RETURN {
+        return true
+    }
+    if op == OP_GET_PROP_IC || op == OP_SET_PROP_IC {
+        return ins.c != 65535
+    }
+    if op == OP_BINARY {
+        let bop = ins.imm as u16
+        if bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL || bop == BIN_DIV ||
+           bop == BIN_BIT_AND || bop == BIN_BIT_OR || bop == BIN_BIT_XOR || bop == BIN_SHL || bop == BIN_SAR {
+            return true
+        }
+        if bop >= BIN_EQ_STRICT && bop <= BIN_GE && bop != BIN_EQ_LOOSE && bop != BIN_NE_LOOSE {
+            return true
+        }
+        return false
+    }
+    if allow_self_call {
+        if op == OP_GET_GLOBAL {
+            let gatom = if ins.imm >= 0 && ins.imm < atom_remap.len() { atom_remap.iter_get(ins.imm) } else { ins.imm as u32 }
+            return gatom == self_global_atom
+        }
+        if op == OP_CALL {
+            return (ins.c as i64) <= 4
+        }
+    }
+    return false
+}
+
 @cfg(target_arch: "x86_64")
 fn compile_func_native(
     func: CompiledFunc,
@@ -627,30 +719,53 @@ fn compile_func_native(
         return None
     }
 
-    // Collect loop-header PCs targeted by OP_LOOP_BACKEDGE for OSR entry dispatch.
+    // Collect loop-header PCs targeted by OP_LOOP_BACKEDGE only when the entire loop body is JIT-supported.
     let osr_pcs = Vec[i64].with_capacity(4)
     defer osr_pcs.destroy()
     let mut scan_i = 0
     let mut has_hot_ops = false
+    let mut all_supported = true
+    let mut has_any_backedge = false
     while scan_i < code_len {
         let ins = code.iter_get(scan_i)
+        if !is_jit_supported_ins(ins, allow_self_call, self_global_atom, atom_remap) {
+            all_supported = false
+        }
         if ins.op == OP_LOOP_BACKEDGE {
-            has_hot_ops = true
+            has_any_backedge = true
             let tpc = ins.imm
-            if tpc >= 0 && tpc < code_len {
-                let mut seen = false
-                let mut k = 0
-                while k < osr_pcs.len() {
-                    if osr_pcs.iter_get(k) == tpc { seen = true; break }
-                    k += 1
+            if tpc >= 0 && tpc <= scan_i {
+                let mut loop_ok = true
+                let mut lk = tpc
+                while lk <= scan_i {
+                    if !is_jit_supported_ins(code.iter_get(lk), allow_self_call, self_global_atom, atom_remap) {
+                        loop_ok = false
+                        break
+                    }
+                    lk += 1
                 }
-                if !seen { osr_pcs.push(tpc) }
+                if loop_ok {
+                    has_hot_ops = true
+                    let mut seen = false
+                    let mut k = 0
+                    while k < osr_pcs.len() {
+                        if osr_pcs.iter_get(k) == tpc { seen = true; break }
+                        k += 1
+                    }
+                    if !seen { osr_pcs.push(tpc) }
+                }
             }
         } else if ins.op == OP_BINARY || ins.op == OP_ADD_LOCAL_INT || ins.op == OP_INC_LOCAL_INT ||
                   ins.op == OP_GET_PROP_IC || ins.op == OP_GET_ELEM {
             has_hot_ops = true
         }
         scan_i += 1
+    }
+    if has_any_backedge && osr_pcs.len() == 0 && !all_supported {
+        return None
+    }
+    if osr_pcs.len() == 0 && !all_supported {
+        return None
     }
     if !has_hot_ops && code_len > 32 {
         return None
@@ -720,6 +835,17 @@ fn compile_func_native(
             // No-op
         } else if op == OP_LOAD_UNDEF {
             emit_store_const_cell_x64(buf, ins.a, TAG_UNDEFINED as i64, 0)
+        } else if op == OP_LOAD_UNINIT {
+            emit_store_const_cell_x64(buf, ins.a, TAG_UNINITIALIZED as i64, 0)
+        } else if op == OP_CHECK_TDZ {
+            emit_cmp_tag_rbx(buf, ins.a, TAG_UNINITIALIZED)
+            emit_u8(buf, 0x75); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+        } else if op == OP_CLOSE_UPVALS {
+            // cmp qword ptr [r15 + 80], 0; je +10; side_exit
+            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0x7f); emit_u8(buf, 80); emit_u8(buf, 0)
+            emit_u8(buf, 0x74); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
         } else if op == OP_LOAD_NULL {
             emit_store_const_cell_x64(buf, ins.a, TAG_NULL as i64, 0)
         } else if op == OP_LOAD_BOOL {
@@ -1090,8 +1216,11 @@ fn compile_func_native(
             emit_u8(buf, 0x66); emit_u8(buf, 0x83); emit_u8(buf, 0x78); emit_u8(buf, 0x08); emit_u8(buf, 1)
             emit_u8(buf, 0x74); emit_u8(buf, 10)
             emit_side_exit_x64(buf, lbl_fixups, pc)
-            // mov rdx, qword ptr [rax + 32] (obj.elements handle)
+            // mov rdx, qword ptr [rax + 32] (obj.elements handle); test rdx, rdx; jnz +10
             emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x50); emit_u8(buf, 32)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xd2)
+            emit_u8(buf, 0x75); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
             // cmp rcx, qword ptr [rdx + 8] (idx < elements.len); jb +10
             emit_u8(buf, 0x48); emit_u8(buf, 0x3b); emit_u8(buf, 0x4a); emit_u8(buf, 8)
             emit_u8(buf, 0x72); emit_u8(buf, 10)
@@ -1112,21 +1241,26 @@ fn compile_func_native(
             emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
         } else if op == OP_GET_GLOBAL && allow_self_call {
             let gatom = if ins.imm >= 0 && ins.imm < atom_remap.len() { atom_remap.iter_get(ins.imm) } else { ins.imm as u32 }
-            if gatom == self_global_atom && self_closure_oid != 0 {
-                let hdr = (TAG_OBJECT as i64) | ((self_closure_oid as i64) << 32)
-                emit_store_const_cell_x64(buf, ins.a, hdr, self_closure_oid as i64)
+            if gatom == self_global_atom {
+                // mov eax, dword ptr [r15 + 72]; mov rdx, rax; shl rdx, 32; or rdx, TAG_OBJECT(8)
+                emit_u8(buf, 0x41); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 72)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xc2)
+                emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe2); emit_u8(buf, 32)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xca); emit_u8(buf, TAG_OBJECT)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x93); emit_i32_le(buf, (ins.a as i32) * 16)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
             } else {
                 emit_side_exit_x64(buf, lbl_fixups, pc)
             }
-        } else if op == OP_CALL && allow_self_call && self_closure_oid != 0 && (ins.c as i64) <= 4 {
+        } else if op == OP_CALL && allow_self_call && (ins.c as i64) <= 4 {
             let argc = ins.c as i64
             let pcount = func.param_count as i64
-            // Guard callee == self_closure_oid (`TAG_OBJECT` + `aux == self_closure_oid`)
+            // Guard callee == dynamic `ctx.self_closure_oid` (`TAG_OBJECT` + `aux == [r15 + 72]`)
             emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_OBJECT, pc)
-            // cmp dword ptr [rbx + rb*16 + 4], self_closure_oid -> 81 bb <disp32> <imm32>
-            emit_u8(buf, 0x81); emit_u8(buf, 0xbb)
+            // mov eax, dword ptr [r15 + 72]; cmp dword ptr [rbx + rb*16 + 4], eax
+            emit_u8(buf, 0x41); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 72)
+            emit_u8(buf, 0x39); emit_u8(buf, 0x83)
             emit_i32_le(buf, (ins.b as i32) * 16 + 4)
-            emit_i32_le(buf, self_closure_oid as i32)
             emit_u8(buf, 0x74); emit_u8(buf, 10)
             emit_side_exit_x64(buf, lbl_fixups, pc)
 
@@ -1173,7 +1307,7 @@ fn compile_func_native(
 
             // mov rsi, r14; mov rdx, r15; xor ecx, ecx; call entry_0
             emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xf6)
-            emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xf2)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xfa)
             emit_u8(buf, 0x31); emit_u8(buf, 0xc9)
             emit_u8(buf, 0xe8)
             lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 3 })
@@ -1444,7 +1578,7 @@ fn compile_func_native(
     return None
 }
 
-pub fn jit_compile_function(
+fn jit_compile_function_impl(
     table: JitTable,
     key: i64,
     func: CompiledFunc,
@@ -1455,7 +1589,7 @@ pub fn jit_compile_function(
     self_global_atom: u32,
     self_closure_oid: u32
 ) -> Option[JitCompiledEntry] {
-    if !compile_enable_jit() || !jit_arch_supported() {
+    if !compile_enable_jit() || !table.compiled_in || !jit_arch_supported() {
         return None
     }
     if let Some(existing) = table.entries.get(key) {
@@ -1484,6 +1618,72 @@ pub fn jit_compile_function(
     return None
 }
 
+fn jit_invoke_impl(
+    table: JitTable,
+    entry: JitCompiledEntry,
+    regs_ptr: i64,
+    reg_end_ptr: i64,
+    counters_ptr: i64,
+    objects_ptr: i64,
+    obj_stride: i64,
+    consts_ptr: i64,
+    ics_ptr: i64,
+    cur_depth: i64,
+    max_depth: i64,
+    start_pc: i64,
+    cur_self_oid: i64,
+    has_open_uv: i64,
+    fn_cast_scratch: i64
+) -> i64 {
+    if !compile_enable_jit() || !table.compiled_in {
+        return start_pc
+    }
+    let ctx = JitExecCtx {
+        objects_data_ptr: objects_ptr,
+        obj_stride: obj_stride,
+        consts_data_ptr: consts_ptr,
+        ics_data_ptr: ics_ptr,
+        self_code_addr: entry.code_addr as i64,
+        cur_depth: cur_depth,
+        max_depth: max_depth,
+        reg_end_ptr: reg_end_ptr,
+        ret_val_ptr: table.ret_slot_buf,
+        self_closure_oid: cur_self_oid,
+        has_open_upvals: has_open_uv,
+    }
+    unsafe {
+        ptr_store[JitExecCtx](table.exec_ctx_buf, 0, ctx)
+        ptr_store[usize](fn_cast_scratch, 0, entry.code_addr)
+    }
+    let jit_fn = unsafe { ptr_load[JitEntryFn](fn_cast_scratch, 0) }
+    return unsafe { jit_fn(regs_ptr, counters_ptr, table.exec_ctx_buf, start_pc) }
+}
+
+pub fn jit_read_return_val(table: JitTable) -> ScriptValue {
+    if !compile_enable_jit() || !table.compiled_in {
+        return ScriptValue.undefined()
+    }
+    return unsafe { ptr_load[ScriptValue](table.ret_slot_buf, 0) }
+}
+
+pub fn jit_compile_function(
+    table: JitTable,
+    key: i64,
+    func: CompiledFunc,
+    constants: Vec[ScriptValue],
+    atom_remap: Vec[u32],
+    ic_base: i64,
+    allow_self_call: bool,
+    self_global_atom: u32,
+    self_closure_oid: u32
+) -> Option[JitCompiledEntry] {
+    if !compile_enable_jit() || !table.compiled_in || table.hooks.len() == 0 {
+        return None
+    }
+    let chook = table.hooks.iter_get(0).compile_hook
+    return chook(table, key, func, constants, atom_remap, ic_base, allow_self_call, self_global_atom, self_closure_oid)
+}
+
 pub fn jit_invoke(
     table: JitTable,
     entry: JitCompiledEntry,
@@ -1497,33 +1697,13 @@ pub fn jit_invoke(
     cur_depth: i64,
     max_depth: i64,
     start_pc: i64,
+    cur_self_oid: i64,
+    has_open_uv: i64,
     fn_cast_scratch: i64
 ) -> i64 {
-    if !compile_enable_jit() {
+    if !compile_enable_jit() || !table.compiled_in || table.hooks.len() == 0 {
         return start_pc
     }
-    let ctx = JitExecCtx {
-        objects_data_ptr: objects_ptr,
-        obj_stride: obj_stride,
-        consts_data_ptr: consts_ptr,
-        ics_data_ptr: ics_ptr,
-        self_code_addr: entry.code_addr as i64,
-        cur_depth: cur_depth,
-        max_depth: max_depth,
-        reg_end_ptr: reg_end_ptr,
-        ret_val_ptr: table.ret_slot_buf,
-    }
-    unsafe {
-        ptr_store[JitExecCtx](table.exec_ctx_buf, 0, ctx)
-        ptr_store[usize](fn_cast_scratch, 0, entry.code_addr)
-    }
-    let jit_fn = unsafe { ptr_load[JitEntryFn](fn_cast_scratch, 0) }
-    return unsafe { jit_fn(regs_ptr, counters_ptr, table.exec_ctx_buf, start_pc) }
-}
-
-pub fn jit_read_return_val(table: JitTable) -> ScriptValue {
-    if !compile_enable_jit() {
-        return ScriptValue.undefined()
-    }
-    return unsafe { ptr_load[ScriptValue](table.ret_slot_buf, 0) }
+    let ihook = table.hooks.iter_get(0).invoke_hook
+    return ihook(table, entry, regs_ptr, reg_end_ptr, counters_ptr, objects_ptr, obj_stride, consts_ptr, ics_ptr, cur_depth, max_depth, start_pc, cur_self_oid, has_open_uv, fn_cast_scratch)
 }

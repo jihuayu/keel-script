@@ -1046,7 +1046,10 @@ impl LangSemantics for TsSemantics {
                             else if builtin_id == BI_ARR_FIND { 6 }
                             else { 7 }
             if let Some(batch_res) = vm.run_dense_array_hof(mode, this_val, cb, arg1, argc >= 2, arg1) {
-                return Some(batch_res)
+                return Some(match batch_res {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(e),
+                })
             }
         }
 
@@ -1838,6 +1841,27 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
         let map_fn = arg_at(args, 1)
         let has_map = is_callable_obj(vm.realm, map_fn)
         let this_arg = arg_at(args, 2)
+        if has_map && src.is_object() {
+            let soid = src.obj_id()
+            let sobj = vm.realm.objects.iter_get(soid as i64)
+            if sobj.exotic_kind == EXOTIC_ORDINARY && sobj.slots.len() == 1 &&
+               vm.realm.shapes.get_proto(sobj.shape_id) == vm.realm.counter(CNT_PROTO_OBJECT) {
+                if let Some(lprop) = vm.realm.shapes.find_prop(sobj.shape_id, ATOM_LENGTH) {
+                    if (lprop.attrs & PROP_ACCESSOR) == 0 &&
+                       vm.realm.shapes.find_prop(sobj.shape_id, SYM_ITERATOR) == None {
+                        let lv = sobj.slots.iter_get(lprop.slot as i64)
+                        if lv.is_int() && lv.payload >= 0 && lv.payload <= 65536 {
+                            if let Some(fres) = vm.run_array_from_length(lv.payload, map_fn, this_arg) {
+                                return match fres {
+                                    Ok(v) => Ok(v),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let out_id = try vm.realm.alloc_array(4)
         let iter_res = sem.get_iterator(vm, src, false)
         match iter_res {

@@ -351,6 +351,7 @@ pub struct SandboxLimits {
     pub max_objects: i64,
     pub enable_jit: bool = true,
     pub jit_threshold: i64 = 8,
+    pub compile_jit: bool = true,
 }
 
 impl SandboxLimits {
@@ -430,6 +431,14 @@ pub struct Realm {
 
 impl Realm {
     pub fn create(limits: SandboxLimits) -> Realm {
+        return Realm.create_with_jit_table(limits, JitTable.create())
+    }
+
+    pub fn create_stripped(limits: SandboxLimits) -> Realm {
+        return Realm.create_with_jit_table(limits, JitTable.create_stripped())
+    }
+
+    fn create_with_jit_table(limits: SandboxLimits, jit_tbl: JitTable) -> Realm {
         let counters = Vec[i64].with_capacity(CNT_COUNT)
         let mut i = 0
         while i < CNT_COUNT {
@@ -440,7 +449,7 @@ impl Realm {
         let _ = counters.set(CNT_MAX_DEPTH, limits.max_call_depth)
         let _ = counters.set(CNT_MAX_OBJECTS, limits.max_objects)
         let _ = counters.set(CNT_ARENA_BUDGET_BYTES, 0)
-        let jit_on = jit_compiled_in() && jit_arch_supported() && limits.enable_jit
+        let jit_on = jit_tbl.compiled_in && limits.enable_jit
         let _ = counters.set(CNT_JIT_ENABLED, if jit_on { 1 } else { 0 })
         let _ = counters.set(CNT_JIT_THRESHOLD, if limits.jit_threshold > 0 { limits.jit_threshold } else { 8 })
         return Realm {
@@ -475,7 +484,7 @@ impl Realm {
             active_frames: Vec[ActiveFrameRoots].with_capacity(16),
             retained_islands: Vec[*mut void].with_capacity(4),
             frozen_mod_cache: HashMap[i64, u32].with_capacity(4),
-            jit: JitTable.create(),
+            jit: jit_tbl,
             rx_codes: Vec[Vec[i64]].with_capacity(8),
             rx_meta: Vec[i64].with_capacity(64),
             rx_cache: HashMap[i64, i32].with_capacity(8),

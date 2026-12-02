@@ -1010,7 +1010,7 @@ fn perf_p5_and_jit_regressions() -> Result[void, ScriptError] {
     }, 4 * 1024 * 1024)
     defer low_fuel_rt.destroy()
     match low_fuel_rt.eval("let k = 0; while (true) { k = k + 1; }") {
-        Ok(_) => return fail_check("infinite JIT loop must exhaust fuel"),
+        Ok(_) => { return fail_check("infinite JIT loop must exhaust fuel") },
         Err(e) => {
             if e.kind != ScriptErrKind.FuelExhausted {
                 return fail_check("expected FuelExhausted from JIT loop")
@@ -1027,7 +1027,7 @@ fn perf_p5_and_jit_regressions() -> Result[void, ScriptError] {
     }, 4 * 1024 * 1024)
     defer shallow_rt.destroy()
     match shallow_rt.eval("function dive(n) { if (n <= 0) return 0; return 1 + dive(n - 1); } dive(200)") {
-        Ok(_) => return fail_check("deep recursive JIT call must hit max_call_depth"),
+        Ok(_) => { return fail_check("deep recursive JIT call must hit max_call_depth") },
         Err(e) => {
             if e.kind != ScriptErrKind.RangeError {
                 return fail_check("expected RangeError on recursive JIT stack overflow")
@@ -1037,7 +1037,7 @@ fn perf_p5_and_jit_regressions() -> Result[void, ScriptError] {
 
     // 6. P5 Non-JIT regressions: Prototype IC invalidation, Array HOF batch runner, RegExp cache, JSON shape cache.
     let proto_ic = try rt_on.eval_to_string(
-        "class Box { val() { return 10; } } const b = new Box(); let sum = 0; " ++
+        "function Box() {} Box.prototype.val = function() { return 10; }; const b = new Box(); let sum = 0; " ++
         "for (let i = 0; i < 20; i = i + 1) { sum = sum + b.val(); } " ++
         "Box.prototype.val = function() { return 99; }; sum + b.val()"
     )
@@ -1060,10 +1060,10 @@ fn perf_p5_and_jit_regressions() -> Result[void, ScriptError] {
         "const re = /^item_([0-9]+)$/; let ok = 0; " ++
         "for (let i = 0; i < 50; i = i + 1) { if (re.test('item_42') && !re.test('bad!')) ok = ok + 1; } " ++
         "const cap = re.exec('item_77')[1]; " ++
-        "const rows = JSON.parse('[{"id":1,"tag":"a"},{"id":2,"tag":"b"},{"extra":true,"id":3,"tag":"c"}]'); " ++
+        "const rows = JSON.parse('[{\"id\":1,\"tag\":\"a\"},{\"id\":2,\"tag\":\"b\"},{\"extra\":true,\"id\":3,\"tag\":\"c\"}]'); " ++
         "ok + ':' + cap + ':' + JSON.stringify(rows[2])"
     )
-    if rx_json != "50:77:{"extra":true,"id":3,"tag":"c"}" {
+    if rx_json != "50:77:{\"extra\":true,\"id\":3,\"tag\":\"c\"}" {
         return fail_check("RegExp cache / JSON shape speculation failed: " ++ rx_json)
     }
 

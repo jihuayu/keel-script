@@ -11,6 +11,7 @@ import opcode
 import shape
 import value
 import std.collections.{Vec}
+import std.internal.rt.{kovar_str_byte_at, kovar_str_byte_len}
 
 // The register VM currently lowers nested script calls through host recursion.
 // Keep a conservative ceiling so a high configured limit cannot exhaust the
@@ -1422,7 +1423,7 @@ impl RegisterVm {
             if !is_symbol_prop_key(key) {
                 let s = self.realm.atoms.resolve(key)
                 if s != "" {
-                    let b0 = s.byte_at(0) as i64
+                    let b0 = (unsafe { kovar_str_byte_at(s, 0) }) as i64
                     if b0 >= 48 && b0 <= 57 { return false }
                 }
             }
@@ -1617,6 +1618,9 @@ impl RegisterVm {
         }
         let jkey = jit_func_key(mod_idx, func_idx)
         let prev_hot = self.realm.jit.hot_counts.get(jkey) orelse 0
+        if prev_hot < 0 {
+            return None
+        }
         let next_hot = prev_hot + 1
         let _ = self.realm.jit.hot_counts.insert(jkey, next_hot)
         if next_hot < self.realm.jit_threshold() {
@@ -1626,13 +1630,13 @@ impl RegisterVm {
         let mut allow_self_call = false
         let mut self_gatom: u32 = 0
         let mut self_coid: u32 = 0
-        if cur_closure_idx >= 0 && func.name_atom != 0 && !lm.isolated && func.upvals.len() == 0 && !func.needs_rest_args {
+        if cur_closure_idx >= 0 && func.name_atom != 0 && func.upvals.len() == 0 && !func.needs_rest_args {
             let remapped_name = if (func.name_atom as i64) < lm.atom_remap.len() {
                 lm.atom_remap.iter_get(func.name_atom as i64)
             } else {
                 func.name_atom
             }
-            if let Some(gval) = self.realm.globals.get(remapped_name as i64) {
+            if let Some(gval) = self.lookup_name(mod_idx, remapped_name) {
                 if gval.tag == TAG_OBJECT {
                     let gobj = self.realm.objects.iter_get(gval.aux as i64)
                     if gobj.alive != 0 && gobj.exotic_kind == EXOTIC_CLOSURE && (gobj.exotic_idx as i64) == cur_closure_idx {
@@ -1655,11 +1659,17 @@ impl RegisterVm {
             self.realm.set_counter(CNT_JIT_COMPILES, self.realm.counter(CNT_JIT_COMPILES) + 1)
         }
 
+        let mut cur_self_oid: i64 = 0
         if entry.has_self_call {
-            if let Some(gval) = self.realm.globals.get(entry.self_global_atom as i64) {
-                if gval.tag != TAG_OBJECT || gval.aux != entry.self_closure_oid {
+            if let Some(gval) = self.lookup_name(mod_idx, entry.self_global_atom) {
+                if gval.tag != TAG_OBJECT {
                     return None
                 }
+                let gobj = self.realm.objects.iter_get(gval.aux as i64)
+                if gobj.alive == 0 || gobj.exotic_kind != EXOTIC_CLOSURE || (gobj.exotic_idx as i64) != cur_closure_idx {
+                    return None
+                }
+                cur_self_oid = gval.aux as i64
             } else {
                 return None
             }
@@ -1678,18 +1688,115 @@ impl RegisterVm {
         let objects_ptr = vec_raw_data_ptr(self.realm.objects, bit_scratch)
         let consts_ptr = vec_raw_data_ptr(lm.module.constants, bit_scratch)
         let ics_ptr = vec_raw_data_ptr(self.realm.ics, bit_scratch)
+        let has_open_uv: i64 = if self.open_upvals.len() > 0 { 1 } else { 0 }
 
         self.realm.set_counter(CNT_JIT_EXECS, self.realm.counter(CNT_JIT_EXECS) + 1)
         let rc = jit_invoke(
             self.realm.jit, entry, regs_ptr, reg_end_ptr, counters_ptr,
             objects_ptr, sizeof[HeapObject](), consts_ptr, ics_ptr,
-            cur_vdepth, configured_depth, start_pc, bit_scratch
+            cur_vdepth, configured_depth, start_pc, cur_self_oid, has_open_uv, bit_scratch
         )
+        if rc == start_pc && next_hot > self.realm.jit_threshold() + 8 {
+            // Only blacklist if JIT side-exited at the exact entry PC without advancing.
+            let _ = self.realm.jit.hot_counts.insert(jkey, -1)
+        }
         return Some(rc)
     }
 
     // Batch execution fast path for Array.prototype.{map, filter, reduce, forEach, every, some, find, findIndex}
     // Modes: 0=map, 1=filter, 2=reduce, 3=forEach, 4=every, 5=some, 6=find, 7=findIndex
+    pub fn run_array_from_length(
+        self,
+        len: i64,
+        cb: ScriptValue,
+        this_arg: ScriptValue
+    ) -> Option[Result[ScriptValue, ScriptError]] {
+        if len < 0 || len > 65536 || cb.tag != TAG_OBJECT {
+            return None
+        }
+        let cobj = self.realm.objects.iter_get(cb.aux as i64)
+        if cobj.alive == 0 || cobj.exotic_kind != EXOTIC_CLOSURE {
+            return None
+        }
+        let cl = self.realm.closures.iter_get(cobj.exotic_idx as i64)
+        if cl.bound_args.len() != 0 {
+            return None
+        }
+        let lm = self.realm.modules.iter_get(cl.mod_idx as i64)
+        let func = lm.module.funcs.iter_get(cl.func_idx as i64)
+        if func.is_async || func.is_generator || func.needs_rest_args {
+            return None
+        }
+        let cur_depth = self.depth()
+        let configured_depth = self.realm.counter(CNT_MAX_DEPTH)
+        let max_host_depth = if configured_depth < SAFE_NATIVE_CALL_DEPTH { configured_depth } else { SAFE_NATIVE_CALL_DEPTH }
+        if cur_depth >= max_host_depth {
+            return None
+        }
+        let out_arr = match self.realm.alloc_array(len) {
+            Ok(id) => id,
+            Err(e) => { return Some(Err(e)) },
+        }
+        let out_elems = self.realm.objects.iter_get(out_arr as i64).elements
+        let roots_pin = self.realm.pinned_roots
+        let pin_base = roots_pin.len()
+        roots_pin.push(cb)
+        roots_pin.push(this_arg)
+        roots_pin.push(ScriptValue.from_object(out_arr))
+        defer {
+            while roots_pin.len() > pin_base { let _ = roots_pin.pop() }
+        }
+        let eff_this = if cl.has_bound_this { cl.bound_this } else { this_arg }
+        let rcount = (func.reg_count as i64) + 2
+        let pcount = func.param_count as i64
+        let base_reg = self.reg_stack.len()
+        let mut ri = 0
+        while ri < rcount {
+            self.reg_stack.push(ScriptValue.undefined())
+            ri += 1
+        }
+        defer {
+            if self.open_upvals.len() > 0 { self.close_upvals_from(base_reg) }
+            while self.reg_stack.len() > base_reg { let _ = self.reg_stack.pop() }
+        }
+        let try_base = self.try_pool.len()
+        let dispose_base = self.dispose_pool.len()
+        let mut i: i64 = 0
+        while i < len {
+            let mut k = 0
+            while k < rcount {
+                let _ = self.reg_stack.set(base_reg + k, ScriptValue.undefined())
+                k += 1
+            }
+            if pcount >= 1 { let _ = self.reg_stack.set(base_reg + 0, ScriptValue.undefined()) }
+            if pcount >= 2 { let _ = self.reg_stack.set(base_reg + 1, ScriptValue.from_i64(i)) }
+            let _ = self.reg_stack.set(base_reg + (func.reg_count as i64) + 1, eff_this)
+            let cb_frame = ExecFrame {
+                mod_idx: cl.mod_idx,
+                func_idx: cl.func_idx,
+                base_reg: base_reg,
+                reg_count: 0,
+                pc: 0,
+                this_val: eff_this,
+                upvals: cl.upvals,
+                try_stack: self.try_pool,
+                dispose_stack: self.dispose_pool,
+                susp_obj: -1,
+                owns_stacks: false,
+                closure_idx: cobj.exotic_idx as i64,
+                try_base: try_base,
+                dispose_base: dispose_base,
+            }
+            let rval = match self.exec_batch_callback(cb_frame, base_reg + rcount) {
+                Ok(v) => v,
+                Err(e) => { return Some(Err(e)) },
+            }
+            out_elems.push(rval)
+            i += 1
+        }
+        return Some(Ok(ScriptValue.from_object(out_arr)))
+    }
+
     pub fn run_dense_array_hof(
         self,
         mode: i64,
@@ -1793,10 +1900,18 @@ impl RegisterVm {
 
         while i < len {
             let cur_elems = self.realm.objects.iter_get(arr_val.aux as i64).elements
-            let item = if i < cur_elems.len() { cur_elems.iter_get(i) } else { ScriptValue.undefined() }
-            if item.is_uninitialized() {
+            if i >= cur_elems.len() && mode <= 5 {
+                if mode == 0 { out_elems.push(ScriptValue.uninitialized()) }
                 i += 1
                 continue
+            }
+            let item = if i < cur_elems.len() { cur_elems.iter_get(i) } else { ScriptValue.undefined() }
+            if item.is_uninitialized() {
+                if mode <= 5 {
+                    if mode == 0 { out_elems.push(ScriptValue.uninitialized()) }
+                    i += 1
+                    continue
+                }
             }
 
             // Reset register window in-place for the next callback invocation.
@@ -2517,7 +2632,7 @@ impl RegisterVm {
                             }
                         } else if bop == BIN_MUL {
                             let prod = lv * rv
-                            if prod >= -2147483648 && prod <= 2147483647 {
+                            if (prod != 0 || (lv >= 0 && rv >= 0)) && prod >= -2147483648 && prod <= 2147483647 {
                                 let _ = self.reg_stack.set(ra, ScriptValue.from_i64(prod))
                                 continue
                             }
@@ -3534,8 +3649,9 @@ impl RegisterVm {
                     let flg_str = self.realm.atoms.resolve(flg_atom)
                     let mut fmask: u8 = 0
                     let mut fi = 0
-                    while fi < flg_str.len() {
-                        let fb = flg_str.byte_at(fi)
+                    let flg_len = unsafe { kovar_str_byte_len(flg_str) }
+                    while fi < flg_len {
+                        let fb = unsafe { kovar_str_byte_at(flg_str, fi) }
                         if fb == 103 { fmask = fmask | 1 } // 'g'
                         else if fb == 121 { fmask = fmask | 2 } // 'y'
                         else if fb == 117 || fb == 118 { fmask = fmask | 4 } // 'u' / 'v'
