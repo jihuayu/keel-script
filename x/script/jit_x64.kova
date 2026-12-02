@@ -339,22 +339,22 @@ fn emit_x64_resolve_typed_array(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], bail_
     emit_u8(buf, 0x8b); emit_u8(buf, 0x40); emit_u8(buf, 0x0c)
     emit_u8(buf, 0x48); emit_u8(buf, 0x6b); emit_u8(buf, 0xc0); emit_u8(buf, 0x28)
     emit_u8(buf, 0x49); emit_u8(buf, 0x03); emit_u8(buf, 0x47); emit_u8(buf, 0x58)
-    // cmp byte ptr [rax + 17], 0 (detached == false)
-    emit_u8(buf, 0x80); emit_u8(buf, 0x78); emit_u8(buf, 0x11); emit_u8(buf, 0x00)
+    // cmp byte ptr [rax + 33], 0 (detached == false)
+    emit_u8(buf, 0x80); emit_u8(buf, 0x78); emit_u8(buf, 0x21); emit_u8(buf, 0x00)
     emit_u8(buf, 0x74); emit_u8(buf, 10)
     emit_side_exit_x64(buf, lbl_fixups, bail_pc)
     if require_writable {
-        // cmp byte ptr [rax + 19], 0 (ext_readonly == false)
-        emit_u8(buf, 0x80); emit_u8(buf, 0x78); emit_u8(buf, 0x13); emit_u8(buf, 0x00)
+        // cmp byte ptr [rax + 35], 0 (ext_readonly == false)
+        emit_u8(buf, 0x80); emit_u8(buf, 0x78); emit_u8(buf, 0x23); emit_u8(buf, 0x00)
         emit_u8(buf, 0x74); emit_u8(buf, 10)
         emit_side_exit_x64(buf, lbl_fixups, bail_pc)
     }
-    // cmp byte ptr [rax + 18], 0 (is_external)
-    emit_u8(buf, 0x80); emit_u8(buf, 0x78); emit_u8(buf, 0x12); emit_u8(buf, 0x00)
+    // cmp byte ptr [rax + 34], 0 (is_external)
+    emit_u8(buf, 0x80); emit_u8(buf, 0x78); emit_u8(buf, 0x22); emit_u8(buf, 0x00)
     let je_owned_pos = buf.len()
     emit_u8(buf, 0x74); emit_u8(buf, 0)
-    // External zero-copy buffer: mov r8, [rax + 24]
-    emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x40); emit_u8(buf, 0x18)
+    // External zero-copy buffer: mov r8, [rax + 16]
+    emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x40); emit_u8(buf, 0x10)
     let jmp_ptr_ready = buf.len()
     emit_u8(buf, 0xeb); emit_u8(buf, 0)
 
@@ -873,8 +873,8 @@ pub fn emit_x64_byte_code(
             emit_u8(buf, 0x74); emit_u8(buf, 10)
             emit_side_exit_x64(buf, lbl_fixups, pc)
             emit_x64_resolve_typed_array(buf, lbl_fixups, pc, false)
-            // eax == 1 (TYPED_UINT8) vs eax == 9 (TYPED_FLOAT64)
-            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 1)
+            // eax == 0 (TYPED_UINT8) vs eax == 2 (TYPED_FLOAT64)
+            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 0)
             let jne_f64_pos = buf.len()
             emit_u8(buf, 0x75); emit_u8(buf, 0)
             // movzx eax, byte ptr [r8 + rcx]
@@ -885,7 +885,7 @@ pub fn emit_x64_byte_code(
 
             let f64_pos = buf.len()
             let _ = buf.set(jne_f64_pos + 1, (f64_pos - (jne_f64_pos + 2)) as u8)
-            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 9)
+            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 2)
             emit_u8(buf, 0x74); emit_u8(buf, 10)
             emit_side_exit_x64(buf, lbl_fixups, pc)
             // movsd xmm0, qword ptr [r8 + rcx*8]
@@ -941,7 +941,7 @@ pub fn emit_x64_byte_code(
             emit_u8(buf, 0x74); emit_u8(buf, 10)
             emit_side_exit_x64(buf, lbl_fixups, pc)
             emit_x64_resolve_typed_array(buf, lbl_fixups, pc, true)
-            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 1)
+            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 0)
             let jne_set_f64_pos = buf.len()
             emit_u8(buf, 0x75); emit_u8(buf, 0)
             emit_guard_tag_x64(buf, lbl_fixups, ins.c, TAG_INT, pc)
@@ -953,7 +953,7 @@ pub fn emit_x64_byte_code(
 
             let set_f64_pos = buf.len()
             let _ = buf.set(jne_set_f64_pos + 1, (set_f64_pos - (jne_set_f64_pos + 2)) as u8)
-            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 9)
+            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 2)
             emit_u8(buf, 0x74); emit_u8(buf, 10)
             emit_side_exit_x64(buf, lbl_fixups, pc)
             emit_load_num_xmm_x64(buf, lbl_fixups, ins.c, 0, pc)

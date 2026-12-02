@@ -267,14 +267,15 @@ pub struct OrderedMapCell {
 pub struct ArrayBufferCell {
     pub bytes: Vec[u8],
     pub max_byte_len: i64,
+    pub ext_ptr: usize = 0,
+    pub ext_byte_len: i64 = 0,
     pub resizable: bool,
     pub detached: bool,
     pub is_external: bool = false,
     pub ext_readonly: bool = false,
-    pub ext_ptr: usize = 0,
-    pub ext_byte_len: i64 = 0,
 }
 
+@repr(.c)
 pub struct TypedViewCell {
     pub kind: u8,
     pub buffer_obj: u32,

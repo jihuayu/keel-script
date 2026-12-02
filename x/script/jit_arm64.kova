@@ -299,7 +299,7 @@ fn emit_arm64_resolve_typed_array(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], bai
     emit_arm64_u32(buf, 0xf9402ead)
     emit_arm64_u32(buf, 0x8b0d014a)
     // ldrb w13, [x10, #17]; cmp w13, #0 (detached == false)
-    emit_arm64_u32(buf, 0x3940454d)
+    emit_arm64_u32(buf, 0x3940854d)
     emit_arm64_u32(buf, 0x710001bf)
     let beq_det = buf.len()
     emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
@@ -307,7 +307,7 @@ fn emit_arm64_resolve_typed_array(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], bai
     patch_arm64_b_cond(buf, beq_det, buf.len(), ARM_CC_EQ)
     if require_writable {
         // ldrb w13, [x10, #19]; cmp w13, #0 (ext_readonly == false)
-        emit_arm64_u32(buf, 0x39404d4d)
+        emit_arm64_u32(buf, 0x39408d4d)
         emit_arm64_u32(buf, 0x710001bf)
         let beq_ro = buf.len()
         emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
@@ -315,12 +315,12 @@ fn emit_arm64_resolve_typed_array(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], bai
         patch_arm64_b_cond(buf, beq_ro, buf.len(), ARM_CC_EQ)
     }
     // ldrb w13, [x10, #18]; cmp w13, #0 (is_external)
-    emit_arm64_u32(buf, 0x3940494d)
+    emit_arm64_u32(buf, 0x3940894d)
     emit_arm64_u32(buf, 0x710001bf)
     let beq_owned = buf.len()
     emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
     // External: ldr x13, [x10, #24]
-    emit_arm64_u32(buf, 0xf9400d4d)
+    emit_arm64_u32(buf, 0xf940094d)
     let b_ptr_ready = buf.len()
     emit_arm64_u32(buf, 0x14000000)
 
@@ -930,7 +930,7 @@ pub fn emit_arm64_byte_code(
             patch_arm64_b_cond(buf, beq_ta, buf.len(), ARM_CC_EQ)
             emit_arm64_resolve_typed_array(buf, lbl_fixups, pc, false)
             // cmp w10, #1 (TYPED_UINT8) -> 0x7100055f
-            emit_arm64_u32(buf, 0x7100055f)
+            emit_arm64_u32(buf, 0x7100015f)
             let bne_f64 = buf.len()
             emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
             // ldrb w10, [x13, x11] -> 0x386b69aa
@@ -942,7 +942,7 @@ pub fn emit_arm64_byte_code(
             let f64_pos = buf.len()
             patch_arm64_b_cond(buf, bne_f64, f64_pos, ARM_CC_NE)
             // cmp w10, #9 (TYPED_FLOAT64) -> 0x7100255f
-            emit_arm64_u32(buf, 0x7100255f)
+            emit_arm64_u32(buf, 0x7100095f)
             let beq_f64 = buf.len()
             emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
             emit_arm64_side_exit(buf, lbl_fixups, pc)
@@ -1021,7 +1021,7 @@ pub fn emit_arm64_byte_code(
             emit_arm64_side_exit(buf, lbl_fixups, pc)
             patch_arm64_b_cond(buf, beq_set_ta, buf.len(), ARM_CC_EQ)
             emit_arm64_resolve_typed_array(buf, lbl_fixups, pc, true)
-            emit_arm64_u32(buf, 0x7100055f) // cmp w10, #1
+            emit_arm64_u32(buf, 0x7100015f) // cmp w10, #1
             let bne_set_f64 = buf.len()
             emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
             emit_arm64_guard_tag(buf, lbl_fixups, ins.c, TAG_INT, pc)
@@ -1033,7 +1033,7 @@ pub fn emit_arm64_byte_code(
 
             let set_f64_pos = buf.len()
             patch_arm64_b_cond(buf, bne_set_f64, set_f64_pos, ARM_CC_NE)
-            emit_arm64_u32(buf, 0x7100255f) // cmp w10, #9
+            emit_arm64_u32(buf, 0x7100095f) // cmp w10, #9
             let beq_set_f64 = buf.len()
             emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
             emit_arm64_side_exit(buf, lbl_fixups, pc)
