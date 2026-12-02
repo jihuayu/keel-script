@@ -615,18 +615,19 @@ impl LuaModuleCompiler {
         let _ = self.emit(OP_LOAD_INT, zero_reg, 0, 0, 0, st.offset)
 
         let loop_head = self.cur_pc()
-        // Check step >= 0 ? (idx <= limit) : (idx >= limit)
-        let step_pos = self.alloc_reg()
-        let _ = self.emit(OP_BINARY, step_pos, step_reg, zero_reg, BIN_GE as i64, st.offset)
-        let jneg = self.emit(OP_JUMP_IF_FALSE, step_pos, 0, 0, 0, st.offset)
-        let cmp_reg = self.alloc_reg()
-        let _ = self.emit(OP_BINARY, cmp_reg, idx_reg, limit_reg, BIN_LE as i64, st.offset)
+        // Use RegisterVm's inline integer fast-path `BIN_LT`:
+        // When step >= 0 (i.e. !(step < 0)), exit if `limit < idx`; when step < 0, exit if `idx < limit`.
+        let step_neg = self.alloc_reg()
+        let _ = self.emit(OP_BINARY, step_neg, step_reg, zero_reg, BIN_LT as i64, st.offset)
+        let jneg = self.emit(OP_JUMP_IF_TRUE, step_neg, 0, 0, 0, st.offset)
+        let out_of_bounds = self.alloc_reg()
+        let _ = self.emit(OP_BINARY, out_of_bounds, limit_reg, idx_reg, BIN_LT as i64, st.offset)
         let jcheck = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
         self.patch_jump(jneg, self.cur_pc())
-        let _ = self.emit(OP_BINARY, cmp_reg, idx_reg, limit_reg, BIN_GE as i64, st.offset)
+        let _ = self.emit(OP_BINARY, out_of_bounds, idx_reg, limit_reg, BIN_LT as i64, st.offset)
         self.patch_jump(jcheck, self.cur_pc())
 
-        let jexit = self.emit(OP_JUMP_IF_FALSE, cmp_reg, 0, 0, 0, st.offset)
+        let jexit = self.emit(OP_JUMP_IF_TRUE, out_of_bounds, 0, 0, 0, st.offset)
 
         self.push_loop()
         self.enter_block_scope()
@@ -1062,18 +1063,16 @@ impl LuaModuleCompiler {
 
         if !is_method && !last_expands {
             let callee = try self.compile_expr_single(e.a)
-            let call_base = self.alloc_reg_block((nargs + 2) as u16)
-            let g_atom = self.atoms.intern("__lua_call")
-            let _ = self.emit(OP_GET_GLOBAL, call_base, 0, 0, g_atom as i64, e.offset)
-            let _ = self.emit(OP_MOVE, call_base + 1, callee, 0, 0, e.offset)
+            let call_base = self.alloc_reg_block((nargs + 1) as u16)
+            let _ = self.emit(OP_MOVE, call_base, callee, 0, 0, e.offset)
             let mut i = 0
             while i < nargs {
                 let areg = try self.compile_expr_single(e.args.iter_get(i))
-                let _ = self.emit(OP_MOVE, call_base + 2 + (i as u16), areg, 0, 0, e.offset)
+                let _ = self.emit(OP_MOVE, call_base + 1 + (i as u16), areg, 0, 0, e.offset)
                 i += 1
             }
             let dst = self.alloc_reg()
-            let _ = self.emit(OP_CALL, dst, call_base, (nargs + 1) as u16, 0, e.offset)
+            let _ = self.emit(OP_CALL, dst, call_base, nargs as u16, 0, e.offset)
             return Ok(dst)
         }
 

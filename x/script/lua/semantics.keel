@@ -42,6 +42,7 @@ pub const LBI_INTERNAL_TABLE_SPREAD_TAIL: i64 = 8
 pub const LBI_INTERNAL_PREP_CLOSE: i64 = 9
 pub const LBI_INTERNAL_RUN_CLOSE: i64 = 10
 pub const LBI_INTERNAL_CALL: i64 = 11
+pub const LBI_INTERNAL_TABLE_CALL: i64 = 12
 
 pub const LBI_TYPE: i64 = 20
 pub const LBI_TOSTRING: i64 = 21
@@ -259,7 +260,14 @@ pub fn lua_typeof(realm: Realm, val: ScriptValue) -> String {
     if v.tag == TAG_STRING { return "string" }
     if v.tag == TAG_OBJECT {
         if let Some(obj) = realm.get_object(v.obj_id()) {
-            if obj.exotic_kind == EXOTIC_CLOSURE || obj.exotic_kind == EXOTIC_NATIVE_FN {
+            if obj.exotic_kind == EXOTIC_CLOSURE {
+                return "function"
+            }
+            if obj.exotic_kind == EXOTIC_NATIVE_FN {
+                let nf = realm.native_fns.iter_get(obj.exotic_idx as i64)
+                if nf.builtin_id == LBI_INTERNAL_TABLE_CALL {
+                    return "table"
+                }
                 return "function"
             }
             if obj.exotic_kind == EXOTIC_SUSPENDED {
@@ -1048,6 +1056,15 @@ fn dispatch_lua_builtin(vm: RegisterVm, id: i64, args: Vec[ScriptValue], nf_cell
         }
         return make_lua_mret(vm.realm, items)
     }
+    if id == LBI_INTERNAL_TABLE_CALL {
+        let tbl = nf_cell.bound_recv
+        let call_mm = nf_cell.aux_val
+        let margs = Vec[ScriptValue].with_capacity(args.len() + 1)
+        defer margs.destroy()
+        margs.push(tbl)
+        margs.extend(args)
+        return call_lua_callable(vm, call_mm, margs)
+    }
     if id == LBI_INTERNAL_CALL {
         let callee = arg_at(args, 0)
         let call_args = Vec[ScriptValue].with_capacity(args.len())
@@ -1280,6 +1297,26 @@ fn dispatch_lua_builtin(vm: RegisterVm, id: i64, args: Vec[ScriptValue], nf_cell
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "cannot change a protected metatable"))
         }
         set_lua_metatable(vm.realm, tbl.obj_id(), if mt.is_nullish() { ScriptValue.undefined() } else { mt })
+        if let Some(call_mm) = lookup_metamethod(vm, tbl, "__call") {
+            // If the metatable defines `__call`, make the table a callable NativeFn wrapper
+            // that delegates `OP_CALL` to `call_mm(tbl, ...)` while preserving all table properties/metatable!
+            let mut tobj = vm.realm.objects.iter_get(tbl.obj_id() as i64)
+            if tobj.exotic_kind == EXOTIC_ORDINARY {
+                let fn_idx = vm.realm.native_fns.len() as u32
+                vm.realm.native_fns.push(NativeFnCell {
+                    name_atom: vm.realm.atoms.intern("__table_call"),
+                    builtin_id: LBI_INTERNAL_TABLE_CALL,
+                    host_idx: -1,
+                    has_bound_recv: true,
+                    bound_recv: tbl,
+                    aux_i64: 0,
+                    aux_val: call_mm,
+                })
+                tobj.exotic_kind = EXOTIC_NATIVE_FN
+                tobj.exotic_idx = fn_idx
+                vm.realm.update_object(tbl.obj_id(), tobj)
+            }
+        }
         return Ok(tbl)
     }
     if id == LBI_GETMETATABLE {
