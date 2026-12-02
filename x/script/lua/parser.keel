@@ -1,0 +1,650 @@
+//! Lua 5.4 Recursive-Descent & Pratt Expression Parser.
+
+package x.script.lua
+
+import ast
+import lexer
+import x.script.{
+    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_STRICT,
+    BIN_GE, BIN_GT, BIN_LE, BIN_LT, BIN_MOD, BIN_MUL, BIN_NE_STRICT,
+    BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
+    UN_BIT_NOT, UN_NEG, UN_NOT,
+    LineMap, ScriptError,
+}
+import std.collections.{Vec}
+
+// Lua-specific sub-opcodes passed through OP_BINARY / OP_UNARY to LuaSemantics.
+pub const LBIN_CONCAT: u16 = 30
+pub const LBIN_IDIV: u16 = 31
+pub const LUN_LEN: u16 = 10
+
+pub const LLOG_AND: u16 = 1
+pub const LLOG_OR: u16 = 2
+
+pub struct LuaParser {
+    pub file: String,
+    pub tokens: Vec[LuaToken],
+    pub pos: Vec[i64],
+    pub line_map: LineMap,
+    pub ast: LuaAstArena,
+}
+
+impl LuaParser {
+    pub fn create(file: String, tokens: Vec[LuaToken], line_map: LineMap, ast: LuaAstArena) -> LuaParser {
+        let p = Vec[i64].with_capacity(1)
+        p.push(0)
+        return LuaParser { file: file, tokens: tokens, pos: p, line_map: line_map, ast: ast }
+    }
+
+    fn cur_idx(self) -> i64 {
+        return self.pos.iter_get(0)
+    }
+
+    fn set_idx(self, idx: i64) -> void {
+        let _ = self.pos.set(0, idx)
+    }
+
+    fn peek(self) -> LuaToken {
+        let idx = self.cur_idx()
+        if idx < self.tokens.len() {
+            return self.tokens.iter_get(idx)
+        }
+        return self.tokens.iter_get(self.tokens.len() - 1)
+    }
+
+    fn peek_at(self, delta: i64) -> LuaToken {
+        let idx = self.cur_idx() + delta
+        if idx >= 0 && idx < self.tokens.len() {
+            return self.tokens.iter_get(idx)
+        }
+        return self.tokens.iter_get(self.tokens.len() - 1)
+    }
+
+    fn advance(self) -> LuaToken {
+        let tok = self.peek()
+        if tok.kind != LTK_EOF {
+            self.set_idx(self.cur_idx() + 1)
+        }
+        return tok
+    }
+
+    fn at_kind(self, kind: u16) -> bool {
+        return self.peek().kind == kind
+    }
+
+    fn eat_kind(self, kind: u16) -> bool {
+        if self.peek().kind == kind {
+            let _ = self.advance()
+            return true
+        }
+        return false
+    }
+
+    fn syntax_err(self, offset: i32, msg: String) -> ScriptError {
+        let loc = self.line_map.locate(offset as i64)
+        return ScriptError.syntax(self.file, loc.line, loc.col, msg)
+    }
+
+    fn expect_kind(self, kind: u16, expected: String) -> Result[LuaToken, ScriptError] {
+        let tok = self.peek()
+        if tok.kind == kind {
+            return Ok(self.advance())
+        }
+        return Err(self.syntax_err(tok.offset, "expected " ++ expected ++ " near '" ++ tok.text ++ "'"))
+    }
+
+    fn is_block_follow(self) -> bool {
+        let k = self.peek().kind
+        return k == LTK_EOF || k == LTK_END || k == LTK_ELSE || k == LTK_ELSEIF || k == LTK_UNTIL
+    }
+
+    pub fn parse_chunk(self) -> Result[void, ScriptError] {
+        let root = try self.parse_block()
+        if !self.at_kind(LTK_EOF) {
+            let tok = self.peek()
+            return Err(self.syntax_err(tok.offset, "unexpected token '" ++ tok.text ++ "'"))
+        }
+        let _ = self.ast.root_block.set(0, root)
+        return Ok(void)
+    }
+
+    fn parse_block(self) -> Result[i32, ScriptError] {
+        let mut block = LuaStmtNode.create(LST_BLOCK, self.peek().offset)
+        while !self.is_block_follow() {
+            if self.eat_kind(LTK_SEMI) {
+                continue
+            }
+            if self.at_kind(LTK_RETURN) {
+                let ret_stmt = try self.parse_return_stmt()
+                block.stmts.push(ret_stmt)
+                let _ = self.eat_kind(LTK_SEMI)
+                break
+            }
+            let st = try self.parse_stmt()
+            block.stmts.push(st)
+        }
+        return Ok(self.ast.add_stmt(block))
+    }
+
+    fn parse_return_stmt(self) -> Result[i32, ScriptError] {
+        let tok = self.advance() // `return`
+        let mut st = LuaStmtNode.create(LST_RETURN, tok.offset)
+        if !self.is_block_follow() && !self.at_kind(LTK_SEMI) {
+            st.rhs_exprs.push(try self.parse_expr())
+            while self.eat_kind(LTK_COMMA) {
+                st.rhs_exprs.push(try self.parse_expr())
+            }
+        }
+        return Ok(self.ast.add_stmt(st))
+    }
+
+    fn parse_stmt(self) -> Result[i32, ScriptError] {
+        let tok = self.peek()
+        if tok.kind == LTK_IF {
+            return self.parse_if_stmt()
+        }
+        if tok.kind == LTK_WHILE {
+            return self.parse_while_stmt()
+        }
+        if tok.kind == LTK_REPEAT {
+            return self.parse_repeat_stmt()
+        }
+        if tok.kind == LTK_DO {
+            let _ = self.advance()
+            let body = try self.parse_block()
+            let _ = try self.expect_kind(LTK_END, "'end'")
+            let mut st = LuaStmtNode.create(LST_DO, tok.offset)
+            st.a = body
+            return Ok(self.ast.add_stmt(st))
+        }
+        if tok.kind == LTK_FOR {
+            return self.parse_for_stmt()
+        }
+        if tok.kind == LTK_FUNCTION {
+            return self.parse_func_decl_stmt()
+        }
+        if tok.kind == LTK_LOCAL {
+            return self.parse_local_stmt()
+        }
+        if tok.kind == LTK_BREAK {
+            let _ = self.advance()
+            return Ok(self.ast.add_stmt(LuaStmtNode.create(LST_BREAK, tok.offset)))
+        }
+        return self.parse_expr_or_assign_stmt()
+    }
+
+    fn parse_if_stmt(self) -> Result[i32, ScriptError] {
+        let tok = self.advance() // `if`
+        let mut st = LuaStmtNode.create(LST_IF, tok.offset)
+        let first_cond = try self.parse_expr()
+        let _ = try self.expect_kind(LTK_THEN, "'then'")
+        let first_body = try self.parse_block()
+        st.branches.push(LuaIfBranch { cond_expr: first_cond, body_block: first_body })
+
+        while self.eat_kind(LTK_ELSEIF) {
+            let cond = try self.parse_expr()
+            let _ = try self.expect_kind(LTK_THEN, "'then'")
+            let body = try self.parse_block()
+            st.branches.push(LuaIfBranch { cond_expr: cond, body_block: body })
+        }
+        if self.eat_kind(LTK_ELSE) {
+            st.a = try self.parse_block()
+        }
+        let _ = try self.expect_kind(LTK_END, "'end'")
+        return Ok(self.ast.add_stmt(st))
+    }
+
+    fn parse_while_stmt(self) -> Result[i32, ScriptError] {
+        let tok = self.advance() // `while`
+        let cond = try self.parse_expr()
+        let _ = try self.expect_kind(LTK_DO, "'do'")
+        let body = try self.parse_block()
+        let _ = try self.expect_kind(LTK_END, "'end'")
+        let mut st = LuaStmtNode.create(LST_WHILE, tok.offset)
+        st.a = cond
+        st.b = body
+        return Ok(self.ast.add_stmt(st))
+    }
+
+    fn parse_repeat_stmt(self) -> Result[i32, ScriptError] {
+        let tok = self.advance() // `repeat`
+        let body = try self.parse_block()
+        let _ = try self.expect_kind(LTK_UNTIL, "'until'")
+        let cond = try self.parse_expr()
+        let mut st = LuaStmtNode.create(LST_REPEAT, tok.offset)
+        st.a = body
+        st.b = cond
+        return Ok(self.ast.add_stmt(st))
+    }
+
+    fn parse_for_stmt(self) -> Result[i32, ScriptError] {
+        let tok = self.advance() // `for`
+        let first_name = (try self.expect_kind(LTK_IDENT, "identifier")).text
+        if self.eat_kind(LTK_ASSIGN) {
+            // Numeric for: `for i = start, stop [, step] do ... end`
+            let start_e = try self.parse_expr()
+            let _ = try self.expect_kind(LTK_COMMA, "','")
+            let stop_e = try self.parse_expr()
+            let step_e: i32 = if self.eat_kind(LTK_COMMA) { try self.parse_expr() } else { -1 as i32 }
+            let _ = try self.expect_kind(LTK_DO, "'do'")
+            let body = try self.parse_block()
+            let _ = try self.expect_kind(LTK_END, "'end'")
+            let mut st = LuaStmtNode.create(LST_FOR_NUM, tok.offset)
+            st.name = first_name
+            st.a = start_e
+            st.b = stop_e
+            st.c = step_e
+            st.d = body
+            return Ok(self.ast.add_stmt(st))
+        }
+        // Generic for: `for k, v in exprlist do ... end`
+        let mut st = LuaStmtNode.create(LST_FOR_IN, tok.offset)
+        st.names.push(first_name)
+        while self.eat_kind(LTK_COMMA) {
+            st.names.push((try self.expect_kind(LTK_IDENT, "identifier")).text)
+        }
+        let _ = try self.expect_kind(LTK_IN, "'in'")
+        st.rhs_exprs.push(try self.parse_expr())
+        while self.eat_kind(LTK_COMMA) {
+            st.rhs_exprs.push(try self.parse_expr())
+        }
+        let _ = try self.expect_kind(LTK_DO, "'do'")
+        st.a = try self.parse_block()
+        let _ = try self.expect_kind(LTK_END, "'end'")
+        return Ok(self.ast.add_stmt(st))
+    }
+
+    fn parse_local_attr(self) -> Result[u8, ScriptError] {
+        if self.eat_kind(LTK_LT) {
+            let attr = (try self.expect_kind(LTK_IDENT, "attribute name")).text
+            let _ = try self.expect_kind(LTK_GT, "'>'")
+            if attr == "const" { return Ok(1) }
+            if attr == "close" { return Ok(2) }
+            return Err(self.syntax_err(self.peek().offset, "unknown attribute '" ++ attr ++ "'"))
+        }
+        return Ok(0)
+    }
+
+    fn parse_local_stmt(self) -> Result[i32, ScriptError] {
+        let tok = self.advance() // `local`
+        if self.eat_kind(LTK_FUNCTION) {
+            let name_tok = try self.expect_kind(LTK_IDENT, "function name")
+            let fn_id = try self.parse_func_body(name_tok.text, false, name_tok.offset)
+            let mut st = LuaStmtNode.create(LST_LOCAL_FUNC, tok.offset)
+            st.name = name_tok.text
+            st.a = fn_id
+            return Ok(self.ast.add_stmt(st))
+        }
+        let mut st = LuaStmtNode.create(LST_LOCAL, tok.offset)
+        let first_name = (try self.expect_kind(LTK_IDENT, "variable name")).text
+        let first_attr = try self.parse_local_attr()
+        st.names.push(first_name)
+        st.attr_flags.push(first_attr)
+        while self.eat_kind(LTK_COMMA) {
+            let nm = (try self.expect_kind(LTK_IDENT, "variable name")).text
+            let at = try self.parse_local_attr()
+            st.names.push(nm)
+            st.attr_flags.push(at)
+        }
+        if self.eat_kind(LTK_ASSIGN) {
+            st.rhs_exprs.push(try self.parse_expr())
+            while self.eat_kind(LTK_COMMA) {
+                st.rhs_exprs.push(try self.parse_expr())
+            }
+        }
+        return Ok(self.ast.add_stmt(st))
+    }
+
+    fn parse_func_decl_stmt(self) -> Result[i32, ScriptError] {
+        let tok = self.advance() // `function`
+        let base_tok = try self.expect_kind(LTK_IDENT, "function name")
+        let mut target = LuaExprNode.create(LEX_IDENT, base_tok.offset)
+        target.text = base_tok.text
+        let mut target_id = self.ast.add_expr(target)
+        let mut fn_name = base_tok.text
+        let mut has_self = false
+
+        while self.eat_kind(LTK_DOT) {
+            let prop_tok = try self.expect_kind(LTK_IDENT, "field name")
+            let mut fld = LuaExprNode.create(LEX_FIELD, prop_tok.offset)
+            fld.a = target_id
+            fld.text = prop_tok.text
+            target_id = self.ast.add_expr(fld)
+            fn_name = prop_tok.text
+        }
+        if self.eat_kind(LTK_COLON) {
+            let meth_tok = try self.expect_kind(LTK_IDENT, "method name")
+            let mut fld = LuaExprNode.create(LEX_FIELD, meth_tok.offset)
+            fld.a = target_id
+            fld.text = meth_tok.text
+            target_id = self.ast.add_expr(fld)
+            fn_name = meth_tok.text
+            has_self = true
+        }
+        let fn_id = try self.parse_func_body(fn_name, has_self, tok.offset)
+        let mut st = LuaStmtNode.create(LST_FUNC_DECL, tok.offset)
+        st.a = target_id
+        st.b = fn_id
+        return Ok(self.ast.add_stmt(st))
+    }
+
+    fn parse_func_body(self, name: String, has_self: bool, offset: i32) -> Result[i32, ScriptError] {
+        let _ = try self.expect_kind(LTK_LPAREN, "'('")
+        let params = Vec[String].new()
+        let mut is_vararg = false
+        if !self.at_kind(LTK_RPAREN) {
+            while true {
+                if self.eat_kind(LTK_ELLIPSIS) {
+                    is_vararg = true
+                    break
+                }
+                let p = try self.expect_kind(LTK_IDENT, "parameter name")
+                params.push(p.text)
+                if !self.eat_kind(LTK_COMMA) {
+                    break
+                }
+            }
+        }
+        let _ = try self.expect_kind(LTK_RPAREN, "')'")
+        let body = try self.parse_block()
+        let _ = try self.expect_kind(LTK_END, "'end'")
+        return Ok(self.ast.add_func(LuaFuncData {
+            name: name,
+            has_self: has_self,
+            is_vararg: is_vararg,
+            params: params,
+            body_block: body,
+            offset: offset,
+        }))
+    }
+
+    fn parse_expr_or_assign_stmt(self) -> Result[i32, ScriptError] {
+        let off = self.peek().offset
+        let first_lhs = try self.parse_suffixed_expr()
+        if self.at_kind(LTK_COMMA) || self.at_kind(LTK_ASSIGN) {
+            let mut st = LuaStmtNode.create(LST_ASSIGN, off)
+            st.lhs_exprs.push(first_lhs)
+            while self.eat_kind(LTK_COMMA) {
+                st.lhs_exprs.push(try self.parse_suffixed_expr())
+            }
+            let _ = try self.expect_kind(LTK_ASSIGN, "'='")
+            st.rhs_exprs.push(try self.parse_expr())
+            while self.eat_kind(LTK_COMMA) {
+                st.rhs_exprs.push(try self.parse_expr())
+            }
+            return Ok(self.ast.add_stmt(st))
+        }
+        let expr = self.ast.exprs.iter_get(first_lhs as i64)
+        if expr.kind != LEX_CALL && expr.kind != LEX_METHOD_CALL {
+            return Err(self.syntax_err(off, "syntax error: expected assignment or function call statement"))
+        }
+        let mut st = LuaStmtNode.create(LST_EXPR, off)
+        st.a = first_lhs
+        return Ok(self.ast.add_stmt(st))
+    }
+
+    pub fn parse_expr(self) -> Result[i32, ScriptError] {
+        return self.parse_binary_expr(1)
+    }
+
+    fn parse_binary_expr(self, min_prec: i64) -> Result[i32, ScriptError] {
+        let mut lhs = try self.parse_unary_expr()
+        while true {
+            let tok = self.peek()
+            let prec = binop_prec(tok.kind)
+            if prec < min_prec {
+                break
+            }
+            let _ = self.advance()
+            let next_min = if is_right_assoc(tok.kind) { prec } else { prec + 1 }
+            let rhs = try self.parse_binary_expr(next_min)
+            if tok.kind == LTK_AND || tok.kind == LTK_OR {
+                let mut node = LuaExprNode.create(LEX_LOGICAL, tok.offset)
+                node.op = if tok.kind == LTK_AND { LLOG_AND } else { LLOG_OR }
+                node.a = lhs
+                node.b = rhs
+                lhs = self.ast.add_expr(node)
+            } else {
+                let mut node = LuaExprNode.create(LEX_BINARY, tok.offset)
+                node.op = map_bin_op(tok.kind)
+                node.a = lhs
+                node.b = rhs
+                lhs = self.ast.add_expr(node)
+            }
+        }
+        return Ok(lhs)
+    }
+
+    fn parse_unary_expr(self) -> Result[i32, ScriptError] {
+        let tok = self.peek()
+        if tok.kind == LTK_NOT || tok.kind == LTK_MINUS || tok.kind == LTK_HASH || tok.kind == LTK_TILDE {
+            let _ = self.advance()
+            let operand = try self.parse_binary_expr(11)
+            let mut node = LuaExprNode.create(LEX_UNARY, tok.offset)
+            node.op = if tok.kind == LTK_NOT { UN_NOT }
+                      else if tok.kind == LTK_MINUS { UN_NEG }
+                      else if tok.kind == LTK_TILDE { UN_BIT_NOT }
+                      else { LUN_LEN }
+            node.a = operand
+            return Ok(self.ast.add_expr(node))
+        }
+        return self.parse_power_expr()
+    }
+
+    fn parse_power_expr(self) -> Result[i32, ScriptError] {
+        let mut lhs = try self.parse_suffixed_expr()
+        if self.at_kind(LTK_CARET) {
+            let tok = self.advance()
+            let rhs = try self.parse_unary_expr()
+            let mut node = LuaExprNode.create(LEX_BINARY, tok.offset)
+            node.op = BIN_POW
+            node.a = lhs
+            node.b = rhs
+            lhs = self.ast.add_expr(node)
+        }
+        return Ok(lhs)
+    }
+
+    fn parse_suffixed_expr(self) -> Result[i32, ScriptError] {
+        let mut primary = try self.parse_primary_expr()
+        while true {
+            let tok = self.peek()
+            if self.eat_kind(LTK_DOT) {
+                let fld_tok = try self.expect_kind(LTK_IDENT, "field name")
+                let mut node = LuaExprNode.create(LEX_FIELD, fld_tok.offset)
+                node.a = primary
+                node.text = fld_tok.text
+                primary = self.ast.add_expr(node)
+            } else if self.eat_kind(LTK_LBRACKET) {
+                let idx_e = try self.parse_expr()
+                let _ = try self.expect_kind(LTK_RBRACKET, "']'")
+                let mut node = LuaExprNode.create(LEX_INDEX, tok.offset)
+                node.a = primary
+                node.b = idx_e
+                primary = self.ast.add_expr(node)
+            } else if self.eat_kind(LTK_COLON) {
+                let meth_tok = try self.expect_kind(LTK_IDENT, "method name")
+                let mut call_node = LuaExprNode.create(LEX_METHOD_CALL, meth_tok.offset)
+                call_node.a = primary
+                call_node.text = meth_tok.text
+                try self.parse_call_args(call_node.args)
+                primary = self.ast.add_expr(call_node)
+            } else if tok.kind == LTK_LPAREN || tok.kind == LTK_STRING || tok.kind == LTK_LBRACE {
+                let mut call_node = LuaExprNode.create(LEX_CALL, tok.offset)
+                call_node.a = primary
+                try self.parse_call_args(call_node.args)
+                primary = self.ast.add_expr(call_node)
+            } else {
+                break
+            }
+        }
+        return Ok(primary)
+    }
+
+    fn parse_call_args(self, args: Vec[i32]) -> Result[void, ScriptError] {
+        let tok = self.peek()
+        if self.eat_kind(LTK_LPAREN) {
+            if !self.at_kind(LTK_RPAREN) {
+                args.push(try self.parse_expr())
+                while self.eat_kind(LTK_COMMA) {
+                    args.push(try self.parse_expr())
+                }
+            }
+            let _ = try self.expect_kind(LTK_RPAREN, "')'")
+            return Ok(void)
+        }
+        if tok.kind == LTK_STRING {
+            let s = self.advance()
+            let mut node = LuaExprNode.create(LEX_STRING, s.offset)
+            node.text = s.text
+            args.push(self.ast.add_expr(node))
+            return Ok(void)
+        }
+        if tok.kind == LTK_LBRACE {
+            args.push(try self.parse_table_constructor())
+            return Ok(void)
+        }
+        return Err(self.syntax_err(tok.offset, "function arguments expected"))
+    }
+
+    fn parse_primary_expr(self) -> Result[i32, ScriptError] {
+        let tok = self.peek()
+        if self.eat_kind(LTK_NIL) {
+            return Ok(self.ast.add_expr(LuaExprNode.create(LEX_NIL, tok.offset)))
+        }
+        if self.eat_kind(LTK_TRUE) {
+            let mut n = LuaExprNode.create(LEX_BOOL, tok.offset)
+            n.int_val = 1
+            return Ok(self.ast.add_expr(n))
+        }
+        if self.eat_kind(LTK_FALSE) {
+            let mut n = LuaExprNode.create(LEX_BOOL, tok.offset)
+            n.int_val = 0
+            return Ok(self.ast.add_expr(n))
+        }
+        if self.eat_kind(LTK_INT) {
+            let mut n = LuaExprNode.create(LEX_INT, tok.offset)
+            n.int_val = tok.int_val
+            n.num_val = tok.num_val
+            return Ok(self.ast.add_expr(n))
+        }
+        if self.eat_kind(LTK_FLOAT) {
+            let mut n = LuaExprNode.create(LEX_FLOAT, tok.offset)
+            n.num_val = tok.num_val
+            return Ok(self.ast.add_expr(n))
+        }
+        if self.eat_kind(LTK_STRING) {
+            let mut n = LuaExprNode.create(LEX_STRING, tok.offset)
+            n.text = tok.text
+            return Ok(self.ast.add_expr(n))
+        }
+        if self.eat_kind(LTK_ELLIPSIS) {
+            return Ok(self.ast.add_expr(LuaExprNode.create(LEX_VARARG, tok.offset)))
+        }
+        if self.eat_kind(LTK_FUNCTION) {
+            let fn_id = try self.parse_func_body("<anonymous>", false, tok.offset)
+            let mut n = LuaExprNode.create(LEX_FUNC, tok.offset)
+            n.a = fn_id
+            return Ok(self.ast.add_expr(n))
+        }
+        if tok.kind == LTK_LBRACE {
+            return self.parse_table_constructor()
+        }
+        if self.eat_kind(LTK_LPAREN) {
+            let inner = try self.parse_expr()
+            let _ = try self.expect_kind(LTK_RPAREN, "')'")
+            let mut n = LuaExprNode.create(LEX_PAREN, tok.offset)
+            n.a = inner
+            return Ok(self.ast.add_expr(n))
+        }
+        if self.eat_kind(LTK_IDENT) {
+            let mut n = LuaExprNode.create(LEX_IDENT, tok.offset)
+            n.text = tok.text
+            return Ok(self.ast.add_expr(n))
+        }
+        return Err(self.syntax_err(tok.offset, "unexpected symbol near '" ++ tok.text ++ "'"))
+    }
+
+    fn parse_table_constructor(self) -> Result[i32, ScriptError] {
+        let tok = try self.expect_kind(LTK_LBRACE, "'{'")
+        let mut node = LuaExprNode.create(LEX_TABLE, tok.offset)
+        while !self.at_kind(LTK_RBRACE) && !self.at_kind(LTK_EOF) {
+            if self.eat_kind(LTK_LBRACKET) {
+                let kexpr = try self.parse_expr()
+                let _ = try self.expect_kind(LTK_RBRACKET, "']'")
+                let _ = try self.expect_kind(LTK_ASSIGN, "'='")
+                let vexpr = try self.parse_expr()
+                node.table_fields.push(LuaTableField {
+                    kind: LTF_INDEX,
+                    key_name: "",
+                    key_expr: kexpr,
+                    val_expr: vexpr,
+                })
+            } else if self.peek().kind == LTK_IDENT && self.peek_at(1).kind == LTK_ASSIGN {
+                let ktok = self.advance()
+                let _ = self.advance() // `=`
+                let vexpr = try self.parse_expr()
+                node.table_fields.push(LuaTableField {
+                    kind: LTF_NAME,
+                    key_name: ktok.text,
+                    key_expr: -1,
+                    val_expr: vexpr,
+                })
+            } else {
+                let vexpr = try self.parse_expr()
+                node.table_fields.push(LuaTableField {
+                    kind: LTF_ARRAY,
+                    key_name: "",
+                    key_expr: -1,
+                    val_expr: vexpr,
+                })
+            }
+            if !self.eat_kind(LTK_COMMA) && !self.eat_kind(LTK_SEMI) {
+                break
+            }
+        }
+        let _ = try self.expect_kind(LTK_RBRACE, "'}'")
+        return Ok(self.ast.add_expr(node))
+    }
+}
+
+fn binop_prec(kind: u16) -> i64 {
+    if kind == LTK_OR { return 1 }
+    if kind == LTK_AND { return 2 }
+    if kind == LTK_LT || kind == LTK_GT || kind == LTK_LE || kind == LTK_GE || kind == LTK_NE || kind == LTK_EQ { return 3 }
+    if kind == LTK_PIPE { return 4 }
+    if kind == LTK_TILDE { return 5 }
+    if kind == LTK_AMP { return 6 }
+    if kind == LTK_SHL || kind == LTK_SHR { return 7 }
+    if kind == LTK_CONCAT { return 8 }
+    if kind == LTK_PLUS || kind == LTK_MINUS { return 9 }
+    if kind == LTK_STAR || kind == LTK_SLASH || kind == LTK_IDIV || kind == LTK_PERCENT { return 10 }
+    return -1
+}
+
+fn is_right_assoc(kind: u16) -> bool {
+    return kind == LTK_CONCAT
+}
+
+fn map_bin_op(kind: u16) -> u16 {
+    if kind == LTK_PLUS { return BIN_ADD }
+    if kind == LTK_MINUS { return BIN_SUB }
+    if kind == LTK_STAR { return BIN_MUL }
+    if kind == LTK_SLASH { return BIN_DIV }
+    if kind == LTK_IDIV { return LBIN_IDIV }
+    if kind == LTK_PERCENT { return BIN_MOD }
+    if kind == LTK_CARET { return BIN_POW }
+    if kind == LTK_CONCAT { return LBIN_CONCAT }
+    if kind == LTK_AMP { return BIN_BIT_AND }
+    if kind == LTK_PIPE { return BIN_BIT_OR }
+    if kind == LTK_TILDE { return BIN_BIT_XOR }
+    if kind == LTK_SHL { return BIN_SHL }
+    if kind == LTK_SHR { return BIN_SHR }
+    if kind == LTK_EQ { return BIN_EQ_STRICT }
+    if kind == LTK_NE { return BIN_NE_STRICT }
+    if kind == LTK_LT { return BIN_LT }
+    if kind == LTK_LE { return BIN_LE }
+    if kind == LTK_GT { return BIN_GT }
+    if kind == LTK_GE { return BIN_GE }
+    return BIN_ADD
+}

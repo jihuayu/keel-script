@@ -13,17 +13,18 @@ cd "$ROOT_DIR"
 
 RUN_FILES=(
   tests/fixtures/x_script_demo.keel
+  tests/fixtures/x_script_lua_test.keel
   tests/fixtures/x_script_conformance_test.keel
   tests/fixtures/x_script_security_stress.keel
   examples/rule_engine_host/main.keel
 )
 
-echo "==> Running x.script & x.script.ts acceptance suite"
+echo "==> Running x.script, x.script.ts & x.script.lua acceptance suite"
 for file in "${RUN_FILES[@]}"; do
   "$KEELC" run "$file"
 done
 
-echo "==> Running x.script & x.script.ts acceptance suite (--sanitize=mem)"
+echo "==> Running x.script, x.script.ts & x.script.lua acceptance suite (--sanitize=mem)"
 for file in "${RUN_FILES[@]}"; do
   "$KEELC" run --sanitize=mem "$file"
 done

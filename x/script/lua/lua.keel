@@ -1,0 +1,176 @@
+//! x.script.lua — Pure-Keel Lua 5.4 Runtime built on the shared x.script register VM substrate.
+
+package x.script.lua
+
+import lexer
+import ast
+import parser
+import compiler
+import semantics
+
+import x.script.{
+    HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits, ScriptError, ScriptModule,
+    ScriptValue, copy_frozen_module, freeze_module,
+}
+import std.collections.{Vec}
+import std.err.{TrapInfo, isolate}
+import std.mem.{ArenaMgr, FrozenIsland}
+
+fn copy_lua_error(err: ScriptError) -> ScriptError {
+    return ScriptError {
+        kind: err.kind,
+        name: "" ++ err.name,
+        message: "" ++ err.message,
+        file: "" ++ err.file,
+        line: err.line,
+        col: err.col,
+        stack: "" ++ err.stack,
+        thrown: err.thrown,
+    }
+}
+
+pub struct LuaRuntime {
+    pub string_arena: ArenaMgr,
+    pub realm: Realm,
+    pub vm: RegisterVm,
+}
+
+impl LuaRuntime {
+    pub fn create() -> Result[LuaRuntime, ScriptError] {
+        return LuaRuntime.with_limits(SandboxLimits.default_limits(), 16 * 1024 * 1024)
+    }
+
+    pub fn with_limits(limits: SandboxLimits, arena_budget_bytes: i64) -> Result[LuaRuntime, ScriptError] {
+        let arena = ArenaMgr.create(arena_budget_bytes)
+        errdefer arena.destroy()
+        let runtime = with (mem: arena) {
+            let mut realm = Realm.create(limits)
+            errdefer realm.destroy()
+            let installed = install_lua_intrinsics(realm)
+            try arena.evacuate(installed)
+            realm.configure_arena_budget(arena, arena_budget_bytes)
+            let lang: dyn LangSemantics = LuaSemantics { dummy: 0 }
+            let vm = RegisterVm.create(realm, lang)
+            LuaRuntime { string_arena: arena, realm: realm, vm: vm }
+        }
+        return Ok(runtime)
+    }
+
+    pub fn add_module(self, specifier: String, source: String) -> void {
+        let arena = self.string_arena
+        with (mem: arena) {
+            let _ = self.realm.module_sources.insert("" ++ specifier, "" ++ source)
+        }
+    }
+
+    pub fn register_fn(self, name: String, callback: HostCallback) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.register_host_fn("" ++ name, callback)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_lua_error(err)),
+        }
+    }
+
+    pub fn eval(self, code: String) -> Result[ScriptValue, ScriptError] {
+        return self.eval_named("<eval.lua>", code)
+    }
+
+    fn run_module(self, module: ScriptModule) -> Result[ScriptValue, ScriptError] {
+        let midx = try self.realm.register_module_owned(module, true)
+        let raw = try self.vm.eval_module(midx)
+        return Ok(unwrap_lua_single(self.realm, raw))
+    }
+
+    fn compile_and_run(self, name: String, code: String) -> Result[ScriptValue, ScriptError] {
+        let module = try compile_lua_module(name, code)
+        return self.run_module(module)
+    }
+
+    pub fn eval_named(self, name: String, code: String) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.compile_and_run(name, code)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_lua_error(err)),
+        }
+    }
+
+    fn evaluate_string(self, code: String) -> Result[String, ScriptError] {
+        let v = try self.compile_and_run("<eval.lua>", code)
+        return self.vm.lang.to_string_val(self.vm, v)
+    }
+
+    pub fn eval_to_string(self, code: String) -> Result[String, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.evaluate_string(code)
+        }
+        return match result {
+            Ok(value) => Ok("" ++ value),
+            Err(err) => Err(copy_lua_error(err)),
+        }
+    }
+
+    pub fn eval_frozen_module(self, move frozen: FrozenIsland[ScriptModule]) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            let module = copy_frozen_module(move frozen)
+            self.run_module(module)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_lua_error(err)),
+        }
+    }
+
+    pub fn collect_gc(self) -> i64 {
+        let empty = Vec[ScriptValue].new()
+        defer empty.destroy()
+        return self.realm.collect_gc(empty)
+    }
+
+    pub fn destroy(self) -> void {
+        let vm = self.vm
+        let realm = self.realm
+        let arena = self.string_arena
+        vm.destroy()
+        realm.destroy()
+        arena.destroy()
+    }
+}
+
+// Compile Lua 5.4 source once into an immutable cross-fiber FrozenIsland.
+pub fn compile_frozen_lua(name: String, source: String, island_budget: i64) -> Result[FrozenIsland[ScriptModule], ScriptError] {
+    let arena = ArenaMgr.create(8 * 1024 * 1024)
+    defer arena.destroy()
+    let compiled = with (mem: arena) {
+        compile_lua_module(name, source)
+    }
+    return match compiled {
+        Ok(module) => Ok(freeze_module(island_budget, module)),
+        Err(err) => Err(copy_lua_error(err)),
+    }
+}
+
+// Run a one-shot sandboxed Lua 5.4 evaluation inside `std.err.isolate` with strict fuel & object limits.
+pub fn eval_lua_sandboxed(code: String, fuel: i64, max_objects: i64) -> Result[String, String] {
+    let iso_res: Result[Result[String, String], TrapInfo] = isolate(|| -> Result[String, String] {
+        let limits = SandboxLimits { fuel: fuel, max_call_depth: 128, max_objects: max_objects }
+        let rt = LuaRuntime.with_limits(limits, 4 * 1024 * 1024) catch |err| {
+            return Err(err.format())
+        }
+        defer rt.destroy()
+        let val_res = rt.eval_to_string(code)
+        return match val_res {
+            Ok(s) => Ok(s),
+            Err(err) => Err(err.format()),
+        }
+    })
+    let inner = iso_res catch |trap| { return Err("RuntimeTrap: " ++ trap.message) }
+    return Ok(try inner)
+}

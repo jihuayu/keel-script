@@ -1,0 +1,258 @@
+//! Native x.script.lua vs PUC-Rio Lua 5.4 benchmark runner. Emits JSON on stdout.
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.mem.{FrozenIsland}
+import std.task.{monotonic_now_ns}
+import x.script.{SandboxLimits, ScriptError, ScriptModule, ScriptValue}
+import x.script.lua.{LuaRuntime, compile_frozen_lua}
+
+struct BenchStat {
+    samples: i64,
+    median_us: i64,
+    p95_us: i64,
+}
+
+fn benchmark_limits() -> SandboxLimits {
+    return SandboxLimits {
+        fuel: 500000000,
+        max_call_depth: 128,
+        max_objects: 2000000,
+    }
+}
+
+fn sample_us(elapsed_ns: i64) -> i64 {
+    if elapsed_ns <= 0 { return 0 }
+    return (elapsed_ns + 500) / 1000
+}
+
+fn sort_samples(samples: Vec[i64]) -> void {
+    let mut i = 1
+    while i < samples.len() {
+        let value = samples.iter_get(i)
+        let mut j = i - 1
+        while j >= 0 && samples.iter_get(j) > value {
+            let _ = samples.set(j + 1, samples.iter_get(j))
+            j -= 1
+        }
+        let _ = samples.set(j + 1, value)
+        i += 1
+    }
+}
+
+fn summarize(samples: Vec[i64]) -> BenchStat {
+    sort_samples(samples)
+    let count = samples.len()
+    let median = if count == 0 {
+        0
+    } else if count % 2 == 1 {
+        samples.iter_get(count / 2)
+    } else {
+        (samples.iter_get(count / 2 - 1) + samples.iter_get(count / 2)) / 2
+    }
+    let p95_index = if count == 0 { 0 } else { ((count * 95 + 99) / 100) - 1 }
+    return BenchStat {
+        samples: count,
+        median_us: median,
+        p95_us: if count == 0 { 0 } else { samples.iter_get(p95_index) },
+    }
+}
+
+fn measure_cold_eval(iterations: i64) -> Result[BenchStat, ScriptError] {
+    let samples = Vec[i64].with_capacity(iterations)
+    defer samples.destroy()
+    let mut i = 0
+    while i < 3 {
+        let rt = try LuaRuntime.create()
+        let value = try rt.eval("return 1 + 2")
+        rt.destroy()
+        assert_msg(value.is_int() && value.payload == 3, "cold eval warmup")
+        i += 1
+    }
+    i = 0
+    while i < iterations {
+        let started = monotonic_now_ns()
+        let rt = try LuaRuntime.create()
+        let value = try rt.eval("return 1 + 2")
+        rt.destroy()
+        let elapsed = monotonic_now_ns() - started
+        assert_msg(value.is_int() && value.payload == 3, "cold eval result")
+        samples.push(sample_us(elapsed))
+        i += 1
+    }
+    return Ok(summarize(samples))
+}
+
+extern "c" fn keel_island_get_root(handle: *mut void) -> *mut void
+extern "c" fn keel_island_release_frozen(handle: *mut void) -> void
+
+fn measure_frozen(rt: LuaRuntime, move frozen: FrozenIsland[ScriptModule], warmup: i64,
+    iterations: i64, expected: i64, label: String) -> Result[BenchStat, ScriptError] {
+    let FrozenIsland { handle: handle } = move frozen
+    defer { unsafe { keel_island_release_frozen(handle) } }
+    let module = unsafe { *(keel_island_get_root(handle) as *mut ScriptModule) }
+    let mod_idx = with (mem: rt.string_arena) {
+        rt.realm.register_module_owned(module, false)
+    }
+    let mid = try mod_idx
+    let samples = Vec[i64].with_capacity(iterations)
+    defer samples.destroy()
+    let mut i = 0
+    while i < warmup {
+        rt.realm.set_fuel(500000000)
+        let mut lm = rt.realm.modules.iter_get(mid as i64)
+        lm.evaluated = false
+        let _ = rt.realm.modules.set(mid as i64, lm)
+        let warmed = with (mem: rt.string_arena) { rt.vm.eval_module(mid) }
+        let wv = try warmed
+        assert_msg(wv.is_int() && wv.payload == expected, label)
+        i += 1
+    }
+    i = 0
+    while i < iterations {
+        rt.realm.set_fuel(500000000)
+        let mut lm = rt.realm.modules.iter_get(mid as i64)
+        lm.evaluated = false
+        let _ = rt.realm.modules.set(mid as i64, lm)
+        let started = monotonic_now_ns()
+        let value_res = with (mem: rt.string_arena) { rt.vm.eval_module(mid) }
+        let elapsed = monotonic_now_ns() - started
+        let value = try value_res
+        assert_msg(value.is_int() && value.payload == expected, label)
+        samples.push(sample_us(elapsed))
+        i += 1
+    }
+    return Ok(summarize(samples))
+}
+
+fn stat_json(name: String, stat: BenchStat) -> String {
+    return "{\"name\":\"" ++ name ++
+        "\",\"unit\":\"us\",\"iterations\":" ++ fmt_i64(stat.samples) ++
+        ",\"median_us\":" ++ fmt_i64(stat.median_us) ++
+        ",\"p95_us\":" ++ fmt_i64(stat.p95_us) ++ "}"
+}
+
+fn main() -> i64 {
+    let arith_source =
+        "local total = 0\n" ++
+        "for round = 1, 2 do\n" ++
+        "  local sum = 0\n" ++
+        "  for i = 1, 10000 do sum = sum + i end\n" ++
+        "  total = sum\n" ++
+        "end\n" ++
+        "return total\n"
+
+    let shape_source =
+        "local record = { x = 1, y = 2, z = 4 }\n" ++
+        "local total = 0\n" ++
+        "for i = 1, 10000 do\n" ++
+        "  total = total + record.x + record.y + record.z\n" ++
+        "end\n" ++
+        "return total\n"
+
+    let fib_source =
+        "local function fib(n)\n" ++
+        "  if n < 2 then return n end\n" ++
+        "  return fib(n - 1) + fib(n - 2)\n" ++
+        "end\n" ++
+        "return fib(12)\n"
+
+    let metatable_source =
+        "local Vec2 = {}\n" ++
+        "Vec2.__index = Vec2\n" ++
+        "function Vec2.new(x, y) return setmetatable({ x = x, y = y }, Vec2) end\n" ++
+        "function Vec2:dot(other) return self.x * other.x + self.y * other.y end\n" ++
+        "local a = Vec2.new(3, 4)\n" ++
+        "local b = Vec2.new(5, 6)\n" ++
+        "local acc = 0\n" ++
+        "for i = 1, 2000 do\n" ++
+        "  acc = acc + a:dot(b)\n" ++
+        "end\n" ++
+        "return acc\n"
+
+    let coro_source =
+        "local co = coroutine.create(function()\n" ++
+        "  local sum = 0\n" ++
+        "  for i = 1, 1000 do\n" ++
+        "    sum = sum + coroutine.yield(i)\n" ++
+        "  end\n" ++
+        "  return sum\n" ++
+        "end)\n" ++
+        "local ok, v = coroutine.resume(co)\n" ++
+        "while coroutine.status(co) ~= 'dead' do\n" ++
+        "  ok, v = coroutine.resume(co, v)\n" ++
+        "end\n" ++
+        "return v\n"
+
+    let cold = measure_cold_eval(50) catch |error| {
+        println(error.format())
+        return 1
+    }
+
+    let rt = LuaRuntime.with_limits(benchmark_limits(), 256 * 1024 * 1024) catch |error| {
+        println(error.format())
+        return 2
+    }
+    defer rt.destroy()
+
+    let arith_frozen = compile_frozen_lua("<bench:arith>", arith_source, 4 * 1024 * 1024) catch |error| {
+        println(error.format())
+        return 3
+    }
+    let arith = measure_frozen(rt, move arith_frozen, 2, 20, 50005000, "arith_loop") catch |error| {
+        println(error.format())
+        return 4
+    }
+
+    let shape_frozen = compile_frozen_lua("<bench:shape>", shape_source, 4 * 1024 * 1024) catch |error| {
+        println(error.format())
+        return 5
+    }
+    let shape = measure_frozen(rt, move shape_frozen, 2, 20, 70000, "shape_ic_props") catch |error| {
+        println(error.format())
+        return 6
+    }
+
+    let fib_frozen = compile_frozen_lua("<bench:fib>", fib_source, 4 * 1024 * 1024) catch |error| {
+        println(error.format())
+        return 7
+    }
+    let fib = measure_frozen(rt, move fib_frozen, 1, 15, 144, "fib_recursion") catch |error| {
+        println(error.format())
+        return 8
+    }
+
+    let meta_frozen = compile_frozen_lua("<bench:meta>", metatable_source, 4 * 1024 * 1024) catch |error| {
+        println(error.format())
+        return 9
+    }
+    let meta = measure_frozen(rt, move meta_frozen, 1, 15, 78000, "metatable_method") catch |error| {
+        println(error.format())
+        return 10
+    }
+
+    let coro_frozen = compile_frozen_lua("<bench:coro>", coro_source, 4 * 1024 * 1024) catch |error| {
+        println(error.format())
+        return 11
+    }
+    let coro = measure_frozen(rt, move coro_frozen, 1, 15, 500500, "coroutine_pingpong") catch |error| {
+        println(error.format())
+        return 12
+    }
+
+    let json_text = "{\n" ++
+        "  \"schema_version\": 1,\n" ++
+        "  \"engine\": \"keel-script-lua\",\n" ++
+        "  \"mode\": \"native\",\n" ++
+        "  \"benchmarks\": [\n" ++
+        "    " ++ stat_json("sandbox_cold_eval", cold) ++ ",\n" ++
+        "    " ++ stat_json("arith_loop", arith) ++ ",\n" ++
+        "    " ++ stat_json("shape_ic_props", shape) ++ ",\n" ++
+        "    " ++ stat_json("fib_recursion", fib) ++ ",\n" ++
+        "    " ++ stat_json("metatable_method", meta) ++ ",\n" ++
+        "    " ++ stat_json("coroutine_pingpong", coro) ++ "\n" ++
+        "  ]\n" ++
+        "}"
+    println(json_text)
+    return 0
+}

@@ -1,0 +1,360 @@
+//! Comprehensive acceptance test suite for the Lua 5.4 VM (`x.script.lua`).
+
+import std.collections.{Vec}
+import std.mem.{FrozenIsland}
+import std.sync.{Mutex, WaitGroup}
+import std.task.{TaskMgr, TaskScope}
+import std.text.{contains}
+import std.time.{monotonic_now_ns}
+import x.script.{
+    CNT_IC_HITS, CNT_LIVE_OBJECTS,
+    HostCallCtx, SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
+}
+import x.script.lua.{LuaRuntime, compile_frozen_lua, eval_lua_sandboxed}
+
+extern "c" fn keel_rt_audit_live_bytes() -> i64
+extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "c" fn keel_island_get_root(handle: *mut void) -> *mut void
+extern "c" fn keel_island_retain_frozen(handle: *mut void) -> *mut void
+extern "c" fn keel_island_release_frozen(handle: *mut void) -> void
+
+struct Audit {
+    bytes: i64,
+    handles: i64,
+}
+
+impl Audit {
+    fn read() -> Audit {
+        return Audit {
+            bytes: unsafe { keel_rt_audit_live_bytes() },
+            handles: unsafe { keel_rt_audit_live_handles() },
+        }
+    }
+
+    fn unchanged(self) -> void {
+        let after = Audit.read()
+        assert_msg(after.bytes - self.bytes == 0, "live_bytes_delta == 0")
+        assert_msg(after.handles - self.handles == 0, "live_handles_delta == 0")
+    }
+}
+
+fn check_lua(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let condition = args.iter_get(0)
+    let label = args.iter_get(1)
+    assert_msg(condition.is_bool() && condition.payload != 0, ctx.realm.atoms.resolve(label.atom_id()))
+    return Ok(ScriptValue.undefined())
+}
+
+fn test_truthiness_and_arithmetic() -> Result[void, ScriptError] {
+    let rt = try LuaRuntime.create()
+    defer rt.destroy()
+    let _ = try rt.register_fn("check", check_lua)
+    let out = try rt.eval_to_string(
+        "-- In Lua, 0 and '' are truthy; only false and nil are falsy.\n" ++
+        "local a = (0 and '' and 'truthy') or 'falsy'\n" ++
+        "local b = (false or nil or 'fallback')\n" ++
+        "check(a == 'truthy' and b == 'fallback', 'Lua truthiness treats 0 and empty string as truthy')\n" ++
+        "check('10' + 5 == 15 and '3.5' * 2 == 7.0, 'numeric string coercion in arithmetic')\n" ++
+        "check(math.type(10 + 20) == 'integer' and math.type(10 / 4) == 'float', 'integer vs float division types')\n" ++
+        "check(7 // 2 == 3 and -7 // 2 == -4 and -7 % 2 == 1, 'Lua 5.4 floor division and modulo semantics')\n" ++
+        "check(2 ^ 10 == 1024.0, 'exponentiation operator')\n" ++
+        "check(((0xf0 & 0x3c) | 0x03) == 0x33 and (0xff ~ 0x0f) == 0xf0, 'bitwise AND, OR, XOR')\n" ++
+        "check((1 << 5) == 32 and (32 >> 2) == 8 and ~0 == -1, 'bitwise shifts and unary NOT')\n" ++
+        "check('hello' .. ' ' .. 42 == 'hello 42', 'string and number concatenation operator ..')\n" ++
+        "return 42\n"
+    )
+    assert_msg(out == "42", "arithmetic chunk returns 42")
+    return Ok(void)
+}
+
+fn test_control_flow_closures_and_multireturn() -> Result[void, ScriptError] {
+    let rt = try LuaRuntime.create()
+    defer rt.destroy()
+    let _ = try rt.register_fn("check", check_lua)
+    let out = try rt.eval_to_string(
+        "local closures = {}\n" ++
+        "for i = 1, 4 do\n" ++
+        "    closures[i] = function() return i * 10 end\n" ++
+        "end\n" ++
+        "check(closures[1]() == 10 and closures[2]() == 20 and closures[4]() == 40,\n" ++
+        "      'numeric for loop captures per-iteration upvalue')\n" ++
+        "\n" ++
+        "local countdown = {}\n" ++
+        "for i = 5, 1, -2 do\n" ++
+        "    countdown[#countdown + 1] = i\n" ++
+        "end\n" ++
+        "check(table.concat(countdown, ',') == '5,3,1', 'numeric for with negative step')\n" ++
+        "\n" ++
+        "local sum = 0\n" ++
+        "local k = 1\n" ++
+        "repeat\n" ++
+        "    local step = k * 2\n" ++
+        "    sum = sum + step\n" ++
+        "    k = k + 1\n" ++
+        "until step >= 6\n" ++
+        "check(sum == 12 and k == 4, 'repeat-until sees inner local in condition')\n" ++
+        "\n" ++
+        "local function pair_and_sum(x, ...)\n" ++
+        "    local count = select('#', ...)\n" ++
+        "    local second = select(2, ...)\n" ++
+        "    return x, count, second, ...\n" ++
+        "end\n" ++
+        "local a, b, c, d, e = pair_and_sum(9, 10, 20, 30)\n" ++
+        "check(a == 9 and b == 3 and c == 20 and d == 10 and e == 20, 'multi-return unpacking and varargs')\n" ++
+        "\n" ++
+        "local function multi()\n" ++
+        "    return 100, 200, 300\n" ++
+        "end\n" ++
+        "local t1 = { 1, multi() }\n" ++
+        "local t2 = { 1, (multi()) }\n" ++
+        "check(#t1 == 4 and t1[2] == 100 and t1[4] == 300, 'trailing call in table constructor expands all returns')\n" ++
+        "check(#t2 == 2 and t2[2] == 100, 'parenthesized call truncates to single return value')\n" ++
+        "\n" ++
+        "local custom_env = { factor = 7 }\n" ++
+        "local function with_custom_env(n)\n" ++
+        "    local _ENV = custom_env\n" ++
+        "    result = n * factor\n" ++
+        "    return result\n" ++
+        "end\n" ++
+        "check(with_custom_env(6) == 42 and custom_env.result == 42, 'lexical _ENV redirects global reads and writes')\n" ++
+        "return 'ok'\n"
+    )
+    assert_msg(out == "ok", "control flow and multi-return chunk passes")
+    return Ok(void)
+}
+
+fn test_tables_metatables_and_close() -> Result[void, ScriptError] {
+    let rt = try LuaRuntime.create()
+    defer rt.destroy()
+    let _ = try rt.register_fn("check", check_lua)
+    let out = try rt.eval_to_string(
+        "local Vec2 = {}\n" ++
+        "Vec2.__index = Vec2\n" ++
+        "function Vec2.new(x, y)\n" ++
+        "    return setmetatable({ x = x, y = y }, Vec2)\n" ++
+        "end\n" ++
+        "function Vec2:norm2()\n" ++
+        "    return self.x * self.x + self.y * self.y\n" ++
+        "end\n" ++
+        "function Vec2.__add(a, b)\n" ++
+        "    return Vec2.new(a.x + b.x, a.y + b.y)\n" ++
+        "end\n" ++
+        "function Vec2.__eq(a, b)\n" ++
+        "    return a.x == b.x and a.y == b.y\n" ++
+        "end\n" ++
+        "function Vec2:__tostring()\n" ++
+        "    return string.format('(%d,%d)', self.x, self.y)\n" ++
+        "end\n" ++
+        "\n" ++
+        "local v1 = Vec2.new(1, 2)\n" ++
+        "local v2 = Vec2.new(2, 2)\n" ++
+        "local v3 = v1 + v2\n" ++
+        "check(v3 == Vec2.new(3, 4) and v3:norm2() == 25 and tostring(v3) == '(3,4)',\n" ++
+        "      'metatable __index, __add, __eq, __tostring and method call syntax')\n" ++
+        "\n" ++
+        "local proxy_store = {}\n" ++
+        "local proxy = setmetatable({}, {\n" ++
+        "    __index = function(_, k) return proxy_store[k] end,\n" ++
+        "    __newindex = function(_, k, v) proxy_store[k] = v * 10 end,\n" ++
+        "    __call = function(_, k) return proxy_store[k] + 1 end,\n" ++
+        "    __len = function(_) return 99 end\n" ++
+        "})\n" ++
+        "proxy.score = 4\n" ++
+        "check(proxy.score == 40 and proxy('score') == 41 and #proxy == 99,\n" ++
+        "      'metatable __index function, __newindex, __call, and __len')\n" ++
+        "\n" ++
+        "local close_log = {}\n" ++
+        "local function make_resource(tag)\n" ++
+        "    return setmetatable({ tag = tag }, {\n" ++
+        "        __close = function(self)\n" ++
+        "            close_log[#close_log + 1] = self.tag\n" ++
+        "        end\n" ++
+        "    })\n" ++
+        "end\n" ++
+        "do\n" ++
+        "    local r1 <close> = make_resource('first')\n" ++
+        "    local r2 <close> = make_resource('second')\n" ++
+        "    local answer <const> = 42\n" ++
+        "    close_log[#close_log + 1] = 'body:' .. answer\n" ++
+        "end\n" ++
+        "check(table.concat(close_log, ',') == 'body:42,second,first',\n" ++
+        "      'Lua 5.4 <close> variables run __close metamethods in reverse declaration order')\n" ++
+        "\n" ++
+        "local acc = 0\n" ++
+        "for i = 1, 25 do\n" ++
+        "    acc = acc + v3.x + v3.y\n" ++
+        "end\n" ++
+        "return acc\n"
+    )
+    assert_msg(out == "175", "metatable and <close> test returns 175")
+    assert_msg(rt.realm.counter(CNT_IC_HITS) > 0, "Lua table field access hits monomorphic Shape IC")
+    return Ok(void)
+}
+
+fn test_stdlib_coroutines_and_modules() -> Result[void, ScriptError] {
+    let rt = try LuaRuntime.create()
+    defer rt.destroy()
+    let _ = try rt.register_fn("check", check_lua)
+    rt.add_module("math_ext",
+        "local M = {}\n" ++
+        "function M.triple(n)\n" ++
+        "    return n * 3\n" ++
+        "end\n" ++
+        "return M\n"
+    )
+    let out = try rt.eval_to_string(
+        "local ext1 = require('math_ext')\n" ++
+        "local ext2 = require('math_ext')\n" ++
+        "check(ext1 == ext2 and ext1.triple(14) == 42, 'require loads and caches Lua module in package.loaded')\n" ++
+        "\n" ++
+        "local items = { 30, 10, 40, 20 }\n" ++
+        "table.sort(items)\n" ++
+        "check(table.concat(items, '-') == '10-20-30-40', 'table.sort and table.concat')\n" ++
+        "table.insert(items, 2, 15)\n" ++
+        "local removed = table.remove(items, 4)\n" ++
+        "check(removed == 30 and table.concat(items, ',') == '10,15,20,40', 'table.insert and table.remove')\n" ++
+        "\n" ++
+        "local ip_sum = 0\n" ++
+        "for idx, val in ipairs(items) do\n" ++
+        "    ip_sum = ip_sum + idx * val\n" ++
+        "end\n" ++
+        "check(ip_sum == 10*1 + 15*2 + 20*3 + 40*4, 'ipairs 1-based iteration')\n" ++
+        "\n" ++
+        "check(('keel'):upper() == 'KEEL' and string.sub('abcdef', 2, -2) == 'bcde', 'string method delegation and sub')\n" ++
+        "check(string.rep('ab', 3, '-') == 'ab-ab-ab' and string.reverse('lua') == 'aul', 'string.rep and string.reverse')\n" ++
+        "local s1, s2 = string.find('hello lua world', 'lua')\n" ++
+        "check(s1 == 7 and s2 == 9 and string.format('%s=%02d (%.2f)', 'v', 7, 3.5) == 'v=07 (3.50)',\n" ++
+        "      'string.find and string.format')\n" ++
+        "check(utf8.len('龙骨Lua') == 5 and utf8.char(65, 66) == 'AB', 'utf8.len and utf8.char')\n" ++
+        "\n" ++
+        "local ok1, err1 = pcall(function() error('boom') end)\n" ++
+        "local ok2, err2 = xpcall(function() error('bad') end, function(e) return 'wrapped:' .. e end)\n" ++
+        "check(not ok1 and err1 == 'boom' and not ok2 and err2 == 'wrapped:bad', 'pcall and xpcall error recovery')\n" ++
+        "\n" ++
+        "local co = coroutine.create(function(start)\n" ++
+        "    local a = coroutine.yield(start + 1, start + 2)\n" ++
+        "    local b = coroutine.yield(a * 10)\n" ++
+        "    return b + 5\n" ++
+        "end)\n" ++
+        "check(coroutine.status(co) == 'suspended', 'new coroutine starts suspended')\n" ++
+        "local ok_a, y1, y2 = coroutine.resume(co, 10)\n" ++
+        "check(ok_a and y1 == 11 and y2 == 12 and coroutine.status(co) == 'suspended', 'first coroutine resume and multi-yield')\n" ++
+        "local ok_b, y3 = coroutine.resume(co, 7)\n" ++
+        "check(ok_b and y3 == 70, 'second coroutine resume passes value back into yield')\n" ++
+        "local ok_c, final_v = coroutine.resume(co, 37)\n" ++
+        "check(ok_c and final_v == 42 and coroutine.status(co) == 'dead', 'coroutine finishes and becomes dead')\n" ++
+        "local ok_dead, dead_msg = coroutine.resume(co)\n" ++
+        "check(not ok_dead and dead_msg == 'cannot resume dead coroutine', 'resuming dead coroutine returns false, message')\n" ++
+        "\n" ++
+        "local step_fn = coroutine.wrap(function()\n" ++
+        "    coroutine.yield('step1')\n" ++
+        "    return 'step2'\n" ++
+        "end)\n" ++
+        "check(step_fn() == 'step1' and step_fn() == 'step2', 'coroutine.wrap iterator')\n" ++
+        "return 42\n"
+    )
+    assert_msg(out == "42", "stdlib and coroutine suite returns 42")
+    return Ok(void)
+}
+
+fn frozen_lua_worker(handle: *mut void) -> Result[i64, ScriptError] {
+    let share = unsafe { keel_island_retain_frozen(handle) }
+    defer { unsafe { keel_island_release_frozen(share) } }
+    let module = unsafe { *(keel_island_get_root(share) as *mut ScriptModule) }
+    let rt = try LuaRuntime.create()
+    defer rt.destroy()
+    let answer = with (mem: rt.string_arena) {
+        let id = try rt.realm.register_module_owned(module, false)
+        rt.vm.eval_module(id)
+    }
+    let value = try answer
+    assert_msg(value.is_int(), "frozen Lua script returns an integer")
+    return Ok(value.payload)
+}
+
+fn test_sandbox_gc_and_frozen_concurrency() -> Result[void, ScriptError] {
+    match eval_lua_sandboxed("while true do end", 20, 4096) {
+        Err(msg) => assert_msg(contains(msg, "script execution fuel limit exceeded"), "Lua sandbox catches infinite loop via fuel limit"),
+        Ok(_) => assert_msg(false, "infinite Lua loop must fail fuel check"),
+    }
+    match eval_lua_sandboxed("return 6 * 7", 500, 4096) {
+        Ok(val) => assert_msg(val == "42", "Lua sandbox recovers cleanly on next evaluation"),
+        Err(e) => { println(e); assert_msg(false, "Lua sandbox recovery") },
+    }
+
+    let rt = try LuaRuntime.create()
+    defer rt.destroy()
+    let _ = try rt.eval(
+        "for i = 1, 50 do\n" ++
+        "    local temp = { a = i, b = { c = i * 2 } }\n" ++
+        "end\n"
+    )
+    let before = rt.realm.counter(CNT_LIVE_OBJECTS)
+    let reclaimed = rt.collect_gc()
+    assert_msg(reclaimed >= 50 && rt.realm.counter(CNT_LIVE_OBJECTS) == before - reclaimed,
+               "Lua Realm GC reclaims unreachable tables")
+
+    let frozen = try compile_frozen_lua("<shared.lua>",
+        "local total = 0\n" ++
+        "for i = 1, 100 do\n" ++
+        "    total = total + i\n" ++
+        "end\n" ++
+        "return total\n",
+        1024 * 1024
+    )
+    let FrozenIsland { handle: handle } = move frozen
+    defer { unsafe { keel_island_release_frozen(handle) } }
+
+    let manager = TaskMgr.isolated(2, 8)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    defer scope.destroy()
+    let ready = WaitGroup.create()
+    defer ready.destroy()
+    let completed = Mutex[i64].create(0)
+    defer completed.destroy()
+
+    ready.add(4)
+    let mut i = 0
+    while i < 4 {
+        match scope.spawn(move || {
+            ready.done()
+            ready.wait() catch |_| { assert_msg(false, "frozen Lua worker rendezvous") }
+            let value = frozen_lua_worker(handle) catch |e| { println(e.format()); return }
+            assert_msg(value == 5050, "each fiber evaluates the frozen Lua module to 5050")
+            let _ = completed.update(|n| { return n + 1 })
+        }) {
+            Ok(_) => {},
+            Err(_) => assert_msg(false, "spawn frozen Lua worker"),
+        }
+        i += 1
+    }
+    assert_msg(scope.join() == 0 && completed.get() == 4, "all frozen Lua workers complete")
+    return Ok(void)
+}
+
+fn run() -> Result[void, ScriptError] {
+    let baseline = Audit.read()
+    try test_truthiness_and_arithmetic()
+    baseline.unchanged()
+    try test_control_flow_closures_and_multireturn()
+    baseline.unchanged()
+    try test_tables_metatables_and_close()
+    baseline.unchanged()
+    try test_stdlib_coroutines_and_modules()
+    baseline.unchanged()
+    try test_sandbox_gc_and_frozen_concurrency()
+    baseline.unchanged()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    run() catch |error| {
+        println(error.format())
+        return 1
+    }
+    println("live_bytes_delta == 0")
+    println("live_handles_delta == 0")
+    println("x.script.lua PASS")
+    return 0
+}

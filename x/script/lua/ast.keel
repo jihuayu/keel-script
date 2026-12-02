@@ -1,0 +1,174 @@
+//! Compact arena-allocated flat AST structures for Lua 5.4.
+
+package x.script.lua
+
+import std.collections.{Vec}
+
+// Expression kinds
+pub const LEX_NIL: u8 = 0
+pub const LEX_BOOL: u8 = 1
+pub const LEX_INT: u8 = 2
+pub const LEX_FLOAT: u8 = 3
+pub const LEX_STRING: u8 = 4
+pub const LEX_VARARG: u8 = 5
+pub const LEX_IDENT: u8 = 6
+pub const LEX_TABLE: u8 = 7
+pub const LEX_FIELD: u8 = 8
+pub const LEX_INDEX: u8 = 9
+pub const LEX_UNARY: u8 = 10
+pub const LEX_BINARY: u8 = 11
+pub const LEX_LOGICAL: u8 = 12
+pub const LEX_CALL: u8 = 13
+pub const LEX_METHOD_CALL: u8 = 14
+pub const LEX_FUNC: u8 = 15
+pub const LEX_PAREN: u8 = 16
+
+// Table constructor field kinds
+pub const LTF_ARRAY: u8 = 0
+pub const LTF_NAME: u8 = 1
+pub const LTF_INDEX: u8 = 2
+
+pub struct LuaTableField {
+    pub kind: u8,
+    pub key_name: String,
+    pub key_expr: i32,
+    pub val_expr: i32,
+}
+
+pub struct LuaFuncData {
+    pub name: String,
+    pub has_self: bool,
+    pub is_vararg: bool,
+    pub params: Vec[String],
+    pub body_block: i32,
+    pub offset: i32,
+}
+
+pub struct LuaExprNode {
+    pub kind: u8,
+    pub op: u16,
+    pub offset: i32,
+    pub int_val: i64,
+    pub num_val: f64,
+    pub text: String,
+    pub a: i32,
+    pub b: i32,
+    pub args: Vec[i32],
+    pub table_fields: Vec[LuaTableField],
+}
+
+impl LuaExprNode {
+    pub fn create(kind: u8, offset: i32) -> LuaExprNode {
+        return LuaExprNode {
+            kind: kind,
+            op: 0,
+            offset: offset,
+            int_val: 0,
+            num_val: 0.0,
+            text: "",
+            a: -1,
+            b: -1,
+            args: Vec[i32].new(),
+            table_fields: Vec[LuaTableField].new(),
+        }
+    }
+}
+
+// Statement kinds
+pub const LST_BLOCK: u8 = 0
+pub const LST_EXPR: u8 = 1
+pub const LST_LOCAL: u8 = 2
+pub const LST_ASSIGN: u8 = 3
+pub const LST_IF: u8 = 4
+pub const LST_WHILE: u8 = 5
+pub const LST_REPEAT: u8 = 6
+pub const LST_FOR_NUM: u8 = 7
+pub const LST_FOR_IN: u8 = 8
+pub const LST_DO: u8 = 9
+pub const LST_FUNC_DECL: u8 = 10
+pub const LST_LOCAL_FUNC: u8 = 11
+pub const LST_RETURN: u8 = 12
+pub const LST_BREAK: u8 = 13
+
+pub struct LuaIfBranch {
+    pub cond_expr: i32,
+    pub body_block: i32,
+}
+
+pub struct LuaStmtNode {
+    pub kind: u8,
+    pub offset: i32,
+    pub name: String,
+    pub is_const_local: bool,
+    pub is_close_local: bool,
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+    pub d: i32,
+    pub names: Vec[String],
+    pub attr_flags: Vec[u8], // 0: normal, 1: <const>, 2: <close>
+    pub lhs_exprs: Vec[i32],
+    pub rhs_exprs: Vec[i32],
+    pub stmts: Vec[i32],
+    pub branches: Vec[LuaIfBranch],
+}
+
+impl LuaStmtNode {
+    pub fn create(kind: u8, offset: i32) -> LuaStmtNode {
+        return LuaStmtNode {
+            kind: kind,
+            offset: offset,
+            name: "",
+            is_const_local: false,
+            is_close_local: false,
+            a: -1,
+            b: -1,
+            c: -1,
+            d: -1,
+            names: Vec[String].new(),
+            attr_flags: Vec[u8].new(),
+            lhs_exprs: Vec[i32].new(),
+            rhs_exprs: Vec[i32].new(),
+            stmts: Vec[i32].new(),
+            branches: Vec[LuaIfBranch].new(),
+        }
+    }
+}
+
+pub struct LuaAstArena {
+    pub exprs: Vec[LuaExprNode],
+    pub stmts: Vec[LuaStmtNode],
+    pub funcs: Vec[LuaFuncData],
+    pub root_block: Vec[i32],
+}
+
+impl LuaAstArena {
+    pub fn create() -> LuaAstArena {
+        let rb = Vec[i32].with_capacity(1)
+        rb.push(-1)
+        return LuaAstArena {
+            exprs: Vec[LuaExprNode].with_capacity(128),
+            stmts: Vec[LuaStmtNode].with_capacity(64),
+            funcs: Vec[LuaFuncData].with_capacity(16),
+            root_block: rb,
+        }
+    }
+
+    pub fn add_expr(self, node: LuaExprNode) -> i32 {
+        let id = self.exprs.len() as i32
+        self.exprs.push(node)
+        return id
+    }
+
+    pub fn add_stmt(self, node: LuaStmtNode) -> i32 {
+        let id = self.stmts.len() as i32
+        self.stmts.push(node)
+        return id
+    }
+
+    pub fn add_func(self, node: LuaFuncData) -> i32 {
+        let id = self.funcs.len() as i32
+        self.funcs.push(node)
+        return id
+    }
+}
