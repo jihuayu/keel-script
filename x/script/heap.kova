@@ -4,6 +4,7 @@ package x.script
 
 import atom
 import diagnostic
+import jit
 import opcode
 import shape
 import value
@@ -16,6 +17,7 @@ extern "c" fn kovar_island_release_frozen(handle: *mut void) -> void
 pub const OBJ_EXTENSIBLE: u16 = 1
 pub const OBJ_SEALED: u16 = 2
 pub const OBJ_FROZEN: u16 = 4
+pub const OBJ_IS_PROTOTYPE: u16 = 8
 
 pub const EXOTIC_ORDINARY: u16 = 0
 pub const EXOTIC_ARRAY: u16 = 1
@@ -92,7 +94,11 @@ pub const CNT_PROTO_REGEXP: i64 = 25
 pub const CNT_INTRINSIC_PROMISE_RESOLVE: i64 = 26
 pub const CNT_INTRINSIC_PROMISE_ADOPT: i64 = 27
 pub const CNT_ARENA_BUDGET_BYTES: i64 = 28
-pub const CNT_COUNT: i64 = 29
+pub const CNT_JIT_ENABLED: i64 = 29
+pub const CNT_JIT_THRESHOLD: i64 = 30
+pub const CNT_JIT_COMPILES: i64 = 31
+pub const CNT_JIT_EXECS: i64 = 32
+pub const CNT_COUNT: i64 = 33
 
 pub struct ExternalResourceTag {}
 
@@ -121,6 +127,7 @@ pub struct HeapObject {
     pub elements: Vec[ScriptValue],
     pub private_keys: Vec[u32],
     pub private_vals: Vec[ScriptValue],
+    pub jit_pad: i64 = 0,
 }
 
 pub struct ClosureCell {
@@ -289,6 +296,10 @@ pub struct ErrorCell {
 pub struct RegExpCell {
     pub pattern: String,
     pub flags: String,
+    pub pat_atom: u32 = 0,
+    pub flg_atom: u32 = 0,
+    pub flags_mask: u8 = 0,
+    pub compiled_idx: i32 = -1,
 }
 
 pub struct ProxyCell {
@@ -338,6 +349,8 @@ pub struct SandboxLimits {
     pub fuel: i64,
     pub max_call_depth: i64,
     pub max_objects: i64,
+    pub enable_jit: bool = true,
+    pub jit_threshold: i64 = 8,
 }
 
 impl SandboxLimits {
@@ -346,6 +359,18 @@ impl SandboxLimits {
             fuel: 1000000,
             max_call_depth: 256,
             max_objects: 65536,
+            enable_jit: true,
+            jit_threshold: 8,
+        }
+    }
+
+    pub fn without_jit() -> SandboxLimits {
+        return SandboxLimits {
+            fuel: 1000000,
+            max_call_depth: 256,
+            max_objects: 65536,
+            enable_jit: false,
+            jit_threshold: 0,
         }
     }
 }
@@ -394,6 +419,11 @@ pub struct Realm {
     pub active_frames: Vec[ActiveFrameRoots],
     pub retained_islands: Vec[*mut void],
     pub frozen_mod_cache: HashMap[i64, u32],
+    pub jit: JitTable,
+    pub rx_codes: Vec[Vec[i64]],
+    pub rx_meta: Vec[i64],
+    pub rx_cache: HashMap[i64, i32],
+    pub rx_scratch: Vec[Vec[i64]],
     pub bit_scratch: i64,
     pub arena: Option[ArenaMgr],
 }
@@ -403,13 +433,16 @@ impl Realm {
         let counters = Vec[i64].with_capacity(CNT_COUNT)
         let mut i = 0
         while i < CNT_COUNT {
-            counters.push(if i >= CNT_PROTO_OBJECT { -1 } else { 0 })
+            counters.push(if i >= CNT_PROTO_OBJECT && i <= CNT_INTRINSIC_PROMISE_ADOPT { -1 } else { 0 })
             i += 1
         }
         let _ = counters.set(CNT_FUEL, limits.fuel)
         let _ = counters.set(CNT_MAX_DEPTH, limits.max_call_depth)
         let _ = counters.set(CNT_MAX_OBJECTS, limits.max_objects)
         let _ = counters.set(CNT_ARENA_BUDGET_BYTES, 0)
+        let jit_on = jit_compiled_in() && jit_arch_supported() && limits.enable_jit
+        let _ = counters.set(CNT_JIT_ENABLED, if jit_on { 1 } else { 0 })
+        let _ = counters.set(CNT_JIT_THRESHOLD, if limits.jit_threshold > 0 { limits.jit_threshold } else { 8 })
         return Realm {
             atoms: AtomTable.create(),
             shapes: ShapeTable.create(),
@@ -442,8 +475,40 @@ impl Realm {
             active_frames: Vec[ActiveFrameRoots].with_capacity(16),
             retained_islands: Vec[*mut void].with_capacity(4),
             frozen_mod_cache: HashMap[i64, u32].with_capacity(4),
+            jit: JitTable.create(),
+            rx_codes: Vec[Vec[i64]].with_capacity(8),
+            rx_meta: Vec[i64].with_capacity(64),
+            rx_cache: HashMap[i64, i32].with_capacity(8),
+            rx_scratch: Vec[Vec[i64]].with_capacity(10),
             bit_scratch: __alloc_state(8),
             arena: None,
+        }
+    }
+
+    pub fn is_jit_enabled(self) -> bool {
+        return jit_compiled_in() && jit_arch_supported() && self.counter(CNT_JIT_ENABLED) != 0
+    }
+
+    pub fn set_jit_enabled(self, enabled: bool) -> void {
+        let actual = jit_compiled_in() && jit_arch_supported() && enabled
+        self.set_counter(CNT_JIT_ENABLED, if actual { 1 } else { 0 })
+    }
+
+    pub fn jit_threshold(self) -> i64 {
+        return self.counter(CNT_JIT_THRESHOLD)
+    }
+
+    pub fn set_jit_threshold(self, threshold: i64) -> void {
+        self.set_counter(CNT_JIT_THRESHOLD, if threshold > 0 { threshold } else { 1 })
+    }
+
+    pub fn mark_prototype_obj(self, proto_obj: i64) -> void {
+        if proto_obj >= 0 && proto_obj < self.objects.len() {
+            let mut pobj = self.objects.iter_get(proto_obj)
+            if pobj.alive != 0 && (pobj.flags & OBJ_IS_PROTOTYPE) == 0 {
+                pobj.flags = pobj.flags | OBJ_IS_PROTOTYPE
+                let _ = self.objects.set(proto_obj, pobj)
+            }
         }
     }
 
@@ -501,6 +566,7 @@ impl Realm {
         if max_objs > 0 && live >= max_objs {
             return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm object quota exceeded"))
         }
+        self.mark_prototype_obj(proto_obj)
         let shape_id = self.shapes.new_root(proto_obj)
         let obj = HeapObject {
             alive: 1,
@@ -609,6 +675,9 @@ impl Realm {
         let mut obj = self.get_object(obj_id) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
         }
+        if (obj.flags & OBJ_IS_PROTOTYPE) != 0 {
+            self.shapes.bump_epoch()
+        }
         if let Some(existing) = self.shapes.find_prop(obj.shape_id, key) {
             let _ = obj.slots.set(existing.slot as i64, val)
             if existing.attrs != attrs {
@@ -630,6 +699,9 @@ impl Realm {
     pub fn define_accessor(self, obj_id: u32, key: u32, getter: ScriptValue, setter: ScriptValue) -> Result[void, ScriptError] {
         let obj = self.get_object(obj_id) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
+        }
+        if (obj.flags & OBJ_IS_PROTOTYPE) != 0 {
+            self.shapes.bump_epoch()
         }
         if let Some(existing) = self.shapes.find_prop(obj.shape_id, key) {
             if (existing.attrs & PROP_ACCESSOR) != 0 {
@@ -654,6 +726,9 @@ impl Realm {
     pub fn define_property(self, obj_id: u32, key: u32, desc: PropertyDescriptor) -> Result[void, ScriptError] {
         let obj = self.get_object(obj_id) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
+        }
+        if (obj.flags & OBJ_IS_PROTOTYPE) != 0 {
+            self.shapes.bump_epoch()
         }
         let mut accessor = false
         if let Some(_) = desc.getter { accessor = true }
@@ -1229,6 +1304,11 @@ impl Realm {
         let active_frames = self.active_frames
         let retained_islands = self.retained_islands
         let frozen_mod_cache = self.frozen_mod_cache
+        let jit = self.jit
+        let rx_codes = self.rx_codes
+        let rx_meta = self.rx_meta
+        let rx_cache = self.rx_cache
+        let rx_scratch = self.rx_scratch
         let bit_scratch = self.bit_scratch
 
         atoms.destroy()
@@ -1354,6 +1434,23 @@ impl Realm {
         }
         retained_islands.destroy()
         frozen_mod_cache.destroy()
+        jit.destroy()
+        i = 0
+        while i < rx_codes.len() {
+            let rc = rx_codes.iter_get(i)
+            rc.destroy()
+            i += 1
+        }
+        rx_codes.destroy()
+        rx_meta.destroy()
+        rx_cache.destroy()
+        i = 0
+        while i < rx_scratch.len() {
+            let rs = rx_scratch.iter_get(i)
+            rs.destroy()
+            i += 1
+        }
+        rx_scratch.destroy()
         if bit_scratch != 0 {
             __free_state(bit_scratch)
         }

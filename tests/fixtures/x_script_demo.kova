@@ -12,7 +12,7 @@ import x.script.{
     SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
     bits_to_f64, f64_to_bits, is_neg_zero_f64,
 }
-import x.script.ts.{TsRuntime, compile_frozen_ts, compile_ts_module, eval_ts_sandboxed}
+import x.script.ts.{is_jit_compiled_in, TsRuntime, compile_frozen_ts, compile_ts_module, eval_ts_sandboxed}
 
 extern "c" fn kovar_rt_audit_live_bytes() -> i64
 extern "c" fn kovar_rt_audit_live_handles() -> i64
@@ -85,6 +85,10 @@ impl LangSemantics for RuleSemantics {
     pub fn delete_elem(self, _vm: RegisterVm, _recv: ScriptValue, _key: ScriptValue) -> Result[bool, ScriptError] {
         return Err(unsupported_rule_operation())
     }
+    pub fn call_builtin_regs(self, _vm: RegisterVm, _builtin_id: i64, _this_val: ScriptValue, _arg_base: i64, _argc: i64, _nf_cell: NativeFnCell) -> Option[Result[ScriptValue, ScriptError]] {
+        return None
+    }
+
     pub fn call_builtin(self, _vm: RegisterVm, _id: i64, _recv: ScriptValue, _args: Vec[ScriptValue], _fn: NativeFnCell) -> Result[ScriptValue, ScriptError] {
         return Err(unsupported_rule_operation())
     }
@@ -917,6 +921,155 @@ fn perf_p1_p4_regressions() -> Result[void, ScriptError] {
     return Ok(void)
 }
 
+
+fn fail_check(msg: String) -> Result[void, ScriptError] {
+    return Err(ScriptError.runtime(ScriptErrKind.HostError, "AssertionError", msg))
+}
+
+fn perf_p5_and_jit_regressions() -> Result[void, ScriptError] {
+    let compiled_in = is_jit_compiled_in()
+
+    // 1. Runtime JIT disabled (`TsRuntime.without_jit()`): zero JIT compiles or executions.
+    let rt_off = try TsRuntime.without_jit()
+    defer rt_off.destroy()
+    if rt_off.is_jit_enabled() {
+        return fail_check("without_jit() must disable runtime JIT")
+    }
+    let off_arith = try rt_off.eval_to_string(
+        "let s = 0; for (let i = 0; i < 2000; i = i + 1) { s = (s + ((i * 3) ^ (i >> 1))) & 0x7fffffff; } s"
+    )
+    let off_float = try rt_off.eval_to_string(
+        "let acc = 0.0; for (let i = 0; i < 500; i = i + 1) { acc = acc + (i * 0.25) * 0.5 - 0.125; } acc"
+    )
+    let off_fib = try rt_off.eval_to_string(
+        "function fib(n: number): number { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } fib(16)"
+    )
+    if rt_off.jit_compile_count() != 0 || rt_off.jit_exec_count() != 0 {
+        return fail_check("disabled runtime JIT must record zero compiles and zero execs")
+    }
+
+    // 2. Runtime JIT enabled (`TsRuntime.create()`): parity + native JIT activation when compiled in.
+    let rt_on = try TsRuntime.create()
+    defer rt_on.destroy()
+    if compiled_in {
+        if !rt_on.is_jit_enabled() {
+            return fail_check("default runtime must enable JIT on supported x86_64/arm64 build")
+        }
+    } else if rt_on.is_jit_enabled() {
+        return fail_check("compile-time disabled build must report runtime JIT disabled")
+    }
+
+    let on_arith = try rt_on.eval_to_string(
+        "let s = 0; for (let i = 0; i < 2000; i = i + 1) { s = (s + ((i * 3) ^ (i >> 1))) & 0x7fffffff; } s"
+    )
+    let on_float = try rt_on.eval_to_string(
+        "let acc = 0.0; for (let i = 0; i < 500; i = i + 1) { acc = acc + (i * 0.25) * 0.5 - 0.125; } acc"
+    )
+    let on_fib = try rt_on.eval_to_string(
+        "function fib(n: number): number { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } fib(16)"
+    )
+    if on_arith != off_arith || on_float != off_float || on_fib != "987" || off_fib != "987" {
+        return fail_check("JIT vs interpreter parity mismatch on arith/float/fib")
+    }
+    if compiled_in && (rt_on.jit_compile_count() <= 0 || rt_on.jit_exec_count() <= 0) {
+        return fail_check("expected positive JIT compile and exec counts when JIT is enabled")
+    }
+
+    // 3. Negative zero preservation, polymorphic side-exit deoptimization, and Shape IC read/write.
+    let neg_zero = try rt_on.eval_to_string(
+        "function mul(a, b) { return a * b; } let z = 0; for (let i = 0; i < 30; i = i + 1) { z = mul(0, -1); } String(1 / z)"
+    )
+    if neg_zero != "-Infinity" {
+        return fail_check("expected -0.0 preservation across hot float multiplication, got: " ++ neg_zero)
+    }
+    let deopt_poly = try rt_on.eval_to_string(
+        "function add(a, b) { return a + b; } let n = 0; for (let i = 0; i < 30; i = i + 1) { n = add(n, 1); } n + ':' + add('kovar', '-jit')"
+    )
+    if deopt_poly != "30:kovar-jit" {
+        return fail_check("polymorphic deoptimization failed: " ++ deopt_poly)
+    }
+
+    // 4. Dynamic runtime toggle (`set_jit_enabled(false)`) stops new compilations cleanly.
+    rt_on.set_jit_enabled(false)
+    let compiles_before = rt_on.jit_compile_count()
+    let toggled_res = try rt_on.eval_to_string(
+        "function sqSum(n) { let t = 0; for (let i = 0; i < n; i = i + 1) { t = t + i * i; } return t; } sqSum(50)"
+    )
+    if toggled_res != "40425" || rt_on.jit_compile_count() != compiles_before {
+        return fail_check("set_jit_enabled(false) did not freeze JIT compilation count")
+    }
+    rt_on.set_jit_enabled(true)
+
+    // 5. Fuel enforcement inside hot JIT loop & call-depth enforcement inside recursive JIT.
+    let low_fuel_rt = try TsRuntime.with_limits(SandboxLimits {
+        fuel: 60,
+        max_call_depth: 64,
+        max_objects: 4096,
+        enable_jit: true,
+        jit_threshold: 2,
+    }, 4 * 1024 * 1024)
+    defer low_fuel_rt.destroy()
+    match low_fuel_rt.eval("let k = 0; while (true) { k = k + 1; }") {
+        Ok(_) => return fail_check("infinite JIT loop must exhaust fuel"),
+        Err(e) => {
+            if e.kind != ScriptErrKind.FuelExhausted {
+                return fail_check("expected FuelExhausted from JIT loop")
+            }
+        },
+    }
+
+    let shallow_rt = try TsRuntime.with_limits(SandboxLimits {
+        fuel: 500000,
+        max_call_depth: 24,
+        max_objects: 4096,
+        enable_jit: true,
+        jit_threshold: 2,
+    }, 4 * 1024 * 1024)
+    defer shallow_rt.destroy()
+    match shallow_rt.eval("function dive(n) { if (n <= 0) return 0; return 1 + dive(n - 1); } dive(200)") {
+        Ok(_) => return fail_check("deep recursive JIT call must hit max_call_depth"),
+        Err(e) => {
+            if e.kind != ScriptErrKind.RangeError {
+                return fail_check("expected RangeError on recursive JIT stack overflow")
+            }
+        },
+    }
+
+    // 6. P5 Non-JIT regressions: Prototype IC invalidation, Array HOF batch runner, RegExp cache, JSON shape cache.
+    let proto_ic = try rt_on.eval_to_string(
+        "class Box { val() { return 10; } } const b = new Box(); let sum = 0; " ++
+        "for (let i = 0; i < 20; i = i + 1) { sum = sum + b.val(); } " ++
+        "Box.prototype.val = function() { return 99; }; sum + b.val()"
+    )
+    if proto_ic != "299" {
+        return fail_check("prototype method IC invalidation failed: " ++ proto_ic)
+    }
+
+    let hof_res = try rt_on.eval_to_string(
+        "const arr = [1, 2, 3, 4, 5, 6]; " ++
+        "const r1 = arr.map(x => x * 3).filter(x => x % 2 === 0).reduce((a, b) => a + b, 0); " ++
+        "const mutArr = [10, 20, 30, 40]; const seen = []; " ++
+        "mutArr.forEach((v, idx, a) => { seen.push(v); if (idx === 0) { a.pop(); } }); " ++
+        "r1 + ':' + seen.join(',')"
+    )
+    if hof_res != "36:10,20,30" {
+        return fail_check("dense Array HOF fast path failed: " ++ hof_res)
+    }
+
+    let rx_json = try rt_on.eval_to_string(
+        "const re = /^item_([0-9]+)$/; let ok = 0; " ++
+        "for (let i = 0; i < 50; i = i + 1) { if (re.test('item_42') && !re.test('bad!')) ok = ok + 1; } " ++
+        "const cap = re.exec('item_77')[1]; " ++
+        "const rows = JSON.parse('[{"id":1,"tag":"a"},{"id":2,"tag":"b"},{"extra":true,"id":3,"tag":"c"}]'); " ++
+        "ok + ':' + cap + ':' + JSON.stringify(rows[2])"
+    )
+    if rx_json != "50:77:{"extra":true,"id":3,"tag":"c"}" {
+        return fail_check("RegExp cache / JSON shape speculation failed: " ++ rx_json)
+    }
+
+    return Ok(void)
+}
+
 fn run() -> Result[void, ScriptError] {
     let baseline = Audit.read()
     try rule_plugin()
@@ -950,6 +1103,8 @@ fn run() -> Result[void, ScriptError] {
     try numeric_json_regexp()
     baseline.unchanged()
     try perf_p1_p4_regressions()
+    baseline.unchanged()
+    try perf_p5_and_jit_regressions()
     baseline.unchanged()
     return Ok(void)
 }

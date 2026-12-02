@@ -13,8 +13,8 @@ import regexp
 import semantics
 
 import x.script.{
-    HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits, ScriptError, ScriptModule,
-    ScriptValue, copy_frozen_module, freeze_module,
+    CNT_JIT_COMPILES, CNT_JIT_EXECS, HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits,
+    ScriptError, ScriptModule, ScriptValue, copy_frozen_module, freeze_module, jit_compiled_in,
 }
 import std.collections.{Vec}
 import std.err.{TrapInfo, isolate}
@@ -35,6 +35,11 @@ fn copy_error(err: ScriptError) -> ScriptError {
     }
 }
 
+@pure @no_alloc @no_suspend
+pub fn is_jit_compiled_in() -> bool {
+    return jit_compiled_in()
+}
+
 pub struct TsRuntime {
     pub string_arena: ArenaMgr,
     pub realm: Realm,
@@ -44,6 +49,10 @@ pub struct TsRuntime {
 impl TsRuntime {
     pub fn create() -> Result[TsRuntime, ScriptError] {
         return TsRuntime.with_limits(SandboxLimits.default_limits(), 16 * 1024 * 1024)
+    }
+
+    pub fn without_jit() -> Result[TsRuntime, ScriptError] {
+        return TsRuntime.with_limits(SandboxLimits.without_jit(), 16 * 1024 * 1024)
     }
 
     pub fn with_limits(limits: SandboxLimits, arena_budget_bytes: i64) -> Result[TsRuntime, ScriptError] {
@@ -60,6 +69,30 @@ impl TsRuntime {
             TsRuntime { string_arena: arena, realm: realm, vm: vm }
         }
         return Ok(runtime)
+    }
+
+    pub fn is_jit_enabled(self) -> bool {
+        return self.realm.is_jit_enabled()
+    }
+
+    pub fn set_jit_enabled(self, enabled: bool) -> void {
+        self.realm.set_jit_enabled(enabled)
+    }
+
+    pub fn jit_threshold(self) -> i64 {
+        return self.realm.jit_threshold()
+    }
+
+    pub fn set_jit_threshold(self, threshold: i64) -> void {
+        self.realm.set_jit_threshold(threshold)
+    }
+
+    pub fn jit_compile_count(self) -> i64 {
+        return self.realm.counters.iter_get(CNT_JIT_COMPILES)
+    }
+
+    pub fn jit_exec_count(self) -> i64 {
+        return self.realm.counters.iter_get(CNT_JIT_EXECS)
     }
 
     pub fn add_module(self, specifier: String, source: String) -> void {
@@ -175,7 +208,13 @@ pub fn compile_frozen_ts(name: String, source: String, island_budget: i64) -> Re
 // returning a pure Kovar String snapshot and releasing 100% of Realm memory before returning.
 pub fn eval_ts_sandboxed(code: String, fuel: i64, max_objects: i64) -> Result[String, String] {
     let iso_res: Result[Result[String, String], TrapInfo] = isolate(|| -> Result[String, String] {
-        let limits = SandboxLimits { fuel: fuel, max_call_depth: 128, max_objects: max_objects }
+        let limits = SandboxLimits {
+            fuel: fuel,
+            max_call_depth: 128,
+            max_objects: max_objects,
+            enable_jit: true,
+            jit_threshold: 8,
+        }
         let rt = TsRuntime.with_limits(limits, 4 * 1024 * 1024) catch |err| {
             return Err(err.format())
         }

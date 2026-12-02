@@ -24,15 +24,21 @@ pub struct Shape {
     pub props: Vec[ShapeProp],
 }
 
+// 32-byte inline cache cell (`holder_obj == -1` for own data properties;
+// `holder_obj >= 0` for prototype chain data properties guarded by `proto_epoch`).
+@repr(.c)
 pub struct InlineCache {
     pub shape_id: i64,
     pub slot: i64,
+    pub holder_obj: i64 = -1,
+    pub proto_epoch: i64 = -1,
 }
 
 pub struct ShapeTable {
     pub shapes: Vec[Shape],
     pub transitions: HashMap[i64, i64],
     pub roots_by_proto: HashMap[i64, u32],
+    pub proto_epoch: Vec[i64],
 }
 
 fn pack_transition_key(from_shape: u32, prop_key: u32, attrs: u8) -> i64 {
@@ -44,14 +50,27 @@ impl ShapeTable {
     pub fn create() -> ShapeTable {
         let roots = HashMap[i64, u32].with_capacity(16)
         let _ = roots.insert(-1, 0)
+        let epoch = Vec[i64].with_capacity(1)
+        epoch.push(1)
         let t = ShapeTable {
             shapes: Vec[Shape].with_capacity(32),
             transitions: HashMap[i64, i64].with_capacity(64),
             roots_by_proto: roots,
+            proto_epoch: epoch,
         }
         // Shape 0: empty null-prototype root shape.
         t.shapes.push(Shape { id: 0, proto_obj: -1, props: Vec[ShapeProp].new() })
         return t
+    }
+
+    @no_suspend
+    pub fn epoch(self) -> i64 {
+        return self.proto_epoch.iter_get(0)
+    }
+
+    @no_suspend
+    pub fn bump_epoch(self) -> void {
+        let _ = self.proto_epoch.set(0, self.proto_epoch.iter_get(0) + 1)
     }
 
     pub fn new_root(self, proto_obj: i64) -> u32 {
@@ -111,6 +130,7 @@ impl ShapeTable {
 
     // Re-shape an object when prototype or descriptor attributes mutate in place.
     pub fn fork_with_proto(self, from_shape: u32, new_proto: i64) -> u32 {
+        self.bump_epoch()
         let base = self.shapes.iter_get(from_shape as i64)
         let id = self.shapes.len() as u32
         self.shapes.push(Shape { id: id, proto_obj: new_proto, props: base.props.clone() })
@@ -154,6 +174,7 @@ impl ShapeTable {
         let shapes = self.shapes
         let transitions = self.transitions
         let roots_by_proto = self.roots_by_proto
+        let proto_epoch = self.proto_epoch
         let mut i = 0
         while i < shapes.len() {
             let props = shapes.iter_get(i).props
@@ -163,5 +184,6 @@ impl ShapeTable {
         shapes.destroy()
         transitions.destroy()
         roots_by_proto.destroy()
+        proto_epoch.destroy()
     }
 }

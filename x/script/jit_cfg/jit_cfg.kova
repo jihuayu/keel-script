@@ -1,0 +1,16 @@
+//! Compile-time feature configuration for the x.script native micro-JIT engine.
+//! Governed by both `COMPILE_ENABLE_JIT` (`./scripts/configure_jit.sh off|on`) and
+//! `build_cfg.jit()` (`kovar build . -Djit=false`). When either is `false`, all JIT
+//! compilation routines, machine-code stencils, and executable page syscalls (`mmap`,
+//! `mprotect`) are constant-folded away and completely omitted from the binary.
+
+package x.script.jit_cfg
+
+import build_cfg
+
+pub const COMPILE_ENABLE_JIT: bool = true
+
+@pure @no_alloc @no_suspend
+pub fn compile_enable_jit() -> bool {
+    return COMPILE_ENABLE_JIT && build_cfg.jit()
+}

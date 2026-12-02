@@ -28,6 +28,7 @@ pub trait LangSemantics {
     pub fn set_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[void, ScriptError]
     pub fn delete_prop(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[bool, ScriptError]
     pub fn delete_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[bool, ScriptError]
+    pub fn call_builtin_regs(self, vm: RegisterVm, builtin_id: i64, this_val: ScriptValue, arg_base: i64, argc: i64, nf_cell: NativeFnCell) -> Option[Result[ScriptValue, ScriptError]]
     pub fn call_builtin(self, vm: RegisterVm, builtin_id: i64, this_val: ScriptValue, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError]
     pub fn construct_builtin(self, vm: RegisterVm, builtin_id: i64, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError]
     pub fn get_iterator(self, vm: RegisterVm, iterable: ScriptValue, is_async: bool) -> Result[ScriptValue, ScriptError]

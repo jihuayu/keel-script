@@ -267,6 +267,7 @@ pub fn format_f64_js(v: f64) -> String {
 }
 
 // 16-byte universal value cell (ModeCrossing safe, zero heap allocation for scalars).
+@repr(.c)
 pub struct ScriptValue {
     pub tag: u8,
     pub flags: u8,

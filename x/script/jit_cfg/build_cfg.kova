@@ -1,0 +1,10 @@
+//! Default fallback `build_cfg` package when compiling standalone files without `kovar build .`.
+//! Project-level `kovar build . -Djit=<bool>` generates `.keel-cache/build_cfg.keel`, which
+//! takes precedence over `.kova` in the Kovar module loader.
+
+package build_cfg
+
+@pure @no_alloc @no_suspend
+pub fn jit() -> bool {
+    return true
+}
