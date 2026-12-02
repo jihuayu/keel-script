@@ -1156,7 +1156,7 @@ fn try_build_anchored_ascii_dfa(regex: TaggedRegex, out_dfa: Vec[i32]) -> void {
 
         let row_base = out_dfa.len()
         let mut b: i64 = 0
-        while b < 256 {
+        while b < 128 {
             out_dfa.push(-1)
             b += 1
         }
@@ -1270,6 +1270,79 @@ pub fn get_or_compile_regexp_idx(vm: RegisterVm, pat_atom_opt: u32, flg_atom_opt
     return Ok(idx)
 }
 
+// Zero-allocation boolean fast path for stateless `RegExp.prototype.test(str)` on anchored ASCII DFAs.
+pub fn exec_regexp_dfa_test_only(
+    vm: RegisterVm,
+    compiled_idx: i32,
+    text: String
+) -> Result[Option[bool], ScriptError] {
+    let idx = compiled_idx as i64
+    if idx < 0 || idx >= vm.realm.rx_dfa.len() {
+        return Ok(None)
+    }
+    let dfa = vm.realm.rx_dfa.iter_get(idx)
+    if dfa.len() == 0 {
+        let base = idx * 4
+        let code = vm.realm.rx_codes.iter_get(idx)
+        let entry = vm.realm.rx_meta.iter_get(base + 0)
+        let grp_cnt = vm.realm.rx_meta.iter_get(base + 1)
+        let fbits = vm.realm.rx_meta.iter_get(base + 2)
+        let tagged = TaggedRegex {
+            code: code,
+            entry: entry,
+            groups: grp_cnt,
+            ignore_case: (fbits & 1) != 0,
+            multiline: (fbits & 2) != 0,
+            dot_all: (fbits & 4) != 0,
+            unicode: (fbits & 8) != 0,
+        }
+        try_build_anchored_ascii_dfa(tagged, dfa)
+    }
+    if dfa.iter_get(0) != 1 {
+        return Ok(None)
+    }
+    let len = unsafe { kovar_str_byte_len(text) }
+    let cur_f = vm.realm.counters.iter_get(0) - (1 + (len >> 3))
+    if cur_f < 0 {
+        let _ = vm.realm.counters.set(0, 0)
+        return Err(ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+    }
+    let _ = vm.realm.counters.set(0, cur_f)
+    let accept_end = dfa.iter_get(1)
+    let accept_any = dfa.iter_get(2)
+    let mut st: i32 = 0
+    let mut i: i64 = 0
+    if accept_any == 0 {
+        while i < len {
+            let b = unsafe { kovar_str_byte_at(text, i) }
+            if b >= 128 {
+                return Ok(None)
+            }
+            st = dfa.iter_get(3 + ((st as i64) << 7) + b)
+            if st < 0 {
+                return Ok(Some(false))
+            }
+            i += 1
+        }
+        return Ok(Some((accept_end & ((1 as i32) << st)) != 0))
+    }
+    while i < len {
+        if (accept_any & ((1 as i32) << st)) != 0 {
+            return Ok(Some(true))
+        }
+        let b = unsafe { kovar_str_byte_at(text, i) }
+        if b >= 128 {
+            return Ok(None)
+        }
+        st = dfa.iter_get(3 + ((st as i64) << 7) + b)
+        if st < 0 {
+            return Ok(Some(false))
+        }
+        i += 1
+    }
+    return Ok(Some(((accept_end | accept_any) & ((1 as i32) << st)) != 0))
+}
+
 pub fn exec_regexp_cached(
     vm: RegisterVm,
     compiled_idx: i32,
@@ -1314,7 +1387,7 @@ pub fn exec_regexp_cached(
                         non_ascii = true
                         break
                     }
-                    st = dfa.iter_get(3 + (st as i64) * 256 + b)
+                    st = dfa.iter_get(3 + ((st as i64) << 7) + b)
                     if st < 0 {
                         return Ok(None)
                     }
@@ -1330,7 +1403,7 @@ pub fn exec_regexp_cached(
                         non_ascii = true
                         break
                     }
-                    st = dfa.iter_get(3 + (st as i64) * 256 + b)
+                    st = dfa.iter_get(3 + ((st as i64) << 7) + b)
                     if st < 0 {
                         return Ok(None)
                     }

@@ -165,6 +165,8 @@ pub struct ClosureCell {
     pub home_obj: i64,
     pub super_ctor: i64,
     pub jit_code_addr: usize = 0,
+    pub jit_rcount: i32 = 0,
+    pub jit_pcount: i32 = 0,
 }
 
 pub struct NativeFnCell {
@@ -301,6 +303,7 @@ pub struct SuspendedCell {
 pub struct MapPair {
     pub alive: bool,
     pub hash_next: i32,
+    pub hash: u32 = 0,
     pub key: ScriptValue,
     pub val: ScriptValue,
 }
@@ -848,12 +851,87 @@ impl Realm {
         return Ok(id)
     }
 
+    pub fn alloc_shaped_ordinary(self, shape_id: u32, slot_cap: i64) -> Result[u32, ScriptError] {
+        let live = self.counter(CNT_LIVE_OBJECTS)
+        let max_objs = self.counter(CNT_MAX_OBJECTS)
+        if max_objs > 0 && live >= max_objs {
+            return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm object quota exceeded"))
+        }
+        self.set_counter(CNT_LIVE_OBJECTS, live + 1)
+        if let Some(reused) = self.free_objects.pop() {
+            let mut old = self.objects.iter_get(reused as i64)
+            old.alive = 1
+            old.gc_mark = 0
+            old.flags = OBJ_EXTENSIBLE
+            old.shape_id = shape_id
+            old.exotic_kind = EXOTIC_ORDINARY
+            old.exotic_idx = 0
+            old.slots.clear()
+            if slot_cap > 0 { old.slots.reserve(slot_cap) }
+            old.accessors.clear()
+            old.elements.clear()
+            old.private_keys.clear()
+            old.private_vals.clear()
+            let _ = self.objects.set(reused as i64, old)
+            return Ok(reused)
+        }
+        let slots = if slot_cap > 0 { Vec[ScriptValue].with_capacity(slot_cap) } else { Vec[ScriptValue].new() }
+        let obj = HeapObject {
+            alive: 1,
+            gc_mark: 0,
+            flags: OBJ_EXTENSIBLE,
+            shape_id: shape_id,
+            exotic_kind: EXOTIC_ORDINARY,
+            exotic_idx: 0,
+            slots: slots,
+            accessors: Vec[AccessorPair].new(),
+            elements: Vec[ScriptValue].new(),
+            private_keys: Vec[u32].new(),
+            private_vals: Vec[ScriptValue].new(),
+        }
+        let id = self.objects.len() as u32
+        self.objects.push(obj)
+        return Ok(id)
+    }
+
     pub fn alloc_array(self, cap: i64) -> Result[u32, ScriptError] {
         let id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ARRAY), EXOTIC_ARRAY, 0)
         if cap > 0 {
             self.objects.iter_get(id as i64).elements.reserve(cap)
         }
         return Ok(id)
+    }
+
+    pub fn alloc_intrinsic_fn_atom(self, name_atom: u32, builtin_id: i64) -> u32 {
+        let fn_idx = self.native_fns.len() as u32
+        self.native_fns.push(NativeFnCell {
+            name_atom: name_atom,
+            builtin_id: builtin_id,
+            host_idx: -1,
+            has_bound_recv: false,
+            bound_recv: ScriptValue.undefined(),
+            aux_i64: 0,
+            aux_val: ScriptValue.undefined(),
+        })
+        let proto_obj = self.counters.iter_get(CNT_PROTO_FUNCTION)
+        let shape_id = self.shapes.new_root(proto_obj)
+        self.counters.set(CNT_LIVE_OBJECTS, self.counters.iter_get(CNT_LIVE_OBJECTS) + 1)
+        let obj = HeapObject {
+            alive: 1,
+            gc_mark: 0,
+            flags: OBJ_EXTENSIBLE,
+            shape_id: shape_id,
+            exotic_kind: EXOTIC_NATIVE_FN,
+            exotic_idx: fn_idx,
+            slots: Vec[ScriptValue].new(),
+            accessors: Vec[AccessorPair].new(),
+            elements: Vec[ScriptValue].new(),
+            private_keys: Vec[u32].new(),
+            private_vals: Vec[ScriptValue].new(),
+        }
+        let id = self.objects.len() as u32
+        self.objects.push(obj)
+        return id
     }
 
     pub fn alloc_native_fn_atom(self, name_atom: u32, builtin_id: i64, host_idx: i64) -> Result[u32, ScriptError] {
@@ -1055,7 +1133,11 @@ impl Realm {
     pub fn register_module_owned(self, module: ScriptModule, owns: bool) -> Result[u32, ScriptError] {
         errdefer { if owns { module.destroy() } }
         let idx = self.modules.len() as u32
-        let exports_obj = try self.alloc_object_with_proto(-1, EXOTIC_MODULE_NAMESPACE, idx)
+        let exports_obj = if module.is_module || module.exports.len() > 0 {
+            try self.alloc_object_with_proto(-1, EXOTIC_MODULE_NAMESPACE, idx)
+        } else {
+            0 as u32
+        }
         let remap = Vec[u32].with_capacity(module.atoms.strings.len())
         let mut i = 0
         while i < module.atoms.strings.len() {

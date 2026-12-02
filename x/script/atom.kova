@@ -76,11 +76,21 @@ pub struct AtomTable {
 }
 
 impl AtomTable {
+    pub fn create_minimal() -> AtomTable {
+        return AtomTable {
+            strings: Vec[String].new(),
+            ascii_flags: Vec[u8].new(),
+            map: HashMap[String, i64].new(),
+            sym_descriptions: Vec[String].new(),
+            global_sym_map: HashMap[String, i64].new(),
+        }
+    }
+
     pub fn create() -> AtomTable {
         let t = AtomTable {
-            strings: Vec[String].with_capacity(64),
-            ascii_flags: Vec[u8].with_capacity(64),
-            map: HashMap[String, i64].with_capacity(64),
+            strings: Vec[String].with_capacity(256),
+            ascii_flags: Vec[u8].with_capacity(256),
+            map: HashMap[String, i64].with_capacity(256),
             sym_descriptions: Vec[String].with_capacity(16),
             global_sym_map: HashMap[String, i64].with_capacity(16),
         }
@@ -130,6 +140,17 @@ impl AtomTable {
         self.strings.push(text)
         self.ascii_flags.push(1)
         let _ = self.map.insert(text, id)
+    }
+
+    pub fn intern_known_ascii(self, text: String) -> u32 {
+        if let Some(existing) = self.map.get(text) {
+            return existing as u32
+        }
+        let id = self.strings.len()
+        self.strings.push(text)
+        self.ascii_flags.push(1)
+        let _ = self.map.insert(text, id)
+        return id as u32
     }
 
     pub fn intern(self, text: String) -> u32 {

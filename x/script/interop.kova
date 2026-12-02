@@ -28,7 +28,44 @@ fn noop_vec_host_cb(_ctx: HostCallCtx, _args: Vec[ScriptValue]) -> Result[Script
     return Ok(ScriptValue.undefined())
 }
 
+// Tier B: Pre-resolved Host -> Script callable handle that caches raw JIT context pointers
+// across tight host loops (symmetric to Script -> Host `FastHostFn`).
+pub struct PreparedScriptFn {
+    pub callee: ScriptValue,
+    pub closure_idx: i64,
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub rcount: i64,
+    pub pcount: i64,
+    pub code_addr: usize,
+    pub regs_ptr: i64,
+    pub counters_ptr: i64,
+    pub ret_slot_buf: i64,
+    pub bit_scratch: i64,
+}
+
 impl Realm {
+    // Rebind an existing borrowed TypedArray handle `((buf_oid << 32) | view_oid)` to a new host memory pointer in O(1).
+    pub fn rebind_borrowed_typed_array(self, packed_handle: i64, ext_ptr: usize, elem_len: i64, readonly: bool) -> void {
+        let buf_oid = ((packed_handle >> 32) & 0xffffffff) as u32
+        let view_oid = (packed_handle & 0xffffffff) as u32
+        let bobj = self.objects.iter_get(buf_oid as i64)
+        let vobj = self.objects.iter_get(view_oid as i64)
+        let mut ab = self.buffers.iter_get(bobj.exotic_idx as i64)
+        let mut tv = self.views.iter_get(vobj.exotic_idx as i64)
+        let esz: i64 = if tv.kind == TYPED_FLOAT64 { 8 } else if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
+        let byte_len = elem_len * esz
+        ab.detached = false
+        ab.is_external = true
+        ab.ext_readonly = readonly
+        ab.ext_ptr = ext_ptr
+        ab.ext_byte_len = byte_len
+        ab.max_byte_len = byte_len
+        let _ = self.buffers.set(bobj.exotic_idx as i64, ab)
+        tv.elem_len = elem_len
+        let _ = self.views.set(vobj.exotic_idx as i64, tv)
+    }
+
     // Tier A: Zero-Vec borrowed register-slice host callback registration.
     pub fn register_host_view_fn(self, name: String, view_cb: HostViewCallback) -> Result[ScriptValue, ScriptError] {
         let host_idx = self.host_fns.len()

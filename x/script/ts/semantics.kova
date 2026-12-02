@@ -991,13 +991,13 @@ impl LangSemantics for TsSemantics {
             }
             if builtin_id == BI_MAP_SET {
                 let a1 = if argc >= 2 { vm.reg_stack.iter_get(arg_base + 1) } else { ScriptValue.undefined() }
-                return Some(match map_cell_put(vm, oid, a0, a1) {
+                return Some(match map_cell_put_idx(vm, obj.exotic_idx as i64, a0, a1) {
                     Ok(_) => Ok(this_val),
                     Err(e) => Err(e),
                 })
             }
             if builtin_id == BI_SET_ADD {
-                return Some(match map_cell_put(vm, oid, a0, a0) {
+                return Some(match map_cell_put_idx(vm, obj.exotic_idx as i64, a0, a0) {
                     Ok(_) => Ok(this_val),
                     Err(e) => Err(e),
                 })
@@ -1050,7 +1050,7 @@ impl LangSemantics for TsSemantics {
                    (sproto < 0 || sproto == vm.realm.counter(CNT_PROTO_OBJECT)) {
                     if let Some(lprop) = vm.realm.shapes.find_prop(sobj.shape_id, ATOM_LENGTH) {
                         if (lprop.attrs & PROP_ACCESSOR) == 0 &&
-                           vm.realm.shapes.find_prop(sobj.shape_id, SYM_ITERATOR) == None {
+                           vm.realm.shapes.find_prop(sobj.shape_id, symbol_to_prop_key(SYM_ITERATOR)) == None {
                             let lv = sobj.slots.iter_get(lprop.slot as i64)
                             if lv.is_int() && lv.payload >= 0 && lv.payload <= 65536 {
                                 if let Some(fres) = vm.run_array_from_length(lv.payload, map_fn, ScriptValue.undefined()) {
@@ -1891,7 +1891,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
                (vm.realm.shapes.get_proto(sobj.shape_id) < 0 || vm.realm.shapes.get_proto(sobj.shape_id) == vm.realm.counter(CNT_PROTO_OBJECT)) {
                 if let Some(lprop) = vm.realm.shapes.find_prop(sobj.shape_id, ATOM_LENGTH) {
                     if (lprop.attrs & PROP_ACCESSOR) == 0 &&
-                       vm.realm.shapes.find_prop(sobj.shape_id, SYM_ITERATOR) == None {
+                       vm.realm.shapes.find_prop(sobj.shape_id, symbol_to_prop_key(SYM_ITERATOR)) == None {
                         let lv = sobj.slots.iter_get(lprop.slot as i64)
                         if lv.is_int() && lv.payload >= 0 && lv.payload <= 65536 {
                             if let Some(fres) = vm.run_array_from_length(lv.payload, map_fn, this_arg) {
@@ -3576,6 +3576,9 @@ fn exec_regexp_test_fast(sem: TsSemantics, vm: RegisterVm, recv: ScriptValue, ri
     let text = if arg0.is_string() { vm.realm.atoms.resolve(arg0.atom_id()) } else { try sem.to_string_val(vm, arg0) }
     let stateful = (cell.flags_mask & 3) != 0
     if !stateful {
+        if let Some(dfa_res) = try exec_regexp_dfa_test_only(vm, cell.compiled_idx, text) {
+            return Ok(ScriptValue.from_bool(dfa_res))
+        }
         let dummy_groups = Vec[CaptureSpan].new()
         defer dummy_groups.destroy()
         let found = try exec_regexp_cached(vm, cell.compiled_idx, text, 0, false, false, dummy_groups)
@@ -3976,8 +3979,8 @@ fn dispatch_reflect_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, args: Ve
 // ============================================================================
 
 fn put_method(realm: Realm, holder: u32, name: String, bid: i64) -> Result[void, ScriptError] {
-    let atom = realm.atoms.intern(name)
-    let fn_oid = try realm.alloc_native_fn_atom(atom, bid, -1)
+    let atom = realm.atoms.intern_known_ascii(name)
+    let fn_oid = realm.alloc_intrinsic_fn_atom(atom, bid)
     return realm.define_intrinsic_prop(holder, atom, ScriptValue.from_object(fn_oid), PROP_METHOD)
 }
 

@@ -166,15 +166,17 @@ fn run_benchmarks() -> Result[void, ScriptError] {
         }
         let t2 = monotonic_now_ns()
         rt.set_jit_enabled(true)
+        let prep_add = try rt.prepare_fn(fn_script_add)
+        let t2_prep = monotonic_now_ns()
         i = 0
         while i < 100000 {
-            let _ = try rt.vm.call_fn_2(fn_script_add, ScriptValue.from_i64(i), ScriptValue.from_i64(7))
+            let _ = try rt.call_prepared_i64_2(prep_add, i, 7)
             i += 1
         }
         let t3 = monotonic_now_ns()
         s2_base.push(t1 - t0)
         s2_tier_a_no_jit.push(t2 - t1)
-        s2_tier_a_jit.push(t3 - t2)
+        s2_tier_a_jit.push(t3 - t2_prep)
         r += 1
     }
 
@@ -206,20 +208,24 @@ fn run_benchmarks() -> Result[void, ScriptError] {
             iter += 1
         }
         let t1 = monotonic_now_ns()
+        let b1 = try rt.alloc_borrowed_f64_array(ptr_v1, 4096, true)
+        let b2 = try rt.alloc_borrowed_f64_array(ptr_v2, 4096, true)
+        let v1 = rt.borrowed_view_value(b1)
+        let v2 = rt.borrowed_view_value(b2)
+        let prep_dot = try rt.prepare_fn(fn_dot_ta)
+        let t1_zc = monotonic_now_ns()
         iter = 0
         while iter < 100 {
-            let b1 = try rt.alloc_borrowed_f64_array(ptr_v1, 4096, true)
-            let b2 = try rt.alloc_borrowed_f64_array(ptr_v2, 4096, true)
-            let v1 = rt.borrowed_view_value(b1)
-            let v2 = rt.borrowed_view_value(b2)
-            let _ = try rt.call_fn_2(fn_dot_ta, v1, v2)
+            rt.rebind_borrowed_view(b1, ptr_v1, 4096, true)
+            rt.rebind_borrowed_view(b2, ptr_v2, 4096, true)
+            let _ = try rt.call_prepared_2(prep_dot, v1, v2)
             rt.detach_borrowed_buffer(b1)
             rt.detach_borrowed_buffer(b2)
             iter += 1
         }
         let t2 = monotonic_now_ns()
         s3_tier_a.push(t1 - t0)
-        s3_tier_b.push(t2 - t1)
+        s3_tier_b.push(t2 - t1_zc)
         r += 1
     }
 
@@ -262,17 +268,20 @@ fn run_benchmarks() -> Result[void, ScriptError] {
             iter += 1
         }
         let t1 = monotonic_now_ns()
+        let b_u8 = try rt.alloc_borrowed_u8_array(ptr_frame, 65536, false)
+        let v_u8 = rt.borrowed_view_value(b_u8)
+        let prep_mut = try rt.prepare_fn(fn_mutate_frame)
+        let t1_u8 = monotonic_now_ns()
         iter = 0
         while iter < 50 {
-            let b_u8 = try rt.alloc_borrowed_u8_array(ptr_frame, 65536, false)
-            let v_u8 = rt.borrowed_view_value(b_u8)
-            let _ = try rt.call_fn_2(fn_mutate_frame, v_u8, ScriptValue.from_i64(65536))
+            rt.rebind_borrowed_view(b_u8, ptr_frame, 65536, false)
+            let _ = try rt.call_prepared_2(prep_mut, v_u8, ScriptValue.from_i64(65536))
             rt.detach_borrowed_buffer(b_u8)
             iter += 1
         }
         let t2 = monotonic_now_ns()
         s4_copy.push(t1 - t0)
-        s4_zc.push(t2 - t1)
+        s4_zc.push(t2 - t1_u8)
         r += 1
     }
 
@@ -302,7 +311,7 @@ fn run_benchmarks() -> Result[void, ScriptError] {
     println("2. host_to_script_100k (100,000 Host -> Script calls):")
     println("   - Baseline (call_value Vec, --no-jit): " ++ fmt_i64(median_us(s2_base)) ++ " us")
     println("   - Tier A   (call_fn_2, --no-jit):      " ++ fmt_i64(median_us(s2_tier_a_no_jit)) ++ " us")
-    println("   - Tier A+B (call_fn_2 + Micro-JIT):    " ++ fmt_i64(median_us(s2_tier_a_jit)) ++ " us")
+    println("   - Tier B   (prepare_fn + Micro-JIT):    " ++ fmt_i64(median_us(s2_tier_a_jit)) ++ " us")
     println("3. host_to_script_f64_4096 (100 rounds x 2 x 4,096 f64 dot product):")
     println("   - Tier A   (alloc_f64_array copy + JIT): " ++ fmt_i64(median_us(s3_tier_a)) ++ " us")
     println("   - Tier B   (zero-copy borrowed Float64Array + JIT): " ++ fmt_i64(median_us(s3_tier_b)) ++ " us")

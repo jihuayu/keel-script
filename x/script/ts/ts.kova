@@ -14,7 +14,7 @@ import semantics
 
 import x.script.{
     CNT_JIT_COMPILES, CNT_JIT_EXECS, FastHostF64_2, FastHostI64_1, FastHostI64_2, FastHostSliceFn,
-    HostArgsView, HostCallback, HostRegistry, HostViewCallback, LangSemantics, Realm, RegisterVm, SandboxLimits,
+    HostArgsView, HostCallback, HostRegistry, HostViewCallback, LangSemantics, PreparedScriptFn, Realm, RegisterVm, SandboxLimits,
     ScriptError, ScriptModule, ScriptValue, TYPED_FLOAT64, TYPED_UINT8, copy_frozen_module,
     freeze_module, jit_compiled_in,
 }
@@ -310,6 +310,29 @@ impl TsRuntime {
     pub fn borrowed_view_value(self, packed_handles: i64) -> ScriptValue {
         let view_oid = (packed_handles & 0xffffffff) as u32
         return ScriptValue.from_object(view_oid)
+    }
+
+    pub fn rebind_borrowed_view(self, packed_handles: i64, ext_ptr: usize, elem_len: i64, readonly: bool) -> void {
+        self.realm.rebind_borrowed_typed_array(packed_handles, ext_ptr, elem_len, readonly)
+    }
+
+    pub fn prepare_fn(self, callee: ScriptValue) -> Result[PreparedScriptFn, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.vm.prepare_fn(callee)
+        }
+        return match result {
+            Ok(p) => Ok(p),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn call_prepared_2(self, prep: PreparedScriptFn, a0: ScriptValue, a1: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return self.vm.call_prepared_2(prep, a0, a1)
+    }
+
+    pub fn call_prepared_i64_2(self, prep: PreparedScriptFn, a0: i64, a1: i64) -> Result[i64, ScriptError] {
+        return self.vm.call_prepared_i64_2(prep, a0, a1)
     }
 
     pub fn register_fn(self, name: String, callback: HostCallback) -> Result[ScriptValue, ScriptError] {

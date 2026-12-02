@@ -73,8 +73,7 @@ pub fn check_weak_key(vm: RegisterVm, key: ScriptValue) -> Result[void, ScriptEr
 }
 
 fn canonicalize_map_key(key: ScriptValue) -> ScriptValue {
-    if key.is_number() {
-        if key.is_int() { return key }
+    if key.tag == 4 {
         let d = key.as_f64()
         if is_nan(d) {
             return ScriptValue { tag: 4, flags: 0, extra: 0, aux: 0, payload: 0x7ff8000000000000 }
@@ -87,36 +86,62 @@ fn canonicalize_map_key(key: ScriptValue) -> ScriptValue {
     return key
 }
 
-fn hash_map_key(k: ScriptValue) -> u64 {
+fn hash_map_key_u32(k: ScriptValue) -> u32 {
     let raw: u64 = ((k.tag as u64) << 56) ^ ((k.aux as u64) << 24) ^ (k.payload as u64)
     let mixed: u64 = (raw ^ (raw >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
-    return mixed ^ (mixed >> 27)
+    return (mixed ^ (mixed >> 27)) as u32
 }
 
-pub fn map_find_index(mc: OrderedMapCell, raw_key: ScriptValue) -> i64 {
-    let key = canonicalize_map_key(raw_key)
+pub fn map_find_index_with_hash(mc: OrderedMapCell, key: ScriptValue, h: u32) -> i64 {
     let blen = mc.buckets.len()
+    let ktag = key.tag
     if blen == 0 {
+        let elen = mc.entries.len()
         let mut i = 0
-        while i < mc.entries.len() {
-            let p = mc.entries.iter_get(i)
-            if p.alive && p.key.same_value_zero(key) {
-                return i
+        if ktag != 4 {
+            while i < elen {
+                let p = mc.entries.iter_get(i)
+                if p.alive && p.key.tag == ktag && p.key.payload == key.payload && p.key.aux == key.aux {
+                    return i
+                }
+                i += 1
             }
-            i += 1
+        } else {
+            while i < elen {
+                let p = mc.entries.iter_get(i)
+                if p.alive && p.key.same_value_zero(key) {
+                    return i
+                }
+                i += 1
+            }
         }
         return -1
     }
-    let slot = (hash_map_key(key) & ((blen - 1) as u64)) as i64
+    let slot = ((h as i64) & (blen - 1))
     let mut cur = mc.buckets.iter_get(slot) as i64
-    while cur >= 0 {
-        let p = mc.entries.iter_get(cur)
-        if p.alive && p.key.same_value_zero(key) {
-            return cur
+    if ktag != 4 {
+        while cur >= 0 {
+            let p = mc.entries.iter_get(cur)
+            if p.alive && p.hash == h && p.key.tag == ktag && p.key.payload == key.payload && p.key.aux == key.aux {
+                return cur
+            }
+            cur = p.hash_next as i64
         }
-        cur = p.hash_next as i64
+    } else {
+        while cur >= 0 {
+            let p = mc.entries.iter_get(cur)
+            if p.alive && p.hash == h && p.key.same_value_zero(key) {
+                return cur
+            }
+            cur = p.hash_next as i64
+        }
     }
     return -1
+}
+
+pub fn map_find_index(mc: OrderedMapCell, raw_key: ScriptValue) -> i64 {
+    let key = if raw_key.tag == 4 { canonicalize_map_key(raw_key) } else { raw_key }
+    return map_find_index_with_hash(mc, key, hash_map_key_u32(key))
 }
 
 fn map_rehash(vm: RegisterVm, mc: OrderedMapCell, new_cap: i64) -> Result[void, ScriptError] {
@@ -130,14 +155,15 @@ fn map_rehash(vm: RegisterVm, mc: OrderedMapCell, new_cap: i64) -> Result[void, 
     while mc.buckets.len() < new_cap {
         mc.buckets.push(-1)
     }
-    let mask = (new_cap - 1) as u64
+    let mask = new_cap - 1
     let mut i = 0
-    while i < mc.entries.len() {
-        let p = mc.entries.iter_get(i)
+    let elen = mc.entries.len()
+    while i < elen {
+        let mut p = mc.entries.iter_get(i)
         if p.alive {
-            let b = (hash_map_key(p.key) & mask) as i64
-            let prev = mc.buckets.iter_get(b)
-            let _ = mc.entries.set(i, MapPair { alive: true, hash_next: prev, key: p.key, val: p.val })
+            let b = (p.hash as i64) & mask
+            p.hash_next = mc.buckets.iter_get(b)
+            let _ = mc.entries.set(i, p)
             let _ = mc.buckets.set(b, i as i32)
         }
         i += 1
@@ -145,42 +171,51 @@ fn map_rehash(vm: RegisterVm, mc: OrderedMapCell, new_cap: i64) -> Result[void, 
     return Ok(void)
 }
 
-pub fn map_cell_put(vm: RegisterVm, obj_id: u32, mut key: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+pub fn map_cell_put_idx(vm: RegisterVm, map_idx: i64, mut key: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+    let mut mc = vm.realm.maps.iter_get(map_idx)
+    if mc.is_weak {
+        try check_weak_key(vm, key)
+    }
+    if key.tag == 4 {
+        key = canonicalize_map_key(key)
+    }
+    let h = hash_map_key_u32(key)
+    let idx = map_find_index_with_hash(mc, key, h)
+    if idx >= 0 {
+        let mut existing = mc.entries.iter_get(idx)
+        existing.val = val
+        let _ = mc.entries.set(idx, existing)
+        return Ok(void)
+    }
+    let elen = mc.entries.len()
+    if elen >= 16 && (elen & (elen - 1)) == 0 {
+        try vm.realm.reserve_arena_bytes(elen * 80 + 256)
+    }
+    let mut blen = mc.buckets.len()
+    if elen >= 8 && (blen == 0 || elen >= blen) {
+        let next_cap = if blen == 0 { 64 } else { blen * 4 }
+        try map_rehash(vm, mc, next_cap)
+        blen = next_cap
+    }
+    if blen > 0 {
+        let b = (h as i64) & (blen - 1)
+        let prev = mc.buckets.iter_get(b)
+        mc.entries.push(MapPair { alive: true, hash_next: prev, hash: h, key: key, val: val })
+        let _ = mc.buckets.set(b, elen as i32)
+    } else {
+        mc.entries.push(MapPair { alive: true, hash_next: -1, hash: h, key: key, val: val })
+    }
+    mc.live_len += 1
+    let _ = vm.realm.maps.set(map_idx, mc)
+    return Ok(void)
+}
+
+pub fn map_cell_put(vm: RegisterVm, obj_id: u32, key: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
     let obj = vm.realm.objects.iter_get(obj_id as i64)
     if obj.exotic_kind != EXOTIC_MAP {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
     }
-    let mut mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
-    if mc.is_weak {
-        try check_weak_key(vm, key)
-    }
-    key = canonicalize_map_key(key)
-    let idx = map_find_index(mc, key)
-    if idx >= 0 {
-        let existing = mc.entries.iter_get(idx)
-        let _ = mc.entries.set(idx, MapPair { alive: true, hash_next: existing.hash_next, key: existing.key, val: val })
-    } else {
-        let elen = mc.entries.len()
-        if elen >= 4 && (elen & (elen - 1)) == 0 {
-            try vm.realm.reserve_arena_bytes(elen * 80 + 256)
-        }
-        if elen >= 8 && (mc.buckets.len() == 0 || elen >= mc.buckets.len()) {
-            let next_cap = if mc.buckets.len() == 0 { 16 } else { mc.buckets.len() * 2 }
-            try map_rehash(vm, mc, next_cap)
-        }
-        let blen = mc.buckets.len()
-        if blen > 0 {
-            let b = (hash_map_key(key) & ((blen - 1) as u64)) as i64
-            let prev = mc.buckets.iter_get(b)
-            mc.entries.push(MapPair { alive: true, hash_next: prev, key: key, val: val })
-            let _ = mc.buckets.set(b, elen as i32)
-        } else {
-            mc.entries.push(MapPair { alive: true, hash_next: -1, key: key, val: val })
-        }
-        mc.live_len += 1
-    }
-    let _ = vm.realm.maps.set(obj.exotic_idx as i64, mc)
-    return Ok(void)
+    return map_cell_put_idx(vm, obj.exotic_idx as i64, key, val)
 }
 
 pub fn map_cell_get(vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[Option[ScriptValue], ScriptError] {
@@ -1290,16 +1325,17 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
     }
     if ch == 123 {
         st.set_cur(start + 1)
-        let obj = try vm.realm.alloc_ordinary()
         st.skip_ws()
         let has_reviver = match st.sources { Some(_) => true, None => false }
+        let spec_len = st.spec_keys.len()
+        let mut spec_match = !has_reviver && spec_len > 0 && st.spec_shape.len() > 0 && st.at(st.cur()) != 125
+        let obj = if spec_match {
+            try vm.realm.alloc_shaped_ordinary(st.spec_shape.iter_get(0), spec_len)
+        } else {
+            try vm.realm.alloc_ordinary()
+        }
         if st.at(st.cur()) != 125 {
-            // Homogeneous Shape Speculation fast path when no reviver is active!
-            let spec_len = st.spec_keys.len()
-            let mut spec_match = !has_reviver && spec_len > 0 && st.spec_shape.len() > 0
             let mut field_idx = 0
-            let cur_keys = Vec[u32].with_capacity(if spec_len > 0 { spec_len } else { 4 })
-            defer cur_keys.destroy()
             let obj_slots = vm.realm.objects.iter_get(obj as i64).slots
             while true {
                 st.skip_ws()
@@ -1316,26 +1352,27 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
                 if spec_match {
                     if field_idx < spec_len && st.spec_keys.iter_get(field_idx) == key {
                         obj_slots.push(node.val)
-                        cur_keys.push(key)
                         field_idx += 1
                     } else {
-                        // Replay buffered fields through `define_own_prop` on speculation mismatch
+                        // Replay buffered fields from `st.spec_keys[0..field_idx]` through `define_own_prop` on mismatch
                         spec_match = false
-                        let mut ri = 0
+                        let mut def_obj = vm.realm.objects.iter_get(obj as i64)
+                        def_obj.shape_id = vm.realm.shapes.new_root(vm.realm.counter(CNT_PROTO_OBJECT))
+                        vm.realm.update_object(obj, def_obj)
                         let buffered_vals = obj_slots.clone()
                         defer buffered_vals.destroy()
                         obj_slots.clear()
+                        let mut ri = 0
                         while ri < field_idx {
-                            try vm.realm.define_own_prop(obj, cur_keys.iter_get(ri), buffered_vals.iter_get(ri), PROP_DEFAULT)
+                            try vm.realm.define_own_prop(obj, st.spec_keys.iter_get(ri), buffered_vals.iter_get(ri), PROP_DEFAULT)
                             ri += 1
                         }
                         try vm.realm.define_own_prop(obj, key, node.val, PROP_DEFAULT)
-                        cur_keys.push(key)
                         field_idx += 1
                     }
                 } else {
                     try vm.realm.define_own_prop(obj, key, node.val, PROP_DEFAULT)
-                    if !has_reviver { cur_keys.push(key); field_idx += 1 }
+                    if !has_reviver { field_idx += 1 }
                     st.record_source(obj, key, node)
                 }
                 st.skip_ws()
@@ -1343,17 +1380,16 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
                 st.set_cur(st.cur() + 1)
             }
             if spec_match {
-                if field_idx == spec_len {
-                    let mut final_obj = vm.realm.objects.iter_get(obj as i64)
-                    final_obj.shape_id = st.spec_shape.iter_get(0)
-                    vm.realm.update_object(obj, final_obj)
-                } else {
+                if field_idx != spec_len {
+                    let mut def_obj = vm.realm.objects.iter_get(obj as i64)
+                    def_obj.shape_id = vm.realm.shapes.new_root(vm.realm.counter(CNT_PROTO_OBJECT))
+                    vm.realm.update_object(obj, def_obj)
                     let buffered_vals = obj_slots.clone()
                     defer buffered_vals.destroy()
                     obj_slots.clear()
                     let mut ri = 0
                     while ri < field_idx {
-                        try vm.realm.define_own_prop(obj, cur_keys.iter_get(ri), buffered_vals.iter_get(ri), PROP_DEFAULT)
+                        try vm.realm.define_own_prop(obj, st.spec_keys.iter_get(ri), buffered_vals.iter_get(ri), PROP_DEFAULT)
                         ri += 1
                     }
                 }
@@ -1364,7 +1400,7 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
                     st.spec_keys.clear()
                     let mut ki = 0
                     while ki < field_idx {
-                        st.spec_keys.push(cur_keys.iter_get(ki))
+                        st.spec_keys.push(final_shape.props.iter_get(ki).key)
                         ki += 1
                     }
                     st.spec_shape.clear()
@@ -1717,10 +1753,107 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
     defer { let _ = ancestors.pop() }
     if obj.exotic_kind == 1 { // Array
         unsafe { kovar_buf_push_byte(buf, 91) }
+        let elems = obj.elements
+        let elen = elems.len()
+        if replacer.is_undefined() && elen > 0 {
+            let first_item = elems.iter_get(0)
+            if first_item.tag == 8 {
+                let fobj = vm.realm.objects.iter_get(first_item.aux as i64)
+                let fsid = fobj.shape_id
+                let mut fshape = vm.realm.shapes.shapes.iter_get(fsid as i64)
+                if fobj.exotic_kind == 0 && fshape.json_fast_ok == 0 {
+                    let mut can_bake = true
+                    let mut pi = 0
+                    while pi < fshape.props.len() {
+                        let sp = fshape.props.iter_get(pi)
+                        if (sp.attrs & PROP_ACCESSOR) != 0 || (sp.attrs & PROP_ENUMERABLE) == 0 || is_symbol_prop_key(sp.key) || (sp.slot as i64) != pi {
+                            can_bake = false
+                            break
+                        }
+                        pi += 1
+                    }
+                    if can_bake && fshape.props.len() > 0 && fshape.props.len() <= 16 {
+                        pi = 0
+                        while pi < fshape.props.len() {
+                            let sp = fshape.props.iter_get(pi)
+                            let kbuf = unsafe { kovar_buf_new() }
+                            push_json_escaped_str(kbuf, vm.realm.atoms.resolve(sp.key))
+                            unsafe { kovar_buf_push_byte(kbuf, 58) }
+                            let baked = (unsafe { kovar_buf_as_str(kbuf) }) ++ ""
+                            unsafe { kovar_buf_free(kbuf) }
+                            fshape.json_key_prefixes.push(baked)
+                            pi += 1
+                        }
+                        fshape.json_fast_ok = 1
+                    } else {
+                        fshape.json_fast_ok = -1
+                    }
+                    let _ = vm.realm.shapes.shapes.set(fsid as i64, fshape)
+                }
+                if fobj.exotic_kind == 0 && fshape.json_fast_ok == 1 {
+                    let nprops = fshape.props.len()
+                    let prefixes = fshape.json_key_prefixes
+                    let mut fast_idx = 0
+                    while fast_idx < elen {
+                        let cur_it = elems.iter_get(fast_idx)
+                        if cur_it.tag != 8 { break }
+                        let cobj = vm.realm.objects.iter_get(cur_it.aux as i64)
+                        if cobj.exotic_kind != 0 || cobj.shape_id != fsid { break }
+                        let cslots = cobj.slots
+                        if cslots.len() < nprops { break }
+                        let mut all_prim = true
+                        let mut si = 0
+                        while si < nprops {
+                            let st = cslots.iter_get(si).tag
+                            if st != 3 && st != 2 && st != 1 && st != 5 {
+                                all_prim = false
+                                break
+                            }
+                            si += 1
+                        }
+                        if !all_prim { break }
+                        if fast_idx > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
+                        unsafe { kovar_buf_push_byte(buf, 123) }
+                        si = 0
+                        while si < nprops {
+                            if si > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
+                            unsafe { kovar_buf_push_str(buf, prefixes.iter_get(si)) }
+                            let sv = cslots.iter_get(si)
+                            let st = sv.tag
+                            if st == 3 {
+                                unsafe { kovar_buf_push_i64(buf, sv.payload) }
+                            } else if st == 2 {
+                                unsafe { kovar_buf_push_str(buf, if sv.payload != 0 { "true" } else { "false" }) }
+                            } else if st == 5 {
+                                push_json_escaped_str(buf, vm.realm.atoms.resolve(sv.atom_id()))
+                            } else {
+                                unsafe { kovar_buf_push_str(buf, "null") }
+                            }
+                            si += 1
+                        }
+                        unsafe { kovar_buf_push_byte(buf, 125) }
+                        fast_idx += 1
+                    }
+                    if fast_idx == elen {
+                        unsafe { kovar_buf_push_byte(buf, 93) }
+                        return Ok(true)
+                    }
+                    // Continue remaining elements via general recursive path
+                    while fast_idx < elen {
+                        if fast_idx > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
+                        let ok = try stringify_into(vm, buf, elems.iter_get(fast_idx), replacer, ancestors)
+                        if !ok { unsafe { kovar_buf_push_str(buf, "null") } }
+                        fast_idx += 1
+                    }
+                    unsafe { kovar_buf_push_byte(buf, 93) }
+                    return Ok(true)
+                }
+            }
+        }
         let mut i = 0
-        while i < obj.elements.len() {
+        while i < elen {
             if i > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
-            let mut item = obj.elements.iter_get(i)
+            let mut item = elems.iter_get(i)
             if !replacer.is_nullish() && replacer.is_object() && vm.realm.objects.iter_get(replacer.obj_id() as i64).exotic_kind != 1 {
                 let rargs = Vec[ScriptValue].with_capacity(2)
                 defer rargs.destroy()

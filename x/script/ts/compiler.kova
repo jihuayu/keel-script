@@ -12,7 +12,7 @@ import x.script.{
     BIN_LE, BIN_LT, BIN_MOD, BIN_MUL, BIN_NE_STRICT, BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
     CompiledFunc, ExportBinding, ImportBinding, Instr, LineMap,
     OP_ADD_LOCAL_INT, OP_AWAIT, OP_ARR_PUSH, OP_ARR_SLICE_REST, OP_ARR_SPREAD, OP_BINARY,
-    OP_CALL, OP_CALL_METHOD, OP_CALL_SPREAD, OP_CHECK_TDZ, OP_CLASS_EXTENDS,
+    OP_CALL, OP_CALL_METHOD, OP_CALL_METHOD_IC, OP_CALL_SPREAD, OP_CHECK_TDZ, OP_CLASS_EXTENDS,
     OP_CLOSE_UPVALS, OP_CLOSURE, OP_CONSTRUCT, OP_CONSTRUCT_SPREAD, OP_COPY_DATA_PROPS,
     OP_DEF_GLOBAL, OP_DEF_PRIVATE, OP_DEFINE_ACCESSOR, OP_DEFINE_PROP,
     OP_DELETE_ELEM, OP_DELETE_PROP,
@@ -2657,6 +2657,62 @@ impl ModuleCompiler {
 
     fn compile_call_expr(self, ex: ExprNode, exits: Option[Vec[i64]]) -> Result[u16, ScriptError] {
         let off = ex.offset
+        let callee_node = self.ast.exprs.iter_get(ex.a as i64)
+        let is_plain_member = match exits {
+            Some(_) => false,
+            None => callee_node.kind == EX_MEMBER && (ex.flags & 1) == 0 && (callee_node.flags & 1) == 0 && !self.args_have_spread(ex.list),
+        }
+        if is_plain_member {
+            let mut args_pure = true
+            let mut ai = 0
+            while ai < ex.list.len() {
+                if !self.expr_is_local_mutation_free(ex.list.iter_get(ai)) {
+                    args_pure = false
+                    break
+                }
+                ai += 1
+            }
+            let key = self.atoms.intern(callee_node.text) as i64
+            let ic_slot = self.next_ic()
+            // Fast 1-argument pure method call (e.g. `s.add(i)`, `s.has(i)`, `m.get(i)`, `re.test(str)`):
+            // pass `recv` directly in `ins.b` and `arg0` directly in `ins.c` with `flags = 1` (zero OP_MOVE!)
+            if args_pure && ic_slot != 65535 && ex.list.len() == 1 {
+                let recv = try self.compile_readonly_expr(callee_node.a)
+                let arg0 = try self.compile_readonly_expr(ex.list.iter_get(0))
+                let dst = self.alloc_reg()
+                let packed_imm: i64 = ((ic_slot as i64) << 32) | (key & 0xffffffff)
+                let pc = self.emit(OP_CALL_METHOD_IC, dst, recv, arg0, packed_imm, off)
+                let code = self.active_frames.iter_get(self.top_idx()).code
+                let mut ins = code.iter_get(pc)
+                ins.flags = 1
+                let _ = code.set(pc, ins)
+                return Ok(dst)
+            }
+            let cb = self.alloc_reg_block((ex.list.len() as u16) + 2)
+            let recv = try self.compile_readonly_expr(callee_node.a)
+            if recv != cb {
+                let _ = self.emit(OP_MOVE, cb, recv, 0, 0, off)
+            }
+            if !args_pure || ic_slot == 65535 {
+                let _ = self.emit(OP_GET_PROP_IC, cb + 1, cb, ic_slot, key, callee_node.offset)
+            }
+            let mut i = 0
+            while i < ex.list.len() {
+                let arg = try self.compile_readonly_expr(ex.list.iter_get(i))
+                if arg != cb + 2 + (i as u16) {
+                    let _ = self.emit(OP_MOVE, cb + 2 + (i as u16), arg, 0, 0, off)
+                }
+                i += 1
+            }
+            let dst = self.alloc_reg()
+            if args_pure && ic_slot != 65535 {
+                let packed_imm: i64 = ((ic_slot as i64) << 32) | (key & 0xffffffff)
+                let _ = self.emit(OP_CALL_METHOD_IC, dst, cb, ex.list.len() as u16, packed_imm, off)
+            } else {
+                let _ = self.emit(OP_CALL_METHOD, dst, cb, ex.list.len() as u16, 0, off)
+            }
+            return Ok(dst)
+        }
         let callee = try self.compile_reference(ex.a, exits)
         self.emit_optional_guard(ex, callee.value_reg, exits)
         let dst = self.alloc_reg()
@@ -2942,6 +2998,27 @@ fn peephole_optimize_code(code: Vec[Instr]) -> void {
     }
 
     i = 0
+    while i < n {
+        let mut bins = code.iter_get(i)
+        if bins.op == OP_LOOP_BACKEDGE && bins.imm >= 0 && bins.imm <= i {
+            let mut has_call_method = false
+            let mut k = bins.imm
+            while k < i {
+                let kop = code.iter_get(k).op
+                if kop == OP_CALL_METHOD || kop == OP_CALL_METHOD_IC || kop == OP_CALL_SPREAD || kop == OP_AWAIT || kop == OP_YIELD {
+                    has_call_method = true
+                    break
+                }
+                k += 1
+            }
+            if has_call_method {
+                bins.flags = 1
+                let _ = code.set(i, bins)
+            }
+        }
+        i += 1
+    }
+    i = 0
     while i + 1 < n {
         // Pattern A (3->1): OP_LOAD_INT(rk, imm=K) + OP_BINARY(rc, lhs, rk, cmp) + OP_JUMP_IF_FALSE(rc, target)
         if i + 2 < n {
@@ -2966,6 +3043,24 @@ fn peephole_optimize_code(code: Vec[Instr]) -> void {
                 let _ = code.set(i, fused)
                 i += 3
                 continue
+            }
+        }
+        // Pattern A0 (4->4 reassociation):
+        //   0: OP_GET_PROP_IC(t1, obj, ic1)
+        //   1: OP_GET_PROP_IC(t2, obj, ic2)
+        //   2: OP_BINARY(t3, acc, t1, BIN_ADD)
+        //   3: OP_GET_PROP_IC(t4, obj, ic3)
+        // Swap (1) and (2) when t1 != t2 and t3 != obj and targets[1..3] == 0 so consecutive OP_GET_PROP_ICs cluster together!
+        if i + 3 < n {
+            let p0 = code.iter_get(i)
+            let p1 = code.iter_get(i + 1)
+            let p2 = code.iter_get(i + 2)
+            let p3 = code.iter_get(i + 3)
+            if p0.op == OP_GET_PROP_IC && p1.op == OP_GET_PROP_IC && p2.op == OP_BINARY && p3.op == OP_GET_PROP_IC &&
+               targets.iter_get(i + 1) == 0 && targets.iter_get(i + 2) == 0 && targets.iter_get(i + 3) == 0 &&
+               p0.b == p1.b && p1.b == p3.b && p2.a != p1.b && p2.a != p1.a && p2.b != p1.a && p2.c != p1.a {
+                let _ = code.set(i + 1, p2)
+                let _ = code.set(i + 2, p1)
             }
         }
         // Pattern B (2->1): OP_BINARY(rc, lhs, rhs, cmp) + OP_JUMP_IF_FALSE(rc, target)
@@ -2994,12 +3089,30 @@ fn peephole_optimize_code(code: Vec[Instr]) -> void {
 // Evacuate a compiled ScriptModule out of the temporary parse ArenaMgr into owned heap containers
 // (and into the caller's active string arena if present), allowing O(1) parse_arena.destroy().
 fn evacuate_compiled_module(raw: ScriptModule) -> ScriptModule {
-    let out_atoms = AtomTable.create()
-    let mut i = ATOM_PREDEFINED_COUNT
-    while i < raw.atoms.strings.len() {
-        let s = "" ++ raw.atoms.strings.iter_get(i)
-        let _ = out_atoms.intern(s)
+    let raw_len = raw.atoms.strings.len()
+    let out_strings = Vec[String].with_capacity(raw_len)
+    let out_ascii = raw.atoms.ascii_flags.clone()
+    let mut i = 0
+    while i < raw_len {
+        if i < ATOM_PREDEFINED_COUNT {
+            out_strings.push(raw.atoms.strings.iter_get(i))
+        } else {
+            out_strings.push("" ++ raw.atoms.strings.iter_get(i))
+        }
         i += 1
+    }
+    let out_map = HashMap[String, i64].with_capacity(raw_len)
+    i = 0
+    while i < raw_len {
+        let _ = out_map.insert(out_strings.iter_get(i), i)
+        i += 1
+    }
+    let out_atoms = AtomTable {
+        strings: out_strings,
+        ascii_flags: out_ascii,
+        map: out_map,
+        sym_descriptions: Vec[String].new(),
+        global_sym_map: HashMap[String, i64].new(),
     }
     let out_consts = raw.constants.clone()
     let out_funcs = Vec[CompiledFunc].with_capacity(raw.funcs.len())

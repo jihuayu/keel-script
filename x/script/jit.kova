@@ -288,6 +288,50 @@ pub fn jit_read_return_val(table: JitTable) -> ScriptValue {
     return sv
 }
 
+pub fn jit_prepare_batch_ctx(
+    table: JitTable,
+    code_addr: usize,
+    reg_end_ptr: i64,
+    objects_ptr: i64,
+    consts_ptr: i64,
+    ics_ptr: i64,
+    cur_depth: i64,
+    max_depth: i64,
+    buffers_ptr: i64,
+    views_ptr: i64
+) -> void {
+    if !compile_enable_jit() || !table.compiled_in { return }
+    let ctx = JitExecCtx {
+        objects_data_ptr: objects_ptr,
+        obj_stride: 64,
+        consts_data_ptr: consts_ptr,
+        ics_data_ptr: ics_ptr,
+        self_code_addr: code_addr as i64,
+        cur_depth: cur_depth,
+        max_depth: max_depth,
+        reg_end_ptr: reg_end_ptr,
+        ret_val_ptr: table.ret_slot_buf,
+        self_closure_oid: 0,
+        has_open_upvals: 0,
+        buffers_data_ptr: buffers_ptr,
+        views_data_ptr: views_ptr,
+    }
+    unsafe { ptr_store[JitExecCtx](table.exec_ctx_buf, 0, ctx) }
+}
+
+pub fn jit_call_prepared(
+    table: JitTable,
+    code_addr: usize,
+    regs_ptr: i64,
+    counters_ptr: i64,
+    fn_cast_scratch: i64
+) -> i64 {
+    if !compile_enable_jit() || !table.compiled_in { return 0 }
+    unsafe { ptr_store[usize](fn_cast_scratch, 0, code_addr) }
+    let jit_fn = unsafe { ptr_load[JitEntryFn](fn_cast_scratch, 0) }
+    return unsafe { jit_fn(regs_ptr, counters_ptr, table.exec_ctx_buf, 0) }
+}
+
 pub fn jit_compile_function(
     table: JitTable,
     key: i64,
