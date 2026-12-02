@@ -5,28 +5,30 @@ package x.script.ts
 import builtins_ids
 import x.script.{
     ATOM_DONE, ATOM_LENGTH, ATOM_NEXT, ATOM_RAW_JSON, ATOM_RETURN, ATOM_SOURCE, ATOM_VALUE,
-    CNT_PROTO_ARRAYBUFFER, CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
+    CNT_PROTO_ARRAYBUFFER, CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_FLOAT64ARRAY, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
     CNT_PROTO_OBJECT, CNT_PROTO_REGEXP, CNT_PROTO_SET, CNT_PROTO_UINT8ARRAY,
     CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
     EXOTIC_ARRAY, EXOTIC_ARRAY_BUFFER, EXOTIC_ITERATOR, EXOTIC_MAP, EXOTIC_RAW_JSON, EXOTIC_REGEXP, EXOTIC_TYPED_ARRAY,
     ITER_ARRAY_ENTRIES, ITER_ARRAY_KEYS, ITER_ARRAY_VALUES, ITER_GENERATOR,
     ITER_HELPER_CONCAT, ITER_HELPER_DROP, ITER_HELPER_FILTER, ITER_HELPER_MAP, ITER_HELPER_TAKE,
     ITER_MAP_ENTRIES, ITER_MAP_KEYS, ITER_MAP_VALUES, ITER_SET_VALUES, ITER_STRING_CHARS,
-    OBJ_FROZEN, OBJ_SEALED, PROP_DEFAULT, PROP_ENUMERABLE, SYM_ITERATOR,
-    TYPED_FLOAT16, TYPED_UINT8,
+    OBJ_FROZEN, OBJ_SEALED, PROP_ACCESSOR, PROP_DEFAULT, PROP_ENUMERABLE, SYM_ITERATOR,
+    TYPED_FLOAT16, TYPED_FLOAT64, TYPED_UINT8,
     ArrayBufferCell, IterStepResult, IteratorCell, MapPair, OrderedMapCell, RegExpCell,
     RegisterVm, ScriptErrKind, ScriptError, ScriptValue, TypedViewCell,
-    bits_to_f64, f16_bits_to_f64, f64_to_bits, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
+    bits_to_f64, f16_bits_to_f64, f64_to_bits, is_neg_zero_f64, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
     utf8_next,
 }
+import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder}
-import std.internal.rt.{byte_slice_raw, kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_buf_push_str, kovar_str_byte_at, kovar_str_byte_len}
+import std.internal.rt.{byte_slice_raw, kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_buf_push_i64, kovar_buf_push_str, kovar_str_byte_at, kovar_str_byte_len}
 import std.math.{abs_f64, is_inf, is_nan}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
 
-extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
+extern "c" fn keel_typed_buf_set_len(handle: i64, new_len: i64) -> void
+extern "c" fn keel_str_data(s_ptr: i64) -> i64
 
 // ============================================================================
 // 1. Ordered Map / WeakMap / Set / WeakSet + ES2025 Set Algebra + ES2026 Upsert
@@ -43,7 +45,8 @@ pub fn alloc_map_like(vm: RegisterVm, is_set: bool, is_weak: bool, init_arg: Scr
     vm.realm.maps.push(OrderedMapCell {
         is_set: is_set,
         is_weak: is_weak,
-        entries: Vec[MapPair].new(),
+        entries: vm.realm.empty_vec[MapPair](),
+        buckets: vm.realm.empty_vec[i32](),
         live_len: 0,
     })
     let map_val = ScriptValue.from_object(oid)
@@ -73,41 +76,177 @@ pub fn check_weak_key(vm: RegisterVm, key: ScriptValue) -> Result[void, ScriptEr
     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Invalid value used as weak collection key"))
 }
 
-pub fn map_find_index(mc: OrderedMapCell, key: ScriptValue) -> i64 {
-    let mut i = 0
-    while i < mc.entries.len() {
-        let p = mc.entries.iter_get(i)
-        if p.alive && p.key.same_value_zero(key) {
-            return i
+pub fn canonicalize_map_key_realm(vm: RegisterVm, key: ScriptValue) -> ScriptValue {
+    if key.tag == 5 && key.flags != 0 {
+        return ScriptValue.from_atom(vm.realm.str_to_atom(key))
+    }
+    if key.tag == 4 {
+        let d = key.as_f64()
+        if is_nan(d) {
+            return ScriptValue { tag: 4, flags: 0, extra: 0, aux: 0, payload: 0x7ff8000000000000 }
         }
-        i += 1
+        if d == 0.0 {
+            return ScriptValue.from_i64(0)
+        }
+        return ScriptValue.from_f64(d)
+    }
+    return key
+}
+
+pub fn hash_map_key_u32(k: ScriptValue) -> u32 {
+    let raw: u64 = ((k.tag as u64) << 56) ^ ((k.aux as u64) << 24) ^ (k.payload as u64)
+    let mixed: u64 = (raw ^ (raw >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    return (mixed ^ (mixed >> 27)) as u32
+}
+
+pub fn map_find_index_with_hash(mc: OrderedMapCell, key: ScriptValue, h: u32) -> i64 {
+    let blen = mc.buckets.len()
+    let ktag = key.tag
+    if blen == 0 {
+        let elen = mc.entries.len()
+        let mut i = 0
+        if ktag != 4 {
+            while i < elen {
+                let p = mc.entries.iter_get(i)
+                if p.alive && p.key.tag == ktag && p.key.payload == key.payload && p.key.aux == key.aux {
+                    return i
+                }
+                i += 1
+            }
+        } else {
+            while i < elen {
+                let p = mc.entries.iter_get(i)
+                if p.alive && p.key.same_value_zero(key) {
+                    return i
+                }
+                i += 1
+            }
+        }
+        return -1
+    }
+    let slot = ((h as i64) & (blen - 1))
+    let mut cur = mc.buckets.iter_get(slot) as i64
+    if ktag != 4 {
+        while cur >= 0 {
+            let p = mc.entries.iter_get(cur)
+            if p.alive && p.hash == h && p.key.tag == ktag && p.key.payload == key.payload && p.key.aux == key.aux {
+                return cur
+            }
+            cur = p.hash_next as i64
+        }
+    } else {
+        while cur >= 0 {
+            let p = mc.entries.iter_get(cur)
+            if p.alive && p.hash == h && p.key.same_value_zero(key) {
+                return cur
+            }
+            cur = p.hash_next as i64
+        }
     }
     return -1
 }
 
-pub fn map_cell_put(vm: RegisterVm, obj_id: u32, mut key: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+pub fn map_find_index_vm(vm: RegisterVm, mc: OrderedMapCell, raw_key: ScriptValue) -> i64 {
+    let key = if raw_key.tag == 4 || (raw_key.tag == 5 && raw_key.flags != 0) {
+        canonicalize_map_key_realm(vm, raw_key)
+    } else {
+        raw_key
+    }
+    return map_find_index_with_hash(mc, key, hash_map_key_u32(key))
+}
+
+pub fn map_rehash(vm: RegisterVm, mc: OrderedMapCell, new_cap: i64) -> Result[void, ScriptError] {
+    try vm.realm.reserve_arena_bytes(new_cap * 4 + 128)
+    mc.buckets.reserve(new_cap)
+    let scratch = vm.realm.bit_scratch
+    unsafe {
+        ptr_store[Vec[i32]](scratch, 0, mc.buckets)
+        let bh = ptr_load[i64](scratch, 0)
+        keel_typed_buf_set_len(bh, new_cap)
+        let bdata = ptr_load[i64](bh, 0)
+        let words = new_cap >> 1
+        let mut w = 0
+        while w < words {
+            ptr_store[i64](bdata, w, -1)
+            w += 1
+        }
+        let mask = new_cap - 1
+        let elen = mc.entries.len()
+        if elen > 0 {
+            ptr_store[Vec[MapPair]](scratch, 0, mc.entries)
+            let eh = ptr_load[i64](scratch, 0)
+            let edata = ptr_load[i64](eh, 0)
+            let mut i = 0
+            while i < elen {
+                let mut p = ptr_load[MapPair](edata, i)
+                if p.alive {
+                    let b = (p.hash as i64) & mask
+                    p.hash_next = ptr_load[i32](bdata, b)
+                    ptr_store[MapPair](edata, i, p)
+                    ptr_store[i32](bdata, b, i as i32)
+                }
+                i += 1
+            }
+        }
+    }
+    return Ok(void)
+}
+
+pub fn map_cell_put_idx(vm: RegisterVm, map_idx: i64, mut key: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+    let mut mc = vm.realm.maps.iter_get(map_idx)
+    if mc.is_weak {
+        try check_weak_key(vm, key)
+    }
+    if key.tag == 4 || (key.tag == 5 && key.flags != 0) {
+        key = canonicalize_map_key_realm(vm, key)
+    }
+    let h = hash_map_key_u32(key)
+    if !vm.realm.vec_has_buf(mc.entries) {
+        mc.entries = Vec[MapPair].with_capacity(16)
+        mc.buckets = Vec[i32].with_capacity(32)
+        try map_rehash(vm, mc, 32)
+        let b = (h as i64) & 31
+        mc.entries.push(MapPair { alive: true, hash_next: -1, hash: h, key: key, val: val })
+        let _ = mc.buckets.set(b, 0)
+        mc.live_len = 1
+        let _ = vm.realm.maps.set(map_idx, mc)
+        return Ok(void)
+    }
+    let idx = map_find_index_with_hash(mc, key, h)
+    if idx >= 0 {
+        let mut existing = mc.entries.iter_get(idx)
+        existing.val = val
+        let _ = mc.entries.set(idx, existing)
+        return Ok(void)
+    }
+    let elen = mc.entries.len()
+    if elen >= 16 && (elen & (elen - 1)) == 0 {
+        try vm.realm.reserve_arena_bytes(elen * 80 + 256)
+    }
+    let mut blen = mc.buckets.len()
+    if blen == 0 || elen >= blen {
+        let next_cap = if blen == 0 { 32 } else { blen * 4 }
+        if !vm.realm.vec_has_buf(mc.buckets) {
+            mc.buckets = Vec[i32].with_capacity(next_cap)
+        }
+        try map_rehash(vm, mc, next_cap)
+        blen = next_cap
+    }
+    let b = (h as i64) & (blen - 1)
+    let prev = mc.buckets.iter_get(b)
+    mc.entries.push(MapPair { alive: true, hash_next: prev, hash: h, key: key, val: val })
+    let _ = mc.buckets.set(b, elen as i32)
+    mc.live_len += 1
+    let _ = vm.realm.maps.set(map_idx, mc)
+    return Ok(void)
+}
+
+pub fn map_cell_put(vm: RegisterVm, obj_id: u32, key: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
     let obj = vm.realm.objects.iter_get(obj_id as i64)
     if obj.exotic_kind != EXOTIC_MAP {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
     }
-    let mut mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
-    if mc.is_weak {
-        try check_weak_key(vm, key)
-    }
-    // Canonicalize -0.0 to +0.0 per Map/Set specification.
-    if key.is_number() && key.as_f64() == 0.0 {
-        key = ScriptValue.from_i64(0)
-    }
-    let idx = map_find_index(mc, key)
-    if idx >= 0 {
-        let existing = mc.entries.iter_get(idx)
-        let _ = mc.entries.set(idx, MapPair { alive: true, key: existing.key, val: val })
-    } else {
-        mc.entries.push(MapPair { alive: true, key: key, val: val })
-        mc.live_len += 1
-    }
-    let _ = vm.realm.maps.set(obj.exotic_idx as i64, mc)
-    return Ok(void)
+    return map_cell_put_idx(vm, obj.exotic_idx as i64, key, val)
 }
 
 pub fn map_cell_get(vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[Option[ScriptValue], ScriptError] {
@@ -116,7 +255,7 @@ pub fn map_cell_get(vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[Opt
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
     }
     let mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
-    let idx = map_find_index(mc, key)
+    let idx = map_find_index_vm(vm, mc, key)
     if idx < 0 { return Ok(None) }
     return Ok(Some(mc.entries.iter_get(idx).val))
 }
@@ -127,9 +266,10 @@ pub fn map_cell_delete(vm: RegisterVm, obj_id: u32, key: ScriptValue) -> Result[
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Method requires a Map or Set receiver"))
     }
     let mut mc = vm.realm.maps.iter_get(obj.exotic_idx as i64)
-    let idx = map_find_index(mc, key)
+    let idx = map_find_index_vm(vm, mc, key)
     if idx < 0 { return Ok(false) }
-    let _ = mc.entries.set(idx, MapPair { alive: false, key: ScriptValue.undefined(), val: ScriptValue.undefined() })
+    let old_pair = mc.entries.iter_get(idx)
+    let _ = mc.entries.set(idx, MapPair { alive: false, hash_next: old_pair.hash_next, key: ScriptValue.undefined(), val: ScriptValue.undefined() })
     mc.live_len -= 1
     let _ = vm.realm.maps.set(obj.exotic_idx as i64, mc)
     return Ok(true)
@@ -205,7 +345,7 @@ pub fn exec_set_algebra(vm: RegisterVm, bid: i64, set: OrderedMapCell, other: Se
             let step = try step_script_iterator(vm, iter, next)
             if step.done { break }
             let key = step.value
-            let present = map_find_index(set, key) >= 0
+            let present = map_find_index_vm(vm, set, key) >= 0
             if (bid == BI_SET_IS_SUPERSET_OF && !present) || (bid == BI_SET_IS_DISJOINT_FROM && present) {
                 try close_iterator(vm, iter)
                 return Ok(ScriptValue.from_bool(false))
@@ -261,7 +401,7 @@ pub fn iterator_from_value(vm: RegisterVm, value: ScriptValue) -> Result[ScriptV
     let next = try vm.get_prop_fast_or_slow(iter, ATOM_NEXT, -1)
     return alloc_iterator_obj(vm, IteratorCell {
         kind: ITER_WRAPPED, done: false, index: 0, step_count: 0, limit: 0,
-        target: iter, fn_val: next, inner_iter: ScriptValue.undefined(), sources: Vec[ScriptValue].new(),
+        target: iter, fn_val: next, inner_iter: ScriptValue.undefined(), sources: vm.realm.empty_vec[ScriptValue](),
     })
 }
 
@@ -315,7 +455,7 @@ pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepRes
     }
 
     if it.kind == ITER_STRING_CHARS {
-        let s = vm.realm.atoms.resolve(it.target.atom_id())
+        let s = vm.realm.resolve_str(it.target)
         let slen = unsafe { kovar_str_byte_len(s) }
         if it.index >= slen {
             it.done = true
@@ -326,7 +466,7 @@ pub fn step_exotic_iterator(vm: RegisterVm, iter_oid: u32) -> Result[IterStepRes
         let ch_str = byte_slice_raw(s, it.index, it.index + step.width)
         it.index += step.width
         let _ = vm.realm.iterators.set(obj.exotic_idx as i64, it)
-        return Ok(IterStepResult { value: ScriptValue.from_atom(vm.realm.atoms.intern(ch_str)), done: false })
+        return Ok(IterStepResult { value: vm.realm.alloc_str(ch_str), done: false })
     }
 
     if it.kind == ITER_MAP_ENTRIES || it.kind == ITER_MAP_KEYS || it.kind == ITER_MAP_VALUES || it.kind == ITER_SET_VALUES {
@@ -566,7 +706,7 @@ pub fn exec_math_sum_precise(vm: RegisterVm, iterable: ScriptValue) -> Result[Sc
             if x > 0.0 { saw_pos_inf = true } else { saw_neg_inf = true }
             continue
         }
-        if !(x == 0.0 && (unsafe { copysign(1.0, x) } < 0.0)) {
+        if !is_neg_zero_f64(x) {
             all_neg_zero = false
         }
         if x == 0.0 { continue }
@@ -634,8 +774,17 @@ pub fn alloc_array_buffer(vm: RegisterVm, byte_len: i64, max_len: i64, resizable
     return Ok(oid)
 }
 
+pub fn typed_elem_size(kind: u8) -> i64 {
+    return if kind == TYPED_FLOAT64 { 8 } else if kind == TYPED_FLOAT16 { 2 } else { 1 }
+}
+
+pub fn array_buffer_live_len(ab: ArrayBufferCell) -> i64 {
+    if ab.detached { return 0 }
+    return if ab.is_external { ab.ext_byte_len } else { ab.bytes.len() }
+}
+
 pub fn alloc_typed_array_view(vm: RegisterVm, kind: u8, buffer: u32, offset: i64, length: i64) -> Result[ScriptValue, ScriptError] {
-    let elem_size: i64 = if kind == TYPED_FLOAT16 { 2 } else { 1 }
+    let elem_size = typed_elem_size(kind)
     let bobj = vm.realm.objects.iter_get(buffer as i64)
     if bobj.exotic_kind != EXOTIC_ARRAY_BUFFER || offset < 0 {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "TypedArray view requires a buffer and a valid offset"))
@@ -644,14 +793,16 @@ pub fn alloc_typed_array_view(vm: RegisterVm, kind: u8, buffer: u32, offset: i64
     if bytes.detached {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot construct TypedArray on detached ArrayBuffer"))
     }
-    let remaining = bytes.bytes.len() - offset
+    let remaining = bytes.byte_len() - offset
     let auto_len = length < 0 && bytes.resizable
     if offset % elem_size != 0 || remaining < 0 || length > remaining / elem_size ||
         (length < 0 && !auto_len && remaining % elem_size != 0) {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid TypedArray view"))
     }
     let vidx = vm.realm.views.len() as u32
-    let proto = if kind == TYPED_FLOAT16 { CNT_PROTO_FLOAT16ARRAY } else { CNT_PROTO_UINT8ARRAY }
+    let proto = if kind == TYPED_FLOAT64 { CNT_PROTO_FLOAT64ARRAY }
+                else if kind == TYPED_FLOAT16 { CNT_PROTO_FLOAT16ARRAY }
+                else { CNT_PROTO_UINT8ARRAY }
     let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(proto), EXOTIC_TYPED_ARRAY, vidx)
     vm.realm.views.push(TypedViewCell {
         kind: kind, buffer_obj: buffer, byte_offset: offset,
@@ -661,7 +812,7 @@ pub fn alloc_typed_array_view(vm: RegisterVm, kind: u8, buffer: u32, offset: i64
 }
 
 pub fn alloc_typed_array(vm: RegisterVm, kind: u8, length: i64) -> Result[ScriptValue, ScriptError] {
-    let elem_size: i64 = if kind == TYPED_FLOAT16 { 2 } else { 1 }
+    let elem_size = typed_elem_size(kind)
     let bytes = length.checked_mul(elem_size) orelse {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid TypedArray length"))
     }
@@ -674,8 +825,8 @@ pub fn typed_array_in_bounds(vm: RegisterVm, view_oid: u32) -> bool {
     let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
-    let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
-    let remaining = ab.bytes.len() - tv.byte_offset
+    let esz = typed_elem_size(tv.kind)
+    let remaining = ab.byte_len() - tv.byte_offset
     return !ab.detached && remaining >= 0 && (tv.auto_len || tv.elem_len <= remaining / esz)
 }
 
@@ -686,8 +837,8 @@ pub fn typed_array_len(vm: RegisterVm, view_oid: u32) -> i64 {
     if !tv.auto_len { return tv.elem_len }
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
-    let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
-    return (ab.bytes.len() - tv.byte_offset) / esz
+    let esz = typed_elem_size(tv.kind)
+    return (ab.byte_len() - tv.byte_offset) / esz
 }
 
 fn round_to_float16(value: f64) -> u16 {
@@ -719,12 +870,22 @@ pub fn typed_array_read(vm: RegisterVm, view_oid: u32, index: i64) -> ScriptValu
     let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+    let raw_ptr = if ab.is_external {
+        ab.ext_ptr as i64
+    } else {
+        vec_raw_data_ptr(ab.bytes, vm.realm.bit_scratch)
+    }
     if tv.kind == TYPED_UINT8 {
-        return ScriptValue.from_i64(ab.bytes.iter_get(tv.byte_offset + index) as i64)
+        let b = unsafe { ptr_load[u8](raw_ptr, tv.byte_offset + index) }
+        return ScriptValue.from_i64(b as i64)
+    }
+    if tv.kind == TYPED_FLOAT64 {
+        let d = unsafe { ptr_load[f64](raw_ptr + tv.byte_offset + index * 8, 0) }
+        return ScriptValue.from_f64_scratch(vm.realm.bit_scratch, d)
     }
     let off = tv.byte_offset + index * 2
-    let lo = ab.bytes.iter_get(off) as u16
-    let hi = ab.bytes.iter_get(off + 1) as u16
+    let lo = (unsafe { ptr_load[u8](raw_ptr, off) }) as u16
+    let hi = (unsafe { ptr_load[u8](raw_ptr, off + 1) }) as u16
     return ScriptValue.from_f64(f16_bits_to_f64(lo | (hi << 8)))
 }
 
@@ -737,15 +898,29 @@ pub fn typed_array_write(vm: RegisterVm, view_oid: u32, index: i64, num: f64) ->
     let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+    if ab.is_external && ab.ext_readonly {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot write to read-only borrowed TypedArray"))
+    }
+    let raw_ptr = if ab.is_external {
+        ab.ext_ptr as i64
+    } else {
+        vec_raw_data_ptr(ab.bytes, vm.realm.bit_scratch)
+    }
     if tv.kind == TYPED_UINT8 {
         let byte_v = if is_nan(num) || abs_f64(num) >= 9223372036854775808.0 { 0 as u8 } else { ((num as i64) & 0xff) as u8 }
-        let _ = ab.bytes.set(tv.byte_offset + index, byte_v)
+        unsafe { ptr_store[u8](raw_ptr, tv.byte_offset + index, byte_v) }
+        return Ok(void)
+    }
+    if tv.kind == TYPED_FLOAT64 {
+        unsafe { ptr_store[f64](raw_ptr + tv.byte_offset + index * 8, 0, num) }
         return Ok(void)
     }
     let h16 = round_to_float16(num)
     let off = tv.byte_offset + index * 2
-    let _ = ab.bytes.set(off, (h16 & 0xff) as u8)
-    let _ = ab.bytes.set(off + 1, ((h16 >> 8) & 0xff) as u8)
+    unsafe {
+        ptr_store[u8](raw_ptr, off, (h16 & 0xff) as u8)
+        ptr_store[u8](raw_ptr, off + 1, ((h16 >> 8) & 0xff) as u8)
+    }
     return Ok(void)
 }
 
@@ -829,7 +1004,7 @@ pub fn uint8_to_hex(vm: RegisterVm, view_oid: u32) -> Result[ScriptValue, Script
         i += 1
     }
     let out = unsafe { kovar_buf_as_str(buf) } ++ ""
-    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+    return Ok(vm.realm.alloc_str(out))
 }
 
 fn b64_decode_char(ch: i64, url_safe: bool) -> i64 {
@@ -960,7 +1135,7 @@ pub fn uint8_to_base64(vm: RegisterVm, view_oid: u32, url_safe: bool, omit_paddi
         }
     }
     let out = unsafe { kovar_buf_as_str(buf) } ++ ""
-    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+    return Ok(vm.realm.alloc_str(out))
 }
 
 // ============================================================================
@@ -977,9 +1152,15 @@ struct JsonParsedNode {
 
 struct JsonParseState {
     text: String,
+    raw_ptr: i64,
     len: i64,
-    pos: Vec[i64],
+    pos_ptr: i64,
     sources: Option[HashMap[i64, JsonParsedNode]],
+    key_starts: Vec[i64],
+    key_lens: Vec[i64],
+    key_atoms: Vec[u32],
+    spec_keys: Vec[u32],
+    spec_shape: Vec[u32],
 }
 
 fn json_source_key(holder: u32, key: u32) -> i64 {
@@ -987,18 +1168,29 @@ fn json_source_key(holder: u32, key: u32) -> i64 {
 }
 
 impl JsonParseState {
-    fn cur(self) -> i64 { return self.pos.iter_get(0) }
-    fn set_cur(self, p: i64) -> void { let _ = self.pos.set(0, p) }
+    @no_suspend
+    fn cur(self) -> i64 { return unsafe { ptr_load[i64](self.pos_ptr, 0) } }
+    @no_suspend
+    fn set_cur(self, p: i64) -> void { unsafe { ptr_store[i64](self.pos_ptr, 0, p) } }
 
+    @no_suspend
     fn at(self, p: i64) -> i64 {
         if p >= self.len { return -1 }
-        return unsafe { kovar_str_byte_at(self.text, p) }
+        return (unsafe { ptr_load[u8](self.raw_ptr, p) }) as i64
     }
 
+    @no_suspend
+    fn byte_unchecked(self, p: i64) -> i64 {
+        return (unsafe { ptr_load[u8](self.raw_ptr, p) }) as i64
+    }
+
+    @no_suspend
     fn skip_ws(self) -> void {
         let mut p = self.cur()
-        while p < self.len {
-            let b = self.at(p)
+        let raw = self.raw_ptr
+        let n = self.len
+        while p < n {
+            let b = (unsafe { ptr_load[u8](raw, p) }) as i64
             if b == 32 || b == 9 || b == 10 || b == 13 { p += 1 } else { break }
         }
         self.set_cur(p)
@@ -1014,16 +1206,37 @@ impl JsonParseState {
 fn json_digit(byte: i64) -> bool { return byte >= 48 && byte <= 57 }
 
 fn parse_json_number(st: JsonParseState, start: i64) -> Result[JsonParsedNode, ScriptError] {
-    let mut p = if st.at(start) == 45 { start + 1 } else { start }
-    if !json_digit(st.at(p)) {
+    let neg = st.at(start) == 45
+    let mut p = if neg { start + 1 } else { start }
+    let first_d = st.at(p)
+    if !json_digit(first_d) {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid JSON number"))
     }
-    if st.at(p) == 48 {
+    let mut int_acc: i64 = 0
+    let mut int_digits: i64 = 0
+    if first_d == 48 {
         p += 1
+        int_digits = 1
     } else {
-        while json_digit(st.at(p)) { p += 1 }
+        while p < st.len {
+            let d = st.byte_unchecked(p)
+            if d < 48 || d > 57 { break }
+            if int_digits < 11 {
+                int_acc = int_acc * 10 + (d - 48)
+            }
+            int_digits += 1
+            p += 1
+        }
     }
-    if st.at(p) == 46 {
+    let next_ch = st.at(p)
+    if next_ch != 46 && next_ch != 101 && next_ch != 69 && int_digits <= 10 && !(neg && int_acc == 0) {
+        let signed = if neg { -int_acc } else { int_acc }
+        if signed >= -2147483648 && signed <= 2147483647 {
+            st.set_cur(p)
+            return Ok(JsonParsedNode { val: ScriptValue.from_i64(signed), start: start, end: p })
+        }
+    }
+    if next_ch == 46 {
         p += 1
         if !json_digit(st.at(p)) {
             return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Invalid JSON fraction"))
@@ -1043,6 +1256,54 @@ fn parse_json_number(st: JsonParseState, start: i64) -> Result[JsonParsedNode, S
     return Ok(JsonParsedNode { val: ScriptValue.from_f64(number), start: start, end: p })
 }
 
+// Fast unescaped JSON property key scanner with a 16-entry span cache to avoid
+// String slicing and AtomTable hashing on homogeneous JSON object arrays.
+fn parse_json_key_atom(vm: RegisterVm, st: JsonParseState) -> Result[u32, ScriptError] {
+    let content_start = st.cur() + 1
+    let mut p = content_start
+    while p < st.len {
+        let ch = st.byte_unchecked(p)
+        if ch == 34 {
+            let klen = p - content_start
+            st.set_cur(p + 1)
+            if klen == 0 { return Ok(0) }
+            let mut ci = 0
+            while ci < st.key_atoms.len() {
+                if st.key_lens.iter_get(ci) == klen {
+                    let cstart = st.key_starts.iter_get(ci)
+                    let mut eq = true
+                    let mut bi = 0
+                    while bi < klen {
+                        if st.byte_unchecked(content_start + bi) !=
+                           st.byte_unchecked(cstart + bi) {
+                            eq = false
+                            break
+                        }
+                        bi += 1
+                    }
+                    if eq {
+                        return Ok(st.key_atoms.iter_get(ci))
+                    }
+                }
+                ci += 1
+            }
+            let atom = vm.realm.atoms.intern(byte_slice_raw(st.text, content_start, p))
+            if st.key_atoms.len() < 16 {
+                st.key_starts.push(content_start)
+                st.key_lens.push(klen)
+                st.key_atoms.push(atom)
+            }
+            return Ok(atom)
+        }
+        if ch < 32 || ch == 92 {
+            break
+        }
+        p += 1
+    }
+    let escaped = try parse_json_string(st)
+    return Ok(vm.realm.atoms.intern(escaped))
+}
+
 fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[JsonParsedNode, ScriptError] {
     if depth > MAX_JSON_DEPTH {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "JSON nesting limit exceeded"))
@@ -1053,28 +1314,38 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
     if ch < 0 {
         return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Unexpected end of JSON input"))
     }
-    if ch == 110 && start + 4 <= st.len && byte_slice_raw(st.text, start, start + 4) == "null" {
+    if ch == 110 && start + 4 <= st.len &&
+       st.byte_unchecked(start + 1) == 117 &&
+       st.byte_unchecked(start + 2) == 108 &&
+       st.byte_unchecked(start + 3) == 108 {
         st.set_cur(start + 4)
         return Ok(JsonParsedNode { val: ScriptValue.null(), start: start, end: start + 4 })
     }
-    if ch == 116 && start + 4 <= st.len && byte_slice_raw(st.text, start, start + 4) == "true" {
+    if ch == 116 && start + 4 <= st.len &&
+       st.byte_unchecked(start + 1) == 114 &&
+       st.byte_unchecked(start + 2) == 117 &&
+       st.byte_unchecked(start + 3) == 101 {
         st.set_cur(start + 4)
         return Ok(JsonParsedNode { val: ScriptValue.from_bool(true), start: start, end: start + 4 })
     }
-    if ch == 102 && start + 5 <= st.len && byte_slice_raw(st.text, start, start + 5) == "false" {
+    if ch == 102 && start + 5 <= st.len &&
+       st.byte_unchecked(start + 1) == 97 &&
+       st.byte_unchecked(start + 2) == 108 &&
+       st.byte_unchecked(start + 3) == 115 &&
+       st.byte_unchecked(start + 4) == 101 {
         st.set_cur(start + 5)
         return Ok(JsonParsedNode { val: ScriptValue.from_bool(false), start: start, end: start + 5 })
     }
     if ch == 34 {
         let value = try parse_json_string(st)
-        return Ok(JsonParsedNode { val: ScriptValue.from_atom(vm.realm.atoms.intern(value)), start: start, end: st.cur() })
+        return Ok(JsonParsedNode { val: vm.realm.alloc_str(value), start: start, end: st.cur() })
     }
     if ch == 45 || json_digit(ch) {
         return parse_json_number(st, start)
     }
     if ch == 91 {
         st.set_cur(start + 1)
-        let arr = try vm.realm.alloc_array(4)
+        let arr = try vm.realm.alloc_array(8)
         let elements = vm.realm.objects.iter_get(arr as i64).elements
         st.skip_ws()
         if st.at(st.cur()) != 93 {
@@ -1097,26 +1368,87 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
     }
     if ch == 123 {
         st.set_cur(start + 1)
-        let obj = try vm.realm.alloc_ordinary()
         st.skip_ws()
+        let has_reviver = match st.sources { Some(_) => true, None => false }
+        let spec_len = st.spec_keys.len()
+        let mut spec_match = !has_reviver && spec_len > 0 && st.spec_shape.len() > 0 && st.at(st.cur()) != 125
+        let obj = if spec_match {
+            try vm.realm.alloc_shaped_ordinary(st.spec_shape.iter_get(0), spec_len)
+        } else {
+            try vm.realm.alloc_ordinary()
+        }
         if st.at(st.cur()) != 125 {
+            let mut field_idx = 0
+            let obj_slots = vm.realm.objects.iter_get(obj as i64).slots
             while true {
                 st.skip_ws()
                 if st.at(st.cur()) != 34 {
                     return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Expected quoted property name in JSON"))
                 }
-                let key = vm.realm.atoms.intern(try parse_json_string(st))
+                let key = try parse_json_key_atom(vm, st)
                 st.skip_ws()
                 if st.at(st.cur()) != 58 {
                     return Err(ScriptError.runtime(ScriptErrKind.SyntaxError, "SyntaxError", "Expected ':' after property name in JSON"))
                 }
                 st.set_cur(st.cur() + 1)
                 let node = try parse_json_node(vm, st, depth + 1)
-                try vm.realm.define_own_prop(obj, key, node.val, PROP_DEFAULT)
-                st.record_source(obj, key, node)
+                if spec_match {
+                    if field_idx < spec_len && st.spec_keys.iter_get(field_idx) == key {
+                        obj_slots.push(node.val)
+                        field_idx += 1
+                    } else {
+                        // Replay buffered fields from `st.spec_keys[0..field_idx]` through `define_own_prop` on mismatch
+                        spec_match = false
+                        let mut def_obj = vm.realm.objects.iter_get(obj as i64)
+                        def_obj.shape_id = vm.realm.shapes.new_root(vm.realm.counter(CNT_PROTO_OBJECT))
+                        vm.realm.update_object(obj, def_obj)
+                        let buffered_vals = obj_slots.clone()
+                        defer buffered_vals.destroy()
+                        obj_slots.clear()
+                        let mut ri = 0
+                        while ri < field_idx {
+                            try vm.realm.define_own_prop(obj, st.spec_keys.iter_get(ri), buffered_vals.iter_get(ri), PROP_DEFAULT)
+                            ri += 1
+                        }
+                        try vm.realm.define_own_prop(obj, key, node.val, PROP_DEFAULT)
+                        field_idx += 1
+                    }
+                } else {
+                    try vm.realm.define_own_prop(obj, key, node.val, PROP_DEFAULT)
+                    if !has_reviver { field_idx += 1 }
+                    st.record_source(obj, key, node)
+                }
                 st.skip_ws()
                 if st.at(st.cur()) != 44 { break }
                 st.set_cur(st.cur() + 1)
+            }
+            if spec_match {
+                if field_idx != spec_len {
+                    let mut def_obj = vm.realm.objects.iter_get(obj as i64)
+                    def_obj.shape_id = vm.realm.shapes.new_root(vm.realm.counter(CNT_PROTO_OBJECT))
+                    vm.realm.update_object(obj, def_obj)
+                    let buffered_vals = obj_slots.clone()
+                    defer buffered_vals.destroy()
+                    obj_slots.clear()
+                    let mut ri = 0
+                    while ri < field_idx {
+                        try vm.realm.define_own_prop(obj, st.spec_keys.iter_get(ri), buffered_vals.iter_get(ri), PROP_DEFAULT)
+                        ri += 1
+                    }
+                }
+            } else if !has_reviver && field_idx > 0 && field_idx <= 16 {
+                let final_obj = vm.realm.objects.iter_get(obj as i64)
+                let final_shape = vm.realm.shapes.shapes.iter_get(final_obj.shape_id as i64)
+                if final_shape.props.len() == field_idx {
+                    st.spec_keys.clear()
+                    let mut ki = 0
+                    while ki < field_idx {
+                        st.spec_keys.push(final_shape.props.iter_get(ki).key)
+                        ki += 1
+                    }
+                    st.spec_shape.clear()
+                    st.spec_shape.push(final_obj.shape_id)
+                }
             }
         }
         if st.at(st.cur()) != 125 {
@@ -1129,11 +1461,28 @@ fn parse_json_node(vm: RegisterVm, st: JsonParseState, depth: i64) -> Result[Jso
 }
 
 fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
+    let content_start = st.cur() + 1
+    let mut scan = content_start
+    while scan < st.len {
+        let ch = st.byte_unchecked(scan)
+        if ch == 34 {
+            st.set_cur(scan + 1)
+            if scan == content_start { return Ok("") }
+            return Ok(byte_slice_raw(st.text, content_start, scan))
+        }
+        if ch < 32 || ch == 92 {
+            break
+        }
+        scan += 1
+    }
     let buf = unsafe { kovar_buf_new() }
     defer { unsafe { kovar_buf_free(buf) } }
-    let mut p = st.cur() + 1
+    if scan > content_start {
+        unsafe { kovar_buf_push_str(buf, byte_slice_raw(st.text, content_start, scan)) }
+    }
+    let mut p = scan
     while p < st.len {
-        let ch = unsafe { kovar_str_byte_at(st.text, p) }
+        let ch = st.byte_unchecked(p)
         if ch == 34 {
             st.set_cur(p + 1)
             return Ok(unsafe { kovar_buf_as_str(buf) } ++ "")
@@ -1144,7 +1493,7 @@ fn parse_json_string(st: JsonParseState) -> Result[String, ScriptError] {
         if ch == 92 {
             p += 1
             if p >= st.len { break }
-            let esc = unsafe { kovar_str_byte_at(st.text, p) }
+            let esc = st.byte_unchecked(p)
             if esc == 34 || esc == 92 || esc == 47 { unsafe { kovar_buf_push_byte(buf, esc) }; p += 1 }
             else if esc == 98 { unsafe { kovar_buf_push_byte(buf, 8) }; p += 1 }
             else if esc == 102 { unsafe { kovar_buf_push_byte(buf, 12) }; p += 1 }
@@ -1212,9 +1561,9 @@ fn apply_json_reviver(vm: RegisterVm, st: JsonParseState, reviver: ScriptValue, 
     let context_id = try vm.realm.alloc_ordinary()
     if let Some(sources) = st.sources {
         if let Some(node) = sources.get(json_source_key(holder.obj_id(), key)) {
-            if node.end > node.start && value.same_value(node.val) {
+            if node.end > node.start && vm.realm.same_value_val(value, node.val) {
                 let text = byte_slice_raw(st.text, node.start, node.end)
-                try vm.realm.define_own_prop(context_id, ATOM_SOURCE, ScriptValue.from_atom(vm.realm.atoms.intern(text)), PROP_DEFAULT)
+                try vm.realm.define_own_prop(context_id, ATOM_SOURCE, vm.realm.alloc_str(text), PROP_DEFAULT)
             }
         }
     }
@@ -1227,12 +1576,30 @@ fn apply_json_reviver(vm: RegisterVm, st: JsonParseState, reviver: ScriptValue, 
 }
 
 pub fn exec_json_parse(vm: RegisterVm, text: String, reviver: ScriptValue) -> Result[ScriptValue, ScriptError] {
-    let pos = Vec[i64].with_capacity(1)
-    defer pos.destroy()
-    pos.push(0)
+    let pin_mem = __alloc_state(32)
+    defer __free_state(pin_mem)
+    unsafe {
+        ptr_store[i64](pin_mem, 0, 0)
+        ptr_store[String](pin_mem + 8, 0, text)
+    }
+    let raw_ptr = unsafe { keel_str_data(pin_mem + 8) }
     let sources: Option[HashMap[i64, JsonParsedNode]] = if reviver.is_undefined() { None } else { Some(HashMap[i64, JsonParsedNode].new()) }
     defer { if let Some(map) = sources { map.destroy() } }
-    let st = JsonParseState { text: text, len: unsafe { kovar_str_byte_len(text) }, pos: pos, sources: sources }
+    let key_starts = Vec[i64].with_capacity(16)
+    defer key_starts.destroy()
+    let key_lens = Vec[i64].with_capacity(16)
+    defer key_lens.destroy()
+    let key_atoms = Vec[u32].with_capacity(16)
+    defer key_atoms.destroy()
+    let spec_keys = Vec[u32].with_capacity(8)
+    defer spec_keys.destroy()
+    let spec_shape = Vec[u32].with_capacity(1)
+    defer spec_shape.destroy()
+    let st = JsonParseState {
+        text: text, raw_ptr: raw_ptr, len: unsafe { kovar_str_byte_len(text) }, pos_ptr: pin_mem, sources: sources,
+        key_starts: key_starts, key_lens: key_lens, key_atoms: key_atoms,
+        spec_keys: spec_keys, spec_shape: spec_shape,
+    }
     let root = try parse_json_node(vm, st, 0)
     st.skip_ws()
     if st.cur() != st.len {
@@ -1248,10 +1615,20 @@ pub fn exec_json_parse(vm: RegisterVm, text: String, reviver: ScriptValue) -> Re
 }
 
 pub fn exec_json_raw_json(vm: RegisterVm, raw: String) -> Result[ScriptValue, ScriptError] {
-    let pos = Vec[i64].with_capacity(1)
-    defer pos.destroy()
-    pos.push(0)
-    let st = JsonParseState { text: raw, len: unsafe { kovar_str_byte_len(raw) }, pos: pos, sources: None }
+    let pin_mem = __alloc_state(32)
+    defer __free_state(pin_mem)
+    unsafe {
+        ptr_store[i64](pin_mem, 0, 0)
+        ptr_store[String](pin_mem + 8, 0, raw)
+    }
+    let raw_ptr = unsafe { keel_str_data(pin_mem + 8) }
+    let empty_i64 = vm.realm.empty_vec[i64]()
+    let empty_u32 = vm.realm.empty_vec[u32]()
+    let st = JsonParseState {
+        text: raw, raw_ptr: raw_ptr, len: unsafe { kovar_str_byte_len(raw) }, pos_ptr: pin_mem, sources: None,
+        key_starts: empty_i64, key_lens: empty_i64, key_atoms: empty_u32,
+        spec_keys: empty_u32, spec_shape: empty_u32,
+    }
     st.skip_ws()
     let first = st.at(0)
     if st.cur() != 0 || first == 91 || first == 123 {
@@ -1289,6 +1666,21 @@ pub fn format_ts_number(number: f64) -> String {
 fn push_json_escaped_str(buf: i64, s: String) -> void {
     unsafe { kovar_buf_push_byte(buf, 34) }
     let n = unsafe { kovar_str_byte_len(s) }
+    let mut clean = true
+    let mut k = 0
+    while k < n {
+        let b = unsafe { kovar_str_byte_at(s, k) }
+        if b < 32 || b >= 128 || b == 34 || b == 92 {
+            clean = false
+            break
+        }
+        k += 1
+    }
+    if clean {
+        if n > 0 { unsafe { kovar_buf_push_str(buf, s) } }
+        unsafe { kovar_buf_push_byte(buf, 34) }
+        return
+    }
     let mut i = 0
     while i < n {
         let ch = unsafe { kovar_str_byte_at(s, i) }
@@ -1321,6 +1713,262 @@ fn push_json_escaped_str(buf: i64, s: String) -> void {
     unsafe { kovar_buf_push_byte(buf, 34) }
 }
 
+@no_suspend
+fn raw_copy_bytes(dst: i64, src: i64, n: i64) -> void {
+    let mut i: i64 = 0
+    while i + 8 <= n {
+        let w = unsafe { ptr_load[u64](src + i, 0) }
+        unsafe { ptr_store[u64](dst + i, 0, w) }
+        i += 8
+    }
+    while i < n {
+        let b = unsafe { ptr_load[u8](src + i, 0) }
+        unsafe { ptr_store[u8](dst + i, 0, b) }
+        i += 1
+    }
+}
+
+@no_suspend
+fn raw_write_i64_ascii(dst: i64, mut pos: i64, val: i64) -> i64 {
+    if val >= 0 && val < 10 {
+        unsafe { ptr_store[u8](dst, pos, (48 + val) as u8) }
+        return pos + 1
+    }
+    if val >= 10 && val < 100 {
+        let hi = val / 10
+        let lo = val - hi * 10
+        unsafe {
+            ptr_store[u8](dst, pos, (48 + hi) as u8)
+            ptr_store[u8](dst, pos + 1, (48 + lo) as u8)
+        }
+        return pos + 2
+    }
+    let mut u: u64 = 0
+    if val < 0 {
+        unsafe { ptr_store[u8](dst, pos, 45) }
+        pos += 1
+        u = (0 as u64).wrapping_sub(val as u64)
+    } else {
+        u = val as u64
+    }
+    let start = pos
+    while u > 0 {
+        let q = u / 10
+        let rem = (u - q * 10) as u8
+        unsafe { ptr_store[u8](dst, pos, 48 + rem) }
+        pos += 1
+        u = q
+    }
+    let mut l = start
+    let mut r = pos - 1
+    while l < r {
+        let tl = unsafe { ptr_load[u8](dst, l) }
+        let tr = unsafe { ptr_load[u8](dst, r) }
+        unsafe {
+            ptr_store[u8](dst, l, tr)
+            ptr_store[u8](dst, r, tl)
+        }
+        l += 1
+        r -= 1
+    }
+    return pos
+}
+
+fn try_fast_stringify_scalar_obj_array(vm: RegisterVm, arr_oid: u32) -> Option[ScriptValue] {
+    let aobj = vm.realm.objects.iter_get(arr_oid as i64)
+    if aobj.exotic_kind != 1 { return None }
+    let elems = aobj.elements
+    let elen = elems.len()
+    if elen == 0 {
+        return Some(vm.realm.alloc_ascii_str("[]"))
+    }
+    let first_item = elems.iter_get(0)
+    if first_item.tag != 8 || first_item.aux == arr_oid { return None }
+    let fobj = vm.realm.objects.iter_get(first_item.aux as i64)
+    if fobj.exotic_kind != 0 { return None }
+    let fsid = fobj.shape_id
+    let mut fshape = vm.realm.shapes.shapes.iter_get(fsid as i64)
+    if fshape.json_fast_ok == 0 {
+        let mut can_bake = true
+        let mut pi = 0
+        while pi < fshape.props.len() {
+            let sp = fshape.props.iter_get(pi)
+            if (sp.attrs & PROP_ACCESSOR) != 0 || (sp.attrs & PROP_ENUMERABLE) == 0 || is_symbol_prop_key(sp.key) || (sp.slot as i64) != pi {
+                can_bake = false
+                break
+            }
+            pi += 1
+        }
+        if can_bake && fshape.props.len() > 0 && fshape.props.len() <= 16 {
+            pi = 0
+            while pi < fshape.props.len() {
+                let sp = fshape.props.iter_get(pi)
+                let kbuf = unsafe { kovar_buf_new() }
+                push_json_escaped_str(kbuf, vm.realm.atoms.resolve(sp.key))
+                unsafe { kovar_buf_push_byte(kbuf, 58) }
+                let baked = (unsafe { kovar_buf_as_str(kbuf) }) ++ ""
+                unsafe { kovar_buf_free(kbuf) }
+                fshape.json_key_prefixes.push(baked)
+                pi += 1
+            }
+            fshape.json_fast_ok = 1
+        } else {
+            fshape.json_fast_ok = -1
+        }
+        let _ = vm.realm.shapes.shapes.set(fsid as i64, fshape)
+    }
+    if fshape.json_fast_ok != 1 { return None }
+    let nprops = fshape.props.len()
+    let prefixes = fshape.json_key_prefixes
+
+    // Pin prefix byte pointers and check ASCII-ness once
+    let mut prefixes_ascii = true
+    let pref_Hold = __alloc_state(nprops * 24)
+    defer __free_state(pref_Hold)
+    let pref_ptrs = __alloc_state(nprops * 16)
+    defer __free_state(pref_ptrs)
+    let mut total_pref_bytes: i64 = 0
+    let mut pi = 0
+    while pi < nprops {
+        let ps = prefixes.iter_get(pi)
+        let plen = unsafe { kovar_str_byte_len(ps) }
+        let slot = pref_Hold + pi * 24
+        unsafe { ptr_store[String](slot, 0, ps) }
+        let pptr = unsafe { keel_str_data(slot) }
+        unsafe {
+            ptr_store[i64](pref_ptrs, pi * 2, pptr)
+            ptr_store[i64](pref_ptrs, pi * 2 + 1, plen)
+        }
+        let mut bi = 0
+        while bi < plen {
+            if (unsafe { ptr_load[u8](pptr, bi) }) >= 128 {
+                prefixes_ascii = false
+                break
+            }
+            bi += 1
+        }
+        total_pref_bytes += plen
+        pi += 1
+    }
+
+    let cap = elen * (total_pref_bytes + nprops * 22 + 4) + 32
+    let b = match Bytes.owned_with_capacity(cap) {
+        Ok(v) => v,
+        Err(_) => { return None }
+    }
+    unsafe { ptr_store[*mut u8](vm.realm.bit_scratch, 0, b.as_mut_ptr()) }
+    let mut raw = unsafe { ptr_load[i64](vm.realm.bit_scratch, 0) }
+    let mut cur_cap = b.capacity()
+    let mut pos: i64 = 0
+    unsafe { ptr_store[u8](raw, 0, 91) }
+    pos = 1
+
+    let mut idx = 0
+    while idx < elen {
+        let cur_it = elems.iter_get(idx)
+        if cur_it.tag != 8 || cur_it.aux == arr_oid {
+            b.destroy()
+            return None
+        }
+        let cobj = vm.realm.objects.iter_get(cur_it.aux as i64)
+        if cobj.exotic_kind != 0 || cobj.shape_id != fsid {
+            b.destroy()
+            return None
+        }
+        let cslots = cobj.slots
+        if cslots.len() < nprops {
+            b.destroy()
+            return None
+        }
+        // Only handle scalar int/bool/null slots in ultra-fast buffer path; bail cleanly to general path on strings/objects/floats
+        let mut si = 0
+        while si < nprops {
+            let st = cslots.iter_get(si).tag
+            if st != 3 && st != 2 && st != 1 {
+                b.destroy()
+                return None
+            }
+            si += 1
+        }
+        if pos + total_pref_bytes + nprops * 24 + 8 >= cur_cap {
+            b.set_len(pos)
+            if let Err(_) = b.reserve(cur_cap) {
+                b.destroy()
+                return None
+            }
+            unsafe { ptr_store[*mut u8](vm.realm.bit_scratch, 0, b.as_mut_ptr()) }
+            raw = unsafe { ptr_load[i64](vm.realm.bit_scratch, 0) }
+            cur_cap = b.capacity()
+        }
+        if idx > 0 {
+            unsafe { ptr_store[u8](raw, pos, 44) }
+            pos += 1
+        }
+        unsafe { ptr_store[u8](raw, pos, 123) }
+        pos += 1
+        si = 0
+        while si < nprops {
+            if si > 0 {
+                unsafe { ptr_store[u8](raw, pos, 44) }
+                pos += 1
+            }
+            let pptr = unsafe { ptr_load[i64](pref_ptrs, si * 2) }
+            let plen = unsafe { ptr_load[i64](pref_ptrs, si * 2 + 1) }
+            raw_copy_bytes(raw + pos, pptr, plen)
+            pos += plen
+            let sv = cslots.iter_get(si)
+            let st = sv.tag
+            if st == 3 {
+                pos = raw_write_i64_ascii(raw, pos, sv.payload)
+            } else if st == 2 {
+                if sv.payload != 0 {
+                    unsafe {
+                        ptr_store[u8](raw, pos, 116)
+                        ptr_store[u8](raw, pos + 1, 114)
+                        ptr_store[u8](raw, pos + 2, 117)
+                        ptr_store[u8](raw, pos + 3, 101)
+                    }
+                    pos += 4
+                } else {
+                    unsafe {
+                        ptr_store[u8](raw, pos, 102)
+                        ptr_store[u8](raw, pos + 1, 97)
+                        ptr_store[u8](raw, pos + 2, 108)
+                        ptr_store[u8](raw, pos + 3, 115)
+                        ptr_store[u8](raw, pos + 4, 101)
+                    }
+                    pos += 5
+                }
+            } else {
+                unsafe {
+                    ptr_store[u8](raw, pos, 110)
+                    ptr_store[u8](raw, pos + 1, 117)
+                    ptr_store[u8](raw, pos + 2, 108)
+                    ptr_store[u8](raw, pos + 3, 108)
+                }
+                pos += 4
+            }
+            si += 1
+        }
+        unsafe { ptr_store[u8](raw, pos, 125) }
+        pos += 1
+        idx += 1
+    }
+    unsafe { ptr_store[u8](raw, pos, 93) }
+    pos += 1
+
+    b.set_len(pos)
+    let out_str = match b.to_str() {
+        Ok(s) => s,
+        Err(_) => {
+            b.destroy()
+            return None
+        }
+    }
+    b.destroy()
+    return Some(if prefixes_ascii { vm.realm.alloc_ascii_str(out_str) } else { vm.realm.alloc_str(out_str) })
+}
+
 pub fn exec_json_stringify(vm: RegisterVm, root_val: ScriptValue, replacer: ScriptValue) -> Result[ScriptValue, ScriptError] {
     let mut val = root_val
     if !replacer.is_nullish() && replacer.is_object() {
@@ -1337,16 +1985,21 @@ pub fn exec_json_stringify(vm: RegisterVm, root_val: ScriptValue, replacer: Scri
     if val.is_undefined() || val.is_symbol() {
         return Ok(ScriptValue.undefined())
     }
+    if replacer.is_undefined() && val.tag == 8 {
+        if let Some(fast_str) = try_fast_stringify_scalar_obj_array(vm, val.aux) {
+            return Ok(fast_str)
+        }
+    }
     let buf = unsafe { kovar_buf_new() }
     defer { unsafe { kovar_buf_free(buf) } }
-    let ancestors = Vec[u32].new()
+    let ancestors = if val.is_object() { Vec[u32].with_capacity(8) } else { vm.realm.empty_vec[u32]() }
     defer ancestors.destroy()
     let wrote = try stringify_into(vm, buf, val, replacer, ancestors)
     if !wrote {
         return Ok(ScriptValue.undefined())
     }
     let out = unsafe { kovar_buf_as_str(buf) } ++ ""
-    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+    return Ok(vm.realm.alloc_str(out))
 }
 
 fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptValue, ancestors: Vec[u32]) -> Result[bool, ScriptError] {
@@ -1356,6 +2009,10 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
     }
     if val.is_bool() {
         unsafe { kovar_buf_push_str(buf, if val.payload != 0 { "true" } else { "false" }) }
+        return Ok(true)
+    }
+    if val.is_int() {
+        unsafe { kovar_buf_push_i64(buf, val.payload) }
         return Ok(true)
     }
     if val.is_number() {
@@ -1368,7 +2025,7 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
         return Ok(true)
     }
     if val.is_string() {
-        push_json_escaped_str(buf, vm.realm.atoms.resolve(val.atom_id()))
+        push_json_escaped_str(buf, vm.realm.resolve_str(val))
         return Ok(true)
     }
     if val.is_bigint() {
@@ -1400,10 +2057,107 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
     defer { let _ = ancestors.pop() }
     if obj.exotic_kind == 1 { // Array
         unsafe { kovar_buf_push_byte(buf, 91) }
+        let elems = obj.elements
+        let elen = elems.len()
+        if replacer.is_undefined() && elen > 0 {
+            let first_item = elems.iter_get(0)
+            if first_item.tag == 8 {
+                let fobj = vm.realm.objects.iter_get(first_item.aux as i64)
+                let fsid = fobj.shape_id
+                let mut fshape = vm.realm.shapes.shapes.iter_get(fsid as i64)
+                if fobj.exotic_kind == 0 && fshape.json_fast_ok == 0 {
+                    let mut can_bake = true
+                    let mut pi = 0
+                    while pi < fshape.props.len() {
+                        let sp = fshape.props.iter_get(pi)
+                        if (sp.attrs & PROP_ACCESSOR) != 0 || (sp.attrs & PROP_ENUMERABLE) == 0 || is_symbol_prop_key(sp.key) || (sp.slot as i64) != pi {
+                            can_bake = false
+                            break
+                        }
+                        pi += 1
+                    }
+                    if can_bake && fshape.props.len() > 0 && fshape.props.len() <= 16 {
+                        pi = 0
+                        while pi < fshape.props.len() {
+                            let sp = fshape.props.iter_get(pi)
+                            let kbuf = unsafe { kovar_buf_new() }
+                            push_json_escaped_str(kbuf, vm.realm.atoms.resolve(sp.key))
+                            unsafe { kovar_buf_push_byte(kbuf, 58) }
+                            let baked = (unsafe { kovar_buf_as_str(kbuf) }) ++ ""
+                            unsafe { kovar_buf_free(kbuf) }
+                            fshape.json_key_prefixes.push(baked)
+                            pi += 1
+                        }
+                        fshape.json_fast_ok = 1
+                    } else {
+                        fshape.json_fast_ok = -1
+                    }
+                    let _ = vm.realm.shapes.shapes.set(fsid as i64, fshape)
+                }
+                if fobj.exotic_kind == 0 && fshape.json_fast_ok == 1 {
+                    let nprops = fshape.props.len()
+                    let prefixes = fshape.json_key_prefixes
+                    let mut fast_idx = 0
+                    while fast_idx < elen {
+                        let cur_it = elems.iter_get(fast_idx)
+                        if cur_it.tag != 8 { break }
+                        let cobj = vm.realm.objects.iter_get(cur_it.aux as i64)
+                        if cobj.exotic_kind != 0 || cobj.shape_id != fsid { break }
+                        let cslots = cobj.slots
+                        if cslots.len() < nprops { break }
+                        let mut all_prim = true
+                        let mut si = 0
+                        while si < nprops {
+                            let st = cslots.iter_get(si).tag
+                            if st != 3 && st != 2 && st != 1 && st != 5 {
+                                all_prim = false
+                                break
+                            }
+                            si += 1
+                        }
+                        if !all_prim { break }
+                        if fast_idx > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
+                        unsafe { kovar_buf_push_byte(buf, 123) }
+                        si = 0
+                        while si < nprops {
+                            if si > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
+                            unsafe { kovar_buf_push_str(buf, prefixes.iter_get(si)) }
+                            let sv = cslots.iter_get(si)
+                            let st = sv.tag
+                            if st == 3 {
+                                unsafe { kovar_buf_push_i64(buf, sv.payload) }
+                            } else if st == 2 {
+                                unsafe { kovar_buf_push_str(buf, if sv.payload != 0 { "true" } else { "false" }) }
+                            } else if st == 5 {
+                                push_json_escaped_str(buf, vm.realm.resolve_str(sv))
+                            } else {
+                                unsafe { kovar_buf_push_str(buf, "null") }
+                            }
+                            si += 1
+                        }
+                        unsafe { kovar_buf_push_byte(buf, 125) }
+                        fast_idx += 1
+                    }
+                    if fast_idx == elen {
+                        unsafe { kovar_buf_push_byte(buf, 93) }
+                        return Ok(true)
+                    }
+                    // Continue remaining elements via general recursive path
+                    while fast_idx < elen {
+                        if fast_idx > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
+                        let ok = try stringify_into(vm, buf, elems.iter_get(fast_idx), replacer, ancestors)
+                        if !ok { unsafe { kovar_buf_push_str(buf, "null") } }
+                        fast_idx += 1
+                    }
+                    unsafe { kovar_buf_push_byte(buf, 93) }
+                    return Ok(true)
+                }
+            }
+        }
         let mut i = 0
-        while i < obj.elements.len() {
+        while i < elen {
             if i > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
-            let mut item = obj.elements.iter_get(i)
+            let mut item = elems.iter_get(i)
             if !replacer.is_nullish() && replacer.is_object() && vm.realm.objects.iter_get(replacer.obj_id() as i64).exotic_kind != 1 {
                 let rargs = Vec[ScriptValue].with_capacity(2)
                 defer rargs.destroy()
@@ -1421,16 +2175,89 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
         return Ok(true)
     }
 
-    // Ordinary object
+    // Ordinary object: check pre-baked Shape JSON key prefix fast path when no replacer is active!
+    let mut shape = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64)
+    if obj.exotic_kind == 0 && replacer.is_undefined() {
+        if shape.json_fast_ok == 0 {
+            let mut can_bake = true
+            let mut pi = 0
+            while pi < shape.props.len() {
+                let sp = shape.props.iter_get(pi)
+                if (sp.attrs & PROP_ACCESSOR) != 0 || (sp.attrs & PROP_ENUMERABLE) == 0 || is_symbol_prop_key(sp.key) || (sp.slot as i64) != pi {
+                    can_bake = false
+                    break
+                }
+                pi += 1
+            }
+            if can_bake && shape.props.len() > 0 && shape.props.len() <= 16 {
+                pi = 0
+                while pi < shape.props.len() {
+                    let sp = shape.props.iter_get(pi)
+                    let kbuf = unsafe { kovar_buf_new() }
+                    push_json_escaped_str(kbuf, vm.realm.atoms.resolve(sp.key))
+                    unsafe { kovar_buf_push_byte(kbuf, 58) }
+                    let baked = (unsafe { kovar_buf_as_str(kbuf) }) ++ ""
+                    unsafe { kovar_buf_free(kbuf) }
+                    shape.json_key_prefixes.push(baked)
+                    pi += 1
+                }
+                shape.json_fast_ok = 1
+            } else {
+                shape.json_fast_ok = -1
+            }
+            let _ = vm.realm.shapes.shapes.set(obj.shape_id as i64, shape)
+        }
+        if shape.json_fast_ok == 1 {
+            // Check if all slots are JSON-primitive (`TAG_INT`, `TAG_BOOL`, `TAG_NULL`, `TAG_STRING`)
+            let nprops = shape.props.len()
+            let slots = obj.slots
+            let mut all_prim = slots.len() >= nprops
+            let mut si = 0
+            while all_prim && si < nprops {
+                let sv = slots.iter_get(si)
+                let st = sv.tag
+                if st != 3 && st != 2 && st != 1 && st != 5 {
+                    all_prim = false
+                }
+                si += 1
+            }
+            if all_prim {
+                unsafe { kovar_buf_push_byte(buf, 123) }
+                let prefixes = shape.json_key_prefixes
+                si = 0
+                while si < nprops {
+                    if si > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
+                    unsafe { kovar_buf_push_str(buf, prefixes.iter_get(si)) }
+                    let sv = slots.iter_get(si)
+                    let st = sv.tag
+                    if st == 3 {
+                        unsafe { kovar_buf_push_i64(buf, sv.payload) }
+                    } else if st == 2 {
+                        unsafe { kovar_buf_push_str(buf, if sv.payload != 0 { "true" } else { "false" }) }
+                    } else if st == 5 {
+                        push_json_escaped_str(buf, vm.realm.resolve_str(sv))
+                    } else {
+                        unsafe { kovar_buf_push_str(buf, "null") }
+                    }
+                    si += 1
+                }
+                unsafe { kovar_buf_push_byte(buf, 125) }
+                return Ok(true)
+            }
+        }
+    }
     unsafe { kovar_buf_push_byte(buf, 123) }
-    let shape = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64)
     let mut first = true
     let mut i = 0
     while i < shape.props.len() {
         let p = shape.props.iter_get(i)
         if (p.attrs & PROP_ENUMERABLE) != 0 && !is_symbol_prop_key(p.key) {
             let key_str = vm.realm.atoms.resolve(p.key)
-            let mut pval = try vm.get_prop_fast_or_slow(val, p.key, -1)
+            let mut pval = if obj.exotic_kind == 0 && (p.attrs & PROP_ACCESSOR) == 0 {
+                obj.slots.iter_get(p.slot as i64)
+            } else {
+                try vm.get_prop_fast_or_slow(val, p.key, -1)
+            }
             if !replacer.is_nullish() && replacer.is_object() && vm.realm.objects.iter_get(replacer.obj_id() as i64).exotic_kind != 1 {
                 let rargs = Vec[ScriptValue].with_capacity(2)
                 defer rargs.destroy()
@@ -1506,7 +2333,7 @@ pub fn exec_regexp_escape(vm: RegisterVm, input: String) -> ScriptValue {
         i += scalar.width
     }
     let out = unsafe { kovar_buf_as_str(buf) } ++ ""
-    return ScriptValue.from_atom(vm.realm.atoms.intern(out))
+    return vm.realm.alloc_str(out)
 }
 
 // Translate ECMAScript literal escapes to the equivalent std.regex tokens.

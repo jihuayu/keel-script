@@ -33,6 +33,7 @@ pub const ATOM_RESOLVE: u32 = 23
 pub const ATOM_REJECT: u32 = 24
 pub const ATOM_DEFAULT: u32 = 25
 pub const ATOM_RAW: u32 = 26
+pub const ATOM_PREDEFINED_COUNT: i64 = 27
 
 // Pre-seeded well-known Symbol IDs (stored in high symbol namespace).
 pub const SYM_ITERATOR: u32 = 1
@@ -75,42 +76,52 @@ pub struct AtomTable {
 }
 
 impl AtomTable {
+    pub fn create_minimal() -> AtomTable {
+        return AtomTable {
+            strings: Vec[String].new(),
+            ascii_flags: Vec[u8].new(),
+            map: HashMap[String, i64].new(),
+            sym_descriptions: Vec[String].new(),
+            global_sym_map: HashMap[String, i64].new(),
+        }
+    }
+
     pub fn create() -> AtomTable {
         let t = AtomTable {
-            strings: Vec[String].with_capacity(64),
-            ascii_flags: Vec[u8].with_capacity(64),
-            map: HashMap[String, i64].with_capacity(64),
+            strings: Vec[String].with_capacity(256),
+            ascii_flags: Vec[u8].with_capacity(256),
+            map: HashMap[String, i64].with_capacity(256),
             sym_descriptions: Vec[String].with_capacity(16),
             global_sym_map: HashMap[String, i64].with_capacity(16),
         }
-        // Seed exact well-known Atom IDs 0..26.
-        let _ = t.intern("")
-        let _ = t.intern("length")
-        let _ = t.intern("prototype")
-        let _ = t.intern("constructor")
-        let _ = t.intern("name")
-        let _ = t.intern("message")
-        let _ = t.intern("cause")
-        let _ = t.intern("stack")
-        let _ = t.intern("next")
-        let _ = t.intern("value")
-        let _ = t.intern("done")
-        let _ = t.intern("return")
-        let _ = t.intern("throw")
-        let _ = t.intern("then")
-        let _ = t.intern("catch")
-        let _ = t.intern("finally")
-        let _ = t.intern("toString")
-        let _ = t.intern("valueOf")
-        let _ = t.intern("source")
-        let _ = t.intern("rawJSON")
-        let _ = t.intern("error")
-        let _ = t.intern("suppressed")
-        let _ = t.intern("promise")
-        let _ = t.intern("resolve")
-        let _ = t.intern("reject")
-        let _ = t.intern("default")
-        let _ = t.intern("raw")
+        // Seed exact well-known ASCII Atom IDs 0..26 without HashMap lookup or ASCII byte scan.
+        t.seed_ascii("")
+        t.seed_ascii("length")
+        t.seed_ascii("prototype")
+        t.seed_ascii("constructor")
+        t.seed_ascii("name")
+        t.seed_ascii("message")
+        t.seed_ascii("cause")
+        t.seed_ascii("stack")
+        t.seed_ascii("next")
+        t.seed_ascii("value")
+        t.seed_ascii("done")
+        t.seed_ascii("return")
+        t.seed_ascii("throw")
+        t.seed_ascii("then")
+        t.seed_ascii("catch")
+        t.seed_ascii("finally")
+        t.seed_ascii("toString")
+        t.seed_ascii("valueOf")
+        t.seed_ascii("source")
+        t.seed_ascii("rawJSON")
+        t.seed_ascii("error")
+        t.seed_ascii("suppressed")
+        t.seed_ascii("promise")
+        t.seed_ascii("resolve")
+        t.seed_ascii("reject")
+        t.seed_ascii("default")
+        t.seed_ascii("raw")
 
         // Seed well-known Symbols 0..7 (index 0 unused).
         t.sym_descriptions.push("")
@@ -122,6 +133,24 @@ impl AtomTable {
         t.sym_descriptions.push("Symbol.hasInstance")
         t.sym_descriptions.push("Symbol.toPrimitive")
         return t
+    }
+
+    fn seed_ascii(self, text: String) -> void {
+        let id = self.strings.len()
+        self.strings.push(text)
+        self.ascii_flags.push(1)
+        let _ = self.map.insert(text, id)
+    }
+
+    pub fn intern_known_ascii(self, text: String) -> u32 {
+        if let Some(existing) = self.map.get(text) {
+            return existing as u32
+        }
+        let id = self.strings.len()
+        self.strings.push(text)
+        self.ascii_flags.push(1)
+        let _ = self.map.insert(text, id)
+        return id as u32
     }
 
     pub fn intern(self, text: String) -> u32 {

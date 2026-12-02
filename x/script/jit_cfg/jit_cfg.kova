@@ -1,0 +1,12 @@
+//! Compile-time feature configuration for the x.script native micro-JIT engine.
+//! Standalone single-file builds read `COMPILE_ENABLE_JIT` (toggled via `./scripts/configure_jit.sh off|on`),
+//! while project builds (`kovar build . -Djit=false`) inject `build_cfg.jit()` into the entry binary
+//! so closed-world IPA/DCE eliminates 100% of JIT code and executable-page syscalls when false.
+
+package x.script.jit_cfg
+
+pub const COMPILE_ENABLE_JIT: bool = true
+
+pub fn compile_enable_jit() -> bool {
+    return COMPILE_ENABLE_JIT
+}

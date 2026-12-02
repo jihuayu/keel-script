@@ -761,103 +761,672 @@ impl TaggedStates {
     }
 }
 
-fn tagged_find(vm: RegisterVm, regex: TaggedRegex, text: String, from: i64, sticky: bool,
-    groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
+// Reset or grow reusable Realm scratch buffers (`rx_scratch` holds 10 Vec[i64] slots:
+// 0..4 = current {active, origins, seen, tags, stack_packed}, 5..9 = next {active, origins, seen, tags, stack_packed}).
+fn ensure_realm_rx_scratch(vm: RegisterVm, states: i64, width: i64) -> void {
+    while vm.realm.rx_scratch.len() < 10 {
+        vm.realm.rx_scratch.push(Vec[i64].with_capacity(64))
+    }
+    let s0_seen = vm.realm.rx_scratch.iter_get(2)
+    let s1_seen = vm.realm.rx_scratch.iter_get(7)
+    let s0_tags = vm.realm.rx_scratch.iter_get(3)
+    let s1_tags = vm.realm.rx_scratch.iter_get(8)
+    let mut i = 0
+    while i < s0_seen.len() && i < states { let _ = s0_seen.set(i, -1); i += 1 }
+    while s0_seen.len() < states { s0_seen.push(-1) }
+    i = 0
+    while i < s1_seen.len() && i < states { let _ = s1_seen.set(i, -1); i += 1 }
+    while s1_seen.len() < states { s1_seen.push(-1) }
+
+    let tag_cells = states * width
+    i = 0
+    while i < s0_tags.len() && i < tag_cells { let _ = s0_tags.set(i, -1); i += 1 }
+    while s0_tags.len() < tag_cells { s0_tags.push(-1) }
+    i = 0
+    while i < s1_tags.len() && i < tag_cells { let _ = s1_tags.set(i, -1); i += 1 }
+    while s1_tags.len() < tag_cells { s1_tags.push(-1) }
+
+    vm.realm.rx_scratch.iter_get(0).clear()
+    vm.realm.rx_scratch.iter_get(1).clear()
+    vm.realm.rx_scratch.iter_get(4).clear()
+    vm.realm.rx_scratch.iter_get(5).clear()
+    vm.realm.rx_scratch.iter_get(6).clear()
+    vm.realm.rx_scratch.iter_get(9).clear()
+}
+
+fn scratch_add_state(
+    code: Vec[i64],
+    entry: i64,
+    origin: i64,
+    pos: MatchPosition,
+    width: i64,
+    active: Vec[i64],
+    origins: Vec[i64],
+    seen: Vec[i64],
+    tags: Vec[i64],
+    stack: Vec[i64],
+    seed_tags: Vec[i64],
+    seed_state: i64
+) -> i64 {
+    let mut visited = 0
+    stack.push((entry << 32) | 0xffffffff)
+    while let Some(packed) = stack.pop() {
+        let state = packed >> 32
+        let parent_raw = (packed & 0xffffffff) as u32 as i32 as i64
+        if seen.iter_get(state) == pos.offset { continue }
+        let _ = seen.set(state, pos.offset)
+        visited += 1
+        if width > 0 {
+            let row = state * width
+            let mut i = 0
+            while i < width {
+                let tag = if parent_raw >= 0 { tags.iter_get(parent_raw * width + i) }
+                    else if seed_state >= 0 { seed_tags.iter_get(seed_state * width + i) }
+                    else { -1 }
+                let _ = tags.set(row + i, tag)
+                i += 1
+            }
+        }
+        let op = code.iter_get(state * 3)
+        let a = code.iter_get(state * 3 + 1)
+        let target = code.iter_get(state * 3 + 2)
+        let p_low = (state as u32) as i64
+        if op == RX_OP_SPLIT {
+            stack.push((target << 32) | p_low)
+            stack.push((a << 32) | p_low)
+        } else if op == RX_OP_SAVE {
+            if width > 0 {
+                let _ = tags.set(state * width + a, pos.offset)
+            }
+            stack.push((target << 32) | p_low)
+        } else if op == RX_OP_CLEAR {
+            if width > 0 {
+                let row = state * width
+                let mut ci = (a >> 8) * 2
+                while ci < (a & 255) * 2 {
+                    let _ = tags.set(row + ci, -1)
+                    ci += 1
+                }
+            }
+            stack.push((target << 32) | p_low)
+        } else if op == RX_OP_JUMP || (op == RX_OP_BEGIN && pos.can_begin) || (op == RX_OP_END && pos.can_end) {
+            stack.push((target << 32) | p_low)
+        } else if op != RX_OP_BEGIN && op != RX_OP_END {
+            active.push(state)
+            origins.push(origin)
+        }
+    }
+    return visited
+}
+
+fn tagged_find_reusable(
+    vm: RegisterVm,
+    regex: TaggedRegex,
+    first_lit_byte: i64,
+    text: String,
+    from: i64,
+    sticky: bool,
+    need_captures: bool,
+    groups: Vec[CaptureSpan]
+) -> Result[Option[RegExpMatch], ScriptError] {
     let states = regex.code.len() / 3
-    let width = regex.groups * 2
-    let first = TaggedStates.create(states, width)
-    let second = TaggedStates.create(states, width)
-    defer first.destroy()
-    defer second.destroy()
-    let mut current = first
-    let mut next = second
+    let width = if need_captures { regex.groups * 2 } else { 0 }
+    ensure_realm_rx_scratch(vm, states, width)
+
+    let mut cur_base = 0
+    let mut nxt_base = 5
     let length = unsafe { kovar_str_byte_len(text) }
+    let mut start_from = from
+    if !sticky && first_lit_byte >= 0 && (start_from & 1) == 0 {
+        let mut scan_b = start_from >> 1
+        let mut skipped = 0
+        while scan_b < length && unsafe { kovar_str_byte_at(text, scan_b) } != first_lit_byte {
+            scan_b += 1
+            skipped += 1
+        }
+        if skipped > 0 {
+            try vm.realm.consume_fuel(skipped)
+        }
+        if scan_b >= length {
+            return Ok(None)
+        }
+        start_from = scan_b << 1
+    }
+
     let mut begin = -1
     let mut end = -1
-    let mut character = match_character(text, from, length, regex.unicode)
-    let mut pos = position_at(text, from, length, regex.multiline, character.code)
+    let mut character = match_character(text, start_from, length, regex.unicode)
+    let mut pos = position_at(text, start_from, length, regex.multiline, character.code)
+
     while (pos.offset >> 1) <= length {
+        let cur_active = vm.realm.rx_scratch.iter_get(cur_base + 0)
+        let cur_origins = vm.realm.rx_scratch.iter_get(cur_base + 1)
+        let cur_seen = vm.realm.rx_scratch.iter_get(cur_base + 2)
+        let cur_tags = vm.realm.rx_scratch.iter_get(cur_base + 3)
+        let cur_stack = vm.realm.rx_scratch.iter_get(cur_base + 4)
+
+        let nxt_active = vm.realm.rx_scratch.iter_get(nxt_base + 0)
+        let nxt_origins = vm.realm.rx_scratch.iter_get(nxt_base + 1)
+        let nxt_seen = vm.realm.rx_scratch.iter_get(nxt_base + 2)
+        let nxt_tags = vm.realm.rx_scratch.iter_get(nxt_base + 3)
+        let nxt_stack = vm.realm.rx_scratch.iter_get(nxt_base + 4)
+
+        // Fast literal prefilter skip when no NFA threads are active yet!
+        if begin < 0 && !sticky && cur_active.len() == 0 && first_lit_byte >= 0 && (pos.offset & 1) == 0 {
+            let mut bpos = pos.offset >> 1
+            if bpos < length && unsafe { kovar_str_byte_at(text, bpos) } != first_lit_byte {
+                let mut skipped = 0
+                while bpos < length && unsafe { kovar_str_byte_at(text, bpos) } != first_lit_byte {
+                    bpos += 1
+                    skipped += 1
+                }
+                try vm.realm.consume_fuel(skipped)
+                if bpos >= length { break }
+                let new_off = bpos << 1
+                character = match_character(text, new_off, length, regex.unicode)
+                pos = position_at(text, new_off, length, regex.multiline, character.code)
+            }
+        }
+
         let mut cost = 1
         if begin < 0 && (!sticky || pos.offset == from) {
-            cost += current.add(regex.code, regex.entry, pos.offset, pos, current.tags, -1)
+            cost += scratch_add_state(
+                regex.code, regex.entry, pos.offset, pos, width,
+                cur_active, cur_origins, cur_seen, cur_tags, cur_stack, cur_tags, -1
+            )
         }
-        cost += current.active.len()
+        cost += cur_active.len()
         let scalar = character.code
         let cases = if regex.ignore_case && scalar >= 0 { regex_case_equivalents(scalar, regex.unicode) }
             else { RegexCase { first: scalar, second: scalar, third: scalar } }
         let next_offset = character.next_offset
         character = match_character(text, next_offset, length, regex.unicode)
         let advance = if scalar < 0 { pos } else { position_at(text, next_offset, length, regex.multiline, character.code) }
-        next.active.clear()
-        next.origins.clear()
+        nxt_active.clear()
+        nxt_origins.clear()
         let mut i = 0
-        while i < current.active.len() {
-            let state = current.active.iter_get(i)
-            let origin = current.origins.iter_get(i)
+        while i < cur_active.len() {
+            let state = cur_active.iter_get(i)
+            let origin = cur_origins.iter_get(i)
             if regex.code.iter_get(state * 3) == RX_OP_MATCH {
                 begin = origin
                 end = pos.offset
-                groups.clear()
-                let mut slot = 0
-                while slot < width {
-                    groups.push(CaptureSpan {
-                        start: current.tags.iter_get(state * width + slot),
-                        end: current.tags.iter_get(state * width + slot + 1),
-                    })
-                    slot += 2
+                if need_captures {
+                    groups.clear()
+                    let mut slot = 0
+                    while slot < width {
+                        groups.push(CaptureSpan {
+                            start: cur_tags.iter_get(state * width + slot),
+                            end: cur_tags.iter_get(state * width + slot + 1),
+                        })
+                        slot += 2
+                    }
                 }
-                // Subsequent threads have lower source priority.
                 break
             }
             if scalar >= 0 && regex.accepts(state, scalar, cases) {
                 let target = regex.code.iter_get(state * 3 + 2)
-                cost += next.add(regex.code, target, origin, advance, current.tags, state)
+                cost += scratch_add_state(
+                    regex.code, target, origin, advance, width,
+                    nxt_active, nxt_origins, nxt_seen, nxt_tags, nxt_stack, cur_tags, state
+                )
             }
             i += 1
         }
         try vm.realm.consume_fuel(cost)
-        if scalar < 0 || (next.active.len() == 0 && (begin >= 0 || sticky)) { break }
-        let tmp = current
-        current = next
-        next = tmp
+        if scalar < 0 || (nxt_active.len() == 0 && (begin >= 0 || sticky)) { break }
+        let tmp_b = cur_base
+        cur_base = nxt_base
+        nxt_base = tmp_b
         pos = advance
     }
     if begin < 0 { return Ok(None) }
     return Ok(Some(RegExpMatch { start: begin, end: end, groups: groups }))
 }
 
-fn find_prepared_regexp(vm: RegisterVm, pattern: String, flags: String, text: String,
-    from: i64, sticky: bool, groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
-    let ascii_input = !contains(flags, "g") && check_is_ascii(text)
-    match try prepare_regexp(pattern, flags, ascii_input) {
-        PreparedRegex.Standard(regex) => {
-            defer regex.destroy()
-            if let Some(found) = regex.find_at(text, from >> 1) {
-                if !sticky || (found.start << 1) == from {
-                    return Ok(Some(RegExpMatch { start: found.start << 1, end: found.end << 1, groups: groups }))
+
+// Build a flat 256-entry-per-state ASCII byte transition table for anchored stateless `.test()`
+// when the compiled NFA only uses `RX_OP_BEGIN`, `RX_OP_END`, `RX_OP_SAVE`, `RX_OP_CLEAR`,
+// `RX_OP_JUMP`, `RX_OP_SPLIT`, `RX_OP_LITERAL`, `RX_OP_CLASS`, `RX_OP_NOT_CLASS`, `RX_OP_ANY`, `RX_OP_MATCH`
+// and starts with `RX_OP_BEGIN` (`^`).
+// Table layout in `dfa`:
+//   - `dfa[0]` = status (`1` = anchored `^...$` or `^...` DFA ready, `-1` = unsupported)
+//   - `dfa[1]` = accept_end_mask (bitmask of DFA states `0..62` that reach `RX_OP_MATCH` at end-of-input)
+//   - `dfa[2]` = accept_any_mask (bitmask of DFA states `0..62` that reach `RX_OP_MATCH` without needing `$`)
+//   - `dfa[3 + dstate * 256 + byte]` = next DFA state (`0..62`), or `-1` on dead transition.
+struct DfaStateMask {
+    w0: i64,
+    w1: i64,
+    w2: i64,
+    w3: i64,
+    valid: bool,
+}
+
+fn dfa_mask_has(m: DfaStateMask, st: i64) -> bool {
+    let w = st >> 6
+    let b = (1 as i64) << (st & 63)
+    if w == 0 { return (m.w0 & b) != 0 }
+    if w == 1 { return (m.w1 & b) != 0 }
+    if w == 2 { return (m.w2 & b) != 0 }
+    return (m.w3 & b) != 0
+}
+
+fn dfa_mask_eq(a: DfaStateMask, b: DfaStateMask) -> bool {
+    return a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2 && a.w3 == b.w3
+}
+
+fn dfa_mask_empty(m: DfaStateMask) -> bool {
+    return m.w0 == 0 && m.w1 == 0 && m.w2 == 0 && m.w3 == 0
+}
+
+fn dfa_epsilon_close(code: Vec[i64], seeds: Vec[i64], can_begin: bool, can_end: bool, stack: Vec[i64]) -> DfaStateMask {
+    let mut w0: i64 = 0
+    let mut w1: i64 = 0
+    let mut w2: i64 = 0
+    let mut w3: i64 = 0
+    stack.clear()
+    let mut i = 0
+    while i < seeds.len() {
+        stack.push(seeds.iter_get(i))
+        i += 1
+    }
+    while let Some(st) = stack.pop() {
+        if st < 0 || st >= 256 {
+            return DfaStateMask { w0: 0, w1: 0, w2: 0, w3: 0, valid: false }
+        }
+        let w = st >> 6
+        let bit = (1 as i64) << (st & 63)
+        if w == 0 {
+            if (w0 & bit) != 0 { continue }
+            w0 = w0 | bit
+        } else if w == 1 {
+            if (w1 & bit) != 0 { continue }
+            w1 = w1 | bit
+        } else if w == 2 {
+            if (w2 & bit) != 0 { continue }
+            w2 = w2 | bit
+        } else {
+            if (w3 & bit) != 0 { continue }
+            w3 = w3 | bit
+        }
+        let op = code.iter_get(st * 3)
+        let a = code.iter_get(st * 3 + 1)
+        let target = code.iter_get(st * 3 + 2)
+        if op == RX_OP_SPLIT {
+            stack.push(target)
+            stack.push(a)
+        } else if op == RX_OP_SAVE || op == RX_OP_CLEAR || op == RX_OP_JUMP {
+            stack.push(target)
+        } else if op == RX_OP_BEGIN {
+            if can_begin { stack.push(target) }
+        } else if op == RX_OP_END {
+            if can_end { stack.push(target) }
+        }
+    }
+    return DfaStateMask { w0: w0, w1: w1, w2: w2, w3: w3, valid: true }
+}
+
+fn try_build_anchored_ascii_dfa(regex: TaggedRegex, out_dfa: Vec[i32]) -> void {
+    out_dfa.clear()
+    let nstates = regex.code.len() / 3
+    if regex.ignore_case || regex.multiline || nstates <= 0 || nstates > 256 {
+        out_dfa.push(-1)
+        return
+    }
+    // Check that entry must pass through RX_OP_BEGIN (`^`) before consuming any character.
+    let seeds = Vec[i64].with_capacity(8)
+    defer seeds.destroy()
+    let stack = Vec[i64].with_capacity(32)
+    defer stack.destroy()
+    seeds.push(regex.entry)
+    let no_begin_mask = dfa_epsilon_close(regex.code, seeds, false, false, stack)
+    if !no_begin_mask.valid {
+        out_dfa.push(-1)
+        return
+    }
+    let mut s = 0
+    while s < nstates {
+        if dfa_mask_has(no_begin_mask, s) {
+            let op = regex.code.iter_get(s * 3)
+            if op == RX_OP_LITERAL || op == RX_OP_ANY || op == RX_OP_CLASS || op == RX_OP_NOT_CLASS || op == RX_OP_MATCH {
+                // Unanchored: can consume or match at offset > 0 without `^`
+                out_dfa.push(-1)
+                return
+            }
+        }
+        s += 1
+    }
+
+    let init_mask = dfa_epsilon_close(regex.code, seeds, true, false, stack)
+    if !init_mask.valid || dfa_mask_empty(init_mask) {
+        out_dfa.push(-1)
+        return
+    }
+
+    let dfa_masks = Vec[DfaStateMask].with_capacity(32)
+    defer dfa_masks.destroy()
+    dfa_masks.push(init_mask)
+
+    out_dfa.push(1)  // [0] = status
+    out_dfa.push(0)  // [1] = accept_end_mask (low 31 bits)
+    out_dfa.push(0)  // [2] = accept_any_mask (low 31 bits)
+
+    let next_seeds = Vec[i64].with_capacity(16)
+    defer next_seeds.destroy()
+    let dummy_cases = RegexCase { first: 0, second: 0, third: 0 }
+
+    let mut d_idx = 0
+    while d_idx < dfa_masks.len() {
+        if dfa_masks.len() > 30 {
+            out_dfa.clear()
+            out_dfa.push(-1)
+            return
+        }
+        let cur_mask = dfa_masks.iter_get(d_idx)
+        // Check if `cur_mask` reaches `RX_OP_MATCH` directly or via `RX_OP_END` (`$`)
+        next_seeds.clear()
+        s = 0
+        let mut reaches_any = false
+        while s < nstates {
+            if dfa_mask_has(cur_mask, s) {
+                next_seeds.push(s)
+                if regex.code.iter_get(s * 3) == RX_OP_MATCH {
+                    reaches_any = true
                 }
             }
-            return Ok(None)
-        },
-        PreparedRegex.Tagged(regex) => {
-            let code = regex.code
-            defer code.destroy()
-            return tagged_find(vm, regex, text, from, sticky, groups)
-        },
+            s += 1
+        }
+        let end_closed = dfa_epsilon_close(regex.code, next_seeds, false, true, stack)
+        let mut reaches_end = reaches_any
+        s = 0
+        while !reaches_end && s < nstates {
+            if dfa_mask_has(end_closed, s) && regex.code.iter_get(s * 3) == RX_OP_MATCH {
+                reaches_end = true
+            }
+            s += 1
+        }
+        if reaches_end {
+            let prev = out_dfa.iter_get(1)
+            let _ = out_dfa.set(1, prev | ((1 as i32) << (d_idx as i32)))
+        }
+        if reaches_any {
+            let prev = out_dfa.iter_get(2)
+            let _ = out_dfa.set(2, prev | ((1 as i32) << (d_idx as i32)))
+        }
+
+        let row_base = out_dfa.len()
+        let mut b: i64 = 0
+        while b < 128 {
+            out_dfa.push(-1)
+            b += 1
+        }
+
+        b = 0
+        while b < 128 {
+            next_seeds.clear()
+            s = 0
+            while s < nstates {
+                if dfa_mask_has(cur_mask, s) {
+                    let op = regex.code.iter_get(s * 3)
+                    if op == RX_OP_LITERAL || op == RX_OP_ANY || op == RX_OP_CLASS || op == RX_OP_NOT_CLASS {
+                        if regex.accepts(s, b, dummy_cases) {
+                            next_seeds.push(regex.code.iter_get(s * 3 + 2))
+                        }
+                    }
+                }
+                s += 1
+            }
+            if next_seeds.len() > 0 {
+                let nmask = dfa_epsilon_close(regex.code, next_seeds, false, false, stack)
+                if !nmask.valid || dfa_mask_empty(nmask) {
+                    out_dfa.clear()
+                    out_dfa.push(-1)
+                    return
+                }
+                let mut found_d = -1
+                let mut k = 0
+                while k < dfa_masks.len() {
+                    if dfa_mask_eq(dfa_masks.iter_get(k), nmask) {
+                        found_d = k
+                        break
+                    }
+                    k += 1
+                }
+                if found_d < 0 {
+                    if dfa_masks.len() >= 30 {
+                        out_dfa.clear()
+                        out_dfa.push(-1)
+                        return
+                    }
+                    found_d = dfa_masks.len()
+                    dfa_masks.push(nmask)
+                }
+                let _ = out_dfa.set(row_base + b, found_d as i32)
+            }
+            b += 1
+        }
+        d_idx += 1
     }
+}
+
+// Compute leading literal ASCII byte (0..127) if entry state (possibly skipping SAVE 0) requires an exact ASCII byte.
+fn detect_leading_ascii_byte(code: Vec[i64], entry: i64, ignore_case: bool) -> i64 {
+    if ignore_case { return -1 }
+    let mut st = entry
+    let mut hops = 0
+    while hops < 4 && st >= 0 && st * 3 + 2 < code.len() {
+        let op = code.iter_get(st * 3)
+        if op == RX_OP_SAVE || op == RX_OP_CLEAR || op == RX_OP_JUMP {
+            st = code.iter_get(st * 3 + 2)
+            hops += 1
+            continue
+        }
+        if op == RX_OP_LITERAL {
+            let ch = code.iter_get(st * 3 + 1)
+            if ch >= 0 && ch < 128 { return ch }
+        }
+        break
+    }
+    return -1
+}
+
+// Compile `(pattern, flags)` once into `vm.realm.rx_codes` & `rx_meta` (stride 4 per entry:
+// [0]=entry, [1]=groups, [2]=flags_bits (1=icase,2=multiline,4=dot_all,8=unicode), [3]=first_lit_byte).
+pub fn get_or_compile_regexp_idx(vm: RegisterVm, pat_atom_opt: u32, flg_atom_opt: u32, pattern: String, flags: String) -> Result[i32, ScriptError] {
+    let p_atom = if pat_atom_opt != 0 || pattern == "" { pat_atom_opt } else { vm.realm.atoms.intern(pattern) }
+    let f_atom = if flg_atom_opt != 0 || flags == "" { flg_atom_opt } else { vm.realm.atoms.intern(flags) }
+    let cache_key = (((p_atom as i64) << 32) | ((f_atom as u64) as i64))
+    if let Some(idx) = vm.realm.rx_cache.get(cache_key) {
+        return Ok(idx)
+    }
+
+    let backend = try regexp_backend_pattern(pattern)
+    let compiled = compile_tagged(backend, flags) catch |_| {
+        return Err(regex_syntax_error())
+    }
+    let raw_code = compiled.code
+    let owned_code = raw_code.try_clone_owned() orelse {
+        raw_code.destroy()
+        return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "Out of memory caching regular expression"))
+    }
+    raw_code.destroy()
+
+    let mut fbits: i64 = 0
+    if compiled.ignore_case { fbits = fbits | 1 }
+    if compiled.multiline { fbits = fbits | 2 }
+    if compiled.dot_all { fbits = fbits | 4 }
+    if compiled.unicode { fbits = fbits | 8 }
+    let first_lit = detect_leading_ascii_byte(owned_code, compiled.entry, compiled.ignore_case)
+
+    let dfa_vec = Vec[i32].new()
+    let idx = vm.realm.rx_codes.len() as i32
+    vm.realm.rx_codes.push(owned_code)
+    vm.realm.rx_meta.push(compiled.entry)
+    vm.realm.rx_meta.push(compiled.groups)
+    vm.realm.rx_meta.push(fbits)
+    vm.realm.rx_meta.push(first_lit)
+    vm.realm.rx_dfa.push(dfa_vec)
+    let _ = vm.realm.rx_cache.insert(cache_key, idx)
+    return Ok(idx)
+}
+
+// Zero-allocation boolean fast path for stateless `RegExp.prototype.test(str)` on anchored ASCII DFAs.
+pub fn exec_regexp_dfa_test_only(
+    vm: RegisterVm,
+    compiled_idx: i32,
+    text: String
+) -> Result[Option[bool], ScriptError] {
+    let idx = compiled_idx as i64
+    if idx < 0 || idx >= vm.realm.rx_dfa.len() {
+        return Ok(None)
+    }
+    let dfa = vm.realm.rx_dfa.iter_get(idx)
+    if dfa.len() == 0 {
+        let base = idx * 4
+        let code = vm.realm.rx_codes.iter_get(idx)
+        let entry = vm.realm.rx_meta.iter_get(base + 0)
+        let grp_cnt = vm.realm.rx_meta.iter_get(base + 1)
+        let fbits = vm.realm.rx_meta.iter_get(base + 2)
+        let tagged = TaggedRegex {
+            code: code,
+            entry: entry,
+            groups: grp_cnt,
+            ignore_case: (fbits & 1) != 0,
+            multiline: (fbits & 2) != 0,
+            dot_all: (fbits & 4) != 0,
+            unicode: (fbits & 8) != 0,
+        }
+        try_build_anchored_ascii_dfa(tagged, dfa)
+    }
+    if dfa.iter_get(0) != 1 {
+        return Ok(None)
+    }
+    let len = unsafe { kovar_str_byte_len(text) }
+    let cur_f = vm.realm.counters.iter_get(0) - (1 + (len >> 3))
+    if cur_f < 0 {
+        let _ = vm.realm.counters.set(0, 0)
+        return Err(ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+    }
+    let _ = vm.realm.counters.set(0, cur_f)
+    let dptr = vec_raw_data_ptr(dfa, vm.realm.bit_scratch)
+    let tptr = vm.realm.raw_str_bytes(text)
+    let accept_end = unsafe { ptr_load[i32](dptr, 1) }
+    let accept_any = unsafe { ptr_load[i32](dptr, 2) }
+    let mut st: i32 = 0
+    let mut i: i64 = 0
+    if accept_any == 0 {
+        while i < len {
+            let b = unsafe { ptr_load[u8](tptr, i) } as i64
+            if b >= 128 {
+                return Ok(None)
+            }
+            st = unsafe { ptr_load[i32](dptr, 3 + ((st as i64) << 7) + b) }
+            if st < 0 {
+                return Ok(Some(false))
+            }
+            i += 1
+        }
+        return Ok(Some((accept_end & ((1 as i32) << st)) != 0))
+    }
+    while i < len {
+        if (accept_any & ((1 as i32) << st)) != 0 {
+            return Ok(Some(true))
+        }
+        let b = unsafe { ptr_load[u8](tptr, i) } as i64
+        if b >= 128 {
+            return Ok(None)
+        }
+        st = unsafe { ptr_load[i32](dptr, 3 + ((st as i64) << 7) + b) }
+        if st < 0 {
+            return Ok(Some(false))
+        }
+        i += 1
+    }
+    return Ok(Some(((accept_end | accept_any) & ((1 as i32) << st)) != 0))
+}
+
+pub fn exec_regexp_cached(
+    vm: RegisterVm,
+    compiled_idx: i32,
+    text: String,
+    from: i64,
+    sticky: bool,
+    need_captures: bool,
+    groups: Vec[CaptureSpan]
+) -> Result[Option[RegExpMatch], ScriptError] {
+    let base = (compiled_idx as i64) * 4
+    let code = vm.realm.rx_codes.iter_get(compiled_idx as i64)
+    let entry = vm.realm.rx_meta.iter_get(base + 0)
+    let grp_cnt = vm.realm.rx_meta.iter_get(base + 1)
+    let fbits = vm.realm.rx_meta.iter_get(base + 2)
+    let first_lit = vm.realm.rx_meta.iter_get(base + 3)
+    let tagged = TaggedRegex {
+        code: code,
+        entry: entry,
+        groups: grp_cnt,
+        ignore_case: (fbits & 1) != 0,
+        multiline: (fbits & 2) != 0,
+        dot_all: (fbits & 4) != 0,
+        unicode: (fbits & 8) != 0,
+    }
+    if !need_captures && from == 0 && (compiled_idx as i64) < vm.realm.rx_dfa.len() {
+        let dfa = vm.realm.rx_dfa.iter_get(compiled_idx as i64)
+        if dfa.len() == 0 {
+            try_build_anchored_ascii_dfa(tagged, dfa)
+        }
+        if dfa.iter_get(0) == 1 {
+            let len = unsafe { kovar_str_byte_len(text) }
+            try vm.realm.consume_fuel(1 + (len >> 3))
+            let accept_end = dfa.iter_get(1)
+            let accept_any = dfa.iter_get(2)
+            let mut st: i32 = 0
+            let mut i: i64 = 0
+            let mut non_ascii = false
+            if accept_any == 0 {
+                while i < len {
+                    let b = unsafe { kovar_str_byte_at(text, i) }
+                    if b >= 128 {
+                        non_ascii = true
+                        break
+                    }
+                    st = dfa.iter_get(3 + ((st as i64) << 7) + b)
+                    if st < 0 {
+                        return Ok(None)
+                    }
+                    i += 1
+                }
+            } else {
+                while i < len {
+                    if (accept_any & ((1 as i32) << st)) != 0 {
+                        return Ok(Some(RegExpMatch { start: 0, end: i << 1, groups: groups }))
+                    }
+                    let b = unsafe { kovar_str_byte_at(text, i) }
+                    if b >= 128 {
+                        non_ascii = true
+                        break
+                    }
+                    st = dfa.iter_get(3 + ((st as i64) << 7) + b)
+                    if st < 0 {
+                        return Ok(None)
+                    }
+                    i += 1
+                }
+            }
+            if !non_ascii {
+                if ((accept_end | accept_any) & ((1 as i32) << st)) != 0 {
+                    return Ok(Some(RegExpMatch { start: 0, end: len << 1, groups: groups }))
+                }
+                return Ok(None)
+            }
+        }
+    }
+    return tagged_find_reusable(vm, tagged, first_lit, text, from, sticky, need_captures, groups)
 }
 
 pub fn exec_regexp_match_first(vm: RegisterVm, pattern: String, flags: String, text: String,
     from: i64, sticky: bool, groups: Vec[CaptureSpan]) -> Result[Option[RegExpMatch], ScriptError] {
-    // Capture spans contain offsets only. Their storage stays with the caller.
-    groups.reserve(RX_MAX_GROUP_DEPTH)
-    let scratch = ArenaMgr.create(48 * 1024 * 1024)
-    defer scratch.destroy()
-    let matched = with (mem: scratch) { find_prepared_regexp(vm, pattern, flags, text, from, sticky, groups) }
-    return match matched {
-        Ok(value) => Ok(value),
-        Err(err) => Err(ScriptError.runtime(err.kind, err.name, "" ++ err.message)),
-    }
+    let cidx = try get_or_compile_regexp_idx(vm, 0, 0, pattern, flags)
+    return exec_regexp_cached(vm, cidx, text, from, sticky, true, groups)
 }
 
 pub fn validate_regexp_flags(flags: String) -> Result[void, ScriptError] {

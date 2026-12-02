@@ -1,0 +1,592 @@
+//! Standalone TypeScript/JavaScript evaluator for Test262-style conformance runs.
+
+import std.collections.{Vec}
+import std.fmt.{StringWriter, fmt_i64}
+import std.fs.{FsErr, OsFs, path_basename, path_dirname, path_join}
+import std.internal.rt.{kovar_path_realpath, kovar_str_byte_at, kovar_str_byte_len}
+import std.os.{args}
+import std.text.{byte_slice, ends_with, parse_i64, replace_all, split_vec, starts_with}
+import x.script.{
+    HostCallCtx, SandboxLimits, ScriptErrKind, ScriptErrPhase, ScriptError, ScriptValue,
+}
+import build_cfg.{jit}
+import x.script.ts.{TsRuntime, compile_frozen_ts, is_jit_compiled_in}
+
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+
+const DEFAULT_FUEL: i64 = 2000000
+const DEFAULT_MAX_OBJECTS: i64 = 65536
+const DEFAULT_MAX_CALL_DEPTH: i64 = 256
+const DEFAULT_JIT_THRESHOLD: i64 = 8
+const MAX_SOURCE_BYTES: i64 = 67108864
+
+struct Audit {
+    bytes: i64,
+    handles: i64,
+}
+
+impl Audit {
+    fn read() -> Audit {
+        return Audit {
+            bytes: unsafe { kovar_rt_audit_live_bytes() },
+            handles: unsafe { kovar_rt_audit_live_handles() },
+        }
+    }
+
+    fn delta_message(self) -> String {
+        let after = Audit.read()
+        let bytes = after.bytes - self.bytes
+        let handles = after.handles - self.handles
+        if bytes == 0 && handles == 0 {
+            return ""
+        }
+        return "live_bytes_delta=" ++ i64_text(bytes) ++ ",live_handles_delta=" ++ i64_text(handles)
+    }
+}
+
+struct Options {
+    file: String,
+    harnesses: Vec[String],
+    fuel: i64,
+    max_objects: i64,
+    max_call_depth: i64,
+    enable_jit: bool,
+    jit_threshold: i64,
+    print_jit_status: bool,
+    is_module: bool,
+    strict_mode: bool,
+    print_composed: bool,
+    check_leaks: bool,
+    require_done: bool,
+}
+
+fn i64_text(value: i64) -> String {
+    return fmt_i64(value)
+}
+
+fn bool_text(value: bool) -> String {
+    return if value { "true" } else { "false" }
+}
+
+fn fs_error_name(error: FsErr) -> String {
+    return match error {
+        FsErr.NotFound => "NotFound",
+        FsErr.PermissionDenied => "PermissionDenied",
+        FsErr.InvalidPath => "InvalidPath",
+        FsErr.LimitExceeded => "LimitExceeded",
+        FsErr.ReadOnly => "ReadOnly",
+        FsErr.Other => "Other",
+    }
+}
+
+fn read_file(path: String) -> Result[String, String] {
+    let canonical = unsafe { kovar_path_realpath(path) }
+    if canonical == "" {
+        return Err("cannot resolve '" ++ path ++ "'")
+    }
+    let fs = OsFs.open(path_dirname(canonical)) catch |error| {
+        return Err("cannot open directory for '" ++ path ++ "': " ++ fs_error_name(error))
+    }
+    defer fs.destroy()
+    return match fs.read_to_string(path_basename(canonical), MAX_SOURCE_BYTES) {
+        Ok(source) => Ok(source),
+        Err(error) => Err("cannot read '" ++ path ++ "': " ++ fs_error_name(error)),
+    }
+}
+
+fn error_kind_name(kind: ScriptErrKind) -> String {
+    return match kind {
+        ScriptErrKind.SyntaxError => "SyntaxError",
+        ScriptErrKind.TypeError => "TypeError",
+        ScriptErrKind.ReferenceError => "ReferenceError",
+        ScriptErrKind.RangeError => "RangeError",
+        ScriptErrKind.FuelExhausted => "FuelExhausted",
+        ScriptErrKind.MemoryQuotaExceeded => "MemoryQuotaExceeded",
+        ScriptErrKind.ThrownValue => "ThrownValue",
+        ScriptErrKind.HostError => "HostError",
+    }
+}
+
+fn one_line(text: String) -> String {
+    let escaped = replace_all(text, "\r", "\\r")
+    return replace_all(escaped, "\n", "\\n")
+}
+
+fn print_error(name: String, kind: String, message: String) -> void {
+    eprintln("ERR:" ++ one_line(name) ++ ":" ++ kind ++ ":" ++ one_line(message))
+}
+
+fn phase_name(phase: ScriptErrPhase) -> String {
+    return match phase {
+        ScriptErrPhase.Parse => "parse",
+        ScriptErrPhase.Resolution => "resolution",
+        ScriptErrPhase.Runtime => "runtime",
+    }
+}
+
+fn print_script_error(error: ScriptError) -> void {
+    eprintln("PHASE:" ++ phase_name(error.eval_phase()))
+    print_error(error.name, error_kind_name(error.kind), error.message)
+}
+
+fn is_call_depth_error(error: ScriptError) -> bool {
+    return error.kind == ScriptErrKind.RangeError &&
+        error.message == "Maximum call stack size exceeded"
+}
+
+fn error_exit_code(error: ScriptError) -> i64 {
+    if error.kind == ScriptErrKind.FuelExhausted || error.kind == ScriptErrKind.MemoryQuotaExceeded {
+        return 3
+    }
+    if is_call_depth_error(error) {
+        return 3
+    }
+    return 1
+}
+
+fn precheck_source(file: String, source: String) -> i64 {
+    let frozen = compile_frozen_ts(file, source, 4 * 1024 * 1024) catch |error| {
+        print_script_error(error)
+        if error.kind == ScriptErrKind.SyntaxError { return 2 }
+        if error.kind == ScriptErrKind.FuelExhausted ||
+            error.kind == ScriptErrKind.MemoryQuotaExceeded { return 3 }
+        return 2
+    }
+    frozen.destroy()
+    return 0
+}
+
+fn usage() -> void {
+    println("usage: kovar-script-eval [--file] <path> [--harness <path>]... [--fuel <n>]")
+    println("       [--max-objects <n>] [--max-call-depth <n>] [--jit|--no-jit] [--jit-threshold <n>]")
+    println("       [--print-jit-status] [--module] [--strict] [--print-composed] [--check-leaks] [--async]")
+}
+
+fn parse_args(argv: Vec[String]) -> Result[Options, String] {
+    let harnesses = Vec[String].new()
+    errdefer harnesses.destroy()
+    let mut file = ""
+    let mut fuel = DEFAULT_FUEL
+    let mut max_objects = DEFAULT_MAX_OBJECTS
+    let mut max_call_depth = DEFAULT_MAX_CALL_DEPTH
+    let mut enable_jit = true
+    let mut jit_threshold = DEFAULT_JIT_THRESHOLD
+    let mut print_jit_status = false
+    let mut is_module = false
+    let mut strict_mode = false
+    let mut print_composed = false
+    let mut check_leaks = false
+    let mut require_done = false
+    let mut index = 1
+    while index < argv.len() {
+        let arg = argv.iter_get(index)
+        if arg == "--file" {
+            if index + 1 >= argv.len() || file != "" {
+                return Err("--file requires exactly one path")
+            }
+            file = argv.iter_get(index + 1)
+            index += 2
+        } else if arg == "--harness" {
+            if index + 1 >= argv.len() {
+                return Err("--harness requires a path")
+            }
+            harnesses.push(argv.iter_get(index + 1))
+            index += 2
+        } else if arg == "--fuel" {
+            if index + 1 >= argv.len() {
+                return Err("--fuel requires a positive integer")
+            }
+            fuel = parse_i64(argv.iter_get(index + 1)) orelse {
+                return Err("--fuel requires a positive integer")
+            }
+            if fuel <= 0 { return Err("--fuel requires a positive integer") }
+            index += 2
+        } else if arg == "--max-objects" {
+            if index + 1 >= argv.len() {
+                return Err("--max-objects requires a positive integer")
+            }
+            max_objects = parse_i64(argv.iter_get(index + 1)) orelse {
+                return Err("--max-objects requires a positive integer")
+            }
+            if max_objects <= 0 { return Err("--max-objects requires a positive integer") }
+            index += 2
+        } else if arg == "--max-call-depth" {
+            if index + 1 >= argv.len() {
+                return Err("--max-call-depth requires a positive integer")
+            }
+            max_call_depth = parse_i64(argv.iter_get(index + 1)) orelse {
+                return Err("--max-call-depth requires a positive integer")
+            }
+            if max_call_depth <= 0 { return Err("--max-call-depth requires a positive integer") }
+            index += 2
+        } else if arg == "--jit" {
+            enable_jit = true
+            index += 1
+        } else if arg == "--no-jit" {
+            enable_jit = false
+            index += 1
+        } else if arg == "--jit-threshold" {
+            if index + 1 >= argv.len() {
+                return Err("--jit-threshold requires a positive integer")
+            }
+            jit_threshold = parse_i64(argv.iter_get(index + 1)) orelse {
+                return Err("--jit-threshold requires a positive integer")
+            }
+            if jit_threshold <= 0 { return Err("--jit-threshold requires a positive integer") }
+            index += 2
+        } else if arg == "--print-jit-status" {
+            print_jit_status = true
+            index += 1
+        } else if arg == "--module" {
+            is_module = true
+            index += 1
+        } else if arg == "--strict" {
+            strict_mode = true
+            index += 1
+        } else if arg == "--print-composed" {
+            print_composed = true
+            index += 1
+        } else if arg == "--check-leaks" {
+            check_leaks = true
+            index += 1
+        } else if arg == "--async" {
+            require_done = true
+            index += 1
+        } else if arg == "--help" || arg == "-h" {
+            usage()
+            return Err("")
+        } else if starts_with(arg, "--") {
+            return Err("unknown option '" ++ arg ++ "'")
+        } else if file == "" {
+            file = arg
+            index += 1
+        } else {
+            return Err("unexpected argument '" ++ arg ++ "'")
+        }
+    }
+    if file == "" && !print_jit_status {
+        return Err("missing input file")
+    }
+    return Ok(Options {
+        file: file,
+        harnesses: harnesses,
+        fuel: fuel,
+        max_objects: max_objects,
+        max_call_depth: max_call_depth,
+        enable_jit: enable_jit,
+        jit_threshold: jit_threshold,
+        print_jit_status: print_jit_status,
+        is_module: is_module,
+        strict_mode: strict_mode,
+        print_composed: print_composed,
+        check_leaks: check_leaks,
+        require_done: require_done,
+    })
+}
+
+fn host_done(ctx: HostCallCtx, callback_args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    ctx.realm.set_global("__kovarDoneCalled", ScriptValue.from_bool(true), false)
+    if callback_args.len() > 0 {
+        let reason = callback_args.iter_get(0)
+        if !reason.is_undefined() {
+            ctx.realm.set_global("__kovarAsyncError", reason, false)
+        }
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn append_source(mut writer: StringWriter, source: String) -> void {
+    writer.write_str(source) catch |_| {}
+    writer.write_str("\n") catch |_| {}
+}
+
+fn string_list_has(items: Vec[String], needle: String) -> bool {
+    let mut index = 0
+    while index < items.len() {
+        if items.iter_get(index) == needle {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn normalize_path(path: String) -> String {
+    let absolute = starts_with(path, "/")
+    let segments = split_vec(path, "/")
+    defer segments.destroy()
+    let parts = Vec[String].new()
+    defer parts.destroy()
+    let mut index = 0
+    while index < segments.len() {
+        let part = segments.iter_get(index)
+        if part != "" && part != "." {
+            if part == ".." {
+                if parts.len() > 0 && parts.iter_get(parts.len() - 1) != ".." {
+                    let _ = parts.pop()
+                } else if !absolute {
+                    parts.push(part)
+                }
+            } else {
+                parts.push(part)
+            }
+        }
+        index += 1
+    }
+    let mut writer = StringWriter.create()
+    defer writer.close()
+    index = 0
+    while index < parts.len() {
+        if absolute || index > 0 {
+            writer.write_str("/") catch |_| {}
+        }
+        writer.write_str(parts.iter_get(index)) catch |_| {}
+        index += 1
+    }
+    if absolute && parts.len() == 0 {
+        return "/"
+    }
+    return writer.finish()
+}
+
+fn relative_import_specifiers(source: String) -> Vec[String] {
+    let result = Vec[String].new()
+    let size = unsafe { kovar_str_byte_len(source) }
+    let mut index = 0
+    while index < size {
+        let byte = unsafe { kovar_str_byte_at(source, index) }
+        if byte == 47 && index + 1 < size &&
+           unsafe { kovar_str_byte_at(source, index + 1) } == 47 {
+            index += 2
+            while index < size && unsafe { kovar_str_byte_at(source, index) } != 10 {
+                index += 1
+            }
+            continue
+        }
+        if byte == 47 && index + 1 < size &&
+           unsafe { kovar_str_byte_at(source, index + 1) } == 42 {
+            index += 2
+            while index + 1 < size {
+                if unsafe { kovar_str_byte_at(source, index) } == 42 &&
+                   unsafe { kovar_str_byte_at(source, index + 1) } == 47 {
+                    index += 2
+                    break
+                }
+                index += 1
+            }
+            continue
+        }
+        if byte != 39 && byte != 34 {
+            index += 1
+            continue
+        }
+        let start = index + 1
+        let mut end = start
+        while end < size {
+            let current = unsafe { kovar_str_byte_at(source, end) }
+            if current == 92 {
+                end += 2
+            } else if current == byte {
+                break
+            } else {
+                end += 1
+            }
+        }
+        if end >= size {
+            break
+        }
+        if end > start {
+            let specifier = byte_slice(source, start, end)
+            if (starts_with(specifier, "./") || starts_with(specifier, "../")) &&
+                !string_list_has(result, specifier) {
+                result.push(specifier)
+            }
+        }
+        index = end + 1
+    }
+    return result
+}
+
+fn preload_imports(rt: TsRuntime, parent_path: String, source: String,
+                   loaded: Vec[String], depth: i64) -> void {
+    if depth > 16 {
+        return
+    }
+    let specifiers = relative_import_specifiers(source)
+    defer specifiers.destroy()
+    let mut index = 0
+    while index < specifiers.len() {
+        let specifier = specifiers.iter_get(index)
+        let resolved = normalize_path(path_join(path_dirname(parent_path), specifier))
+        if !string_list_has(loaded, resolved) {
+            let module_source = match read_file(resolved) {
+                Ok(value) => value,
+                Err(_) => {
+                    index += 1
+                    continue
+                },
+            }
+            loaded.push(resolved)
+            rt.add_module(resolved, module_source)
+            if !ends_with(resolved, ".json") {
+                preload_imports(rt, resolved, module_source, loaded, depth + 1)
+            }
+        }
+        index += 1
+    }
+}
+
+fn compose_source(harnesses: Vec[String], body: String, strict_mode: bool) -> Result[String, String] {
+    let mut writer = StringWriter.create()
+    defer writer.close()
+    if strict_mode {
+        writer.write_str("\"use strict\";\n") catch |_| {}
+    }
+    let mut index = 0
+    while index < harnesses.len() {
+        let harness_path = harnesses.iter_get(index)
+        let harness = try read_file(harness_path)
+        append_source(writer, harness)
+        index += 1
+    }
+    append_source(writer, body)
+    return Ok(writer.finish())
+}
+
+fn emit_jit_status(rt: TsRuntime) -> void {
+    println("jit_compiled_in=" ++ bool_text((is_jit_compiled_in() && jit())) ++
+        " jit_enabled=" ++ bool_text(rt.is_jit_enabled()) ++
+        " jit_threshold=" ++ i64_text(rt.jit_threshold()) ++
+        " jit_compiles=" ++ i64_text(rt.jit_compile_count()) ++
+        " jit_execs=" ++ i64_text(rt.jit_exec_count()))
+}
+
+fn run_eval(options: Options, source: String) -> i64 {
+    let baseline: Option[Audit] = if options.check_leaks { Some(Audit.read()) } else { None }
+    let limits = SandboxLimits {
+        fuel: options.fuel,
+        max_call_depth: options.max_call_depth,
+        max_objects: options.max_objects,
+        enable_jit: options.enable_jit && jit(),
+        jit_threshold: options.jit_threshold,
+        compile_jit: jit(),
+    }
+    let rt_res = if jit() {
+        TsRuntime.with_limits(limits, 16 * 1024 * 1024)
+    } else {
+        TsRuntime.with_limits_stripped(limits, 16 * 1024 * 1024)
+    }
+    let rt = rt_res catch |error| {
+        print_script_error(error)
+        return if error.kind == ScriptErrKind.MemoryQuotaExceeded ||
+            error.kind == ScriptErrKind.FuelExhausted { 3 } else { 4 }
+    }
+    if options.file == "" && options.print_jit_status {
+        emit_jit_status(rt)
+        rt.destroy()
+        return 0
+    }
+    let registered = rt.register_fn("$DONE", host_done)
+    let register_error: Option[ScriptError] = match registered {
+        Ok(_) => None,
+        Err(error) => Some(error),
+    }
+    if register_error != None {
+        let error = register_error orelse ScriptError.runtime(ScriptErrKind.HostError, "HostError", "host registration failed")
+        print_script_error(error)
+        rt.destroy()
+        return 4
+    }
+    rt.realm.set_global("__kovarDoneCalled", ScriptValue.from_bool(false), false)
+    rt.realm.set_global("__kovarAsyncError", ScriptValue.null(), false)
+    let module_name = normalize_path(options.file)
+    if options.is_module {
+        let loaded = Vec[String].new()
+        defer loaded.destroy()
+        preload_imports(rt, module_name, source, loaded, 0)
+    }
+    let evaluation = rt.eval_named(module_name, source)
+    match evaluation {
+        Ok(_) => {
+            let done_error = rt.realm.get_global_by_name("__kovarAsyncError")
+            if !done_error.is_null() && !done_error.is_undefined() {
+                let error = rt.vm.error_from_js_val(done_error)
+                print_script_error(error)
+                rt.destroy()
+                return 1
+            }
+            if options.require_done {
+                let done = rt.realm.get_global_by_name("__kovarDoneCalled")
+                if !done.is_bool() || done.payload == 0 {
+                    print_error("AsyncTestIncomplete", "HostError", "$DONE was not called")
+                    rt.destroy()
+                    return 1
+                }
+            }
+        },
+        Err(error) => {
+            print_script_error(error)
+            let code = error_exit_code(error)
+            if options.print_jit_status {
+                emit_jit_status(rt)
+            }
+            rt.destroy()
+            return code
+        },
+    }
+    if options.print_jit_status {
+        emit_jit_status(rt)
+    }
+    rt.destroy()
+    if let Some(before) = baseline {
+        let delta = before.delta_message()
+        if delta != "" {
+            print_error("LeakDetected", "HostError", delta)
+            return 3
+        }
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    let argv = args()
+    defer argv.destroy()
+    let parsed = parse_args(argv)
+    let options = match parsed {
+        Ok(value) => value,
+        Err(message) => {
+            if message != "" {
+                print_error("CLIError", "HostError", message)
+                usage()
+                return 4
+            }
+            return 0
+        },
+    }
+    defer options.harnesses.destroy()
+    if options.file == "" && options.print_jit_status {
+        return run_eval(options, "")
+    }
+    let source = read_file(options.file) catch |message| {
+        print_error("IOError", "HostError", message)
+        return 4
+    }
+    let composed = compose_source(options.harnesses, source, options.strict_mode)
+    let program = match composed {
+        Ok(value) => value,
+        Err(message) => {
+            print_error("IOError", "HostError", message)
+            return 4
+        },
+    }
+    if options.print_composed {
+        println(program)
+        return 0
+    }
+    let parse_status = precheck_source(options.file, program)
+    if parse_status != 0 {
+        return parse_status
+    }
+    return run_eval(options, program)
+}

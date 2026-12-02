@@ -266,9 +266,13 @@ function detectCommand(name, versionArgs = ["--version"]) {
     if (result.error.code === "ENOENT") return null;
     return { path: name, version: "version unavailable" };
   }
+  const firstLine = (result.stdout || result.stderr || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
   return {
     path: name,
-    version: (result.stdout || result.stderr || "").trim() || "version unavailable",
+    version: firstLine || "version unavailable",
   };
 }
 
@@ -445,6 +449,7 @@ function runQuickJs(qjs) {
   }
   return {
     engine: "quickjs",
+    status: "ok",
     runtime: { name: "quickjs", version: qjs.version },
     benchmarks,
   };

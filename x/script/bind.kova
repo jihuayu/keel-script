@@ -1,0 +1,2150 @@
+//! Polyglot once-bound native host FFI, brand-checked EXOTIC_HOST_OBJECT classes,
+//! zero-copy scoped byte views, dual-mode adaptive async fiber bridge, and .d.ts emission.
+
+package x.script
+
+import atom
+import diagnostic
+import heap
+import host
+import jit
+import opcode
+import shape
+import value
+import vm
+import std.collections.{HashMap, Vec}
+import std.fmt.{fmt_i64}
+import std.internal.rt.{kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_str_byte_len}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
+import std.text.{ends_with, starts_with}
+
+pub const MAX_SAFE_JS_INT: i64 = 9007199254740991
+pub const MIN_SAFE_JS_INT: i64 = -9007199254740991
+
+// ============================================================================
+// 1. Cross-Language Value Marshaling Traits (FromScript / IntoScript)
+// ============================================================================
+
+pub trait FromScript {
+    pub fn from_script(vm: RegisterVm, val: ScriptValue) -> Result[Self, ScriptError]
+    pub fn ts_input_type() -> String
+}
+
+pub trait IntoScript {
+    pub fn into_script(vm: RegisterVm, val: Self) -> Result[ScriptValue, ScriptError]
+    pub fn ts_return_type() -> String
+}
+
+pub struct HostUnit {}
+
+impl FromScript for HostUnit {
+    pub fn from_script(_vm: RegisterVm, _val: ScriptValue) -> Result[HostUnit, ScriptError] {
+        return Ok(HostUnit {})
+    }
+    pub fn ts_input_type() -> String { return "void" }
+}
+
+impl IntoScript for HostUnit {
+    pub fn into_script(_vm: RegisterVm, _val: HostUnit) -> Result[ScriptValue, ScriptError] {
+        return Ok(ScriptValue.undefined())
+    }
+    pub fn ts_return_type() -> String { return "void" }
+}
+
+impl FromScript for bool {
+    pub fn from_script(_vm: RegisterVm, val: ScriptValue) -> Result[bool, ScriptError] {
+        if !val.is_bool() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected boolean argument"))
+        }
+        return Ok(val.payload != 0)
+    }
+    pub fn ts_input_type() -> String { return "boolean" }
+}
+
+impl IntoScript for bool {
+    pub fn into_script(_vm: RegisterVm, val: bool) -> Result[ScriptValue, ScriptError] {
+        return Ok(ScriptValue.from_bool(val))
+    }
+    pub fn ts_return_type() -> String { return "boolean" }
+}
+
+impl FromScript for i64 {
+    pub fn from_script(_vm: RegisterVm, val: ScriptValue) -> Result[i64, ScriptError] {
+        if val.is_int() {
+            return Ok(val.payload)
+        }
+        if val.is_bigint() {
+            return Ok(val.payload)
+        }
+        if val.is_float() {
+            let d = val.as_f64()
+            let diff = d - d
+            if d != d || diff != 0.0 || d < -9007199254740991.0 || d > 9007199254740991.0 {
+                return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "number exceeds safe integer range"))
+            }
+            let iv = d as i64
+            if (iv as f64) != d {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected exact integer argument"))
+            }
+            return Ok(iv)
+        }
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected integer argument"))
+    }
+    pub fn ts_input_type() -> String { return "number" }
+}
+
+impl IntoScript for i64 {
+    pub fn into_script(_vm: RegisterVm, val: i64) -> Result[ScriptValue, ScriptError] {
+        if val < MIN_SAFE_JS_INT || val > MAX_SAFE_JS_INT {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "i64 value exceeds IEEE-754 safe integer range"))
+        }
+        if val >= -2147483648 && val <= 2147483647 {
+            return Ok(ScriptValue.from_i64(val))
+        }
+        return Ok(ScriptValue.from_f64(val as f64))
+    }
+    pub fn ts_return_type() -> String { return "number" }
+}
+
+impl FromScript for i32 {
+    pub fn from_script(vm: RegisterVm, val: ScriptValue) -> Result[i32, ScriptError] {
+        let v = try i64::from_script(vm, val)
+        if v < -2147483648 || v > 2147483647 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "integer out of i32 range"))
+        }
+        return Ok(v as i32)
+    }
+    pub fn ts_input_type() -> String { return "number" }
+}
+
+impl IntoScript for i32 {
+    pub fn into_script(_vm: RegisterVm, val: i32) -> Result[ScriptValue, ScriptError] {
+        return Ok(ScriptValue.from_i64(val as i64))
+    }
+    pub fn ts_return_type() -> String { return "number" }
+}
+
+impl FromScript for u32 {
+    pub fn from_script(vm: RegisterVm, val: ScriptValue) -> Result[u32, ScriptError] {
+        let v = try i64::from_script(vm, val)
+        if v < 0 || v > 4294967295 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "integer out of u32 range"))
+        }
+        return Ok(v as u32)
+    }
+    pub fn ts_input_type() -> String { return "number" }
+}
+
+impl IntoScript for u32 {
+    pub fn into_script(_vm: RegisterVm, val: u32) -> Result[ScriptValue, ScriptError] {
+        let iv = val as i64
+        if iv <= 2147483647 {
+            return Ok(ScriptValue.from_i64(iv))
+        }
+        return Ok(ScriptValue.from_f64(iv as f64))
+    }
+    pub fn ts_return_type() -> String { return "number" }
+}
+
+impl FromScript for f64 {
+    pub fn from_script(_vm: RegisterVm, val: ScriptValue) -> Result[f64, ScriptError] {
+        if !val.is_number() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected number argument"))
+        }
+        return Ok(val.as_f64())
+    }
+    pub fn ts_input_type() -> String { return "number" }
+}
+
+impl IntoScript for f64 {
+    pub fn into_script(_vm: RegisterVm, val: f64) -> Result[ScriptValue, ScriptError] {
+        return Ok(ScriptValue.from_f64(val))
+    }
+    pub fn ts_return_type() -> String { return "number" }
+}
+
+impl FromScript for String {
+    pub fn from_script(vm: RegisterVm, val: ScriptValue) -> Result[String, ScriptError] {
+        if !val.is_string() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected string argument"))
+        }
+        return Ok("" ++ vm.realm.resolve_str(val))
+    }
+    pub fn ts_input_type() -> String { return "string" }
+}
+
+impl IntoScript for String {
+    pub fn into_script(vm: RegisterVm, val: String) -> Result[ScriptValue, ScriptError] {
+        let n = unsafe { kovar_str_byte_len(val) }
+        try vm.realm.reserve_arena_bytes(n)
+        return Ok(vm.realm.alloc_str("" ++ val))
+    }
+    pub fn ts_return_type() -> String { return "string" }
+}
+
+impl FromScript for ScriptValue {
+    pub fn from_script(_vm: RegisterVm, val: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return Ok(val)
+    }
+    pub fn ts_input_type() -> String { return "unknown" }
+}
+
+impl IntoScript for ScriptValue {
+    pub fn into_script(_vm: RegisterVm, val: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return Ok(val)
+    }
+    pub fn ts_return_type() -> String { return "unknown" }
+}
+
+impl[T: FromScript] FromScript for Option[T] {
+    pub fn from_script(vm: RegisterVm, val: ScriptValue) -> Result[Option[T], ScriptError] {
+        if val.is_nullish() {
+            return Ok(None)
+        }
+        return Ok(Some(try T::from_script(vm, val)))
+    }
+    pub fn ts_input_type() -> String {
+        return T::ts_input_type() ++ " | undefined"
+    }
+}
+
+impl[T: IntoScript] IntoScript for Option[T] {
+    pub fn into_script(vm: RegisterVm, val: Option[T]) -> Result[ScriptValue, ScriptError] {
+        return match val {
+            Some(inner) => T::into_script(vm, inner),
+            None => Ok(ScriptValue.null()),
+        }
+    }
+    pub fn ts_return_type() -> String {
+        return T::ts_return_type() ++ " | null"
+    }
+}
+
+impl[T: FromScript] FromScript for Vec[T] {
+    pub fn from_script(vm: RegisterVm, val: ScriptValue) -> Result[Vec[T], ScriptError] {
+        if !val.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected array argument"))
+        }
+        let obj = vm.realm.get_object(val.obj_id()) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid array handle"))
+        }
+        if obj.exotic_kind != EXOTIC_ARRAY {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected array argument"))
+        }
+        let n = obj.elements.len()
+        let out = Vec[T].with_capacity(n)
+        errdefer out.destroy()
+        let mut i = 0
+        while i < n {
+            let elem = obj.elements.iter_get(i)
+            let actual = if elem.is_uninitialized() { ScriptValue.undefined() } else { elem }
+            out.push(try T::from_script(vm, actual))
+            i += 1
+        }
+        return Ok(out)
+    }
+    pub fn ts_input_type() -> String {
+        return "Array<" ++ T::ts_input_type() ++ ">"
+    }
+}
+
+impl[T: IntoScript] IntoScript for Vec[T] {
+    pub fn into_script(vm: RegisterVm, val: Vec[T]) -> Result[ScriptValue, ScriptError] {
+        defer val.destroy()
+        let n = val.len()
+        let arr_id = try vm.realm.alloc_array(n)
+        let roots = vm.realm.pinned_roots
+        roots.push(ScriptValue.from_object(arr_id))
+        defer { let _ = roots.pop() }
+        let mut i = 0
+        while i < n {
+            let sv = try T::into_script(vm, val.iter_get(i))
+            let mut aobj = vm.realm.objects.iter_get(arr_id as i64)
+            aobj.elements.push(sv)
+            vm.realm.update_object(arr_id, aobj)
+            i += 1
+        }
+        return Ok(ScriptValue.from_object(arr_id))
+    }
+    pub fn ts_return_type() -> String {
+        return "Array<" ++ T::ts_return_type() ++ ">"
+    }
+}
+
+// ============================================================================
+// 2. Binary Buffers & Zero-Copy Scoped Views (HostBytes & HostBytesView)
+// ============================================================================
+
+pub struct HostBytes {
+    pub data: Vec[u8],
+}
+
+impl HostBytes {
+    pub fn from_vec(bytes: Vec[u8]) -> HostBytes {
+        return HostBytes { data: bytes }
+    }
+
+    pub fn destroy(self) -> void {
+        let d = self.data
+        d.destroy()
+    }
+}
+
+// Zero-copy read-only view into an in-Realm ArrayBuffer or Uint8Array.
+pub struct HostBytesView {
+    pub buf_idx: u32,
+    pub byte_offset: i64,
+    pub byte_len: i64,
+}
+
+impl HostBytesView {
+    pub fn len(self) -> i64 {
+        return self.byte_len
+    }
+
+    pub fn read_u8(self, realm: Realm, offset: i64) -> Result[u8, ScriptError] {
+        if offset < 0 || offset >= self.byte_len {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "byte view offset out of bounds"))
+        }
+        let ab = realm.buffers.iter_get(self.buf_idx as i64)
+        if ab.detached {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "cannot read from detached ArrayBuffer"))
+        }
+        let abs_off = self.byte_offset + offset
+        if abs_off < 0 || abs_off >= ab.byte_len() {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "byte view exceeds underlying buffer"))
+        }
+        return Ok(ab.read_u8(abs_off))
+    }
+
+    pub fn to_vec(self, realm: Realm) -> Result[Vec[u8], ScriptError] {
+        let ab = realm.buffers.iter_get(self.buf_idx as i64)
+        if ab.detached {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "cannot copy detached ArrayBuffer"))
+        }
+        let total = ab.byte_len()
+        if self.byte_offset < 0 || self.byte_offset + self.byte_len > total {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "TypedArray view out of bounds"))
+        }
+        let out = Vec[u8].with_capacity(self.byte_len)
+        let mut i = 0
+        while i < self.byte_len {
+            out.push(ab.read_u8(self.byte_offset + i))
+            i += 1
+        }
+        return Ok(out)
+    }
+}
+
+impl FromScript for HostBytesView {
+    pub fn from_script(vm: RegisterVm, val: ScriptValue) -> Result[HostBytesView, ScriptError] {
+        if !val.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected Uint8Array or ArrayBuffer"))
+        }
+        let obj = vm.realm.get_object(val.obj_id()) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid buffer object handle"))
+        }
+        if obj.exotic_kind == EXOTIC_ARRAY_BUFFER {
+            let ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
+            if ab.detached {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "ArrayBuffer has been detached"))
+            }
+            return Ok(HostBytesView {
+                buf_idx: obj.exotic_idx,
+                byte_offset: 0,
+                byte_len: ab.byte_len(),
+            })
+        }
+        if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
+            let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
+            if tv.kind != TYPED_UINT8 {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected Uint8Array view"))
+            }
+            let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
+            let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+            if ab.detached {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Uint8Array underlying buffer is detached"))
+            }
+            let total = ab.byte_len()
+            let len = if tv.auto_len {
+                if tv.byte_offset <= total { total - tv.byte_offset } else { 0 }
+            } else {
+                tv.elem_len
+            }
+            if tv.byte_offset < 0 || tv.byte_offset + len > total {
+                return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Uint8Array view is out of bounds"))
+            }
+            return Ok(HostBytesView {
+                buf_idx: bobj.exotic_idx,
+                byte_offset: tv.byte_offset,
+                byte_len: len,
+            })
+        }
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected Uint8Array or ArrayBuffer"))
+    }
+    pub fn ts_input_type() -> String { return "Uint8Array" }
+}
+
+impl FromScript for HostBytes {
+    pub fn from_script(vm: RegisterVm, val: ScriptValue) -> Result[HostBytes, ScriptError] {
+        let view = try HostBytesView::from_script(vm, val)
+        let copied = try view.to_vec(vm.realm)
+        return Ok(HostBytes { data: copied })
+    }
+    pub fn ts_input_type() -> String { return "Uint8Array" }
+}
+
+impl IntoScript for HostBytes {
+    pub fn into_script(vm: RegisterVm, val: HostBytes) -> Result[ScriptValue, ScriptError] {
+        let bytes = val.data
+        let n = bytes.len()
+        if let Err(err) = vm.realm.reserve_arena_bytes(n) {
+            bytes.destroy()
+            return Err(err)
+        }
+        let bidx = vm.realm.buffers.len() as u32
+        let buf_oid = match vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx) {
+            Ok(id) => id,
+            Err(err) => {
+                bytes.destroy()
+                return Err(err)
+            },
+        }
+        vm.realm.buffers.push(ArrayBufferCell {
+            bytes: bytes,
+            max_byte_len: n,
+            resizable: false,
+            detached: false,
+        })
+        let roots = vm.realm.pinned_roots
+        roots.push(ScriptValue.from_object(buf_oid))
+        defer { let _ = roots.pop() }
+        let vidx = vm.realm.views.len() as u32
+        let view_oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_UINT8ARRAY), EXOTIC_TYPED_ARRAY, vidx)
+        vm.realm.views.push(TypedViewCell {
+            kind: TYPED_UINT8,
+            buffer_obj: buf_oid,
+            byte_offset: 0,
+            elem_len: n,
+            auto_len: false,
+        })
+        return Ok(ScriptValue.from_object(view_oid))
+    }
+    pub fn ts_return_type() -> String { return "Uint8Array" }
+}
+
+// Invoke `callee` with a temporary zero-copy Uint8Array view over `[ptr .. ptr + byte_len)`.
+// Unconditionally detaches the backing ArrayBuffer before returning so stashed script references
+// can never read or mutate host memory after the call frame exits.
+pub fn call_with_scoped_bytes(
+    vm: RegisterVm,
+    ptr: i64,
+    byte_len: i64,
+    immutable: bool,
+    callee: ScriptValue,
+    this_val: ScriptValue
+) -> Result[ScriptValue, ScriptError] {
+    let buf_oid = try vm.realm.alloc_borrowed_buffer(ptr, byte_len, immutable)
+    defer vm.realm.detach_array_buffer(buf_oid)
+    let roots = vm.realm.pinned_roots
+    let root_base = roots.len()
+    roots.push(ScriptValue.from_object(buf_oid))
+    defer {
+        while roots.len() > root_base {
+            let _ = roots.pop()
+        }
+    }
+    let vidx = vm.realm.views.len() as u32
+    let view_oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(CNT_PROTO_UINT8ARRAY), EXOTIC_TYPED_ARRAY, vidx)
+    let len = if byte_len > 0 { byte_len } else { 0 }
+    vm.realm.views.push(TypedViewCell {
+        kind: TYPED_UINT8,
+        buffer_obj: buf_oid,
+        byte_offset: 0,
+        elem_len: len,
+        auto_len: false,
+    })
+    let view_val = ScriptValue.from_object(view_oid)
+    roots.push(view_val)
+    let args = Vec[ScriptValue].with_capacity(1)
+    defer args.destroy()
+    args.push(view_val)
+    return vm.call_value(callee, this_val, args)
+}
+
+pub fn call_with_scoped_vec(
+    vm: RegisterVm,
+    bytes: Vec[u8],
+    immutable: bool,
+    callee: ScriptValue,
+    this_val: ScriptValue
+) -> Result[ScriptValue, ScriptError] {
+    let raw_ptr = vec_raw_data_ptr[u8](bytes, vm.realm.bit_scratch)
+    return call_with_scoped_bytes(vm, raw_ptr, bytes.len(), immutable, callee, this_val)
+}
+
+// ============================================================================
+// 3. Structured Object Marshaling & Comptime .d.ts Reflection
+// ============================================================================
+
+pub struct HostObjReader {
+    pub vm: RegisterVm,
+    pub obj_val: ScriptValue,
+}
+
+impl HostObjReader {
+    pub fn open(vm: RegisterVm, val: ScriptValue) -> Result[HostObjReader, ScriptError] {
+        if !val.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected object argument"))
+        }
+        return Ok(HostObjReader { vm: vm, obj_val: val })
+    }
+
+    pub fn field[T: FromScript](self, name: String) -> Result[T, ScriptError] {
+        let key = self.vm.realm.atoms.intern(name)
+        let raw = try self.vm.get_prop_fast_or_slow(self.obj_val, key, -1)
+        return T::from_script(self.vm, raw)
+    }
+}
+
+pub struct HostObjBuilder {
+    pub vm: RegisterVm,
+    pub obj_id: u32,
+}
+
+impl HostObjBuilder {
+    pub fn create(vm: RegisterVm) -> Result[HostObjBuilder, ScriptError] {
+        let oid = try vm.realm.alloc_ordinary()
+        return Ok(HostObjBuilder { vm: vm, obj_id: oid })
+    }
+
+    pub fn set_field[T: IntoScript](self, name: String, val: T) -> Result[void, ScriptError] {
+        let roots = self.vm.realm.pinned_roots
+        roots.push(ScriptValue.from_object(self.obj_id))
+        defer { let _ = roots.pop() }
+        let sv = try T::into_script(self.vm, val)
+        let key = self.vm.realm.atoms.intern(name)
+        return self.vm.realm.define_own_prop(self.obj_id, key, sv, PROP_DEFAULT)
+    }
+
+    pub fn finish(self) -> ScriptValue {
+        return ScriptValue.from_object(self.obj_id)
+    }
+}
+
+comptime fn is_kovar_option_type(ktype: String) -> bool {
+    return ktype == "opt:str" || ktype == "opt:String" || ktype == "opt:i64" || ktype == "opt:i32" ||
+           ktype == "opt:u32" || ktype == "opt:f64" || ktype == "opt:bool" ||
+           ktype == "opt:HostBytes" || ktype == "opt:ScriptValue" ||
+           ktype == "Option[String]" || ktype == "Option[i64]" || ktype == "Option[i32]" ||
+           ktype == "Option[u32]" || ktype == "Option[f64]" || ktype == "Option[bool]" ||
+           ktype == "Option[HostBytes]" || ktype == "Option[ScriptValue]"
+}
+
+comptime fn map_kovar_type_to_dts(ktype: String) -> String {
+    if ktype == "bool" || ktype == "opt:bool" || ktype == "Option[bool]" { return "boolean" }
+    if ktype == "i64" || ktype == "i32" || ktype == "u32" || ktype == "i16" || ktype == "u16" ||
+       ktype == "u8" || ktype == "f64" || ktype == "f32" || ktype == "usize" ||
+       ktype == "opt:i64" || ktype == "opt:i32" || ktype == "opt:u32" || ktype == "opt:f64" ||
+       ktype == "Option[i64]" || ktype == "Option[i32]" || ktype == "Option[u32]" || ktype == "Option[f64]" {
+        return "number"
+    }
+    if ktype == "str" || ktype == "String" || ktype == "opt:str" || ktype == "opt:String" || ktype == "Option[String]" {
+        return "string"
+    }
+    if ktype == "HostBytes" || ktype == "HostBytesView" || ktype == "opt:HostBytes" || ktype == "Option[HostBytes]" {
+        return "Uint8Array"
+    }
+    if ktype == "ScriptValue" || ktype == "opt:ScriptValue" || ktype == "Option[ScriptValue]" {
+        return "unknown"
+    }
+    if ktype == "Vec[i64]" || ktype == "Vec[i32]" || ktype == "Vec[u32]" || ktype == "Vec[f64]" ||
+       ktype == "std.collections.Vec[i64]" || ktype == "std.collections.Vec[f64]" {
+        return "Array<number>"
+    }
+    if ktype == "Vec[str]" || ktype == "Vec[String]" || ktype == "std.collections.Vec[str]" || ktype == "std.collections.Vec[String]" {
+        return "Array<string>"
+    }
+    if ktype == "Vec[bool]" || ktype == "std.collections.Vec[bool]" {
+        return "Array<boolean>"
+    }
+    return ktype
+}
+
+pub comptime fn emit_struct_dts[T]() -> String {
+    let tname = std.meta.type_name[T]()
+    let mut out = "export interface " ++ tname ++ " {\n"
+    for _i, f in std.meta.fields[comptime T]() {
+        if f.is_pub {
+            let opt_mark = if is_kovar_option_type(f.type_name) { "?" } else { "" }
+            out = out ++ "  " ++ f.name ++ opt_mark ++ ": " ++ map_kovar_type_to_dts(f.type_name) ++ ";\n"
+        }
+    }
+    out = out ++ "}\n"
+    return out
+}
+
+// ============================================================================
+// 4. Cross-Fiber Async Wire Marshaling (IntoAsyncWire / FromAsyncWire)
+// ============================================================================
+
+fn empty_packet(kind: u8) -> HostAsyncPacket {
+    return HostAsyncPacket {
+        op_id: 0,
+        wire_kind: kind,
+        err_kind_code: 0,
+        int_val: 0,
+        float_bits: 0,
+        data_ptr: 0,
+        data_len: 0,
+        err_name_ptr: 0,
+        err_name_len: 0,
+    }
+}
+
+pub fn make_async_err_packet(err: ScriptError) -> HostAsyncPacket {
+    let mut code: u8 = 0
+    match err.kind {
+        ScriptErrKind.TypeError => { code = 1 },
+        ScriptErrKind.RangeError => { code = 2 },
+        _ => { code = 0 },
+    }
+    let msg_raw = raw_copy_str(err.message)
+    let name_raw = raw_copy_str(if err.name == "" { "HostError" } else { err.name })
+    return HostAsyncPacket {
+        op_id: 0,
+        wire_kind: HOST_WIRE_ERR,
+        err_kind_code: code,
+        int_val: 0,
+        float_bits: 0,
+        data_ptr: msg_raw.ptr,
+        data_len: msg_raw.len,
+        err_name_ptr: name_raw.ptr,
+        err_name_len: name_raw.len,
+    }
+}
+
+fn read_packet_string_non_consuming(pkt: HostAsyncPacket) -> String {
+    if pkt.data_ptr == 0 || pkt.data_len <= 0 {
+        return ""
+    }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
+    let mut i = 0
+    while i < pkt.data_len {
+        let b = unsafe { ptr_load[u8](pkt.data_ptr, i) } as i64
+        unsafe { kovar_buf_push_byte(buf, b) }
+        i += 1
+    }
+    return unsafe { kovar_buf_as_str(buf) } ++ ""
+}
+
+pub trait IntoAsyncWire {
+    pub fn into_async_wire(val: Self) -> HostAsyncPacket
+    pub fn ts_async_type() -> String
+}
+
+pub trait FromAsyncWire {
+    pub fn from_async_wire(pkt: HostAsyncPacket) -> Self
+}
+
+impl IntoAsyncWire for HostUnit {
+    pub fn into_async_wire(_val: HostUnit) -> HostAsyncPacket {
+        return empty_packet(HOST_WIRE_UNDEF)
+    }
+    pub fn ts_async_type() -> String { return "void" }
+}
+
+impl FromAsyncWire for HostUnit {
+    pub fn from_async_wire(_pkt: HostAsyncPacket) -> HostUnit {
+        return HostUnit {}
+    }
+}
+
+impl IntoAsyncWire for bool {
+    pub fn into_async_wire(val: bool) -> HostAsyncPacket {
+        let mut p = empty_packet(HOST_WIRE_BOOL)
+        p.int_val = if val { 1 } else { 0 }
+        return p
+    }
+    pub fn ts_async_type() -> String { return "boolean" }
+}
+
+impl FromAsyncWire for bool {
+    pub fn from_async_wire(pkt: HostAsyncPacket) -> bool {
+        return pkt.int_val != 0
+    }
+}
+
+impl IntoAsyncWire for i64 {
+    pub fn into_async_wire(val: i64) -> HostAsyncPacket {
+        let mut p = empty_packet(HOST_WIRE_INT)
+        p.int_val = val
+        return p
+    }
+    pub fn ts_async_type() -> String { return "number" }
+}
+
+impl FromAsyncWire for i64 {
+    pub fn from_async_wire(pkt: HostAsyncPacket) -> i64 {
+        return pkt.int_val
+    }
+}
+
+impl IntoAsyncWire for i32 {
+    pub fn into_async_wire(val: i32) -> HostAsyncPacket {
+        let mut p = empty_packet(HOST_WIRE_INT)
+        p.int_val = val as i64
+        return p
+    }
+    pub fn ts_async_type() -> String { return "number" }
+}
+
+impl FromAsyncWire for i32 {
+    pub fn from_async_wire(pkt: HostAsyncPacket) -> i32 {
+        return pkt.int_val as i32
+    }
+}
+
+impl IntoAsyncWire for f64 {
+    pub fn into_async_wire(val: f64) -> HostAsyncPacket {
+        let mut p = empty_packet(HOST_WIRE_FLOAT)
+        p.float_bits = f64_to_bits(val)
+        return p
+    }
+    pub fn ts_async_type() -> String { return "number" }
+}
+
+impl FromAsyncWire for f64 {
+    pub fn from_async_wire(pkt: HostAsyncPacket) -> f64 {
+        return bits_to_f64(pkt.float_bits)
+    }
+}
+
+impl IntoAsyncWire for String {
+    pub fn into_async_wire(val: String) -> HostAsyncPacket {
+        let raw = raw_copy_str(val)
+        let mut p = empty_packet(HOST_WIRE_STRING)
+        p.data_ptr = raw.ptr
+        p.data_len = raw.len
+        return p
+    }
+    pub fn ts_async_type() -> String { return "string" }
+}
+
+impl FromAsyncWire for String {
+    pub fn from_async_wire(pkt: HostAsyncPacket) -> String {
+        return read_packet_string_non_consuming(pkt)
+    }
+}
+
+impl IntoAsyncWire for HostBytes {
+    pub fn into_async_wire(val: HostBytes) -> HostAsyncPacket {
+        let bytes = val.data
+        let n = bytes.len()
+        let mut ptr: i64 = 0
+        if n > 0 {
+            ptr = __alloc_state(n)
+            let mut i = 0
+            while i < n {
+                unsafe { ptr_store[u8](ptr, i, bytes.iter_get(i)) }
+                i += 1
+            }
+        }
+        bytes.destroy()
+        let mut p = empty_packet(HOST_WIRE_BYTES)
+        p.data_ptr = ptr
+        p.data_len = n
+        return p
+    }
+    pub fn ts_async_type() -> String { return "Uint8Array" }
+}
+
+impl FromAsyncWire for HostBytes {
+    pub fn from_async_wire(pkt: HostAsyncPacket) -> HostBytes {
+        let n = if pkt.data_len > 0 { pkt.data_len } else { 0 }
+        let out = Vec[u8].with_capacity(n)
+        let mut i = 0
+        while i < n {
+            out.push(unsafe { ptr_load[u8](pkt.data_ptr, i) })
+            i += 1
+        }
+        return HostBytes { data: out }
+    }
+}
+
+// ============================================================================
+// 5. Native Object Handles & HostClass Trait
+// ============================================================================
+
+pub trait HostClass {
+    pub fn class_id() -> u32
+    pub fn class_name() -> String
+    pub fn close_value(val: Self) -> void
+}
+
+pub struct HostRef[T] {
+    pub obj_id: u32,
+    pub raw_ptr: i64,
+}
+
+impl[T] HostRef[T] {
+    pub fn get(self) -> T {
+        return unsafe { ptr_load[T](self.raw_ptr, 0) }
+    }
+}
+
+pub struct HostMut[T] {
+    pub obj_id: u32,
+    pub raw_ptr: i64,
+}
+
+impl[T] HostMut[T] {
+    pub fn get(self) -> T {
+        return unsafe { ptr_load[T](self.raw_ptr, 0) }
+    }
+
+    pub fn set(self, next: T) -> void {
+        unsafe { ptr_store[T](self.raw_ptr, 0, next) }
+    }
+}
+
+pub struct HostInstance[T] {
+    pub value: T,
+}
+
+impl[T] HostInstance[T] {
+    pub fn of(val: T) -> HostInstance[T] {
+        return HostInstance[T] { value: val }
+    }
+}
+
+fn alloc_boxed_host_value[T](
+    realm: Realm,
+    proto_id: i64,
+    class_id: u32,
+    val: T,
+    drop_cb: Option[HostDropFn]
+) -> Result[ScriptValue, ScriptError] {
+    let sz = sizeof[T]()
+    let alloc_sz = if sz > 0 { sz } else { 8 }
+    let raw_ptr = __alloc_state(alloc_sz)
+    unsafe { ptr_store[T](raw_ptr, 0, val) }
+    let oid = try realm.alloc_host_object(proto_id, class_id, raw_ptr, drop_cb)
+    return Ok(ScriptValue.from_object(oid))
+}
+
+fn make_trait_drop_fn[T: HostClass]() -> HostDropFn {
+    return |raw_ptr: i64| -> void {
+        if raw_ptr != 0 {
+            let v = unsafe { ptr_load[T](raw_ptr, 0) }
+            T::close_value(v)
+            __free_state(raw_ptr)
+        }
+    }
+}
+
+fn make_custom_drop_fn[T](on_close: Option[fn(T) -> void]) -> HostDropFn {
+    return move |raw_ptr: i64| -> void {
+        if raw_ptr != 0 {
+            let v = unsafe { ptr_load[T](raw_ptr, 0) }
+            if let Some(cb) = on_close {
+                cb(v)
+            }
+            __free_state(raw_ptr)
+        }
+    }
+}
+
+impl[T: HostClass] FromScript for HostRef[T] {
+    pub fn from_script(vm: RegisterVm, val: ScriptValue) -> Result[HostRef[T], ScriptError] {
+        let raw_ptr = try vm.realm.resolve_host_object_ptr(val, T::class_id(), false)
+        return Ok(HostRef[T] { obj_id: val.obj_id(), raw_ptr: raw_ptr })
+    }
+    pub fn ts_input_type() -> String { return T::class_name() }
+}
+
+impl[T: HostClass] FromScript for HostMut[T] {
+    pub fn from_script(vm: RegisterVm, val: ScriptValue) -> Result[HostMut[T], ScriptError] {
+        let raw_ptr = try vm.realm.resolve_host_object_ptr(val, T::class_id(), true)
+        return Ok(HostMut[T] { obj_id: val.obj_id(), raw_ptr: raw_ptr })
+    }
+    pub fn ts_input_type() -> String { return T::class_name() }
+}
+
+impl[T: HostClass] IntoScript for HostInstance[T] {
+    pub fn into_script(vm: RegisterVm, val: HostInstance[T]) -> Result[ScriptValue, ScriptError] {
+        let cid = T::class_id()
+        let proto_id = vm.realm.get_host_class_proto(cid)
+        let df = make_trait_drop_fn[T]()
+        return alloc_boxed_host_value[T](vm.realm, proto_id, cid, val.value, Some(df))
+    }
+    pub fn ts_return_type() -> String { return T::class_name() }
+}
+
+// ============================================================================
+// 6. Polyglot HostRegistry, HostModuleHandle & HostClassHandle
+// ============================================================================
+
+@no_suspend
+fn reg_arg_at(vm: RegisterVm, arg_base: i64, argc: i64, idx: i64) -> ScriptValue {
+    if idx < argc {
+        return vm.reg_stack.iter_get(arg_base + idx)
+    }
+    return ScriptValue.undefined()
+}
+
+fn resolve_ctor_proto(vm: RegisterVm, this_val: ScriptValue, class_id: u32) -> Result[i64, ScriptError] {
+    if this_val.is_object() {
+        if let Some(obj) = vm.realm.get_object(this_val.obj_id()) {
+            // Support script subclasses (`class Sub extends NativeClass`) via `new.target.prototype`.
+            if obj.exotic_kind == EXOTIC_CLOSURE {
+                let pv = try vm.get_prop_fast_or_slow(this_val, ATOM_PROTOTYPE, -1)
+                if pv.is_object() {
+                    return Ok(pv.obj_id() as i64)
+                }
+            }
+        }
+    }
+    return Ok(vm.realm.get_host_class_proto(class_id))
+}
+
+pub struct HostFnSpec {
+    pub name: String,
+    pub dts_sig: String,
+    pub reg_cb: HostRegCallback,
+    pub is_async: bool,
+    pub is_ctor: bool,
+    pub param_count: i64,
+}
+
+pub struct HostAccessorSpec {
+    pub name: String,
+    pub dts_type: String,
+    pub getter_cb: Option[HostRegCallback],
+    pub setter_cb: Option[HostRegCallback],
+}
+
+pub struct HostConstSpec {
+    pub name: String,
+    pub dts_type: String,
+    pub is_str: bool,
+    pub int_val: i64,
+    pub str_val: String,
+}
+
+pub struct HostClassSpec {
+    pub name: String,
+    pub class_id: u32,
+    pub export_global: bool,
+    pub ctor: Option[HostFnSpec],
+    pub methods: Vec[HostFnSpec],
+    pub accessors: Vec[HostAccessorSpec],
+}
+
+pub struct HostModuleSpec {
+    pub specifier: String,
+    pub fns: Vec[HostFnSpec],
+    pub class_indices: Vec[i64],
+    pub consts: Vec[HostConstSpec],
+}
+
+pub struct HostRegistry {
+    pub globals: Vec[HostFnSpec],
+    pub classes: Vec[HostClassSpec],
+    pub modules: Vec[HostModuleSpec],
+    pub dts_interfaces: Vec[String],
+    pub next_auto_class_id: Vec[u32],
+}
+
+pub struct HostClassHandle[T] {
+    pub reg: HostRegistry,
+    pub class_idx: i64,
+    pub class_id: u32,
+    pub drop_fn: HostDropFn,
+}
+
+pub struct HostModuleHandle {
+    pub reg: HostRegistry,
+    pub mod_idx: i64,
+}
+
+impl HostRegistry {
+    pub fn create() -> HostRegistry {
+        let cid_box = Vec[u32].with_capacity(1)
+        cid_box.push(1000)
+        return HostRegistry {
+            globals: Vec[HostFnSpec].new(),
+            classes: Vec[HostClassSpec].new(),
+            modules: Vec[HostModuleSpec].new(),
+            dts_interfaces: Vec[String].new(),
+            next_auto_class_id: cid_box,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let globals = self.globals
+        let classes = self.classes
+        let modules = self.modules
+        let dts_interfaces = self.dts_interfaces
+        let next_auto_class_id = self.next_auto_class_id
+        globals.destroy()
+        let mut i = 0
+        while i < classes.len() {
+            let cs = classes.iter_get(i)
+            let methods = cs.methods
+            let accessors = cs.accessors
+            methods.destroy()
+            accessors.destroy()
+            i += 1
+        }
+        classes.destroy()
+        i = 0
+        while i < modules.len() {
+            let ms = modules.iter_get(i)
+            let fns = ms.fns
+            let cidxs = ms.class_indices
+            let consts = ms.consts
+            fns.destroy()
+            cidxs.destroy()
+            consts.destroy()
+            i += 1
+        }
+        modules.destroy()
+        dts_interfaces.destroy()
+        next_auto_class_id.destroy()
+    }
+
+    pub fn register_dts_block(self, dts_text: String) -> void {
+        self.dts_interfaces.push(dts_text)
+    }
+
+    pub fn define_module(self, specifier: String) -> HostModuleHandle {
+        let idx = self.modules.len()
+        self.modules.push(HostModuleSpec {
+            specifier: specifier,
+            fns: Vec[HostFnSpec].new(),
+            class_indices: Vec[i64].new(),
+            consts: Vec[HostConstSpec].new(),
+        })
+        return HostModuleHandle { reg: self, mod_idx: idx }
+    }
+
+    pub fn define_host_class[T: HostClass](self, export_global: bool) -> HostClassHandle[T] {
+        let idx = self.classes.len()
+        let cid = T::class_id()
+        let df = make_trait_drop_fn[T]()
+        self.classes.push(HostClassSpec {
+            name: T::class_name(),
+            class_id: cid,
+            export_global: export_global,
+            ctor: None,
+            methods: Vec[HostFnSpec].new(),
+            accessors: Vec[HostAccessorSpec].new(),
+        })
+        return HostClassHandle[T] {
+            reg: self,
+            class_idx: idx,
+            class_id: cid,
+            drop_fn: df,
+        }
+    }
+
+    pub fn define_class[T](self, name: String, export_global: bool, on_close: Option[fn(T) -> void]) -> HostClassHandle[T] {
+        let cid = self.next_auto_class_id.iter_get(0)
+        let _ = self.next_auto_class_id.set(0, cid + 1)
+        let idx = self.classes.len()
+        let df = make_custom_drop_fn[T](on_close)
+        self.classes.push(HostClassSpec {
+            name: name,
+            class_id: cid,
+            export_global: export_global,
+            ctor: None,
+            methods: Vec[HostFnSpec].new(),
+            accessors: Vec[HostAccessorSpec].new(),
+        })
+        return HostClassHandle[T] {
+            reg: self,
+            class_idx: idx,
+            class_id: cid,
+            drop_fn: df,
+        }
+    }
+
+    pub fn bind_raw_fn(self, name: String, dts_sig: String, param_count: i64, is_async: bool, cb: HostRegCallback) -> void {
+        self.globals.push(HostFnSpec {
+            name: name,
+            dts_sig: dts_sig,
+            reg_cb: cb,
+            is_async: is_async,
+            is_ctor: false,
+            param_count: param_count,
+        })
+    }
+
+    pub fn bind_proc0(self, name: String, f: fn() -> Result[void, ScriptError]) -> void {
+        let cb: HostRegCallback = move |_vm: RegisterVm, _this_v: ScriptValue, _base: i64, _argc: i64| -> Result[ScriptValue, ScriptError] {
+            try f()
+            return Ok(ScriptValue.undefined())
+        }
+        self.bind_raw_fn(name, "(): void", 0, false, cb)
+    }
+
+    pub fn bind_proc1[A: FromScript](self, name: String, f: fn(A) -> Result[void, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ "): void"
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            try f(a0)
+            return Ok(ScriptValue.undefined())
+        }
+        self.bind_raw_fn(name, sig, 1, false, cb)
+    }
+
+    pub fn bind_fn0[R: IntoScript](self, name: String, f: fn() -> Result[R, ScriptError]) -> void {
+        let sig = "(): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, _base: i64, _argc: i64| -> Result[ScriptValue, ScriptError] {
+            let out = try f()
+            return R::into_script(vm, out)
+        }
+        self.bind_raw_fn(name, sig, 0, false, cb)
+    }
+
+    pub fn bind_fn1[A: FromScript, R: IntoScript](self, name: String, f: fn(A) -> Result[R, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let out = try f(a0)
+            return R::into_script(vm, out)
+        }
+        self.bind_raw_fn(name, sig, 1, false, cb)
+    }
+
+    pub fn bind_fn2[A: FromScript, B: FromScript, R: IntoScript](self, name: String, f: fn(A, B) -> Result[R, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ ", arg1: " ++ B::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let a1 = try B::from_script(vm, reg_arg_at(vm, base, argc, 1))
+            let out = try f(a0, a1)
+            return R::into_script(vm, out)
+        }
+        self.bind_raw_fn(name, sig, 2, false, cb)
+    }
+
+    pub fn bind_fn3[A: FromScript, B: FromScript, C: FromScript, R: IntoScript](self, name: String, f: fn(A, B, C) -> Result[R, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ ", arg1: " ++ B::ts_input_type() ++ ", arg2: " ++ C::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let a1 = try B::from_script(vm, reg_arg_at(vm, base, argc, 1))
+            let a2 = try C::from_script(vm, reg_arg_at(vm, base, argc, 2))
+            let out = try f(a0, a1, a2)
+            return R::into_script(vm, out)
+        }
+        self.bind_raw_fn(name, sig, 3, false, cb)
+    }
+
+    pub fn bind_vm_fn1[A: FromScript, R: IntoScript](self, name: String, f: fn(RegisterVm, A) -> Result[R, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let out = try f(vm, a0)
+            return R::into_script(vm, out)
+        }
+        self.bind_raw_fn(name, sig, 1, false, cb)
+    }
+
+    pub fn bind_vm_fn2[A: FromScript, B: FromScript, R: IntoScript](self, name: String, f: fn(RegisterVm, A, B) -> Result[R, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ ", arg1: " ++ B::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let a1 = try B::from_script(vm, reg_arg_at(vm, base, argc, 1))
+            let out = try f(vm, a0, a1)
+            return R::into_script(vm, out)
+        }
+        self.bind_raw_fn(name, sig, 2, false, cb)
+    }
+
+    pub fn bind_async_fn0[W: IntoAsyncWire](self, name: String, f: fn() -> Result[W, ScriptError]) -> void {
+        let sig = "(): Promise<" ++ W::ts_async_type() ++ ">"
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, _base: i64, _argc: i64| -> Result[ScriptValue, ScriptError] {
+            let pid = try vm.alloc_promise_object()
+            try vm.realm.submit_async_work(pid, -1, 0, None, move || -> HostAsyncPacket {
+                return match f() {
+                    Ok(v) => W::into_async_wire(v),
+                    Err(e) => make_async_err_packet(e),
+                }
+            })
+            return Ok(ScriptValue.from_object(pid))
+        }
+        self.bind_raw_fn(name, sig, 0, true, cb)
+    }
+
+    pub fn bind_async_fn1[A: FromScript, W: IntoAsyncWire](self, name: String, f: fn(A) -> Result[W, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ "): Promise<" ++ W::ts_async_type() ++ ">"
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let pid = try vm.alloc_promise_object()
+            try vm.realm.submit_async_work(pid, -1, 0, None, move || -> HostAsyncPacket {
+                return match f(a0) {
+                    Ok(v) => W::into_async_wire(v),
+                    Err(e) => make_async_err_packet(e),
+                }
+            })
+            return Ok(ScriptValue.from_object(pid))
+        }
+        self.bind_raw_fn(name, sig, 1, true, cb)
+    }
+
+    pub fn bind_async_fn2[A: FromScript, B: FromScript, W: IntoAsyncWire](self, name: String, f: fn(A, B) -> Result[W, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ ", arg1: " ++ B::ts_input_type() ++ "): Promise<" ++ W::ts_async_type() ++ ">"
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let a1 = try B::from_script(vm, reg_arg_at(vm, base, argc, 1))
+            let pid = try vm.alloc_promise_object()
+            try vm.realm.submit_async_work(pid, -1, 0, None, move || -> HostAsyncPacket {
+                return match f(a0, a1) {
+                    Ok(v) => W::into_async_wire(v),
+                    Err(e) => make_async_err_packet(e),
+                }
+            })
+            return Ok(ScriptValue.from_object(pid))
+        }
+        self.bind_raw_fn(name, sig, 2, true, cb)
+    }
+
+    fn materialize_fn_obj(self, realm: Realm, spec: HostFnSpec, bind_global: bool) -> Result[u32, ScriptError] {
+        let fn_oid = try realm.register_host_reg_fn(
+            "" ++ spec.name,
+            spec.reg_cb,
+            spec.is_async,
+            spec.is_ctor,
+            bind_global
+        )
+        try realm.define_own_prop(fn_oid, ATOM_NAME, ScriptValue.from_atom(realm.atoms.intern("" ++ spec.name)), PROP_CONFIGURABLE)
+        try realm.define_own_prop(fn_oid, ATOM_LENGTH, ScriptValue.from_i64(spec.param_count), PROP_CONFIGURABLE)
+        return Ok(fn_oid)
+    }
+
+    fn materialize_class(self, realm: Realm, cs: HostClassSpec) -> Result[u32, ScriptError] {
+        let proto_oid = try realm.alloc_ordinary()
+        realm.register_host_class_proto(cs.class_id, proto_oid)
+        let roots = realm.pinned_roots
+        let root_base = roots.len()
+        roots.push(ScriptValue.from_object(proto_oid))
+        defer {
+            while roots.len() > root_base {
+                let _ = roots.pop()
+            }
+        }
+
+        let cname = "" ++ cs.name
+        try realm.define_own_prop(
+            proto_oid,
+            symbol_to_prop_key(SYM_TO_STRING_TAG),
+            ScriptValue.from_atom(realm.atoms.intern(cname)),
+            PROP_CONFIGURABLE
+        )
+
+        // Built-in deterministic lifecycle hooks: `.close()`, `.isClosed`, `[Symbol.dispose]`, `[Symbol.asyncDispose]`.
+        let cid = cs.class_id
+        let close_cb: HostRegCallback = |vm: RegisterVm, this_v: ScriptValue, _b: i64, _c: i64| -> Result[ScriptValue, ScriptError] {
+            let _ = try vm.realm.is_host_object_closed(this_v, cid)
+            let ok = try vm.realm.dispose_host_object(this_v)
+            return Ok(ScriptValue.from_bool(ok))
+        }
+        let close_fn_oid = try realm.register_host_reg_fn("close", close_cb, false, false, false)
+        let close_fn_val = ScriptValue.from_object(close_fn_oid)
+        roots.push(close_fn_val)
+        try realm.define_own_prop(proto_oid, realm.atoms.intern("close"), close_fn_val, PROP_METHOD)
+        try realm.define_own_prop(proto_oid, symbol_to_prop_key(SYM_DISPOSE), close_fn_val, PROP_METHOD)
+
+        let async_disp_cb: HostRegCallback = |vm: RegisterVm, this_v: ScriptValue, _b: i64, _c: i64| -> Result[ScriptValue, ScriptError] {
+            let _ = try vm.realm.is_host_object_closed(this_v, cid)
+            let _ = try vm.realm.dispose_host_object(this_v)
+            let pid = try vm.alloc_promise_object()
+            try vm.settle_promise(pid, true, ScriptValue.undefined())
+            return Ok(ScriptValue.from_object(pid))
+        }
+        let async_disp_oid = try realm.register_host_reg_fn("[Symbol.asyncDispose]", async_disp_cb, false, false, false)
+        try realm.define_own_prop(proto_oid, symbol_to_prop_key(SYM_ASYNC_DISPOSE), ScriptValue.from_object(async_disp_oid), PROP_METHOD)
+
+        let closed_get_cb: HostRegCallback = |vm: RegisterVm, this_v: ScriptValue, _b: i64, _c: i64| -> Result[ScriptValue, ScriptError] {
+            let closed = try vm.realm.is_host_object_closed(this_v, cid)
+            return Ok(ScriptValue.from_bool(closed))
+        }
+        let closed_get_oid = try realm.register_host_reg_fn("get isClosed", closed_get_cb, false, false, false)
+        try realm.define_accessor(proto_oid, realm.atoms.intern("isClosed"), ScriptValue.from_object(closed_get_oid), ScriptValue.undefined())
+
+        let mut mi = 0
+        while mi < cs.methods.len() {
+            let mspec = cs.methods.iter_get(mi)
+            let moid = try self.materialize_fn_obj(realm, mspec, false)
+            try realm.define_own_prop(proto_oid, realm.atoms.intern("" ++ mspec.name), ScriptValue.from_object(moid), PROP_METHOD)
+            mi += 1
+        }
+
+        let mut ai = 0
+        while ai < cs.accessors.len() {
+            let aspec = cs.accessors.iter_get(ai)
+            let mut gval = ScriptValue.undefined()
+            let mut sval = ScriptValue.undefined()
+            if let Some(gcb) = aspec.getter_cb {
+                let goid = try realm.register_host_reg_fn("get " ++ aspec.name, gcb, false, false, false)
+                gval = ScriptValue.from_object(goid)
+                roots.push(gval)
+            }
+            if let Some(scb) = aspec.setter_cb {
+                let soid = try realm.register_host_reg_fn("set " ++ aspec.name, scb, false, false, false)
+                sval = ScriptValue.from_object(soid)
+                roots.push(sval)
+            }
+            try realm.define_accessor(proto_oid, realm.atoms.intern("" ++ aspec.name), gval, sval)
+            ai += 1
+        }
+
+        let ctor_oid = match cs.ctor {
+            Some(cspec) => try self.materialize_fn_obj(realm, cspec, cs.export_global),
+            None => {
+                let illegal_cb: HostRegCallback = |_vm: RegisterVm, _t: ScriptValue, _b: i64, _c: i64| -> Result[ScriptValue, ScriptError] {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Illegal constructor"))
+                }
+                let foid = try realm.register_host_reg_fn(cname, illegal_cb, false, false, cs.export_global)
+                foid
+            },
+        }
+        try realm.define_own_prop(ctor_oid, ATOM_PROTOTYPE, ScriptValue.from_object(proto_oid), 0)
+        try realm.define_own_prop(proto_oid, ATOM_CONSTRUCTOR, ScriptValue.from_object(ctor_oid), PROP_METHOD)
+        return Ok(ctor_oid)
+    }
+
+    fn materialize_synthetic_module(
+        self,
+        realm: Realm,
+        mspec: HostModuleSpec,
+        class_ctor_oids: Vec[u32]
+    ) -> Result[u32, ScriptError] {
+        let mod_atoms = AtomTable.create()
+        let exports = Vec[ExportBinding].new()
+        let funcs = Vec[CompiledFunc].with_capacity(1)
+        let entry_code = Vec[Instr].with_capacity(1)
+        entry_code.push(Instr.make(OP_LOAD_UNDEF, 0, 0, 0, 0, 0))
+        entry_code.push(Instr.make(OP_RETURN, 0, 0, 0, 0, 0))
+        funcs.push(CompiledFunc {
+            name_atom: ATOM_EMPTY,
+            param_count: 0,
+            reg_count: 1,
+            is_arrow: false,
+            is_async: false,
+            is_generator: false,
+            is_constructor: false,
+            is_derived_ctor: false,
+            needs_rest_args: false,
+            ic_count: 0,
+            code: entry_code,
+            upvals: Vec[UpvalDesc].new(),
+        })
+
+        let total_exports = mspec.fns.len() + mspec.class_indices.len() + mspec.consts.len()
+        let export_names = Vec[String].with_capacity(total_exports)
+        defer export_names.destroy()
+        let export_vals = Vec[ScriptValue].with_capacity(total_exports)
+        defer export_vals.destroy()
+
+        let roots = realm.pinned_roots
+        let root_base = roots.len()
+        defer {
+            while roots.len() > root_base {
+                let _ = roots.pop()
+            }
+        }
+
+        let mut i = 0
+        while i < mspec.fns.len() {
+            let fspec = mspec.fns.iter_get(i)
+            let foid = try self.materialize_fn_obj(realm, fspec, false)
+            let fval = ScriptValue.from_object(foid)
+            roots.push(fval)
+            let ename = "" ++ fspec.name
+            let latom = mod_atoms.intern(ename)
+            exports.push(ExportBinding { exported_atom: latom, local_atom: latom })
+            export_names.push(ename)
+            export_vals.push(fval)
+            i += 1
+        }
+
+        i = 0
+        while i < mspec.class_indices.len() {
+            let cidx = mspec.class_indices.iter_get(i)
+            let cs = self.classes.iter_get(cidx)
+            let ctor_oid = class_ctor_oids.iter_get(cidx)
+            let cval = ScriptValue.from_object(ctor_oid)
+            let cname = "" ++ cs.name
+            let latom = mod_atoms.intern(cname)
+            exports.push(ExportBinding { exported_atom: latom, local_atom: latom })
+            export_names.push(cname)
+            export_vals.push(cval)
+            i += 1
+        }
+
+        i = 0
+        while i < mspec.consts.len() {
+            let kspec = mspec.consts.iter_get(i)
+            let kval = if kspec.is_str {
+                ScriptValue.from_atom(realm.atoms.intern("" ++ kspec.str_val))
+            } else {
+                if kspec.int_val >= -2147483648 && kspec.int_val <= 2147483647 {
+                    ScriptValue.from_i64(kspec.int_val)
+                } else {
+                    ScriptValue.from_f64(kspec.int_val as f64)
+                }
+            }
+            let kname = "" ++ kspec.name
+            let latom = mod_atoms.intern(kname)
+            exports.push(ExportBinding { exported_atom: latom, local_atom: latom })
+            export_names.push(kname)
+            export_vals.push(kval)
+            i += 1
+        }
+
+        let spec_copy = "" ++ mspec.specifier
+        let synth = ScriptModule {
+            name: spec_copy,
+            atoms: mod_atoms,
+            constants: Vec[ScriptValue].new(),
+            funcs: funcs,
+            imports: Vec[ImportBinding].new(),
+            exports: exports,
+            is_module: true,
+            line_map: LineMap.build(""),
+            instantiate_func: None,
+            entry_func: 0,
+            total_ic_slots: 0,
+        }
+        let midx = try realm.register_module_owned(synth, true)
+        let mut lm = realm.modules.iter_get(midx as i64)
+        i = 0
+        while i < export_names.len() {
+            let ratom = realm.atoms.intern(export_names.iter_get(i))
+            let _ = lm.bindings.insert(ratom as i64, export_vals.iter_get(i))
+            let _ = lm.const_bindings.insert(ratom as i64, 1)
+            try realm.define_own_prop(lm.exports_obj, ratom, ScriptValue.undefined(), PROP_ENUMERABLE)
+            i += 1
+        }
+        let mut ns_obj = realm.objects.iter_get(lm.exports_obj as i64)
+        ns_obj.flags = 0
+        realm.update_object(lm.exports_obj, ns_obj)
+        lm.isolated = true
+        lm.linked = true
+        lm.instantiated = true
+        lm.evaluated = true
+        let _ = realm.modules.set(midx as i64, lm)
+        return Ok(midx)
+    }
+
+    // Install all once-defined host globals, native classes, and synthetic host modules into `realm`.
+    // Can be called across multiple independent Realms running different scripting languages.
+    pub fn install_into(self, realm: Realm) -> Result[void, ScriptError] {
+        let mut i = 0
+        while i < self.globals.len() {
+            let _ = try self.materialize_fn_obj(realm, self.globals.iter_get(i), true)
+            i += 1
+        }
+
+        let class_ctor_oids = Vec[u32].with_capacity(self.classes.len())
+        defer class_ctor_oids.destroy()
+        let roots = realm.pinned_roots
+        let root_base = roots.len()
+        defer {
+            while roots.len() > root_base {
+                let _ = roots.pop()
+            }
+        }
+
+        i = 0
+        while i < self.classes.len() {
+            let coid = try self.materialize_class(realm, self.classes.iter_get(i))
+            class_ctor_oids.push(coid)
+            roots.push(ScriptValue.from_object(coid))
+            i += 1
+        }
+
+        i = 0
+        while i < self.modules.len() {
+            let _ = try self.materialize_synthetic_module(realm, self.modules.iter_get(i), class_ctor_oids)
+            i += 1
+        }
+        return Ok(void)
+    }
+
+    fn format_class_dts(self, cs: HostClassSpec, indent: String, keyword: String) -> String {
+        let mut out = indent ++ keyword ++ " class " ++ cs.name ++ " {\n"
+        if let Some(ctor) = cs.ctor {
+            out = out ++ indent ++ "  constructor" ++ ctor.dts_sig ++ ";\n"
+        } else {
+            out = out ++ indent ++ "  private constructor();\n"
+        }
+        let mut i = 0
+        while i < cs.accessors.len() {
+            let acc = cs.accessors.iter_get(i)
+            let ro = match acc.setter_cb { Some(_) => "", None => "readonly " }
+            out = out ++ indent ++ "  " ++ ro ++ acc.name ++ ": " ++ acc.dts_type ++ ";\n"
+            i += 1
+        }
+        i = 0
+        while i < cs.methods.len() {
+            let m = cs.methods.iter_get(i)
+            out = out ++ indent ++ "  " ++ m.name ++ m.dts_sig ++ ";\n"
+            i += 1
+        }
+        out = out ++ indent ++ "  readonly isClosed: boolean;\n"
+        out = out ++ indent ++ "  close(): boolean;\n"
+        out = out ++ indent ++ "  [Symbol.dispose](): void;\n"
+        out = out ++ indent ++ "  [Symbol.asyncDispose](): Promise<void>;\n"
+        out = out ++ indent ++ "}\n"
+        return out
+    }
+
+    // Emit a complete TypeScript 7.0 / ES2026 `.d.ts` ambient contract for IDE & CI typechecking.
+    pub fn emit_dts(self) -> String {
+        let mut out = "// Auto-generated by x.script.HostRegistry — DO NOT EDIT.\n\n"
+        let mut i = 0
+        while i < self.dts_interfaces.len() {
+            out = out ++ self.dts_interfaces.iter_get(i) ++ "\n"
+            i += 1
+        }
+        i = 0
+        while i < self.globals.len() {
+            let g = self.globals.iter_get(i)
+            out = out ++ "declare function " ++ g.name ++ g.dts_sig ++ ";\n"
+            i += 1
+        }
+        if self.globals.len() > 0 {
+            out = out ++ "\n"
+        }
+        i = 0
+        while i < self.classes.len() {
+            let cs = self.classes.iter_get(i)
+            if cs.export_global {
+                out = out ++ self.format_class_dts(cs, "", "declare") ++ "\n"
+            }
+            i += 1
+        }
+        i = 0
+        while i < self.modules.len() {
+            let ms = self.modules.iter_get(i)
+            out = out ++ "declare module \"" ++ ms.specifier ++ "\" {\n"
+            let mut j = 0
+            while j < ms.consts.len() {
+                let k = ms.consts.iter_get(j)
+                out = out ++ "  export const " ++ k.name ++ ": " ++ k.dts_type ++ ";\n"
+                j += 1
+            }
+            j = 0
+            while j < ms.fns.len() {
+                let f = ms.fns.iter_get(j)
+                out = out ++ "  export function " ++ f.name ++ f.dts_sig ++ ";\n"
+                j += 1
+            }
+            j = 0
+            while j < ms.class_indices.len() {
+                let cs = self.classes.iter_get(ms.class_indices.iter_get(j))
+                out = out ++ self.format_class_dts(cs, "  ", "export")
+                j += 1
+            }
+            out = out ++ "}\n\n"
+            i += 1
+        }
+        return out
+    }
+}
+
+// ============================================================================
+// 7. HostClassHandle Methods (Constructors, Sync/Mut Methods, Accessors, 3-Phase Async)
+// ============================================================================
+
+impl[T] HostClassHandle[T] {
+    fn push_method(self, spec: HostFnSpec) -> void {
+        let cs = self.reg.classes.iter_get(self.class_idx)
+        cs.methods.push(spec)
+    }
+
+    fn set_ctor(self, spec: HostFnSpec) -> void {
+        let mut cs = self.reg.classes.iter_get(self.class_idx)
+        cs.ctor = Some(spec)
+        let _ = self.reg.classes.set(self.class_idx, cs)
+    }
+
+    pub fn bind_ctor0(self, f: fn() -> Result[T, ScriptError]) -> void {
+        let cid = self.class_id
+        let df = self.drop_fn
+        let cname = self.reg.classes.iter_get(self.class_idx).name
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, _base: i64, _argc: i64| -> Result[ScriptValue, ScriptError] {
+            let inst = try f()
+            let proto_id = try resolve_ctor_proto(vm, this_v, cid)
+            return alloc_boxed_host_value[T](vm.realm, proto_id, cid, inst, Some(df))
+        }
+        self.set_ctor(HostFnSpec {
+            name: cname,
+            dts_sig: "()",
+            reg_cb: cb,
+            is_async: false,
+            is_ctor: true,
+            param_count: 0,
+        })
+    }
+
+    pub fn bind_ctor1[A: FromScript](self, f: fn(A) -> Result[T, ScriptError]) -> void {
+        let cid = self.class_id
+        let df = self.drop_fn
+        let cname = self.reg.classes.iter_get(self.class_idx).name
+        let sig = "(arg0: " ++ A::ts_input_type() ++ ")"
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let inst = try f(a0)
+            let proto_id = try resolve_ctor_proto(vm, this_v, cid)
+            return alloc_boxed_host_value[T](vm.realm, proto_id, cid, inst, Some(df))
+        }
+        self.set_ctor(HostFnSpec {
+            name: cname,
+            dts_sig: sig,
+            reg_cb: cb,
+            is_async: false,
+            is_ctor: true,
+            param_count: 1,
+        })
+    }
+
+    pub fn bind_ctor2[A: FromScript, B: FromScript](self, f: fn(A, B) -> Result[T, ScriptError]) -> void {
+        let cid = self.class_id
+        let df = self.drop_fn
+        let cname = self.reg.classes.iter_get(self.class_idx).name
+        let sig = "(arg0: " ++ A::ts_input_type() ++ ", arg1: " ++ B::ts_input_type() ++ ")"
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let a1 = try B::from_script(vm, reg_arg_at(vm, base, argc, 1))
+            let inst = try f(a0, a1)
+            let proto_id = try resolve_ctor_proto(vm, this_v, cid)
+            return alloc_boxed_host_value[T](vm.realm, proto_id, cid, inst, Some(df))
+        }
+        self.set_ctor(HostFnSpec {
+            name: cname,
+            dts_sig: sig,
+            reg_cb: cb,
+            is_async: false,
+            is_ctor: true,
+            param_count: 2,
+        })
+    }
+
+    pub fn bind_method0[R: IntoScript](self, name: String, f: fn(T) -> Result[R, ScriptError]) -> void {
+        let cid = self.class_id
+        let sig = "(): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, _base: i64, _argc: i64| -> Result[ScriptValue, ScriptError] {
+            let raw_ptr = try vm.realm.resolve_host_object_ptr(this_v, cid, false)
+            let cur = unsafe { ptr_load[T](raw_ptr, 0) }
+            let out = try f(cur)
+            return R::into_script(vm, out)
+        }
+        self.push_method(HostFnSpec { name: name, dts_sig: sig, reg_cb: cb, is_async: false, is_ctor: false, param_count: 0 })
+    }
+
+    pub fn bind_method1[A: FromScript, R: IntoScript](self, name: String, f: fn(T, A) -> Result[R, ScriptError]) -> void {
+        let cid = self.class_id
+        let sig = "(arg0: " ++ A::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let raw_ptr = try vm.realm.resolve_host_object_ptr(this_v, cid, false)
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let cur = unsafe { ptr_load[T](raw_ptr, 0) }
+            let out = try f(cur, a0)
+            return R::into_script(vm, out)
+        }
+        self.push_method(HostFnSpec { name: name, dts_sig: sig, reg_cb: cb, is_async: false, is_ctor: false, param_count: 1 })
+    }
+
+    pub fn bind_method2[A: FromScript, B: FromScript, R: IntoScript](self, name: String, f: fn(T, A, B) -> Result[R, ScriptError]) -> void {
+        let cid = self.class_id
+        let sig = "(arg0: " ++ A::ts_input_type() ++ ", arg1: " ++ B::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let raw_ptr = try vm.realm.resolve_host_object_ptr(this_v, cid, false)
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let a1 = try B::from_script(vm, reg_arg_at(vm, base, argc, 1))
+            let cur = unsafe { ptr_load[T](raw_ptr, 0) }
+            let out = try f(cur, a0, a1)
+            return R::into_script(vm, out)
+        }
+        self.push_method(HostFnSpec { name: name, dts_sig: sig, reg_cb: cb, is_async: false, is_ctor: false, param_count: 2 })
+    }
+
+    pub fn bind_mut_proc1[A: FromScript](self, name: String, f: fn(HostMut[T], A) -> Result[void, ScriptError]) -> void {
+        let cid = self.class_id
+        let sig = "(arg0: " ++ A::ts_input_type() ++ "): void"
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let raw_ptr = try vm.realm.resolve_host_object_ptr(this_v, cid, true)
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let hmut = HostMut[T] { obj_id: this_v.obj_id(), raw_ptr: raw_ptr }
+            try f(hmut, a0)
+            return Ok(ScriptValue.undefined())
+        }
+        self.push_method(HostFnSpec { name: name, dts_sig: sig, reg_cb: cb, is_async: false, is_ctor: false, param_count: 1 })
+    }
+
+    pub fn bind_mut_method0[R: IntoScript](self, name: String, f: fn(HostMut[T]) -> Result[R, ScriptError]) -> void {
+        let cid = self.class_id
+        let sig = "(): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, _base: i64, _argc: i64| -> Result[ScriptValue, ScriptError] {
+            let raw_ptr = try vm.realm.resolve_host_object_ptr(this_v, cid, true)
+            let hmut = HostMut[T] { obj_id: this_v.obj_id(), raw_ptr: raw_ptr }
+            let out = try f(hmut)
+            return R::into_script(vm, out)
+        }
+        self.push_method(HostFnSpec { name: name, dts_sig: sig, reg_cb: cb, is_async: false, is_ctor: false, param_count: 0 })
+    }
+
+    pub fn bind_mut_method1[A: FromScript, R: IntoScript](self, name: String, f: fn(HostMut[T], A) -> Result[R, ScriptError]) -> void {
+        let cid = self.class_id
+        let sig = "(arg0: " ++ A::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let raw_ptr = try vm.realm.resolve_host_object_ptr(this_v, cid, true)
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let hmut = HostMut[T] { obj_id: this_v.obj_id(), raw_ptr: raw_ptr }
+            let out = try f(hmut, a0)
+            return R::into_script(vm, out)
+        }
+        self.push_method(HostFnSpec { name: name, dts_sig: sig, reg_cb: cb, is_async: false, is_ctor: false, param_count: 1 })
+    }
+
+    pub fn bind_mut_method2[A: FromScript, B: FromScript, R: IntoScript](self, name: String, f: fn(HostMut[T], A, B) -> Result[R, ScriptError]) -> void {
+        let cid = self.class_id
+        let sig = "(arg0: " ++ A::ts_input_type() ++ ", arg1: " ++ B::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let raw_ptr = try vm.realm.resolve_host_object_ptr(this_v, cid, true)
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let a1 = try B::from_script(vm, reg_arg_at(vm, base, argc, 1))
+            let hmut = HostMut[T] { obj_id: this_v.obj_id(), raw_ptr: raw_ptr }
+            let out = try f(hmut, a0, a1)
+            return R::into_script(vm, out)
+        }
+        self.push_method(HostFnSpec { name: name, dts_sig: sig, reg_cb: cb, is_async: false, is_ctor: false, param_count: 2 })
+    }
+
+    pub fn bind_getter[R: IntoScript](self, prop_name: String, getter: fn(T) -> Result[R, ScriptError]) -> void {
+        let cid = self.class_id
+        let gcb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, _b: i64, _c: i64| -> Result[ScriptValue, ScriptError] {
+            let raw_ptr = try vm.realm.resolve_host_object_ptr(this_v, cid, false)
+            let cur = unsafe { ptr_load[T](raw_ptr, 0) }
+            let out = try getter(cur)
+            return R::into_script(vm, out)
+        }
+        let cs = self.reg.classes.iter_get(self.class_idx)
+        let mut i = 0
+        while i < cs.accessors.len() {
+            let mut acc = cs.accessors.iter_get(i)
+            if acc.name == prop_name {
+                acc.getter_cb = Some(gcb)
+                acc.dts_type = R::ts_return_type()
+                let _ = cs.accessors.set(i, acc)
+                return
+            }
+            i += 1
+        }
+        cs.accessors.push(HostAccessorSpec {
+            name: prop_name,
+            dts_type: R::ts_return_type(),
+            getter_cb: Some(gcb),
+            setter_cb: None,
+        })
+    }
+
+    pub fn bind_setter[A: FromScript](self, prop_name: String, setter: fn(HostMut[T], A) -> Result[void, ScriptError]) -> void {
+        let cid = self.class_id
+        let scb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let raw_ptr = try vm.realm.resolve_host_object_ptr(this_v, cid, true)
+            let val = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let hmut = HostMut[T] { obj_id: this_v.obj_id(), raw_ptr: raw_ptr }
+            try setter(hmut, val)
+            return Ok(ScriptValue.undefined())
+        }
+        let cs = self.reg.classes.iter_get(self.class_idx)
+        let mut i = 0
+        while i < cs.accessors.len() {
+            let mut acc = cs.accessors.iter_get(i)
+            if acc.name == prop_name {
+                acc.setter_cb = Some(scb)
+                let _ = cs.accessors.set(i, acc)
+                return
+            }
+            i += 1
+        }
+        cs.accessors.push(HostAccessorSpec {
+            name: prop_name,
+            dts_type: A::ts_input_type(),
+            getter_cb: None,
+            setter_cb: Some(scb),
+        })
+    }
+
+    // 3-phase modal-safe async method:
+    //   1. `extract`: runs synchronously on the Realm fiber while pinning `this_val` (`inflight_pins += 1`)
+    //   2. `execute`: runs concurrently on a `TaskMgr.isolated` worker fiber with zero Realm access
+    //   3. `commit` : runs back on the Realm owner fiber to update `T` and marshal result `R`
+    pub fn bind_async_method0[Snap, W: IntoAsyncWire + FromAsyncWire, R: IntoScript](
+        self,
+        name: String,
+        extract: fn(T) -> Result[Snap, ScriptError],
+        execute: fn(Snap) -> Result[W, ScriptError],
+        commit: fn(RegisterVm, HostMut[T], W) -> Result[R, ScriptError]
+    ) -> void {
+        let cid = self.class_id
+        let sig = "(): Promise<" ++ R::ts_return_type() ++ ">"
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, _base: i64, _argc: i64| -> Result[ScriptValue, ScriptError] {
+            let raw_ptr = try vm.realm.pin_host_object(this_v, cid)
+            let hoid = this_v.obj_id()
+            let cur = unsafe { ptr_load[T](raw_ptr, 0) }
+            let snap = match extract(cur) {
+                Ok(s) => s,
+                Err(e) => {
+                    vm.realm.unpin_host_object(hoid)
+                    return Err(e)
+                },
+            }
+            let pid = match vm.alloc_promise_object() {
+                Ok(id) => id,
+                Err(e) => {
+                    vm.realm.unpin_host_object(hoid)
+                    return Err(e)
+                },
+            }
+            let commit_cb: HostCommitFn = move |cvm: RegisterVm, ptr: i64, pkt: HostAsyncPacket| -> Result[ScriptValue, ScriptError] {
+                let wval = W::from_async_wire(pkt)
+                let hmut = HostMut[T] { obj_id: hoid, raw_ptr: ptr }
+                let rval = try commit(cvm, hmut, wval)
+                return R::into_script(cvm, rval)
+            }
+            try vm.realm.submit_async_work(pid, hoid as i64, raw_ptr, Some(commit_cb), move || -> HostAsyncPacket {
+                return match execute(snap) {
+                    Ok(w) => W::into_async_wire(w),
+                    Err(e) => make_async_err_packet(e),
+                }
+            })
+            return Ok(ScriptValue.from_object(pid))
+        }
+        self.push_method(HostFnSpec { name: name, dts_sig: sig, reg_cb: cb, is_async: true, is_ctor: false, param_count: 0 })
+    }
+
+    pub fn bind_async_method1[A: FromScript, Snap, W: IntoAsyncWire + FromAsyncWire, R: IntoScript](
+        self,
+        name: String,
+        extract: fn(T, A) -> Result[Snap, ScriptError],
+        execute: fn(Snap) -> Result[W, ScriptError],
+        commit: fn(RegisterVm, HostMut[T], W) -> Result[R, ScriptError]
+    ) -> void {
+        let cid = self.class_id
+        let sig = "(arg0: " ++ A::ts_input_type() ++ "): Promise<" ++ R::ts_return_type() ++ ">"
+        let cb: HostRegCallback = move |vm: RegisterVm, this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let raw_ptr = try vm.realm.pin_host_object(this_v, cid)
+            let hoid = this_v.obj_id()
+            let cur = unsafe { ptr_load[T](raw_ptr, 0) }
+            let snap = match extract(cur, a0) {
+                Ok(s) => s,
+                Err(e) => {
+                    vm.realm.unpin_host_object(hoid)
+                    return Err(e)
+                },
+            }
+            let pid = match vm.alloc_promise_object() {
+                Ok(id) => id,
+                Err(e) => {
+                    vm.realm.unpin_host_object(hoid)
+                    return Err(e)
+                },
+            }
+            let commit_cb: HostCommitFn = move |cvm: RegisterVm, ptr: i64, pkt: HostAsyncPacket| -> Result[ScriptValue, ScriptError] {
+                let wval = W::from_async_wire(pkt)
+                let hmut = HostMut[T] { obj_id: hoid, raw_ptr: ptr }
+                let rval = try commit(cvm, hmut, wval)
+                return R::into_script(cvm, rval)
+            }
+            try vm.realm.submit_async_work(pid, hoid as i64, raw_ptr, Some(commit_cb), move || -> HostAsyncPacket {
+                return match execute(snap) {
+                    Ok(w) => W::into_async_wire(w),
+                    Err(e) => make_async_err_packet(e),
+                }
+            })
+            return Ok(ScriptValue.from_object(pid))
+        }
+        self.push_method(HostFnSpec { name: name, dts_sig: sig, reg_cb: cb, is_async: true, is_ctor: false, param_count: 1 })
+    }
+}
+
+// ============================================================================
+// 8. HostModuleHandle Methods (Cross-Language Module Exports)
+// ============================================================================
+
+impl HostModuleHandle {
+    fn push_fn(self, spec: HostFnSpec) -> void {
+        let ms = self.reg.modules.iter_get(self.mod_idx)
+        ms.fns.push(spec)
+    }
+
+    pub fn export_class[T](self, cls: HostClassHandle[T]) -> void {
+        let ms = self.reg.modules.iter_get(self.mod_idx)
+        ms.class_indices.push(cls.class_idx)
+    }
+
+    pub fn bind_const_i64(self, name: String, val: i64) -> void {
+        let ms = self.reg.modules.iter_get(self.mod_idx)
+        ms.consts.push(HostConstSpec {
+            name: name,
+            dts_type: "number",
+            is_str: false,
+            int_val: val,
+            str_val: "",
+        })
+    }
+
+    pub fn bind_const_str(self, name: String, val: String) -> void {
+        let ms = self.reg.modules.iter_get(self.mod_idx)
+        ms.consts.push(HostConstSpec {
+            name: name,
+            dts_type: "string",
+            is_str: true,
+            int_val: 0,
+            str_val: val,
+        })
+    }
+
+    pub fn bind_raw_fn(self, name: String, dts_sig: String, param_count: i64, is_async: bool, cb: HostRegCallback) -> void {
+        self.push_fn(HostFnSpec {
+            name: name,
+            dts_sig: dts_sig,
+            reg_cb: cb,
+            is_async: is_async,
+            is_ctor: false,
+            param_count: param_count,
+        })
+    }
+
+    pub fn bind_fn0[R: IntoScript](self, name: String, f: fn() -> Result[R, ScriptError]) -> void {
+        let sig = "(): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, _base: i64, _argc: i64| -> Result[ScriptValue, ScriptError] {
+            let out = try f()
+            return R::into_script(vm, out)
+        }
+        self.bind_raw_fn(name, sig, 0, false, cb)
+    }
+
+    pub fn bind_fn1[A: FromScript, R: IntoScript](self, name: String, f: fn(A) -> Result[R, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let out = try f(a0)
+            return R::into_script(vm, out)
+        }
+        self.bind_raw_fn(name, sig, 1, false, cb)
+    }
+
+    pub fn bind_fn2[A: FromScript, B: FromScript, R: IntoScript](self, name: String, f: fn(A, B) -> Result[R, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ ", arg1: " ++ B::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let a1 = try B::from_script(vm, reg_arg_at(vm, base, argc, 1))
+            let out = try f(a0, a1)
+            return R::into_script(vm, out)
+        }
+        self.bind_raw_fn(name, sig, 2, false, cb)
+    }
+
+    pub fn bind_fn3[A: FromScript, B: FromScript, C: FromScript, R: IntoScript](self, name: String, f: fn(A, B, C) -> Result[R, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ ", arg1: " ++ B::ts_input_type() ++ ", arg2: " ++ C::ts_input_type() ++ "): " ++ R::ts_return_type()
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let a1 = try B::from_script(vm, reg_arg_at(vm, base, argc, 1))
+            let a2 = try C::from_script(vm, reg_arg_at(vm, base, argc, 2))
+            let out = try f(a0, a1, a2)
+            return R::into_script(vm, out)
+        }
+        self.bind_raw_fn(name, sig, 3, false, cb)
+    }
+
+    pub fn bind_async_fn1[A: FromScript, W: IntoAsyncWire](self, name: String, f: fn(A) -> Result[W, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ "): Promise<" ++ W::ts_async_type() ++ ">"
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let pid = try vm.alloc_promise_object()
+            try vm.realm.submit_async_work(pid, -1, 0, None, move || -> HostAsyncPacket {
+                return match f(a0) {
+                    Ok(v) => W::into_async_wire(v),
+                    Err(e) => make_async_err_packet(e),
+                }
+            })
+            return Ok(ScriptValue.from_object(pid))
+        }
+        self.bind_raw_fn(name, sig, 1, true, cb)
+    }
+
+    pub fn bind_async_fn2[A: FromScript, B: FromScript, W: IntoAsyncWire](self, name: String, f: fn(A, B) -> Result[W, ScriptError]) -> void {
+        let sig = "(arg0: " ++ A::ts_input_type() ++ ", arg1: " ++ B::ts_input_type() ++ "): Promise<" ++ W::ts_async_type() ++ ">"
+        let cb: HostRegCallback = move |vm: RegisterVm, _this_v: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+            let a0 = try A::from_script(vm, reg_arg_at(vm, base, argc, 0))
+            let a1 = try B::from_script(vm, reg_arg_at(vm, base, argc, 1))
+            let pid = try vm.alloc_promise_object()
+            try vm.realm.submit_async_work(pid, -1, 0, None, move || -> HostAsyncPacket {
+                return match f(a0, a1) {
+                    Ok(v) => W::into_async_wire(v),
+                    Err(e) => make_async_err_packet(e),
+                }
+            })
+            return Ok(ScriptValue.from_object(pid))
+        }
+        self.bind_raw_fn(name, sig, 2, true, cb)
+    }
+}
+
+// Lookup a pre-installed host module namespace object (`EXOTIC_MODULE_NAMESPACE`) by specifier
+// for `require(...)` / `import_module(...)` in non-ESM scripting languages (Lua, Starlark, Rule DSLs).
+pub fn resolve_host_module_namespace(realm: Realm, specifier: String) -> Option[ScriptValue] {
+    if let Some(midx) = realm.module_by_name.get(specifier) {
+        let lm = realm.modules.iter_get(midx)
+        return Some(ScriptValue.from_object(lm.exports_obj))
+    }
+    return None
+}
+
+// ============================================================================
+// 9. Language-Agnostic PolyglotRuntime Wrapper
+// ============================================================================
+
+fn snapshot_polyglot_error(err: ScriptError) -> ScriptError {
+    return ScriptError {
+        kind: err.kind,
+        name: "" ++ err.name,
+        message: "" ++ err.message,
+        file: "" ++ err.file,
+        line: err.line,
+        col: err.col,
+        stack: "" ++ err.stack,
+        thrown: err.thrown,
+    }
+}
+
+pub struct PolyglotRuntime {
+    pub string_arena: ArenaMgr,
+    pub realm: Realm,
+    pub vm: RegisterVm,
+}
+
+impl PolyglotRuntime {
+    pub fn create(lang: dyn LangSemantics, limits: SandboxLimits, arena_budget_bytes: i64) -> PolyglotRuntime {
+        let arena = ArenaMgr.create(arena_budget_bytes)
+        let rt = with (mem: arena) {
+            let mut realm = Realm.create(limits)
+            realm.configure_arena_budget(arena, arena_budget_bytes)
+            let obj_proto_res = realm.alloc_object_with_proto(-1, EXOTIC_ORDINARY, 0)
+            match obj_proto_res {
+                Ok(oid) => { realm.set_counter(CNT_PROTO_OBJECT, oid as i64) },
+                Err(_) => {},
+            }
+            let fn_proto_res = realm.alloc_object_with_proto(realm.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
+            match fn_proto_res {
+                Ok(oid) => { realm.set_counter(CNT_PROTO_FUNCTION, oid as i64) },
+                Err(_) => {},
+            }
+            let arr_proto_res = realm.alloc_object_with_proto(realm.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
+            match arr_proto_res {
+                Ok(oid) => { realm.set_counter(CNT_PROTO_ARRAY, oid as i64) },
+                Err(_) => {},
+            }
+            let err_proto_res = realm.alloc_object_with_proto(realm.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
+            match err_proto_res {
+                Ok(oid) => { realm.set_counter(CNT_PROTO_ERROR, oid as i64) },
+                Err(_) => {},
+            }
+            let prom_proto_res = realm.alloc_object_with_proto(realm.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
+            match prom_proto_res {
+                Ok(oid) => { realm.set_counter(CNT_PROTO_PROMISE, oid as i64) },
+                Err(_) => {},
+            }
+            let ab_proto_res = realm.alloc_object_with_proto(realm.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
+            match ab_proto_res {
+                Ok(oid) => { realm.set_counter(CNT_PROTO_ARRAYBUFFER, oid as i64) },
+                Err(_) => {},
+            }
+            let u8_proto_res = realm.alloc_object_with_proto(realm.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
+            match u8_proto_res {
+                Ok(oid) => { realm.set_counter(CNT_PROTO_UINT8ARRAY, oid as i64) },
+                Err(_) => {},
+            }
+            let vm = RegisterVm.create(realm, lang)
+            PolyglotRuntime { string_arena: arena, realm: realm, vm: vm }
+        }
+        return rt
+    }
+
+    pub fn configure_async_pool(self, workers: i64, capacity: i64) -> void {
+        self.realm.configure_async_pool(workers, capacity)
+    }
+
+    pub fn install_registry(self, reg: HostRegistry) -> Result[void, ScriptError] {
+        let arena = self.string_arena
+        let res = with (mem: arena) {
+            reg.install_into(self.realm)
+        }
+        return match res {
+            Ok(_) => Ok(void),
+            Err(e) => Err(snapshot_polyglot_error(e)),
+        }
+    }
+
+    // Bind a `requireModule(specifier)` helper into globals for non-ESM languages (Lua, Starlark, Rules).
+    pub fn enable_require_global(self, fn_name: String) -> Result[void, ScriptError] {
+        let arena = self.string_arena
+        let res = with (mem: arena) {
+            let cb: HostRegCallback = |vm: RegisterVm, _t: ScriptValue, base: i64, argc: i64| -> Result[ScriptValue, ScriptError] {
+                let spec_v = reg_arg_at(vm, base, argc, 0)
+                if !spec_v.is_string() {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "module specifier must be a string"))
+                }
+                let spec = vm.realm.resolve_str(spec_v)
+                if let Some(ns) = resolve_host_module_namespace(vm.realm, spec) {
+                    return Ok(ns)
+                }
+                let midx = try vm.lang.resolve_import(vm, ".", spec, false)
+                let _ = try vm.eval_module(midx)
+                let lm = vm.realm.modules.iter_get(midx as i64)
+                return Ok(ScriptValue.from_object(lm.exports_obj))
+            }
+            self.realm.register_host_reg_fn("" ++ fn_name, cb, false, false, true)
+        }
+        return match res {
+            Ok(_) => Ok(void),
+            Err(e) => Err(snapshot_polyglot_error(e)),
+        }
+    }
+
+    pub fn eval_compiled(self, module: ScriptModule) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let res = with (mem: arena) {
+            let midx = try self.realm.register_module_owned(module, true)
+            self.vm.eval_module(midx)
+        }
+        return match res {
+            Ok(v) => Ok(v),
+            Err(e) => Err(snapshot_polyglot_error(e)),
+        }
+    }
+
+    pub fn collect_gc(self) -> i64 {
+        let empty = Vec[ScriptValue].new()
+        defer empty.destroy()
+        return self.realm.collect_gc(empty)
+    }
+
+    pub fn destroy(self) -> void {
+        let vm = self.vm
+        let realm = self.realm
+        let arena = self.string_arena
+        vm.destroy()
+        realm.destroy()
+        arena.destroy()
+    }
+}

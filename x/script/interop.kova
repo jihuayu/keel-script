@@ -1,0 +1,282 @@
+//! Host-Script high-throughput data transfer & function binding primitives (`x/script/interop.kova`).
+//!
+//! Provides two complementary performance tiers for host <-> script interaction:
+//! 1. Tier A (Transparent Zero-Allocation / Batch Standard Path):
+//!    - `register_host_view_fn`: borrows arguments directly from `RegisterVm.reg_stack` via `HostArgsView`
+//!      (zero `Vec[ScriptValue]` allocation per call).
+//!    - `alloc_i64_array`, `alloc_f64_array`, `read_f64_array_into`, `alloc_u8_typed_array`,
+//!      `alloc_f64_typed_array`: bulk array boxing/unboxing without per-element slow-path lookups.
+//! 2. Tier B (Explicit Zero-Copy & C-ABI Typed Fast Path):
+//!    - Scoped Zero-Copy Borrowed `ArrayBuffer` / `TypedArray` (`alloc_borrowed_typed_array`,
+//!      `detach_array_buffer`): exposes a raw host memory slice `(ext_ptr, ext_byte_len)` directly to
+//!      script `Uint8Array` / `Float64Array` with zero byte copying and deterministic `detach` upon scope exit.
+//!    - Typed C-ABI Host Callbacks (`register_fast_i64_1`, `register_fast_i64_2`, `register_fast_f64_2`,
+//!      `register_fast_slice_f64`, `register_fast_slice_u8`): zero-boxing dispatch in the interpreter and
+//!      direct native `call` / `blr` emission inside the micro-JIT.
+
+package x.script
+
+import diagnostic
+import heap
+import host
+import jit
+import shape
+import value
+import std.collections.{Vec}
+
+fn noop_vec_host_cb(_ctx: HostCallCtx, _args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    return Ok(ScriptValue.undefined())
+}
+
+// Tier B: Pre-resolved Host -> Script callable handle that caches raw JIT context pointers
+// across tight host loops (symmetric to Script -> Host `FastHostFn`).
+pub struct PreparedScriptFn {
+    pub callee: ScriptValue,
+    pub closure_idx: i64,
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub rcount: i64,
+    pub pcount: i64,
+    pub code_addr: usize,
+    pub regs_ptr: i64,
+    pub counters_ptr: i64,
+    pub ret_slot_buf: i64,
+    pub bit_scratch: i64,
+}
+
+impl Realm {
+    // Rebind an existing borrowed TypedArray handle `((buf_oid << 32) | view_oid)` to a new host memory pointer in O(1).
+    pub fn rebind_borrowed_typed_array(self, packed_handle: i64, ext_ptr: usize, elem_len: i64, readonly: bool) -> void {
+        let buf_oid = ((packed_handle >> 32) & 0xffffffff) as u32
+        let view_oid = (packed_handle & 0xffffffff) as u32
+        let bobj = self.objects.iter_get(buf_oid as i64)
+        let vobj = self.objects.iter_get(view_oid as i64)
+        let mut ab = self.buffers.iter_get(bobj.exotic_idx as i64)
+        let mut tv = self.views.iter_get(vobj.exotic_idx as i64)
+        let esz: i64 = if tv.kind == TYPED_FLOAT64 { 8 } else if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
+        let byte_len = elem_len * esz
+        ab.detached = false
+        ab.is_external = true
+        ab.ext_readonly = readonly
+        ab.ext_ptr = ext_ptr
+        ab.ext_byte_len = byte_len
+        ab.max_byte_len = byte_len
+        let _ = self.buffers.set(bobj.exotic_idx as i64, ab)
+        tv.elem_len = elem_len
+        let _ = self.views.set(vobj.exotic_idx as i64, tv)
+    }
+
+    // Tier A: Zero-Vec borrowed register-slice host callback registration.
+    pub fn register_host_view_fn(self, name: String, view_cb: HostViewCallback) -> Result[ScriptValue, ScriptError] {
+        let host_idx = self.host_fns.len()
+        let fn_obj = try self.alloc_native_fn(name, -1, host_idx)
+        self.host_fns.push(HostFnEntry {
+            name: name,
+            callback: None,
+            reg_callback: None,
+            is_async: false,
+            is_ctor: false,
+            has_view_cb: true,
+            view_cb: view_cb,
+            fast_sig: FAST_SIG_NONE,
+            fast_fn_addr: 0,
+        })
+        let fn_val = ScriptValue.from_object(fn_obj)
+        let atom = self.atoms.intern(name)
+        let _ = self.globals.insert(atom as i64, fn_val)
+        return Ok(fn_val)
+    }
+
+    // Tier B: C-ABI fast host function registration (`fn(i64) -> i64`).
+    pub fn register_fast_i64_1(self, name: String, f: FastHostI64_1) -> Result[ScriptValue, ScriptError] {
+        let scratch = self.bit_scratch
+        unsafe { ptr_store[FastHostI64_1](scratch, 0, f) }
+        let addr = unsafe { ptr_load[usize](scratch, 0) }
+        return self.register_fast_raw(name, FAST_SIG_I64_1, addr)
+    }
+
+    // Tier B: C-ABI fast host function registration (`fn(i64, i64) -> i64`).
+    pub fn register_fast_i64_2(self, name: String, f: FastHostI64_2) -> Result[ScriptValue, ScriptError] {
+        let scratch = self.bit_scratch
+        unsafe { ptr_store[FastHostI64_2](scratch, 0, f) }
+        let addr = unsafe { ptr_load[usize](scratch, 0) }
+        return self.register_fast_raw(name, FAST_SIG_I64_2, addr)
+    }
+
+    // Tier B: C-ABI fast host function registration (`fn(f64, f64) -> f64`).
+    pub fn register_fast_f64_2(self, name: String, f: FastHostF64_2) -> Result[ScriptValue, ScriptError] {
+        let scratch = self.bit_scratch
+        unsafe { ptr_store[FastHostF64_2](scratch, 0, f) }
+        let addr = unsafe { ptr_load[usize](scratch, 0) }
+        return self.register_fast_raw(name, FAST_SIG_F64_2, addr)
+    }
+
+    // Tier B: C-ABI fast host function registration taking a zero-copy `Float64Array` slice (`fn(ptr: usize, len: i64) -> f64`).
+    pub fn register_fast_slice_f64(self, name: String, f: FastHostSliceFn) -> Result[ScriptValue, ScriptError] {
+        let scratch = self.bit_scratch
+        unsafe { ptr_store[FastHostSliceFn](scratch, 0, f) }
+        let addr = unsafe { ptr_load[usize](scratch, 0) }
+        return self.register_fast_raw(name, FAST_SIG_SLICE_F64, addr)
+    }
+
+    // Tier B: C-ABI fast host function registration taking a zero-copy `Uint8Array` slice (`fn(ptr: usize, len: i64) -> f64`).
+    pub fn register_fast_slice_u8(self, name: String, f: FastHostSliceFn) -> Result[ScriptValue, ScriptError] {
+        let scratch = self.bit_scratch
+        unsafe { ptr_store[FastHostSliceFn](scratch, 0, f) }
+        let addr = unsafe { ptr_load[usize](scratch, 0) }
+        return self.register_fast_raw(name, FAST_SIG_SLICE_U8, addr)
+    }
+
+    fn register_fast_raw(self, name: String, sig: u8, addr: usize) -> Result[ScriptValue, ScriptError] {
+        let host_idx = self.host_fns.len()
+        let fn_obj = try self.alloc_native_fn(name, -1, host_idx)
+        self.host_fns.push(HostFnEntry {
+            name: name,
+            callback: None,
+            reg_callback: None,
+            is_async: false,
+            is_ctor: false,
+            has_view_cb: false,
+            view_cb: default_host_view_cb,
+            fast_sig: sig,
+            fast_fn_addr: addr,
+        })
+        let fn_val = ScriptValue.from_object(fn_obj)
+        let atom = self.atoms.intern(name)
+        let _ = self.globals.insert(atom as i64, fn_val)
+        return Ok(fn_val)
+    }
+
+    // Tier A: Bulk-allocate a dense JS `Array` from a Kovar `Vec[i64]` in a single pass.
+    pub fn alloc_i64_array(self, values: Vec[i64]) -> Result[ScriptValue, ScriptError] {
+        let n = values.len()
+        let arr_id = try self.alloc_array(n)
+        let elems = self.objects.iter_get(arr_id as i64).elements
+        let mut i = 0
+        while i < n {
+            elems.push(ScriptValue.from_i64(values.iter_get(i)))
+            i += 1
+        }
+        return Ok(ScriptValue.from_object(arr_id))
+    }
+
+    // Tier A: Bulk-allocate a dense JS `Array` from a Kovar `Vec[f64]` in a single pass.
+    pub fn alloc_f64_array(self, values: Vec[f64]) -> Result[ScriptValue, ScriptError] {
+        let n = values.len()
+        let arr_id = try self.alloc_array(n)
+        let elems = self.objects.iter_get(arr_id as i64).elements
+        let scratch = self.bit_scratch
+        let mut i = 0
+        while i < n {
+            elems.push(ScriptValue.from_f64_scratch(scratch, values.iter_get(i)))
+            i += 1
+        }
+        return Ok(ScriptValue.from_object(arr_id))
+    }
+
+    // Tier A: Bulk-read a dense JS `Array` or `Float64Array` into a caller-supplied `Vec[f64]`.
+    pub fn read_f64_array_into(self, arr_val: ScriptValue, out: Vec[f64]) -> Result[i64, ScriptError] {
+        out.clear()
+        if !arr_val.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Expected Array or TypedArray object"))
+        }
+        let obj = self.objects.iter_get(arr_val.obj_id() as i64)
+        let scratch = self.bit_scratch
+        if obj.exotic_kind == EXOTIC_ARRAY {
+            let elems = obj.elements
+            let n = elems.len()
+            let mut i = 0
+            while i < n {
+                let v = elems.iter_get(i)
+                out.push(if v.is_number() { v.as_f64_scratch(scratch) } else { 0.0 })
+                i += 1
+            }
+            return Ok(n)
+        }
+        if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
+            let tv = self.views.iter_get(obj.exotic_idx as i64)
+            let bobj = self.objects.iter_get(tv.buffer_obj as i64)
+            let ab = self.buffers.iter_get(bobj.exotic_idx as i64)
+            if ab.detached {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "TypedArray buffer is detached"))
+            }
+            let base_ptr = self.array_buffer_data_ptr(tv.buffer_obj) + (tv.byte_offset as usize)
+            let n = tv.elem_len
+            let mut i = 0
+            if tv.kind == TYPED_FLOAT64 {
+                while i < n {
+                    out.push(unsafe { ptr_load[f64]((base_ptr as i64) + i * 8, 0) })
+                    i += 1
+                }
+            } else if tv.kind == TYPED_UINT8 {
+                while i < n {
+                    out.push((unsafe { ptr_load[u8](base_ptr as i64, i) }) as f64)
+                    i += 1
+                }
+            }
+            return Ok(n)
+        }
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Unsupported array object kind"))
+    }
+
+    // Resolve raw data pointer for any live `ArrayBuffer` (owned `Vec[u8]` or external borrowed pointer).
+    pub fn array_buffer_data_ptr(self, buf_oid: u32) -> usize {
+        let bobj = self.objects.iter_get(buf_oid as i64)
+        let ab = self.buffers.iter_get(bobj.exotic_idx as i64)
+        if ab.detached {
+            return 0
+        }
+        if ab.is_external {
+            return ab.ext_ptr
+        }
+        return vec_raw_data_ptr(ab.bytes, self.bit_scratch) as usize
+    }
+
+    pub fn array_buffer_byte_len(self, buf_oid: u32) -> i64 {
+        let bobj = self.objects.iter_get(buf_oid as i64)
+        let ab = self.buffers.iter_get(bobj.exotic_idx as i64)
+        if ab.detached {
+            return 0
+        }
+        if ab.is_external {
+            return ab.ext_byte_len
+        }
+        return ab.bytes.len()
+    }
+
+    // Tier B: Allocate a zero-copy external borrowed `ArrayBuffer` + `TypedArray` view (`TYPED_UINT8` or `TYPED_FLOAT64`).
+    // Returns packed `((buf_oid as i64) << 32) | (view_oid as i64)` so the caller can deterministically `detach_array_buffer(buf_oid)`.
+    pub fn alloc_borrowed_typed_array(self, kind: u8, ext_ptr: usize, elem_len: i64, readonly: bool) -> Result[i64, ScriptError] {
+        let esz: i64 = if kind == TYPED_FLOAT64 { 8 } else if kind == TYPED_FLOAT16 { 2 } else { 1 }
+        let byte_len = elem_len * esz
+        if elem_len < 0 || (elem_len > 0 && ext_ptr == 0) {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid borrowed TypedArray slice"))
+        }
+        let bidx = self.buffers.len() as u32
+        let buf_oid = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)
+        self.buffers.push(ArrayBufferCell {
+            bytes: Vec[u8].new(),
+            max_byte_len: byte_len,
+            resizable: false,
+            detached: false,
+            is_external: true,
+            ext_readonly: readonly,
+            ext_ptr: ext_ptr,
+            ext_byte_len: byte_len,
+        })
+        let vidx = self.views.len() as u32
+        let proto_cnt = if kind == TYPED_FLOAT64 { CNT_PROTO_FLOAT64ARRAY }
+                        else if kind == TYPED_FLOAT16 { CNT_PROTO_FLOAT16ARRAY }
+                        else { CNT_PROTO_UINT8ARRAY }
+        let view_oid = try self.alloc_object_with_proto(self.counter(proto_cnt), EXOTIC_TYPED_ARRAY, vidx)
+        self.views.push(TypedViewCell {
+            kind: kind,
+            buffer_obj: buf_oid,
+            byte_offset: 0,
+            elem_len: elem_len,
+            auto_len: false,
+        })
+        return Ok(((buf_oid as i64) << 32) | (view_oid as i64))
+    }
+
+}

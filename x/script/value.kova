@@ -1,15 +1,11 @@
-//! Unified 16-byte cross-language value representation and IEEE-754 bit codecs.
+//! Unified 16-byte cross-language value representation and zero-libm IEEE-754 bit codecs.
 
 package x.script
 
 import std.fmt.{fmt_i64}
 import std.internal.rt.{kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte}
-import std.math.{abs_f64, is_inf, is_nan}
 import std.mem.{__alloc_state, __free_state}
 
-extern "c" fn ilogb(value: f64) -> i32
-extern "c" fn scalbn(value: f64, exponent: i32) -> f64
-extern "c" fn copysign(magnitude: f64, sign: f64) -> f64
 extern "c" fn strtod(text: String, endptr: usize) -> f64
 extern "c" fn snprintf(buf: i64, size: usize, fmt: String, val: f64) -> i32
 
@@ -25,81 +21,194 @@ pub const TAG_OBJECT: u8 = 8
 pub const TAG_EXTERNAL: u8 = 9
 pub const TAG_UNINITIALIZED: u8 = 10
 
-// Pure-value IEEE-754 binary64 <-> i64 bit pattern conversion with zero heap allocation.
+// String storage mode flag in `ScriptValue.flags` when `tag == TAG_STRING`:
+// 0 = interned Atom ID in `Realm.atoms`; 1 = non-interned heap slot in `Realm.ephemeral_strs`.
+pub const STR_FLAG_EPHEMERAL: u8 = 1
+
+@pure @no_alloc @no_suspend
+fn is_nan_f64(v: f64) -> bool {
+    return v != v
+}
+
+@pure @no_alloc @no_suspend
+fn is_inf_f64(v: f64) -> bool {
+    let diff = v - v
+    return v == v && diff != diff
+}
+
+@pure @no_alloc @no_suspend
+pub fn is_neg_zero_f64(v: f64) -> bool {
+    return v == 0.0 && (1.0 / v) < 0.0
+}
+
+@pure @no_alloc @no_suspend
+fn scale_pow2(mut v: f64, mut exp: i32) -> f64 {
+    let p32: f64 = 4294967296.0
+    let p64: f64 = p32 * p32
+    let p128: f64 = p64 * p64
+    let p256: f64 = p128 * p128
+    let p512: f64 = p256 * p256
+    let m64: f64 = 1.0 / p64
+    let m128: f64 = 1.0 / p128
+    let m256: f64 = 1.0 / p256
+    let m512: f64 = 1.0 / p512
+
+    while exp >= 512 { v = v * p512; exp -= 512 }
+    while exp <= -512 { v = v * m512; exp += 512 }
+    if exp >= 256 { v = v * p256; exp -= 256 }
+    if exp <= -256 { v = v * m256; exp += 256 }
+    if exp >= 128 { v = v * p128; exp -= 128 }
+    if exp <= -128 { v = v * m128; exp += 128 }
+    if exp >= 64 { v = v * p64; exp -= 64 }
+    if exp <= -64 { v = v * m64; exp += 64 }
+    if exp > 0 {
+        v = v * (((1 as u64) << (exp as u64)) as f64)
+    } else if exp < 0 {
+        v = v * (1.0 / (((1 as u64) << ((-exp) as u64)) as f64))
+    }
+    return v
+}
+
+// Pure-value IEEE-754 binary64 <-> i64 bit pattern conversion with zero heap allocation and zero libm calls.
+@pure @no_alloc @no_suspend
 pub fn f64_to_bits(value: f64) -> i64 {
-    if is_nan(value) {
+    if is_nan_f64(value) {
         return 0x7ff8000000000000
     }
-    let neg = unsafe { copysign(1.0, value) } < 0.0
-    let sign_bit: u64 = if neg { (1 as u64) << 63 } else { 0 }
     if value == 0.0 {
-        return sign_bit as i64
+        return if (1.0 / value) < 0.0 { ((1 as u64) << 63) as i64 } else { 0 }
     }
-    if is_inf(value) {
+    let neg = value < 0.0
+    let sign_bit: u64 = if neg { (1 as u64) << 63 } else { 0 }
+    let mut mag = if neg { -value } else { value }
+    if is_inf_f64(mag) {
         return (sign_bit | (0x7ff0000000000000 as u64)) as i64
     }
-    let mag = abs_f64(value)
-    let exp = unsafe { ilogb(mag) }
-    if exp < -1022 {
-        let sub_mant = (unsafe { scalbn(mag, 1074) }) as u64
-        return (sign_bit | (sub_mant & 0x000fffffffffffff)) as i64
+
+    let p32: f64 = 4294967296.0
+    let p64: f64 = p32 * p32
+    let p128: f64 = p64 * p64
+    let p256: f64 = p128 * p128
+    let p512: f64 = p256 * p256
+    let m32: f64 = 1.0 / p32
+    let m64: f64 = 1.0 / p64
+    let m128: f64 = 1.0 / p128
+    let m256: f64 = 1.0 / p256
+    let m512: f64 = 1.0 / p512
+    // Min normal binary64 = 2^-1022 = 2^-512 * 2^-510
+    let min_norm: f64 = m512 * m256 * m128 * m64 * m32 * (1.0 / 1073741824.0)
+    if mag < min_norm {
+        // Subnormal: scale by 2^1074 = 2^512 * 2^512 * 2^50
+        let sub = ((mag * p512) * p512) * 1125899906842624.0
+        let sub_mant = (sub as u64) & 0x000fffffffffffff
+        return (sign_bit | sub_mant) as i64
     }
-    let scaled = unsafe { scalbn(mag, 52 - exp) }
-    let mant = (scaled as u64) & 0x000fffffffffffff
+
+    let mut exp: i32 = 0
+    if mag >= p512 { mag = mag * m512; exp += 512 }
+    if mag < 2.0 * m512 { mag = mag * p512; exp -= 512 }
+    if mag >= p256 { mag = mag * m256; exp += 256 }
+    if mag < 2.0 * m256 { mag = mag * p256; exp -= 256 }
+    if mag >= p128 { mag = mag * m128; exp += 128 }
+    if mag < 2.0 * m128 { mag = mag * p128; exp -= 128 }
+    if mag >= p64 { mag = mag * m64; exp += 64 }
+    if mag < 2.0 * m64 { mag = mag * p64; exp -= 64 }
+    if mag >= p32 { mag = mag * m32; exp += 32 }
+    if mag < 2.0 * m32 { mag = mag * p32; exp -= 32 }
+    if mag >= 65536.0 { mag = mag * 0.0000152587890625; exp += 16 }
+    if mag < 0.000030517578125 { mag = mag * 65536.0; exp -= 16 }
+    if mag >= 256.0 { mag = mag * 0.00390625; exp += 8 }
+    if mag < 0.0078125 { mag = mag * 256.0; exp -= 8 }
+    if mag >= 16.0 { mag = mag * 0.0625; exp += 4 }
+    if mag < 0.125 { mag = mag * 16.0; exp -= 4 }
+    if mag >= 4.0 { mag = mag * 0.25; exp += 2 }
+    if mag < 0.5 { mag = mag * 4.0; exp -= 2 }
+    if mag >= 2.0 { mag = mag * 0.5; exp += 1 }
+    if mag < 1.0 { mag = mag * 2.0; exp -= 1 }
+
+    let mant = ((mag * 4503599627370496.0) as u64) & 0x000fffffffffffff
     let exp_bits = ((exp + 1023) as u64) & 0x7ff
     return (sign_bit | (exp_bits << 52) | mant) as i64
 }
 
+@pure @no_alloc @no_suspend
 pub fn bits_to_f64(bits: i64) -> f64 {
     let u = bits as u64
-    let sign = if (u >> 63) != 0 { -1.0 } else { 1.0 }
+    let neg = (u >> 63) != 0
     let exp_bits = ((u >> 52) & 0x7ff) as i32
     let mant = u & 0x000fffffffffffff
     if exp_bits == 0x7ff {
         if mant != 0 {
             return 0.0 / 0.0
         }
-        return unsafe { copysign(1.0 / 0.0, sign) }
+        return if neg { -1.0 / 0.0 } else { 1.0 / 0.0 }
     }
     if exp_bits == 0 {
         if mant == 0 {
-            return unsafe { copysign(0.0, sign) }
+            return if neg { -0.0 } else { 0.0 }
         }
-        let mag = unsafe { scalbn(mant as f64, -1074) }
-        return unsafe { copysign(mag, sign) }
+        let mag = scale_pow2(mant as f64, -1074)
+        return if neg { -mag } else { mag }
     }
-    let full_mant = mant | ((1 as u64) << 52)
-    let mag = unsafe { scalbn(full_mant as f64, exp_bits - 1075) }
-    return unsafe { copysign(mag, sign) }
+    let full_mant = (mant | ((1 as u64) << 52)) as f64
+    let shift = exp_bits - 1075
+    // Fast single-multiply path for common exponents [-62, 62]
+    let mag = if shift >= 0 && shift <= 62 {
+        full_mant * (((1 as u64) << (shift as u64)) as f64)
+    } else if shift < 0 && shift >= -62 {
+        full_mant * (1.0 / (((1 as u64) << ((-shift) as u64)) as f64))
+    } else {
+        scale_pow2(full_mant, shift)
+    }
+    return if neg { -mag } else { mag }
+}
+
+// Single-word Realm scratch bitcast helpers (1 store + 1 load, zero libm calls).
+@no_suspend
+pub fn f64_to_bits_fast(scratch: i64, value: f64) -> i64 {
+    if is_nan_f64(value) {
+        return 0x7ff8000000000000
+    }
+    unsafe { ptr_store[f64](scratch, 0, value) }
+    return unsafe { ptr_load[i64](scratch, 0) }
+}
+
+@no_suspend
+pub fn bits_to_f64_fast(scratch: i64, bits: i64) -> f64 {
+    unsafe { ptr_store[i64](scratch, 0, bits) }
+    return unsafe { ptr_load[f64](scratch, 0) }
 }
 
 // IEEE-754 binary16 (Float16) <-> binary64 conversion for ES2025 Float16Array.
+@pure @no_alloc @no_suspend
 pub fn f64_to_f16_bits(value: f64) -> u16 {
-    if is_nan(value) {
+    if is_nan_f64(value) {
         return 0x7e00
     }
     let bits = f64_to_bits(value) as u64
     let sign = ((bits >> 63) as u16) << 15
-    if value == 0.0 {
+    let exp64 = ((bits >> 52) & 0x7ff) as i32
+    let mant64 = bits & 0x000fffffffffffff
+    if exp64 == 0 && mant64 == 0 {
         return sign
     }
-    if is_inf(value) {
+    if exp64 == 0x7ff {
         return sign | 0x7c00
     }
-    let mag = abs_f64(value)
-    let exp = unsafe { ilogb(mag) }
+    let exp = exp64 - 1023
     if exp > 15 {
         return sign | 0x7c00
     }
     if exp < -24 {
         return sign
     }
+    let mag = if value < 0.0 { -value } else { value }
     if exp < -14 {
-        let sub = unsafe { scalbn(mag, 24) }
+        let sub = mag * 16777216.0
         let rounded = (sub + 0.5) as u16
         return sign | (rounded & 0x03ff)
     }
-    let sig = unsafe { scalbn(mag, 10 - exp) }
+    let sig = scale_pow2(mag, 10 - exp)
     let mut mant = (sig + 0.5) as u32
     let mut e16 = (exp + 15) as u32
     if mant >= 2048 {
@@ -112,21 +221,22 @@ pub fn f64_to_f16_bits(value: f64) -> u16 {
     return sign | (((e16 & 31) as u16) << 10) | ((mant & 0x3ff) as u16)
 }
 
+@pure @no_alloc @no_suspend
 pub fn f16_bits_to_f64(h: u16) -> f64 {
-    let sign = if (h & 0x8000) != 0 { -1.0 } else { 1.0 }
+    let neg = (h & 0x8000) != 0
     let exp = ((h >> 10) & 0x1f) as i32
     let mant = (h & 0x03ff) as u32
     if exp == 31 {
         if mant != 0 { return 0.0 / 0.0 }
-        return unsafe { copysign(1.0 / 0.0, sign) }
+        return if neg { -1.0 / 0.0 } else { 1.0 / 0.0 }
     }
     if exp == 0 {
-        if mant == 0 { return unsafe { copysign(0.0, sign) } }
-        let mag = unsafe { scalbn(mant as f64, -24) }
-        return unsafe { copysign(mag, sign) }
+        if mant == 0 { return if neg { -0.0 } else { 0.0 } }
+        let mag = (mant as f64) * (1.0 / 16777216.0)
+        return if neg { -mag } else { mag }
     }
-    let mag = unsafe { scalbn((mant | 1024) as f64, exp - 25) }
-    return unsafe { copysign(mag, sign) }
+    let mag = scale_pow2((mant | 1024) as f64, exp - 25)
+    return if neg { -mag } else { mag }
 }
 
 pub fn parse_f64_str(s: String) -> f64 {
@@ -134,9 +244,9 @@ pub fn parse_f64_str(s: String) -> f64 {
 }
 
 pub fn format_f64_js(v: f64) -> String {
-    if is_nan(v) { return "NaN" }
+    if is_nan_f64(v) { return "NaN" }
     if v == 0.0 { return "0" }
-    if is_inf(v) {
+    if is_inf_f64(v) {
         return if v < 0.0 { "-Infinity" } else { "Infinity" }
     }
     if v >= -9007199254740991.0 && v <= 9007199254740991.0 {
@@ -161,6 +271,7 @@ pub fn format_f64_js(v: f64) -> String {
 }
 
 // 16-byte universal value cell (ModeCrossing safe, zero heap allocation for scalars).
+@repr(.c)
 pub struct ScriptValue {
     pub tag: u8,
     pub flags: u8,
@@ -170,74 +281,121 @@ pub struct ScriptValue {
 }
 
 impl ScriptValue {
+    @pure @no_alloc @no_suspend
     pub fn undefined() -> ScriptValue {
         return ScriptValue { tag: TAG_UNDEFINED, flags: 0, extra: 0, aux: 0, payload: 0 }
     }
 
+    @pure @no_alloc @no_suspend
     pub fn null() -> ScriptValue {
         return ScriptValue { tag: TAG_NULL, flags: 0, extra: 0, aux: 0, payload: 0 }
     }
 
+    @pure @no_alloc @no_suspend
     pub fn uninitialized() -> ScriptValue {
         return ScriptValue { tag: TAG_UNINITIALIZED, flags: 0, extra: 0, aux: 0, payload: 0 }
     }
 
+    @pure @no_alloc @no_suspend
     pub fn from_bool(b: bool) -> ScriptValue {
         return ScriptValue { tag: TAG_BOOL, flags: 0, extra: 0, aux: 0, payload: if b { 1 } else { 0 } }
     }
 
+    @pure @no_alloc @no_suspend
     pub fn from_i64(n: i64) -> ScriptValue {
         return ScriptValue { tag: TAG_INT, flags: 0, extra: 0, aux: 0, payload: n }
     }
 
+    @pure @no_alloc @no_suspend
     pub fn from_f64(v: f64) -> ScriptValue {
-        if !is_nan(v) && !is_inf(v) && v >= -2147483648.0 && v <= 2147483647.0 {
+        if !is_nan_f64(v) && !is_inf_f64(v) && v >= -2147483648.0 && v <= 2147483647.0 {
             let i = v as i64
-            if (i as f64) == v && !(i == 0 && (unsafe { copysign(1.0, v) } < 0.0)) {
+            if (i as f64) == v && !(i == 0 && is_neg_zero_f64(v)) {
                 return ScriptValue.from_i64(i)
             }
         }
         return ScriptValue { tag: TAG_FLOAT, flags: 0, extra: 0, aux: 0, payload: f64_to_bits(v) }
     }
 
+    @no_suspend
+    pub fn from_f64_scratch(scratch: i64, v: f64) -> ScriptValue {
+        if !is_nan_f64(v) && !is_inf_f64(v) && v >= -2147483648.0 && v <= 2147483647.0 {
+            let i = v as i64
+            if (i as f64) == v && !(i == 0 && is_neg_zero_f64(v)) {
+                return ScriptValue.from_i64(i)
+            }
+        }
+        return ScriptValue { tag: TAG_FLOAT, flags: 0, extra: 0, aux: 0, payload: f64_to_bits_fast(scratch, v) }
+    }
+
+    @pure @no_alloc @no_suspend
     pub fn from_f64_raw(v: f64) -> ScriptValue {
         return ScriptValue { tag: TAG_FLOAT, flags: 0, extra: 0, aux: 0, payload: f64_to_bits(v) }
     }
 
+    @pure @no_alloc @no_suspend
     pub fn from_atom(atom_id: u32) -> ScriptValue {
         return ScriptValue { tag: TAG_STRING, flags: 0, extra: 0, aux: atom_id, payload: atom_id as i64 }
     }
 
+    @pure @no_alloc @no_suspend
+    pub fn from_ephemeral_str(str_id: u32, byte_len: i64) -> ScriptValue {
+        return ScriptValue { tag: TAG_STRING, flags: STR_FLAG_EPHEMERAL, extra: 0, aux: str_id, payload: byte_len }
+    }
+
+    @pure @no_alloc @no_suspend
+    pub fn is_ephemeral_str(self) -> bool {
+        return self.tag == TAG_STRING && self.flags != 0
+    }
+
+    @pure @no_alloc @no_suspend
     pub fn from_symbol(sym_id: u32) -> ScriptValue {
         return ScriptValue { tag: TAG_SYMBOL, flags: 0, extra: 0, aux: sym_id, payload: sym_id as i64 }
     }
 
+    @pure @no_alloc @no_suspend
     pub fn from_bigint(n: i64) -> ScriptValue {
         return ScriptValue { tag: TAG_BIGINT, flags: 0, extra: 0, aux: 0, payload: n }
     }
 
+    @pure @no_alloc @no_suspend
     pub fn from_object(obj_id: u32) -> ScriptValue {
         return ScriptValue { tag: TAG_OBJECT, flags: 0, extra: 0, aux: obj_id, payload: obj_id as i64 }
     }
 
+    @pure @no_alloc @no_suspend
     pub fn from_external(idx: u32, generation: u32) -> ScriptValue {
         return ScriptValue { tag: TAG_EXTERNAL, flags: 0, extra: 0, aux: generation, payload: idx as i64 }
     }
 
+    @pure @no_alloc @no_suspend
     pub fn is_undefined(self) -> bool { return self.tag == TAG_UNDEFINED }
+    @pure @no_alloc @no_suspend
     pub fn is_null(self) -> bool { return self.tag == TAG_NULL }
+    @pure @no_alloc @no_suspend
     pub fn is_nullish(self) -> bool { return self.tag == TAG_UNDEFINED || self.tag == TAG_NULL }
+    @pure @no_alloc @no_suspend
     pub fn is_bool(self) -> bool { return self.tag == TAG_BOOL }
+    @pure @no_alloc @no_suspend
     pub fn is_int(self) -> bool { return self.tag == TAG_INT }
+    @pure @no_alloc @no_suspend
     pub fn is_float(self) -> bool { return self.tag == TAG_FLOAT }
+    @pure @no_alloc @no_suspend
     pub fn is_number(self) -> bool { return self.tag == TAG_INT || self.tag == TAG_FLOAT }
+    @pure @no_alloc @no_suspend
     pub fn is_string(self) -> bool { return self.tag == TAG_STRING }
+    @pure @no_alloc @no_suspend
     pub fn is_symbol(self) -> bool { return self.tag == TAG_SYMBOL }
+    @pure @no_alloc @no_suspend
     pub fn is_bigint(self) -> bool { return self.tag == TAG_BIGINT }
+    @pure @no_alloc @no_suspend
     pub fn is_object(self) -> bool { return self.tag == TAG_OBJECT }
+    @pure @no_alloc @no_suspend
     pub fn is_external(self) -> bool { return self.tag == TAG_EXTERNAL }
+    @pure @no_alloc @no_suspend
     pub fn is_uninitialized(self) -> bool { return self.tag == TAG_UNINITIALIZED }
 
+    @pure @no_alloc @no_suspend
     pub fn as_f64(self) -> f64 {
         if self.tag == TAG_INT {
             return self.payload as f64
@@ -254,27 +412,51 @@ impl ScriptValue {
         return 0.0 / 0.0
     }
 
+    @no_suspend
+    pub fn as_f64_scratch(self, scratch: i64) -> f64 {
+        if self.tag == TAG_INT {
+            return self.payload as f64
+        }
+        if self.tag == TAG_FLOAT {
+            return bits_to_f64_fast(scratch, self.payload)
+        }
+        if self.tag == TAG_BOOL {
+            return if self.payload != 0 { 1.0 } else { 0.0 }
+        }
+        if self.tag == TAG_NULL {
+            return 0.0
+        }
+        return 0.0 / 0.0
+    }
+
+    @pure @no_alloc @no_suspend
     pub fn as_i32_bitop(self) -> i32 {
         if self.tag == TAG_INT {
             return (self.payload & 0xffffffff) as i32
         }
         let d = self.as_f64()
-        if is_nan(d) || is_inf(d) || d == 0.0 {
+        if is_nan_f64(d) || is_inf_f64(d) || d == 0.0 {
             return 0
         }
         let trunc = d as i64
         return (trunc & 0xffffffff) as i32
     }
 
+    @pure @no_alloc @no_suspend
     pub fn obj_id(self) -> u32 {
         return self.aux
     }
 
+    @pure @no_alloc @no_suspend
     pub fn atom_id(self) -> u32 {
         return self.aux
     }
 
+    @pure @no_alloc @no_suspend
     pub fn strict_eq(self, other: ScriptValue) -> bool {
+        if self.tag == TAG_INT && other.tag == TAG_INT {
+            return self.payload == other.payload
+        }
         if self.is_number() && other.is_number() {
             return self.as_f64() == other.as_f64()
         }
@@ -284,29 +466,37 @@ impl ScriptValue {
         if self.tag == TAG_UNDEFINED || self.tag == TAG_NULL {
             return true
         }
-        return self.payload == other.payload && self.aux == other.aux
+        return self.flags == other.flags && self.payload == other.payload && self.aux == other.aux
     }
 
+    @pure @no_alloc @no_suspend
     pub fn same_value(self, other: ScriptValue) -> bool {
+        if self.tag == TAG_INT && other.tag == TAG_INT {
+            return self.payload == other.payload
+        }
         if self.is_number() && other.is_number() {
             let a = self.as_f64()
             let b = other.as_f64()
-            if is_nan(a) && is_nan(b) {
+            if is_nan_f64(a) && is_nan_f64(b) {
                 return true
             }
             if a == 0.0 && b == 0.0 {
-                return (unsafe { copysign(1.0, a) } < 0.0) == (unsafe { copysign(1.0, b) } < 0.0)
+                return is_neg_zero_f64(a) == is_neg_zero_f64(b)
             }
             return a == b
         }
         return self.strict_eq(other)
     }
 
+    @pure @no_alloc @no_suspend
     pub fn same_value_zero(self, other: ScriptValue) -> bool {
+        if self.tag == TAG_INT && other.tag == TAG_INT {
+            return self.payload == other.payload
+        }
         if self.is_number() && other.is_number() {
             let a = self.as_f64()
             let b = other.as_f64()
-            if is_nan(a) && is_nan(b) {
+            if is_nan_f64(a) && is_nan_f64(b) {
                 return true
             }
             return a == b

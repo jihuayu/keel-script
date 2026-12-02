@@ -1,0 +1,1347 @@
+//! x86_64 Native Machine-Code Emitter for `x.script` (`x/script/jit_x64.kova`).
+//!
+//! Supports both:
+//! - System V AMD64 ABI (Linux `x86_64`, macOS `x86_64`): `(rdi=regs, rsi=counters, rdx=ctx, rcx=start_pc)`
+//! - Windows x64 ABI (Windows `x86_64`): `(rcx=regs, rdx=counters, r8=ctx, r9=start_pc)` with
+//!   non-volatile `rdi`/`rsi` preservation.
+//!
+//! Register assignment inside JIT frame:
+//!   rbx (callee-saved) = regs_base_ptr (`&reg_stack[base]`, 16 bytes/ScriptValue)
+//!   r14 (callee-saved) = counters_ptr  (`&realm.counters[0]`, `[r14]` = CNT_FUEL)
+//!   r15 (callee-saved) = ctx_ptr       (`JitExecCtx*`)
+//!   rax, rcx, rdx, rsi, rdi, r8..r11 = scratch GPRs
+//!   xmm0, xmm1, xmm2 = scratch SSE2 scalar f64 registers
+
+package x.script
+
+import jit_wx
+import opcode
+import shape
+import value
+import std.collections.{Vec}
+
+pub fn is_jit_supported_ins(ins: Instr, allow_self_call: bool, self_global_atom: u32, atom_remap: Vec[u32]) -> bool {
+    let op = ins.op
+    if op == OP_NOP || op == OP_LOAD_UNDEF || op == OP_LOAD_NULL || op == OP_LOAD_BOOL ||
+       op == OP_LOAD_UNINIT || op == OP_CHECK_TDZ || op == OP_CLOSE_UPVALS ||
+       op == OP_LOAD_INT || op == OP_LOAD_CONST || op == OP_MOVE ||
+       op == OP_INC_LOCAL_INT || op == OP_ADD_LOCAL_INT ||
+       op == OP_JMP_IF_FALSE_INT_IMM || op == OP_JMP_IF_FALSE_BIN ||
+       op == OP_LOOP_BACKEDGE || op == OP_JUMP || op == OP_JUMP_IF_FALSE ||
+       op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF ||
+       op == OP_GET_ELEM || op == OP_SET_ELEM || op == OP_RETURN {
+        return true
+    }
+    if op == OP_GET_PROP_IC || op == OP_SET_PROP_IC {
+        return ins.c != 65535
+    }
+    if op == OP_CALL_METHOD_IC {
+        let ic_rel = (ins.imm >> 32) & 0xffff
+        return ins.a < 4096 && ins.b < 4096 && ins.c < 4096 && ic_rel < 65535
+    }
+    if op == OP_BINARY {
+        let bop = ins.imm as u16
+        if bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL || bop == BIN_DIV ||
+           bop == BIN_BIT_AND || bop == BIN_BIT_OR || bop == BIN_BIT_XOR || bop == BIN_SHL || bop == BIN_SAR {
+            return true
+        }
+        if bop >= BIN_EQ_STRICT && bop <= BIN_GE && bop != BIN_EQ_LOOSE && bop != BIN_NE_LOOSE {
+            return true
+        }
+        return false
+    }
+    let fast_sig = if allow_self_call { 0 as u8 } else { ((self_global_atom >> 28) & 0xf) as u8 }
+    let target_gatom = if allow_self_call { self_global_atom } else { self_global_atom & 0x0fffffff }
+    if allow_self_call || fast_sig != 0 {
+        if op == OP_GET_GLOBAL {
+            let gatom = if ins.imm >= 0 && ins.imm < atom_remap.len() { atom_remap.iter_get(ins.imm) } else { ins.imm as u32 }
+            return gatom == target_gatom
+        }
+        if op == OP_CALL {
+            if allow_self_call { return (ins.c as i64) <= 4 }
+            if fast_sig == 1 { return (ins.c as i64) >= 1 }
+            if fast_sig == 2 || fast_sig == 3 { return (ins.c as i64) >= 2 }
+        }
+    }
+    return false
+}
+
+pub struct RelJumpFixup {
+    pub patch_offset: i64,
+    pub target_pc: i64,
+}
+
+pub struct LabelFixup {
+    pub patch_offset: i64,
+    pub kind: i64, // 0 = epilogue, 1 = fuel_err, 2 = depth_err, 3 = entry_0
+}
+
+pub fn emit_u8(buf: Vec[u8], b: u8) -> void {
+    buf.push(b)
+}
+
+pub fn emit_i32_le(buf: Vec[u8], val: i32) -> void {
+    let u = val as u32
+    buf.push((u & 0xff) as u8)
+    buf.push(((u >> 8) & 0xff) as u8)
+    buf.push(((u >> 16) & 0xff) as u8)
+    buf.push(((u >> 24) & 0xff) as u8)
+}
+
+pub fn emit_i64_le(buf: Vec[u8], val: i64) -> void {
+    let u = val as u64
+    emit_i32_le(buf, (u & 0xffffffff) as u32 as i32)
+    emit_i32_le(buf, ((u >> 32) & 0xffffffff) as u32 as i32)
+}
+
+pub fn patch_i32_le(buf: Vec[u8], offset: i64, val: i32) -> void {
+    let u = val as u32
+    let _ = buf.set(offset, (u & 0xff) as u8)
+    let _ = buf.set(offset + 1, ((u >> 8) & 0xff) as u8)
+    let _ = buf.set(offset + 2, ((u >> 16) & 0xff) as u8)
+    let _ = buf.set(offset + 3, ((u >> 24) & 0xff) as u8)
+}
+
+@pure @no_alloc @no_suspend
+pub fn jit_reg_is_int(mask: u64, reg: u16) -> bool {
+    return reg < 64 && ((mask >> (reg as u64)) & 1) != 0
+}
+
+@pure @no_alloc @no_suspend
+pub fn jit_mark_reg_int(mask: u64, reg: u16) -> u64 {
+    return if reg < 64 { mask | ((1 as u64) << (reg as u64)) } else { mask }
+}
+
+@pure @no_alloc @no_suspend
+pub fn jit_clear_reg_int(mask: u64, reg: u16) -> u64 {
+    return if reg < 64 { mask & ~((1 as u64) << (reg as u64)) } else { mask }
+}
+
+pub fn build_jit_jump_targets(code: Vec[Instr], osr_pcs: Vec[i64]) -> Vec[u8] {
+    let n = code.len()
+    let targets = Vec[u8].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n {
+        targets.push(0)
+        i += 1
+    }
+    if n > 0 { let _ = targets.set(0, 1) }
+    i = 0
+    while i < osr_pcs.len() {
+        let p = osr_pcs.iter_get(i)
+        if p >= 0 && p < n { let _ = targets.set(p, 1) }
+        i += 1
+    }
+    i = 0
+    while i < n {
+        let ins = code.iter_get(i)
+        let op = ins.op
+        if op == OP_JUMP || op == OP_LOOP_BACKEDGE || op == OP_JUMP_IF_TRUE || op == OP_JUMP_IF_FALSE ||
+           op == OP_JUMP_IF_NULLISH || op == OP_JUMP_IF_NOT_UNDEF {
+            if ins.imm >= 0 && ins.imm < n { let _ = targets.set(ins.imm, 1) }
+        } else if op == OP_JMP_IF_FALSE_BIN {
+            if ins.imm >= 0 && ins.imm < n { let _ = targets.set(ins.imm, 1) }
+            let tp = i + (ins.flags as i64)
+            if tp >= 0 && tp < n && tp != i + 1 { let _ = targets.set(tp, 1) }
+        } else if op == OP_JMP_IF_FALSE_INT_IMM {
+            let fp = (ins.imm >> 32) & 0x7fffffff
+            if fp >= 0 && fp < n { let _ = targets.set(fp, 1) }
+            let tp = i + (ins.flags as i64)
+            if tp >= 0 && tp < n && tp != i + 1 { let _ = targets.set(tp, 1) }
+        }
+        i += 1
+    }
+    return targets
+}
+
+fn emit_side_exit_x64(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], bail_pc: i64) -> void {
+    emit_u8(buf, 0xb8)
+    emit_i32_le(buf, bail_pc as i32)
+    emit_u8(buf, 0xe9)
+    lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 0 })
+    emit_i32_le(buf, 0)
+}
+
+fn emit_jmp_pc_x64(buf: Vec[u8], pc_fixups: Vec[RelJumpFixup], target_pc: i64) -> void {
+    emit_u8(buf, 0xe9)
+    pc_fixups.push(RelJumpFixup { patch_offset: buf.len(), target_pc: target_pc })
+    emit_i32_le(buf, 0)
+}
+
+fn emit_jcc_pc_x64(buf: Vec[u8], pc_fixups: Vec[RelJumpFixup], cc_op: u8, target_pc: i64) -> void {
+    emit_u8(buf, 0x0f)
+    emit_u8(buf, cc_op)
+    pc_fixups.push(RelJumpFixup { patch_offset: buf.len(), target_pc: target_pc })
+    emit_i32_le(buf, 0)
+}
+
+fn emit_cmp_tag_rbx(buf: Vec[u8], reg: u16, tag: u8) -> void {
+    emit_u8(buf, 0x80)
+    emit_u8(buf, 0xbb)
+    emit_i32_le(buf, (reg as i32) * 16)
+    emit_u8(buf, tag)
+}
+
+fn emit_guard_tag_x64(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], reg: u16, tag: u8, bail_pc: i64) -> void {
+    emit_cmp_tag_rbx(buf, reg, tag)
+    emit_u8(buf, 0x74)
+    emit_u8(buf, 10)
+    emit_side_exit_x64(buf, lbl_fixups, bail_pc)
+}
+
+fn emit_load_payload_rax(buf: Vec[u8], reg: u16) -> void {
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0x8b)
+    emit_u8(buf, 0x83)
+    emit_i32_le(buf, (reg as i32) * 16 + 8)
+}
+
+fn emit_load_payload_rcx(buf: Vec[u8], reg: u16) -> void {
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0x8b)
+    emit_u8(buf, 0x8b)
+    emit_i32_le(buf, (reg as i32) * 16 + 8)
+}
+
+fn emit_store_int_rax(buf: Vec[u8], dst: u16) -> void {
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0xc7)
+    emit_u8(buf, 0x83)
+    emit_i32_le(buf, (dst as i32) * 16)
+    emit_i32_le(buf, TAG_INT as i32)
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0x89)
+    emit_u8(buf, 0x83)
+    emit_i32_le(buf, (dst as i32) * 16 + 8)
+}
+
+fn emit_store_bool_rax(buf: Vec[u8], dst: u16) -> void {
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0xc7)
+    emit_u8(buf, 0x83)
+    emit_i32_le(buf, (dst as i32) * 16)
+    emit_i32_le(buf, TAG_BOOL as i32)
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0x89)
+    emit_u8(buf, 0x83)
+    emit_i32_le(buf, (dst as i32) * 16 + 8)
+}
+
+fn emit_store_const_cell_x64(buf: Vec[u8], dst: u16, hdr: i64, pay: i64) -> void {
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0xb8)
+    emit_i64_le(buf, hdr)
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0x89)
+    emit_u8(buf, 0x83)
+    emit_i32_le(buf, (dst as i32) * 16)
+
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0xb8)
+    emit_i64_le(buf, pay)
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0x89)
+    emit_u8(buf, 0x83)
+    emit_i32_le(buf, (dst as i32) * 16 + 8)
+}
+
+fn emit_guard_i32_rax(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], bail_pc: i64) -> void {
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0x63)
+    emit_u8(buf, 0xd0)
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0x39)
+    emit_u8(buf, 0xc2)
+    emit_u8(buf, 0x74)
+    emit_u8(buf, 10)
+    emit_side_exit_x64(buf, lbl_fixups, bail_pc)
+}
+
+fn emit_load_num_xmm_x64(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], reg: u16, xmm_idx: u8, bail_pc: i64) -> void {
+    let disp_tag = (reg as i32) * 16
+    let disp_pay = disp_tag + 8
+    emit_u8(buf, 0x0f)
+    emit_u8(buf, 0xb6)
+    emit_u8(buf, 0x83)
+    emit_i32_le(buf, disp_tag)
+    emit_u8(buf, 0x83)
+    emit_u8(buf, 0xf8)
+    emit_u8(buf, TAG_FLOAT)
+    emit_u8(buf, 0x75)
+    emit_u8(buf, 10)
+    emit_u8(buf, 0xf2)
+    emit_u8(buf, 0x0f)
+    emit_u8(buf, 0x10)
+    emit_u8(buf, 0x83 | (xmm_idx << 3))
+    emit_i32_le(buf, disp_pay)
+    let jmp_done_pos = buf.len()
+    emit_u8(buf, 0xeb)
+    emit_u8(buf, 0)
+
+    let check_int_pos = buf.len()
+    emit_u8(buf, 0x83)
+    emit_u8(buf, 0xf8)
+    emit_u8(buf, TAG_INT)
+    emit_u8(buf, 0x74)
+    emit_u8(buf, 10)
+    emit_side_exit_x64(buf, lbl_fixups, bail_pc)
+
+    emit_u8(buf, 0x0f)
+    emit_u8(buf, 0x57)
+    emit_u8(buf, 0xc0 | (xmm_idx << 3) | xmm_idx)
+    emit_u8(buf, 0xf2)
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0x0f)
+    emit_u8(buf, 0x2a)
+    emit_u8(buf, 0x83 | (xmm_idx << 3))
+    emit_i32_le(buf, disp_pay)
+
+    let done_pos = buf.len()
+    let _ = buf.set(jmp_done_pos + 1, (done_pos - check_int_pos) as u8)
+}
+
+fn emit_store_xmm0_canonical_x64(buf: Vec[u8], dst: u16) -> void {
+    let disp_tag = (dst as i32) * 16
+    let disp_pay = disp_tag + 8
+    emit_u8(buf, 0x48)
+    emit_u8(buf, 0xc7)
+    emit_u8(buf, 0x83)
+    emit_i32_le(buf, disp_tag)
+    emit_i32_le(buf, TAG_FLOAT as i32)
+    emit_u8(buf, 0xf2)
+    emit_u8(buf, 0x0f)
+    emit_u8(buf, 0x11)
+    emit_u8(buf, 0x83)
+    emit_i32_le(buf, disp_pay)
+}
+
+// Resolve EXOTIC_TYPED_ARRAY (rax = obj_ptr, rcx = idx >= 0, r15 = ctx_ptr) into:
+//   r8  = raw_byte_ptr + view.byte_offset
+//   rcx = idx
+//   eax = view.kind (1 = TYPED_UINT8, 9 = TYPED_FLOAT64)
+fn emit_x64_resolve_typed_array(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], bail_pc: i64, require_writable: bool) -> void {
+    // mov edx, [rax + 12] (view_idx)
+    emit_u8(buf, 0x8b); emit_u8(buf, 0x50); emit_u8(buf, 0x0c)
+    // shl rdx, 5
+    emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe2); emit_u8(buf, 0x05)
+    // add rdx, [r15 + 96] (views_data_ptr)
+    emit_u8(buf, 0x49); emit_u8(buf, 0x03); emit_u8(buf, 0x57); emit_u8(buf, 0x60)
+    // cmp byte ptr [rdx + 24], 0 (auto_len == false)
+    emit_u8(buf, 0x80); emit_u8(buf, 0x7a); emit_u8(buf, 0x18); emit_u8(buf, 0x00)
+    emit_u8(buf, 0x74); emit_u8(buf, 10)
+    emit_side_exit_x64(buf, lbl_fixups, bail_pc)
+    // cmp rcx, [rdx + 16] (idx < elem_len)
+    emit_u8(buf, 0x48); emit_u8(buf, 0x3b); emit_u8(buf, 0x4a); emit_u8(buf, 0x10)
+    emit_u8(buf, 0x72); emit_u8(buf, 10)
+    emit_side_exit_x64(buf, lbl_fixups, bail_pc)
+    // mov eax, [rdx + 4] (buffer_obj); shl rax, 6; add rax, [r15]
+    emit_u8(buf, 0x8b); emit_u8(buf, 0x42); emit_u8(buf, 0x04)
+    emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe0); emit_u8(buf, 0x06)
+    emit_u8(buf, 0x49); emit_u8(buf, 0x03); emit_u8(buf, 0x07)
+    // mov eax, [rax + 12] (buf_idx); imul rax, rax, 40; add rax, [r15 + 88] (buffers_data_ptr)
+    emit_u8(buf, 0x8b); emit_u8(buf, 0x40); emit_u8(buf, 0x0c)
+    emit_u8(buf, 0x48); emit_u8(buf, 0x6b); emit_u8(buf, 0xc0); emit_u8(buf, 0x28)
+    emit_u8(buf, 0x49); emit_u8(buf, 0x03); emit_u8(buf, 0x47); emit_u8(buf, 0x58)
+    // cmp byte ptr [rax + 33], 0 (detached == false)
+    emit_u8(buf, 0x80); emit_u8(buf, 0x78); emit_u8(buf, 0x21); emit_u8(buf, 0x00)
+    emit_u8(buf, 0x74); emit_u8(buf, 10)
+    emit_side_exit_x64(buf, lbl_fixups, bail_pc)
+    if require_writable {
+        // cmp byte ptr [rax + 35], 0 (ext_readonly == false)
+        emit_u8(buf, 0x80); emit_u8(buf, 0x78); emit_u8(buf, 0x23); emit_u8(buf, 0x00)
+        emit_u8(buf, 0x74); emit_u8(buf, 10)
+        emit_side_exit_x64(buf, lbl_fixups, bail_pc)
+    }
+    // cmp byte ptr [rax + 34], 0 (is_external)
+    emit_u8(buf, 0x80); emit_u8(buf, 0x78); emit_u8(buf, 0x22); emit_u8(buf, 0x00)
+    let je_owned_pos = buf.len()
+    emit_u8(buf, 0x74); emit_u8(buf, 0)
+    // External zero-copy buffer: mov r8, [rax + 16]
+    emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x40); emit_u8(buf, 0x10)
+    let jmp_ptr_ready = buf.len()
+    emit_u8(buf, 0xeb); emit_u8(buf, 0)
+
+    let owned_pos = buf.len()
+    let _ = buf.set(je_owned_pos + 1, (owned_pos - (je_owned_pos + 2)) as u8)
+    // Owned Vec[u8]: mov r8, [rax]; test r8, r8; jne +10; side_exit; mov r8, [r8]
+    emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x00)
+    emit_u8(buf, 0x4d); emit_u8(buf, 0x85); emit_u8(buf, 0xc0)
+    emit_u8(buf, 0x75); emit_u8(buf, 10)
+    emit_side_exit_x64(buf, lbl_fixups, bail_pc)
+    emit_u8(buf, 0x4d); emit_u8(buf, 0x8b); emit_u8(buf, 0x00)
+
+    let ptr_ready_pos = buf.len()
+    let _ = buf.set(jmp_ptr_ready + 1, (ptr_ready_pos - (jmp_ptr_ready + 2)) as u8)
+    // add r8, [rdx + 8] (view.byte_offset)
+    emit_u8(buf, 0x4c); emit_u8(buf, 0x03); emit_u8(buf, 0x42); emit_u8(buf, 0x08)
+    // movzx eax, byte ptr [rdx] (view.kind)
+    emit_u8(buf, 0x0f); emit_u8(buf, 0xb6); emit_u8(buf, 0x02)
+}
+
+pub fn emit_x64_byte_code(
+    func: CompiledFunc,
+    constants: Vec[ScriptValue],
+    atom_remap: Vec[u32],
+    ic_base: i64,
+    allow_self_call: bool,
+    self_global_atom: u32,
+    is_win64: bool,
+    buf: Vec[u8]
+) -> bool {
+    let code = func.code
+    let code_len = code.len()
+    if code_len == 0 || code_len > 2048 || func.is_async || func.is_generator || func.needs_rest_args {
+        return false
+    }
+
+    let osr_pcs = Vec[i64].with_capacity(4)
+    defer osr_pcs.destroy()
+    let mut scan_i = 0
+    let mut has_hot_ops = false
+    let mut all_supported = true
+    let mut has_any_backedge = false
+    let mut has_tdz_or_uninit = false
+    while scan_i < code_len {
+        let ins = code.iter_get(scan_i)
+        if ins.op == OP_CHECK_TDZ || ins.op == OP_LOAD_UNINIT {
+            has_tdz_or_uninit = true
+        }
+        if !is_jit_supported_ins(ins, allow_self_call, self_global_atom, atom_remap) {
+            all_supported = false
+        }
+        if ins.op == OP_LOOP_BACKEDGE {
+            has_any_backedge = true
+            let tpc = ins.imm
+            if tpc >= 0 && tpc <= scan_i {
+                let mut loop_ok = true
+                let mut lk = tpc
+                while lk <= scan_i {
+                    if !is_jit_supported_ins(code.iter_get(lk), allow_self_call, self_global_atom, atom_remap) {
+                        loop_ok = false
+                        break
+                    }
+                    lk += 1
+                }
+                if loop_ok {
+                    has_hot_ops = true
+                    let mut seen = false
+                    let mut k = 0
+                    while k < osr_pcs.len() {
+                        if osr_pcs.iter_get(k) == tpc { seen = true; break }
+                        k += 1
+                    }
+                    if !seen { osr_pcs.push(tpc) }
+                }
+            }
+        } else if ins.op == OP_BINARY || ins.op == OP_ADD_LOCAL_INT || ins.op == OP_INC_LOCAL_INT ||
+                  ins.op == OP_GET_PROP_IC || ins.op == OP_GET_ELEM || ins.op == OP_SET_ELEM || ins.op == OP_CALL || ins.op == OP_CALL_METHOD_IC {
+            has_hot_ops = true
+        }
+        scan_i += 1
+    }
+    if has_any_backedge && osr_pcs.len() == 0 && !all_supported {
+        return false
+    }
+    if osr_pcs.len() == 0 && !all_supported {
+        return false
+    }
+    if !has_hot_ops && code_len > 32 {
+        return false
+    }
+
+    let pc_offsets = Vec[i64].with_capacity(code_len + 1)
+    defer pc_offsets.destroy()
+    let pc_fixups = Vec[RelJumpFixup].with_capacity(code_len * 2)
+    defer pc_fixups.destroy()
+    let lbl_fixups = Vec[LabelFixup].with_capacity(code_len * 2)
+    defer lbl_fixups.destroy()
+
+    let mut pi = 0
+    while pi <= code_len {
+        pc_offsets.push(0)
+        pi += 1
+    }
+
+    let entry_0_offset = buf.len()
+    emit_u8(buf, 0x53)                     // push rbx
+    emit_u8(buf, 0x41); emit_u8(buf, 0x54) // push r12
+    emit_u8(buf, 0x41); emit_u8(buf, 0x55) // push r13
+    emit_u8(buf, 0x41); emit_u8(buf, 0x56) // push r14
+    emit_u8(buf, 0x41); emit_u8(buf, 0x57) // push r15
+    if is_win64 {
+        // Save non-volatile rdi, rsi on Windows x64, allocate 32-byte Win64 shadow space, and remap (rcx, rdx, r8, r9) -> (rdi, rsi, rdx, rcx)
+        emit_u8(buf, 0x57) // push rdi
+        emit_u8(buf, 0x56) // push rsi
+        emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x20) // sub rsp, 32
+        emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xcf) // mov rdi, rcx
+        emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xd6) // mov rsi, rdx
+        emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xc2) // mov rdx, r8
+        emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xc9) // mov rcx, r9
+    }
+    emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xfb) // mov rbx, rdi
+    emit_u8(buf, 0x49); emit_u8(buf, 0x89); emit_u8(buf, 0xf6) // mov r14, rsi
+    emit_u8(buf, 0x49); emit_u8(buf, 0x89); emit_u8(buf, 0xd7) // mov r15, rdx
+    emit_u8(buf, 0x4d); emit_u8(buf, 0x8b); emit_u8(buf, 0x26) // mov r12, [r14] (CNT_FUEL)
+    emit_u8(buf, 0x4d); emit_u8(buf, 0x8b); emit_u8(buf, 0x6e); emit_u8(buf, 0x38) // mov r13, [r14 + 56] (CNT_IC_HITS)
+
+    // OSR dispatch if rcx != 0
+    emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc9) // test rcx, rcx
+    emit_jcc_pc_x64(buf, pc_fixups, 0x84, 0)
+    let mut oi = 0
+    while oi < osr_pcs.len() {
+        let target_osr = osr_pcs.iter_get(oi)
+        emit_u8(buf, 0x48); emit_u8(buf, 0x81); emit_u8(buf, 0xf9)
+        emit_i32_le(buf, target_osr as i32)
+        emit_jcc_pc_x64(buf, pc_fixups, 0x84, target_osr)
+        oi += 1
+    }
+    emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xc8) // mov rax, rcx
+    emit_u8(buf, 0xe9)
+    lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 0 })
+    emit_i32_le(buf, 0)
+
+    let frame_rcount = (func.reg_count as i64) + 2
+    let frame_stride_bytes = (frame_rcount * 16) as i32
+    let jump_targets = build_jit_jump_targets(code, osr_pcs)
+    defer jump_targets.destroy()
+    let mut known_int_mask: u64 = 0
+
+    let mut pc: i64 = 0
+    while pc < code_len {
+        let _ = pc_offsets.set(pc, buf.len())
+        if jump_targets.iter_get(pc) != 0 {
+            known_int_mask = 0
+        }
+        let ins = code.iter_get(pc)
+        let op = ins.op
+
+        if op == OP_NOP {
+            // No-op
+        } else if op == OP_LOAD_UNDEF {
+            emit_store_const_cell_x64(buf, ins.a, TAG_UNDEFINED as i64, 0)
+        } else if op == OP_LOAD_UNINIT {
+            emit_store_const_cell_x64(buf, ins.a, TAG_UNINITIALIZED as i64, 0)
+        } else if op == OP_CHECK_TDZ {
+            emit_cmp_tag_rbx(buf, ins.a, TAG_UNINITIALIZED)
+            emit_u8(buf, 0x75); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+        } else if op == OP_CLOSE_UPVALS {
+            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0x7f); emit_u8(buf, 80); emit_u8(buf, 0)
+            emit_u8(buf, 0x74); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+        } else if op == OP_LOAD_NULL {
+            emit_store_const_cell_x64(buf, ins.a, TAG_NULL as i64, 0)
+        } else if op == OP_LOAD_BOOL {
+            emit_store_const_cell_x64(buf, ins.a, TAG_BOOL as i64, if ins.b != 0 { 1 } else { 0 })
+        } else if op == OP_LOAD_INT {
+            emit_store_const_cell_x64(buf, ins.a, TAG_INT as i64, ins.imm)
+            known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
+        } else if op == OP_LOAD_CONST {
+            known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
+            if ins.imm >= 0 && ins.imm < constants.len() {
+                let cv = constants.iter_get(ins.imm)
+                if cv.tag == TAG_INT || cv.tag == TAG_FLOAT || cv.tag == TAG_BOOL ||
+                   cv.tag == TAG_NULL || cv.tag == TAG_UNDEFINED {
+                    let hdr = (cv.tag as i64) | ((cv.aux as i64) << 32)
+                    emit_store_const_cell_x64(buf, ins.a, hdr, cv.payload)
+                    if cv.tag == TAG_INT { known_int_mask = jit_mark_reg_int(known_int_mask, ins.a) }
+                } else if cv.tag == TAG_STRING {
+                    let remapped = atom_remap.get(cv.atom_id() as i64) orelse cv.atom_id()
+                    let hdr = (TAG_STRING as i64) | ((remapped as i64) << 32)
+                    emit_store_const_cell_x64(buf, ins.a, hdr, remapped as i64)
+                } else {
+                    emit_side_exit_x64(buf, lbl_fixups, pc)
+                }
+            } else {
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+            }
+        } else if op == OP_MOVE {
+            if ins.a != ins.b {
+                emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.b as i32) * 16)
+                emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.b as i32) * 16 + 8)
+                emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16)
+                emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+                if jit_reg_is_int(known_int_mask, ins.b) {
+                    known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
+                } else {
+                    known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
+                }
+            }
+        } else if op == OP_INC_LOCAL_INT {
+            if !jit_reg_is_int(known_int_mask, ins.a) {
+                emit_guard_tag_x64(buf, lbl_fixups, ins.a, TAG_INT, pc)
+            }
+            if ins.b == 65535 {
+                emit_load_payload_rax(buf, ins.a)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x81); emit_u8(buf, 0xc0)
+                emit_i32_le(buf, ins.imm as i32)
+                emit_guard_i32_rax(buf, lbl_fixups, pc)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x83)
+                emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+            } else {
+                emit_load_payload_rcx(buf, ins.a)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xc8)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x81); emit_u8(buf, 0xc0)
+                emit_i32_le(buf, ins.imm as i32)
+                emit_guard_i32_rax(buf, lbl_fixups, pc)
+                emit_u8(buf, 0x48); emit_u8(buf, 0xc7); emit_u8(buf, 0x83)
+                emit_i32_le(buf, (ins.b as i32) * 16); emit_i32_le(buf, TAG_INT as i32)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x8b)
+                emit_i32_le(buf, (ins.b as i32) * 16 + 8)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x83)
+                emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+                known_int_mask = jit_mark_reg_int(known_int_mask, ins.b)
+            }
+            known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
+        } else if op == OP_ADD_LOCAL_INT {
+            let mut jne_float1: i64 = -1
+            if !jit_reg_is_int(known_int_mask, ins.a) {
+                emit_cmp_tag_rbx(buf, ins.a, TAG_INT)
+                jne_float1 = buf.len()
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
+            }
+            let mut jne_float2: i64 = -1
+            if !jit_reg_is_int(known_int_mask, ins.b) {
+                emit_cmp_tag_rbx(buf, ins.b, TAG_INT)
+                jne_float2 = buf.len()
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
+            }
+
+            emit_load_payload_rax(buf, ins.a)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x03); emit_u8(buf, 0x83)
+            emit_i32_le(buf, (ins.b as i32) * 16 + 8)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x63); emit_u8(buf, 0xd0)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x39); emit_u8(buf, 0xc2)
+            let jne_float3 = buf.len()
+            emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x83)
+            emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+            let jmp_done_add = buf.len()
+            emit_u8(buf, 0xe9); emit_i32_le(buf, 0)
+
+            let float_path_pos = buf.len()
+            if jne_float1 >= 0 { patch_i32_le(buf, jne_float1 + 2, (float_path_pos - (jne_float1 + 6)) as i32) }
+            if jne_float2 >= 0 { patch_i32_le(buf, jne_float2 + 2, (float_path_pos - (jne_float2 + 6)) as i32) }
+            patch_i32_le(buf, jne_float3 + 2, (float_path_pos - (jne_float3 + 6)) as i32)
+
+            emit_load_num_xmm_x64(buf, lbl_fixups, ins.a, 0, pc)
+            emit_load_num_xmm_x64(buf, lbl_fixups, ins.b, 1, pc)
+            emit_u8(buf, 0xf2); emit_u8(buf, 0x0f); emit_u8(buf, 0x58); emit_u8(buf, 0xc1)
+            emit_store_xmm0_canonical_x64(buf, ins.a)
+
+            let done_add_pos = buf.len()
+            patch_i32_le(buf, jmp_done_add + 1, (done_add_pos - (jmp_done_add + 5)) as i32)
+            known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
+        } else if op == OP_JMP_IF_FALSE_INT_IMM {
+            if !jit_reg_is_int(known_int_mask, ins.b) {
+                emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_INT, pc)
+            }
+            known_int_mask = jit_mark_reg_int(known_int_mask, ins.b)
+            let rhs_i32 = ((ins.imm & 0xffffffff) as u32) as i32
+            let target_pc = (ins.imm >> 32) & 0x7fffffff
+            let true_pc = pc + (ins.flags as i64)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x81); emit_u8(buf, 0xbb)
+            emit_i32_le(buf, (ins.b as i32) * 16 + 8)
+            emit_i32_le(buf, rhs_i32)
+            let bop = ins.a
+            let inv_cc: u8 = if bop == BIN_LE { 0x8f }
+                             else if bop == BIN_LT { 0x8d }
+                             else if bop == BIN_GT { 0x8e }
+                             else if bop == BIN_GE { 0x8c }
+                             else if bop == BIN_EQ_STRICT { 0x85 }
+                             else { 0x84 }
+            emit_jcc_pc_x64(buf, pc_fixups, inv_cc, target_pc)
+            if true_pc != pc + 1 {
+                emit_jmp_pc_x64(buf, pc_fixups, true_pc)
+                known_int_mask = 0
+            }
+        } else if op == OP_JMP_IF_FALSE_BIN {
+            let bop = ins.a
+            let true_pc = pc + (ins.flags as i64)
+            let false_pc = ins.imm
+            emit_cmp_tag_rbx(buf, ins.b, TAG_INT)
+            let jne_fb1 = buf.len()
+            emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
+            emit_cmp_tag_rbx(buf, ins.c, TAG_INT)
+            let jne_fb2 = buf.len()
+            emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
+
+            emit_load_payload_rax(buf, ins.b)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x3b); emit_u8(buf, 0x83)
+            emit_i32_le(buf, (ins.c as i32) * 16 + 8)
+            let inv_cc: u8 = if bop == BIN_LT { 0x8d }
+                             else if bop == BIN_LE { 0x8f }
+                             else if bop == BIN_GT { 0x8e }
+                             else if bop == BIN_GE { 0x8c }
+                             else if bop == BIN_EQ_STRICT { 0x85 }
+                             else { 0x84 }
+            emit_jcc_pc_x64(buf, pc_fixups, inv_cc, false_pc)
+            emit_jmp_pc_x64(buf, pc_fixups, true_pc)
+
+            let fb_pos = buf.len()
+            patch_i32_le(buf, jne_fb1 + 2, (fb_pos - (jne_fb1 + 6)) as i32)
+            patch_i32_le(buf, jne_fb2 + 2, (fb_pos - (jne_fb2 + 6)) as i32)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+        } else if op == OP_LOOP_BACKEDGE {
+            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x01) // sub r12, 1
+            emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+            emit_i32_le(buf, 0)
+            emit_jmp_pc_x64(buf, pc_fixups, ins.imm)
+        } else if op == OP_JUMP {
+            emit_jmp_pc_x64(buf, pc_fixups, ins.imm)
+        } else if op == OP_JUMP_IF_FALSE {
+            emit_guard_tag_x64(buf, lbl_fixups, ins.a, TAG_BOOL, pc)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xbb)
+            emit_i32_le(buf, (ins.a as i32) * 16 + 8); emit_u8(buf, 0x00)
+            emit_jcc_pc_x64(buf, pc_fixups, 0x84, ins.imm)
+        } else if op == OP_JUMP_IF_TRUE {
+            emit_guard_tag_x64(buf, lbl_fixups, ins.a, TAG_BOOL, pc)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xbb)
+            emit_i32_le(buf, (ins.a as i32) * 16 + 8); emit_u8(buf, 0x00)
+            emit_jcc_pc_x64(buf, pc_fixups, 0x85, ins.imm)
+        } else if op == OP_JUMP_IF_NULLISH {
+            emit_u8(buf, 0x0f); emit_u8(buf, 0xb6); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16)
+            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 0x01)
+            emit_jcc_pc_x64(buf, pc_fixups, 0x86, ins.imm)
+        } else if op == OP_JUMP_IF_NOT_UNDEF {
+            emit_cmp_tag_rbx(buf, ins.a, TAG_UNDEFINED)
+            emit_jcc_pc_x64(buf, pc_fixups, 0x85, ins.imm)
+        } else if op == OP_BINARY {
+            let bop = ins.imm as u16
+            if bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL {
+                emit_cmp_tag_rbx(buf, ins.b, TAG_INT)
+                let jne_f1 = buf.len()
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
+                emit_cmp_tag_rbx(buf, ins.c, TAG_INT)
+                let jne_f2 = buf.len()
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
+
+                emit_load_payload_rax(buf, ins.b)
+                if bop == BIN_ADD {
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x03); emit_u8(buf, 0x83)
+                    emit_i32_le(buf, (ins.c as i32) * 16 + 8)
+                } else if bop == BIN_SUB {
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x2b); emit_u8(buf, 0x83)
+                    emit_i32_le(buf, (ins.c as i32) * 16 + 8)
+                } else {
+                    emit_load_payload_rcx(buf, ins.c)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x0f); emit_u8(buf, 0xaf); emit_u8(buf, 0xc1)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc0)
+                    let jnz_mul_pos = buf.len()
+                    emit_u8(buf, 0x75); emit_u8(buf, 0)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x93); emit_i32_le(buf, (ins.b as i32) * 16 + 8)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x09); emit_u8(buf, 0xca)
+                    emit_u8(buf, 0x79); emit_u8(buf, 5)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x0f); emit_u8(buf, 0xba); emit_u8(buf, 0xe8); emit_u8(buf, 40)
+                    let after_mul_neg = buf.len()
+                    let _ = buf.set(jnz_mul_pos + 1, (after_mul_neg - (jnz_mul_pos + 2)) as u8)
+                }
+                emit_u8(buf, 0x48); emit_u8(buf, 0x63); emit_u8(buf, 0xd0)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x39); emit_u8(buf, 0xc2)
+                let jne_f3 = buf.len()
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x85); emit_i32_le(buf, 0)
+                emit_store_int_rax(buf, ins.a)
+                let jmp_done_b = buf.len()
+                emit_u8(buf, 0xe9); emit_i32_le(buf, 0)
+
+                let f_pos = buf.len()
+                patch_i32_le(buf, jne_f1 + 2, (f_pos - (jne_f1 + 6)) as i32)
+                patch_i32_le(buf, jne_f2 + 2, (f_pos - (jne_f2 + 6)) as i32)
+                patch_i32_le(buf, jne_f3 + 2, (f_pos - (jne_f3 + 6)) as i32)
+
+                emit_load_num_xmm_x64(buf, lbl_fixups, ins.b, 0, pc)
+                emit_load_num_xmm_x64(buf, lbl_fixups, ins.c, 1, pc)
+                let sse_op: u8 = if bop == BIN_ADD { 0x58 } else if bop == BIN_SUB { 0x5c } else { 0x59 }
+                emit_u8(buf, 0xf2); emit_u8(buf, 0x0f); emit_u8(buf, sse_op); emit_u8(buf, 0xc1)
+                emit_store_xmm0_canonical_x64(buf, ins.a)
+
+                let done_b = buf.len()
+                patch_i32_le(buf, jmp_done_b + 1, (done_b - (jmp_done_b + 5)) as i32)
+            } else if bop == BIN_DIV {
+                emit_load_num_xmm_x64(buf, lbl_fixups, ins.b, 0, pc)
+                emit_load_num_xmm_x64(buf, lbl_fixups, ins.c, 1, pc)
+                emit_u8(buf, 0xf2); emit_u8(buf, 0x0f); emit_u8(buf, 0x5e); emit_u8(buf, 0xc1)
+                emit_store_xmm0_canonical_x64(buf, ins.a)
+            } else if bop == BIN_BIT_AND || bop == BIN_BIT_OR || bop == BIN_BIT_XOR || bop == BIN_SHL || bop == BIN_SAR {
+                emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_INT, pc)
+                emit_guard_tag_x64(buf, lbl_fixups, ins.c, TAG_INT, pc)
+                emit_load_payload_rax(buf, ins.b)
+                emit_load_payload_rcx(buf, ins.c)
+                if bop == BIN_BIT_AND {
+                    emit_u8(buf, 0x21); emit_u8(buf, 0xc8)
+                } else if bop == BIN_BIT_OR {
+                    emit_u8(buf, 0x09); emit_u8(buf, 0xc8)
+                } else if bop == BIN_BIT_XOR {
+                    emit_u8(buf, 0x31); emit_u8(buf, 0xc8)
+                } else if bop == BIN_SHL {
+                    emit_u8(buf, 0xd3); emit_u8(buf, 0xe0)
+                } else {
+                    emit_u8(buf, 0xd3); emit_u8(buf, 0xf8)
+                }
+                emit_u8(buf, 0x48); emit_u8(buf, 0x63); emit_u8(buf, 0xc0)
+                emit_store_int_rax(buf, ins.a)
+            } else if bop >= BIN_EQ_STRICT && bop <= BIN_GE && bop != BIN_EQ_LOOSE && bop != BIN_NE_LOOSE {
+                emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_INT, pc)
+                emit_guard_tag_x64(buf, lbl_fixups, ins.c, TAG_INT, pc)
+                emit_load_payload_rax(buf, ins.b)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x3b); emit_u8(buf, 0x83)
+                emit_i32_le(buf, (ins.c as i32) * 16 + 8)
+                emit_u8(buf, 0x31); emit_u8(buf, 0xd2)
+                let setcc: u8 = if bop == BIN_LT { 0x9c }
+                                else if bop == BIN_LE { 0x9e }
+                                else if bop == BIN_GT { 0x9f }
+                                else if bop == BIN_GE { 0x9d }
+                                else if bop == BIN_EQ_STRICT { 0x94 }
+                                else { 0x95 }
+                emit_u8(buf, 0x0f); emit_u8(buf, setcc); emit_u8(buf, 0xc2)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xd0)
+                emit_store_bool_rax(buf, ins.a)
+            } else {
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+            }
+        } else if op == OP_GET_PROP_IC {
+            if ins.c == 65535 {
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+            } else {
+                let ic_idx = ic_base + (ins.c as i64)
+                let ic_byte_off = (ic_idx * 32) as i32
+                let mut can_share_prev = false
+                if pc > 0 {
+                    let prev_ins = code.iter_get(pc - 1)
+                    if prev_ins.op == OP_GET_PROP_IC && prev_ins.c != 65535 && prev_ins.b == ins.b && prev_ins.a != ins.b {
+                        let mut is_target = false
+                        let mut oi = 0
+                        while oi < osr_pcs.len() {
+                            if osr_pcs.iter_get(oi) == pc { is_target = true; break }
+                            oi += 1
+                        }
+                        if !is_target {
+                            let mut sj = 0
+                            while sj < code_len {
+                                let jins = code.iter_get(sj)
+                                let jop = jins.op
+                                if jop == OP_JUMP || jop == OP_LOOP_BACKEDGE || jop == OP_JUMP_IF_FALSE || jop == OP_JUMP_IF_TRUE ||
+                                   jop == OP_JUMP_IF_NULLISH || jop == OP_JUMP_IF_NOT_UNDEF || jop == OP_JMP_IF_FALSE_BIN {
+                                    if jins.imm == pc { is_target = true; break }
+                                } else if jop == OP_JMP_IF_FALSE_INT_IMM {
+                                    if ((jins.imm >> 32) & 0x7fffffff) == pc { is_target = true; break }
+                                }
+                                sj += 1
+                            }
+                        }
+                        if !is_target {
+                            can_share_prev = true
+                        }
+                    }
+                }
+                if can_share_prev {
+                    // Consecutive OP_GET_PROP_IC on same receiver `ins.b`:
+                    // `r11` already holds `slots.data`, `r10d` holds `obj.shape_id`, `rdx` holds `ics_data_ptr`!
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xba)
+                    emit_i32_le(buf, ic_byte_off + 16); emit_u8(buf, 0xff)
+                    emit_u8(buf, 0x74); emit_u8(buf, 10)
+                    emit_side_exit_x64(buf, lbl_fixups, pc)
+                    // cmp r10, [rdx + ic_byte_off] -> 4c 3b 92 <disp32>
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x3b); emit_u8(buf, 0x92); emit_i32_le(buf, ic_byte_off)
+                    emit_u8(buf, 0x74); emit_u8(buf, 10)
+                    emit_side_exit_x64(buf, lbl_fixups, pc)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x8a); emit_i32_le(buf, ic_byte_off + 8)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc9)
+                    emit_u8(buf, 0x79); emit_u8(buf, 10)
+                    emit_side_exit_x64(buf, lbl_fixups, pc)
+                    emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xc5); emit_u8(buf, 0x01)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe1); emit_u8(buf, 0x04)
+                    // lea rax, [r11 + rcx] -> 49 8d 04 0b
+                    emit_u8(buf, 0x49); emit_u8(buf, 0x8d); emit_u8(buf, 0x04); emit_u8(buf, 0x0b)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x00)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x48); emit_u8(buf, 8)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+                } else {
+                    emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_OBJECT, pc)
+                    emit_u8(buf, 0x8b); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.b as i32) * 16 + 4)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe0); emit_u8(buf, 0x06)
+                    emit_u8(buf, 0x49); emit_u8(buf, 0x03); emit_u8(buf, 0x47); emit_u8(buf, 0x00)
+                    emit_u8(buf, 0x66); emit_u8(buf, 0x83); emit_u8(buf, 0x78); emit_u8(buf, 0x08); emit_u8(buf, 11)
+                    emit_u8(buf, 0x76); emit_u8(buf, 10)
+                    emit_side_exit_x64(buf, lbl_fixups, pc)
+                    emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x57); emit_u8(buf, 0x18)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xba)
+                    emit_i32_le(buf, ic_byte_off + 16); emit_u8(buf, 0xff)
+                    emit_u8(buf, 0x74); emit_u8(buf, 10)
+                    emit_side_exit_x64(buf, lbl_fixups, pc)
+                    // mov r10d, [rax + 4] (preserve shape_id in r10) -> 44 8b 50 04
+                    emit_u8(buf, 0x44); emit_u8(buf, 0x8b); emit_u8(buf, 0x50); emit_u8(buf, 0x04)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x3b); emit_u8(buf, 0x92); emit_i32_le(buf, ic_byte_off)
+                    emit_u8(buf, 0x74); emit_u8(buf, 10)
+                    emit_side_exit_x64(buf, lbl_fixups, pc)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x8a); emit_i32_le(buf, ic_byte_off + 8)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc9)
+                    emit_u8(buf, 0x79); emit_u8(buf, 10)
+                    emit_side_exit_x64(buf, lbl_fixups, pc)
+                    emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xc5); emit_u8(buf, 0x01)
+                    // mov r11, [rax + 16]; mov r11, [r11] (preserve slots.data in r11) -> 4c 8b 58 10; 4d 8b 1b
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x58); emit_u8(buf, 16)
+                    emit_u8(buf, 0x4d); emit_u8(buf, 0x8b); emit_u8(buf, 0x1b)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe1); emit_u8(buf, 0x04)
+                    emit_u8(buf, 0x49); emit_u8(buf, 0x8d); emit_u8(buf, 0x04); emit_u8(buf, 0x0b)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x00)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x48); emit_u8(buf, 8)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+                }
+            }
+        } else if op == OP_SET_PROP_IC {
+            if ins.c == 65535 {
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+            } else {
+                let ic_idx = ic_base + (ins.c as i64)
+                let ic_byte_off = (ic_idx * 32) as i32
+                emit_guard_tag_x64(buf, lbl_fixups, ins.a, TAG_OBJECT, pc)
+                emit_u8(buf, 0x8b); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16 + 4)
+                emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe0); emit_u8(buf, 0x06)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x03); emit_u8(buf, 0x47); emit_u8(buf, 0x00)
+                emit_u8(buf, 0x66); emit_u8(buf, 0x83); emit_u8(buf, 0x78); emit_u8(buf, 0x08); emit_u8(buf, 0)
+                emit_u8(buf, 0x74); emit_u8(buf, 10)
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+                emit_u8(buf, 0xf6); emit_u8(buf, 0x40); emit_u8(buf, 0x02); emit_u8(buf, 0x0e)
+                emit_u8(buf, 0x74); emit_u8(buf, 10)
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x57); emit_u8(buf, 0x18)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xba)
+                emit_i32_le(buf, ic_byte_off + 16); emit_u8(buf, 0xff)
+                emit_u8(buf, 0x74); emit_u8(buf, 10)
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+                emit_u8(buf, 0x8b); emit_u8(buf, 0x48); emit_u8(buf, 0x04)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x3b); emit_u8(buf, 0x8a); emit_i32_le(buf, ic_byte_off)
+                emit_u8(buf, 0x74); emit_u8(buf, 10)
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x8a); emit_i32_le(buf, ic_byte_off + 8)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc9)
+                emit_u8(buf, 0x79); emit_u8(buf, 10)
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xc5); emit_u8(buf, 0x01)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x40); emit_u8(buf, 16)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x00)
+                emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe1); emit_u8(buf, 0x04)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x01); emit_u8(buf, 0xc8)
+                emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.b as i32) * 16)
+                emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.b as i32) * 16 + 8)
+                emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x00)
+                emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x48); emit_u8(buf, 8)
+            }
+        } else if op == OP_GET_ELEM {
+            emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_OBJECT, pc)
+            emit_guard_tag_x64(buf, lbl_fixups, ins.c, TAG_INT, pc)
+            emit_load_payload_rcx(buf, ins.c)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc9)
+            emit_u8(buf, 0x79); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            // rax = &objects[recv.aux]
+            emit_u8(buf, 0x8b); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.b as i32) * 16 + 4)
+            emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe0); emit_u8(buf, 0x06)
+            emit_u8(buf, 0x49); emit_u8(buf, 0x03); emit_u8(buf, 0x47); emit_u8(buf, 0x00)
+            // Check EXOTIC_ARRAY (1) vs EXOTIC_TYPED_ARRAY (8)
+            emit_u8(buf, 0x66); emit_u8(buf, 0x83); emit_u8(buf, 0x78); emit_u8(buf, 0x08); emit_u8(buf, 1)
+            let jne_typed_pos = buf.len()
+            emit_u8(buf, 0x75); emit_u8(buf, 0)
+
+            // Dense EXOTIC_ARRAY fast path
+            emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x50); emit_u8(buf, 32)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xd2)
+            emit_u8(buf, 0x75); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x3b); emit_u8(buf, 0x4a); emit_u8(buf, 8)
+            emit_u8(buf, 0x72); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x12)
+            emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe1); emit_u8(buf, 0x04)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x01); emit_u8(buf, 0xca)
+            emit_u8(buf, 0x80); emit_u8(buf, 0x3a); emit_u8(buf, TAG_UNINITIALIZED)
+            emit_u8(buf, 0x75); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x02)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x4a); emit_u8(buf, 8)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+            let jmp_get_done = buf.len()
+            emit_u8(buf, 0xe9); emit_i32_le(buf, 0)
+
+            let check_typed_pos = buf.len()
+            let _ = buf.set(jne_typed_pos + 1, (check_typed_pos - (jne_typed_pos + 2)) as u8)
+            // Check EXOTIC_TYPED_ARRAY (8)
+            emit_u8(buf, 0x66); emit_u8(buf, 0x83); emit_u8(buf, 0x78); emit_u8(buf, 0x08); emit_u8(buf, 8)
+            emit_u8(buf, 0x74); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            emit_x64_resolve_typed_array(buf, lbl_fixups, pc, false)
+            // eax == 0 (TYPED_UINT8) vs eax == 2 (TYPED_FLOAT64)
+            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 0)
+            let jne_f64_pos = buf.len()
+            emit_u8(buf, 0x75); emit_u8(buf, 0)
+            // movzx eax, byte ptr [r8 + rcx]
+            emit_u8(buf, 0x41); emit_u8(buf, 0x0f); emit_u8(buf, 0xb6); emit_u8(buf, 0x04); emit_u8(buf, 0x08)
+            emit_store_int_rax(buf, ins.a)
+            let jmp_u8_done = buf.len()
+            emit_u8(buf, 0xe9); emit_i32_le(buf, 0)
+
+            let f64_pos = buf.len()
+            let _ = buf.set(jne_f64_pos + 1, (f64_pos - (jne_f64_pos + 2)) as u8)
+            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 2)
+            emit_u8(buf, 0x74); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            // movsd xmm0, qword ptr [r8 + rcx*8]
+            emit_u8(buf, 0xf2); emit_u8(buf, 0x41); emit_u8(buf, 0x0f); emit_u8(buf, 0x10); emit_u8(buf, 0x04); emit_u8(buf, 0xc8)
+            emit_store_xmm0_canonical_x64(buf, ins.a)
+
+            let get_done_pos = buf.len()
+            patch_i32_le(buf, jmp_get_done + 1, (get_done_pos - (jmp_get_done + 5)) as i32)
+            patch_i32_le(buf, jmp_u8_done + 1, (get_done_pos - (jmp_u8_done + 5)) as i32)
+        } else if op == OP_SET_ELEM {
+            emit_guard_tag_x64(buf, lbl_fixups, ins.a, TAG_OBJECT, pc)
+            emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_INT, pc)
+            emit_load_payload_rcx(buf, ins.b)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc9)
+            emit_u8(buf, 0x79); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            // rax = &objects[recv.aux]
+            emit_u8(buf, 0x8b); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16 + 4)
+            emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe0); emit_u8(buf, 0x06)
+            emit_u8(buf, 0x49); emit_u8(buf, 0x03); emit_u8(buf, 0x47); emit_u8(buf, 0x00)
+            // Check EXOTIC_ARRAY (1) vs EXOTIC_TYPED_ARRAY (8)
+            emit_u8(buf, 0x66); emit_u8(buf, 0x83); emit_u8(buf, 0x78); emit_u8(buf, 0x08); emit_u8(buf, 1)
+            let jne_set_typed_pos = buf.len()
+            emit_u8(buf, 0x75); emit_u8(buf, 0)
+
+            // Dense EXOTIC_ARRAY in-bounds write fast path (guard !(OBJ_SEALED | OBJ_FROZEN))
+            emit_u8(buf, 0xf6); emit_u8(buf, 0x40); emit_u8(buf, 0x02); emit_u8(buf, 0x06)
+            emit_u8(buf, 0x74); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x50); emit_u8(buf, 32)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xd2)
+            emit_u8(buf, 0x75); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x3b); emit_u8(buf, 0x4a); emit_u8(buf, 8)
+            emit_u8(buf, 0x72); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x12)
+            emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe1); emit_u8(buf, 0x04)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x01); emit_u8(buf, 0xca)
+            emit_u8(buf, 0x80); emit_u8(buf, 0x3a); emit_u8(buf, TAG_UNINITIALIZED)
+            emit_u8(buf, 0x75); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.c as i32) * 16)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.c as i32) * 16 + 8)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x02)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x4a); emit_u8(buf, 8)
+            let jmp_set_done = buf.len()
+            emit_u8(buf, 0xe9); emit_i32_le(buf, 0)
+
+            let check_set_typed_pos = buf.len()
+            let _ = buf.set(jne_set_typed_pos + 1, (check_set_typed_pos - (jne_set_typed_pos + 2)) as u8)
+            emit_u8(buf, 0x66); emit_u8(buf, 0x83); emit_u8(buf, 0x78); emit_u8(buf, 0x08); emit_u8(buf, 8)
+            emit_u8(buf, 0x74); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            emit_x64_resolve_typed_array(buf, lbl_fixups, pc, true)
+            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 0)
+            let jne_set_f64_pos = buf.len()
+            emit_u8(buf, 0x75); emit_u8(buf, 0)
+            emit_guard_tag_x64(buf, lbl_fixups, ins.c, TAG_INT, pc)
+            emit_load_payload_rax(buf, ins.c)
+            // mov byte ptr [r8 + rcx], al
+            emit_u8(buf, 0x41); emit_u8(buf, 0x88); emit_u8(buf, 0x04); emit_u8(buf, 0x08)
+            let jmp_set_u8_done = buf.len()
+            emit_u8(buf, 0xe9); emit_i32_le(buf, 0)
+
+            let set_f64_pos = buf.len()
+            let _ = buf.set(jne_set_f64_pos + 1, (set_f64_pos - (jne_set_f64_pos + 2)) as u8)
+            emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 2)
+            emit_u8(buf, 0x74); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+            emit_load_num_xmm_x64(buf, lbl_fixups, ins.c, 0, pc)
+            // movsd qword ptr [r8 + rcx*8], xmm0
+            emit_u8(buf, 0xf2); emit_u8(buf, 0x41); emit_u8(buf, 0x0f); emit_u8(buf, 0x11); emit_u8(buf, 0x04); emit_u8(buf, 0xc8)
+
+            let set_done_pos = buf.len()
+            patch_i32_le(buf, jmp_set_done + 1, (set_done_pos - (jmp_set_done + 5)) as i32)
+            patch_i32_le(buf, jmp_set_u8_done + 1, (set_done_pos - (jmp_set_u8_done + 5)) as i32)
+        } else if op == OP_GET_GLOBAL && (allow_self_call || ((self_global_atom >> 28) & 0xf) != 0) {
+            let target_gatom = if allow_self_call { self_global_atom } else { self_global_atom & 0x0fffffff }
+            let gatom = if ins.imm >= 0 && ins.imm < atom_remap.len() { atom_remap.iter_get(ins.imm) } else { ins.imm as u32 }
+            if gatom == target_gatom {
+                emit_u8(buf, 0x41); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 72)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xc2)
+                emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe2); emit_u8(buf, 32)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xca); emit_u8(buf, TAG_OBJECT)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x93); emit_i32_le(buf, (ins.a as i32) * 16)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+            } else {
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+            }
+        } else if op == OP_CALL && !allow_self_call && ((self_global_atom >> 28) & 0xf) != 0 {
+            let fast_sig = ((self_global_atom >> 28) & 0xf) as u8
+            let argc = ins.c as i64
+            emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_OBJECT, pc)
+            emit_u8(buf, 0x41); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 72)
+            emit_u8(buf, 0x39); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.b as i32) * 16 + 4)
+            emit_u8(buf, 0x74); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+
+            if fast_sig == 1 && argc >= 1 {
+                let arg0 = ins.b + 1
+                emit_guard_tag_x64(buf, lbl_fixups, arg0, TAG_INT, pc)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x01)
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_i32_le(buf, 0)
+                if is_win64 {
+                    emit_load_payload_rcx(buf, arg0)
+                } else {
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0xbb); emit_i32_le(buf, (arg0 as i32) * 16 + 8)
+                }
+                emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 32)
+                emit_u8(buf, 0xff); emit_u8(buf, 0xd0)
+                emit_store_int_rax(buf, ins.a)
+            } else if fast_sig == 2 && argc >= 2 {
+                let arg0 = ins.b + 1
+                let arg1 = ins.b + 2
+                emit_guard_tag_x64(buf, lbl_fixups, arg0, TAG_INT, pc)
+                emit_guard_tag_x64(buf, lbl_fixups, arg1, TAG_INT, pc)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x01)
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_i32_le(buf, 0)
+                if is_win64 {
+                    emit_load_payload_rcx(buf, arg0)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x93); emit_i32_le(buf, (arg1 as i32) * 16 + 8)
+                } else {
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0xbb); emit_i32_le(buf, (arg0 as i32) * 16 + 8)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0xb3); emit_i32_le(buf, (arg1 as i32) * 16 + 8)
+                }
+                emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 32)
+                emit_u8(buf, 0xff); emit_u8(buf, 0xd0)
+                emit_store_int_rax(buf, ins.a)
+            } else if fast_sig == 3 && argc >= 2 {
+                let arg0 = ins.b + 1
+                let arg1 = ins.b + 2
+                emit_load_num_xmm_x64(buf, lbl_fixups, arg0, 0, pc)
+                emit_load_num_xmm_x64(buf, lbl_fixups, arg1, 1, pc)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x01)
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_i32_le(buf, 0)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 32)
+                emit_u8(buf, 0xff); emit_u8(buf, 0xd0)
+                emit_store_xmm0_canonical_x64(buf, ins.a)
+            } else {
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+            }
+        } else if op == OP_CALL && allow_self_call && (ins.c as i64) <= 4 {
+            let argc = ins.c as i64
+            let pcount = func.param_count as i64
+            emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_OBJECT, pc)
+            emit_u8(buf, 0x41); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 72)
+            emit_u8(buf, 0x39); emit_u8(buf, 0x83)
+            emit_i32_le(buf, (ins.b as i32) * 16 + 4)
+            emit_u8(buf, 0x74); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+
+            emit_u8(buf, 0x48); emit_u8(buf, 0x8d); emit_u8(buf, 0xbb); emit_i32_le(buf, frame_stride_bytes)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x8d); emit_u8(buf, 0x97); emit_i32_le(buf, frame_stride_bytes)
+            emit_u8(buf, 0x49); emit_u8(buf, 0x3b); emit_u8(buf, 0x57); emit_u8(buf, 56)
+            emit_u8(buf, 0x76); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+
+            emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 40)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xc0); emit_u8(buf, 0x01)
+            emit_u8(buf, 0x49); emit_u8(buf, 0x3b); emit_u8(buf, 0x47); emit_u8(buf, 48)
+            emit_u8(buf, 0x0f); emit_u8(buf, 0x8d)
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 2 })
+            emit_i32_le(buf, 0)
+
+            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x01)
+            emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+            emit_i32_le(buf, 0)
+
+            emit_u8(buf, 0x49); emit_u8(buf, 0x89); emit_u8(buf, 0x47); emit_u8(buf, 40)
+
+            let clear_limit = if has_tdz_or_uninit { frame_rcount } else { pcount }
+            let mut ai = 0
+            while ai < clear_limit {
+                let dst_off = (ai * 16) as i32
+                if ai < argc && ai < pcount {
+                    let src_off = (((ins.b as i64) + 1 + ai) * 16) as i32
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x83); emit_i32_le(buf, src_off)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x8b); emit_i32_le(buf, src_off + 8)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x87); emit_i32_le(buf, dst_off)
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x8f); emit_i32_le(buf, dst_off + 8)
+                } else {
+                    emit_u8(buf, 0x48); emit_u8(buf, 0xc7); emit_u8(buf, 0x87); emit_i32_le(buf, dst_off); emit_i32_le(buf, 0)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0xc7); emit_u8(buf, 0x87); emit_i32_le(buf, dst_off + 8); emit_i32_le(buf, 0)
+                }
+                ai += 1
+            }
+
+            // Flush r12 (CNT_FUEL) and r13 (CNT_IC_HITS) before recursive call
+            emit_u8(buf, 0x4d); emit_u8(buf, 0x89); emit_u8(buf, 0x26)
+            emit_u8(buf, 0x4d); emit_u8(buf, 0x89); emit_u8(buf, 0x6e); emit_u8(buf, 0x38)
+            if is_win64 {
+                // Win64 recursive call arguments: rcx=rdi(new_regs), rdx=r14(counters), r8=r15(ctx), r9=0
+                emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xf9) // mov rcx, rdi
+                emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xf2) // mov rdx, r14
+                emit_u8(buf, 0x4d); emit_u8(buf, 0x89); emit_u8(buf, 0xf8) // mov r8, r15
+                emit_u8(buf, 0x45); emit_u8(buf, 0x31); emit_u8(buf, 0xc9) // xor r9d, r9d
+            } else {
+                emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xf6) // mov rsi, r14
+                emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xfa) // mov rdx, r15
+                emit_u8(buf, 0x31); emit_u8(buf, 0xc9)                     // xor ecx, ecx
+            }
+            emit_u8(buf, 0xe8)
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 3 })
+            emit_i32_le(buf, 0)
+            // Reload r12 (CNT_FUEL) and r13 (CNT_IC_HITS) after recursive call
+            emit_u8(buf, 0x4d); emit_u8(buf, 0x8b); emit_u8(buf, 0x26)
+            emit_u8(buf, 0x4d); emit_u8(buf, 0x8b); emit_u8(buf, 0x6e); emit_u8(buf, 0x38)
+
+            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0x6f); emit_u8(buf, 40); emit_u8(buf, 0x01)
+            emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 0xff)
+            emit_u8(buf, 0x74); emit_u8(buf, 20)
+            emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 0 })
+            emit_i32_le(buf, 0)
+            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xc4); emit_u8(buf, 0x01)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+
+            emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x57); emit_u8(buf, 64)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x02)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x4a); emit_u8(buf, 8)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+        } else if op == OP_CALL_METHOD_IC {
+            let ic_rel = (ins.imm >> 32) & 0xffff
+            let ic_idx = ic_base + ic_rel
+            if ic_idx < 0 || ic_idx >= 1048576 {
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+            } else {
+                let packed: i64 = (ic_idx & 0xfffff) |
+                                  (((ins.a as i64) & 0xfff) << 20) |
+                                  (((ins.b as i64) & 0xfff) << 32) |
+                                  (((ins.c as i64) & 0xfff) << 44) |
+                                  (((ins.flags as i64) & 0xff) << 56)
+                // Guard `[r15 + 152] != 0`
+                emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x87); emit_i32_le(buf, 152)
+                emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc0)
+                emit_u8(buf, 0x75); emit_u8(buf, 10)
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+                if is_win64 {
+                    // mov rcx, r15; mov rdx, rbx; movabs r8, packed
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xf9)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xda)
+                    emit_u8(buf, 0x49); emit_u8(buf, 0xb8); emit_i64_le(buf, packed)
+                } else {
+                    // mov rdi, r15; mov rsi, rbx; movabs rdx, packed
+                    emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xff)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xde)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0xba); emit_i64_le(buf, packed)
+                }
+                // call rax
+                emit_u8(buf, 0xff); emit_u8(buf, 0xd0)
+                // test rax, rax; jg +10; side_exit
+                emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc0)
+                emit_u8(buf, 0x7f); emit_u8(buf, 10)
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+                // add r13, 1 (CNT_IC_HITS); sub r12, rax (CNT_FUEL); jl fuel_err
+                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xc5); emit_u8(buf, 0x01)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x29); emit_u8(buf, 0xc4)
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_i32_le(buf, 0)
+            }
+        } else if op == OP_RETURN {
+            emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x57); emit_u8(buf, 64)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x8b); emit_u8(buf, 0x8b); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x02)
+            emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0x4a); emit_u8(buf, 8)
+            emit_u8(buf, 0x48); emit_u8(buf, 0xc7); emit_u8(buf, 0xc0); emit_i32_le(buf, -1)
+            emit_u8(buf, 0xe9)
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 0 })
+            emit_i32_le(buf, 0)
+        } else {
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+        }
+        if op != OP_NOP && op != OP_LOAD_INT && op != OP_LOAD_CONST && op != OP_MOVE &&
+           op != OP_INC_LOCAL_INT && op != OP_ADD_LOCAL_INT && op != OP_JMP_IF_FALSE_INT_IMM &&
+           op != OP_CHECK_TDZ && op != OP_CLOSE_UPVALS && op != OP_SET_PROP_IC && op != OP_SET_ELEM &&
+           op != OP_JUMP_IF_TRUE && op != OP_JUMP_IF_FALSE && op != OP_JUMP_IF_NULLISH && op != OP_JUMP_IF_NOT_UNDEF {
+            if op == OP_JUMP || op == OP_LOOP_BACKEDGE || op == OP_JMP_IF_FALSE_BIN || op == OP_RETURN {
+                known_int_mask = 0
+            } else if op == OP_BINARY && (ins.imm as u16) >= BIN_BIT_OR && (ins.imm as u16) <= BIN_SAR {
+                known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
+            } else {
+                known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
+            }
+        }
+        pc += 1
+    }
+    let _ = pc_offsets.set(code_len, buf.len())
+    emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x57); emit_u8(buf, 64)
+    emit_u8(buf, 0x48); emit_u8(buf, 0xc7); emit_u8(buf, 0x02); emit_i32_le(buf, 0)
+    emit_u8(buf, 0x48); emit_u8(buf, 0xc7); emit_u8(buf, 0x42); emit_u8(buf, 8); emit_i32_le(buf, 0)
+    emit_u8(buf, 0x48); emit_u8(buf, 0xc7); emit_u8(buf, 0xc0); emit_i32_le(buf, -1)
+    let jmp_ep_fall = buf.len()
+    emit_u8(buf, 0xeb); emit_u8(buf, 0)
+
+    let fuel_err_offset = buf.len()
+    emit_u8(buf, 0x45); emit_u8(buf, 0x31); emit_u8(buf, 0xe4) // xor r12d, r12d
+    emit_u8(buf, 0x48); emit_u8(buf, 0xc7); emit_u8(buf, 0xc0); emit_i32_le(buf, -2)
+    let jmp_ep_fuel = buf.len()
+    emit_u8(buf, 0xeb); emit_u8(buf, 0)
+
+    let depth_err_offset = buf.len()
+    emit_u8(buf, 0x48); emit_u8(buf, 0xc7); emit_u8(buf, 0xc0); emit_i32_le(buf, -3)
+
+    let epilogue_offset = buf.len()
+    let _ = buf.set(jmp_ep_fall + 1, (epilogue_offset - (jmp_ep_fall + 2)) as u8)
+    let _ = buf.set(jmp_ep_fuel + 1, (epilogue_offset - (jmp_ep_fuel + 2)) as u8)
+    emit_u8(buf, 0x4d); emit_u8(buf, 0x89); emit_u8(buf, 0x26) // mov [r14], r12 (CNT_FUEL)
+    emit_u8(buf, 0x4d); emit_u8(buf, 0x89); emit_u8(buf, 0x6e); emit_u8(buf, 0x38) // mov [r14 + 56], r13 (CNT_IC_HITS)
+    if is_win64 {
+        emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xc4); emit_u8(buf, 0x20) // add rsp, 32
+        emit_u8(buf, 0x5e) // pop rsi
+        emit_u8(buf, 0x5f) // pop rdi
+    }
+    emit_u8(buf, 0x41); emit_u8(buf, 0x5f) // pop r15
+    emit_u8(buf, 0x41); emit_u8(buf, 0x5e) // pop r14
+    emit_u8(buf, 0x41); emit_u8(buf, 0x5d) // pop r13
+    emit_u8(buf, 0x41); emit_u8(buf, 0x5c) // pop r12
+    emit_u8(buf, 0x5b)                     // pop rbx
+    emit_u8(buf, 0xc3)                     // ret
+
+    let mut fi = 0
+    while fi < pc_fixups.len() {
+        let fx = pc_fixups.iter_get(fi)
+        let target_off = if fx.target_pc >= 0 && fx.target_pc <= code_len {
+            pc_offsets.iter_get(fx.target_pc)
+        } else {
+            epilogue_offset
+        }
+        let rel = (target_off - (fx.patch_offset + 4)) as i32
+        patch_i32_le(buf, fx.patch_offset, rel)
+        fi += 1
+    }
+
+    fi = 0
+    while fi < lbl_fixups.len() {
+        let lf = lbl_fixups.iter_get(fi)
+        let target_off = if lf.kind == 0 { epilogue_offset }
+                         else if lf.kind == 1 { fuel_err_offset }
+                         else if lf.kind == 2 { depth_err_offset }
+                         else { entry_0_offset }
+        let rel = (target_off - (lf.patch_offset + 4)) as i32
+        patch_i32_le(buf, lf.patch_offset, rel)
+        fi += 1
+    }
+    return true
+}

@@ -1,0 +1,420 @@
+//! Multi-Platform Safe W^X Micro-JIT Dispatcher & Table Manager (`x/script/jit.kova`).
+//!
+//! Coordinates:
+//! - Compile-time feature stripping (`x.script.jit_cfg.compile_enable_jit` & `JitTable.create_stripped`),
+//! - Runtime per-Realm toggle (`SandboxLimits.enable_jit` & `SandboxLimits.jit_threshold`),
+//! - Cross-platform W^X executable page lifecycle (`x/script/jit_wx.kova`),
+//! - `x86_64` SysV / Win64 code emission (`x/script/jit_x64.kova`),
+//! - `aarch64` AAPCS64 code emission (`x/script/jit_arm64.kova`).
+
+package x.script
+
+import jit_arm64
+import jit_wx
+import jit_x64
+import opcode
+import shape
+import value
+import x.script.jit_cfg.{compile_enable_jit}
+import std.collections.{HashMap, Vec}
+import std.mem.{__alloc_state, __free_state}
+
+type JitEntryFn = extern "c" fn(i64, i64, i64, i64) -> i64
+
+@repr(.c)
+pub struct JitExecCtx {
+    pub objects_data_ptr: i64,
+    pub obj_stride: i64,
+    pub consts_data_ptr: i64,
+    pub ics_data_ptr: i64,
+    pub self_code_addr: i64,
+    pub cur_depth: i64,
+    pub max_depth: i64,
+    pub reg_end_ptr: i64,
+    pub ret_val_ptr: i64,
+    pub self_closure_oid: i64,
+    pub has_open_upvals: i64,
+    pub buffers_data_ptr: i64,
+    pub views_data_ptr: i64,
+}
+
+pub type JitCompileHook = fn(
+    JitTable, i64, CompiledFunc, Vec[ScriptValue], Vec[u32], i64, bool, u32, u32
+) -> Option[JitCompiledEntry]
+
+pub type JitInvokeHook = fn(
+    JitTable, JitCompiledEntry, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64
+) -> i64
+
+pub type JitDestroyHook = fn(Vec[i64], i64, i64) -> void
+
+pub struct JitDriverHooks {
+    pub compile_hook: JitCompileHook,
+    pub invoke_hook: JitInvokeHook,
+    pub destroy_hook: JitDestroyHook,
+}
+
+pub struct JitTable {
+    pub hot_counts: HashMap[i64, i64],
+    pub entries: HashMap[i64, JitCompiledEntry],
+    pub allocated_pages: Vec[i64],
+    pub hooks: Vec[JitDriverHooks],
+    pub exec_ctx_buf: i64,
+    pub ret_slot_buf: i64,
+    pub compiled_in: bool,
+}
+
+pub fn jit_compiled_in() -> bool {
+    return compile_enable_jit()
+}
+
+pub fn jit_func_key(mod_idx: u32, func_idx: u32) -> i64 {
+    return (((mod_idx as u64) << 32) | (func_idx as u64)) as i64
+}
+
+pub fn vec_raw_data_ptr[T](v: Vec[T], scratch: i64) -> i64 {
+    unsafe { ptr_store[Vec[T]](scratch, 0, v) }
+    let handle = unsafe { ptr_load[i64](scratch, 0) }
+    if handle == 0 { return 0 }
+    return unsafe { ptr_load[i64](handle, 0) }
+}
+
+@cfg(target_arch: "x86_64")
+fn compile_func_native(
+    func: CompiledFunc,
+    constants: Vec[ScriptValue],
+    atom_remap: Vec[u32],
+    ic_base: i64,
+    allow_self_call: bool,
+    self_global_atom: u32,
+    self_closure_oid: u32
+) -> Option[JitCompiledEntry] {
+    let buf = Vec[u8].with_capacity(func.code.len() * 48 + 256)
+    defer buf.destroy()
+    if !emit_x64_byte_code(func, constants, atom_remap, ic_base, allow_self_call, self_global_atom, jit_is_win64_abi(), buf) {
+        return None
+    }
+    if let Some(mut entry) = alloc_wx_code(buf) {
+        entry.has_self_call = allow_self_call
+        entry.self_global_atom = self_global_atom
+        entry.self_closure_oid = self_closure_oid
+        entry.frame_rcount = (func.reg_count as i64) + 2
+        return Some(entry)
+    }
+    return None
+}
+
+@cfg(target_arch: "aarch64")
+fn compile_func_native(
+    func: CompiledFunc,
+    constants: Vec[ScriptValue],
+    atom_remap: Vec[u32],
+    ic_base: i64,
+    allow_self_call: bool,
+    self_global_atom: u32,
+    self_closure_oid: u32
+) -> Option[JitCompiledEntry] {
+    let buf = Vec[u8].with_capacity(func.code.len() * 48 + 256)
+    defer buf.destroy()
+    if !emit_arm64_byte_code(func, constants, atom_remap, ic_base, allow_self_call, self_global_atom, buf) {
+        return None
+    }
+    if let Some(mut entry) = alloc_wx_code(buf) {
+        entry.has_self_call = allow_self_call
+        entry.self_global_atom = self_global_atom
+        entry.self_closure_oid = self_closure_oid
+        entry.frame_rcount = (func.reg_count as i64) + 2
+        return Some(entry)
+    }
+    return None
+}
+
+fn active_destroy_hook(pages: Vec[i64], exec_ctx_buf: i64, ret_slot_buf: i64) -> void {
+    let mut i = 0
+    while i + 1 < pages.len() {
+        let addr = pages.iter_get(i) as usize
+        let cap = pages.iter_get(i + 1) as usize
+        free_wx_code(addr, cap)
+        i += 2
+    }
+    if exec_ctx_buf != 0 { __free_state(exec_ctx_buf) }
+    if ret_slot_buf != 0 { __free_state(ret_slot_buf) }
+}
+
+impl JitTable {
+    pub fn create_stripped() -> JitTable {
+        return JitTable {
+            hot_counts: HashMap[i64, i64].new(),
+            entries: HashMap[i64, JitCompiledEntry].new(),
+            allocated_pages: Vec[i64].new(),
+            hooks: Vec[JitDriverHooks].new(),
+            exec_ctx_buf: 0,
+            ret_slot_buf: 0,
+            compiled_in: false,
+        }
+    }
+
+    pub fn create() -> JitTable {
+        if !compile_enable_jit() || !jit_arch_supported() {
+            return JitTable.create_stripped()
+        }
+        let hooks = Vec[JitDriverHooks].with_capacity(1)
+        hooks.push(JitDriverHooks {
+            compile_hook: jit_compile_function_impl,
+            invoke_hook: jit_invoke_impl,
+            destroy_hook: active_destroy_hook,
+        })
+        let cbuf = __alloc_state(224)
+        let mut zi = 0
+        while zi < 28 {
+            unsafe { ptr_store[i64](cbuf, zi, 0) }
+            zi += 1
+        }
+        return JitTable {
+            hot_counts: HashMap[i64, i64].with_capacity(16),
+            entries: HashMap[i64, JitCompiledEntry].with_capacity(16),
+            allocated_pages: Vec[i64].with_capacity(16),
+            hooks: hooks,
+            exec_ctx_buf: cbuf,
+            ret_slot_buf: __alloc_state(16),
+            compiled_in: true,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let hot_counts = self.hot_counts
+        let entries = self.entries
+        let pages = self.allocated_pages
+        let hooks = self.hooks
+        if self.compiled_in && hooks.len() > 0 {
+            let h = hooks.iter_get(0)
+            let dhook = h.destroy_hook
+            dhook(pages, self.exec_ctx_buf, self.ret_slot_buf)
+        }
+        hooks.destroy()
+        hot_counts.destroy()
+        entries.destroy()
+        pages.destroy()
+    }
+}
+
+fn jit_compile_function_impl(
+    table: JitTable,
+    key: i64,
+    func: CompiledFunc,
+    constants: Vec[ScriptValue],
+    atom_remap: Vec[u32],
+    ic_base: i64,
+    allow_self_call: bool,
+    self_global_atom: u32,
+    self_closure_oid: u32
+) -> Option[JitCompiledEntry] {
+    if !compile_enable_jit() || !table.compiled_in || !jit_arch_supported() {
+        return None
+    }
+    if let Some(existing) = table.entries.get(key) {
+        if existing.unjittable { return None }
+        return Some(existing)
+    }
+    if let Some(compiled) = compile_func_native(
+        func, constants, atom_remap, ic_base, allow_self_call, self_global_atom, self_closure_oid
+    ) {
+        table.allocated_pages.push(compiled.code_addr as i64)
+        table.allocated_pages.push(compiled.code_cap as i64)
+        let _ = table.entries.insert(key, compiled)
+        return Some(compiled)
+    }
+    let failed = JitCompiledEntry {
+        code_addr: 0,
+        code_cap: 0,
+        compiled: false,
+        unjittable: true,
+        has_self_call: false,
+        self_global_atom: 0,
+        self_closure_oid: 0,
+        frame_rcount: 0,
+    }
+    let _ = table.entries.insert(key, failed)
+    return None
+}
+
+fn jit_invoke_impl(
+    table: JitTable,
+    entry: JitCompiledEntry,
+    regs_ptr: i64,
+    reg_end_ptr: i64,
+    counters_ptr: i64,
+    objects_ptr: i64,
+    obj_stride: i64,
+    consts_ptr: i64,
+    ics_ptr: i64,
+    cur_depth: i64,
+    max_depth: i64,
+    start_pc: i64,
+    cur_self_oid: i64,
+    has_open_uv: i64,
+    buffers_ptr: i64,
+    views_ptr: i64,
+    fn_cast_scratch: i64
+) -> i64 {
+    if !compile_enable_jit() || !table.compiled_in {
+        return start_pc
+    }
+    let ctx = JitExecCtx {
+        objects_data_ptr: objects_ptr,
+        obj_stride: obj_stride,
+        consts_data_ptr: consts_ptr,
+        ics_data_ptr: ics_ptr,
+        self_code_addr: (if entry.fast_fn_addr != 0 { entry.fast_fn_addr } else { entry.code_addr }) as i64,
+        cur_depth: cur_depth,
+        max_depth: max_depth,
+        reg_end_ptr: reg_end_ptr,
+        ret_val_ptr: table.ret_slot_buf,
+        self_closure_oid: cur_self_oid,
+        has_open_upvals: has_open_uv,
+        buffers_data_ptr: buffers_ptr,
+        views_data_ptr: views_ptr,
+    }
+    unsafe {
+        ptr_store[JitExecCtx](table.exec_ctx_buf, 0, ctx)
+        ptr_store[usize](fn_cast_scratch, 0, entry.code_addr)
+    }
+    let jit_fn = unsafe { ptr_load[JitEntryFn](fn_cast_scratch, 0) }
+    return unsafe { jit_fn(regs_ptr, counters_ptr, table.exec_ctx_buf, start_pc) }
+}
+
+pub fn jit_read_return_val(table: JitTable) -> ScriptValue {
+    if !compile_enable_jit() || !table.compiled_in {
+        return ScriptValue.undefined()
+    }
+    let sv = unsafe { ptr_load[ScriptValue](table.ret_slot_buf, 0) }
+    if sv.tag == TAG_FLOAT {
+        return ScriptValue.from_f64(bits_to_f64(sv.payload))
+    }
+    return sv
+}
+
+pub fn jit_set_method_ctx(
+    table: JitTable,
+    maps_ptr: i64,
+    rx_dfa_ptr: i64,
+    regexps_ptr: i64,
+    atoms_strs_ptr: i64,
+    eph_strs_ptr: i64,
+    shapes_epoch: i64,
+    method_ic_fn_addr: i64
+) -> void {
+    if !compile_enable_jit() || !table.compiled_in || table.exec_ctx_buf == 0 {
+        return
+    }
+    let buf = table.exec_ctx_buf
+    unsafe {
+        ptr_store[i64](buf, 13, maps_ptr)
+        ptr_store[i64](buf, 14, rx_dfa_ptr)
+        ptr_store[i64](buf, 15, regexps_ptr)
+        ptr_store[i64](buf, 16, atoms_strs_ptr)
+        ptr_store[i64](buf, 17, eph_strs_ptr)
+        ptr_store[i64](buf, 18, shapes_epoch)
+        ptr_store[i64](buf, 19, method_ic_fn_addr)
+    }
+}
+
+pub fn jit_prepare_batch_ctx(
+    table: JitTable,
+    code_addr: usize,
+    reg_end_ptr: i64,
+    objects_ptr: i64,
+    consts_ptr: i64,
+    ics_ptr: i64,
+    cur_depth: i64,
+    max_depth: i64,
+    buffers_ptr: i64,
+    views_ptr: i64
+) -> void {
+    if !compile_enable_jit() || !table.compiled_in { return }
+    let ctx = JitExecCtx {
+        objects_data_ptr: objects_ptr,
+        obj_stride: 64,
+        consts_data_ptr: consts_ptr,
+        ics_data_ptr: ics_ptr,
+        self_code_addr: code_addr as i64,
+        cur_depth: cur_depth,
+        max_depth: max_depth,
+        reg_end_ptr: reg_end_ptr,
+        ret_val_ptr: table.ret_slot_buf,
+        self_closure_oid: 0,
+        has_open_upvals: 0,
+        buffers_data_ptr: buffers_ptr,
+        views_data_ptr: views_ptr,
+    }
+    unsafe { ptr_store[JitExecCtx](table.exec_ctx_buf, 0, ctx) }
+}
+
+pub fn jit_call_prepared(
+    table: JitTable,
+    code_addr: usize,
+    regs_ptr: i64,
+    counters_ptr: i64,
+    fn_cast_scratch: i64
+) -> i64 {
+    if !compile_enable_jit() || !table.compiled_in { return 0 }
+    unsafe { ptr_store[usize](fn_cast_scratch, 0, code_addr) }
+    let jit_fn = unsafe { ptr_load[JitEntryFn](fn_cast_scratch, 0) }
+    return unsafe { jit_fn(regs_ptr, counters_ptr, table.exec_ctx_buf, 0) }
+}
+
+pub fn jit_lookup_cached_addr(table: JitTable, mod_idx: u32, func_idx: u32) -> usize {
+    if !compile_enable_jit() || !table.compiled_in {
+        return 0
+    }
+    if let Some(existing) = table.entries.get(jit_func_key(mod_idx, func_idx)) {
+        if !existing.unjittable && existing.compiled {
+            return existing.code_addr
+        }
+    }
+    return 0
+}
+
+pub fn jit_compile_function(
+    table: JitTable,
+    key: i64,
+    func: CompiledFunc,
+    constants: Vec[ScriptValue],
+    atom_remap: Vec[u32],
+    ic_base: i64,
+    allow_self_call: bool,
+    self_global_atom: u32,
+    self_closure_oid: u32
+) -> Option[JitCompiledEntry] {
+    if !compile_enable_jit() || !table.compiled_in || table.hooks.len() == 0 {
+        return None
+    }
+    let chook = table.hooks.iter_get(0).compile_hook
+    return chook(table, key, func, constants, atom_remap, ic_base, allow_self_call, self_global_atom, self_closure_oid)
+}
+
+pub fn jit_invoke(
+    table: JitTable,
+    entry: JitCompiledEntry,
+    regs_ptr: i64,
+    reg_end_ptr: i64,
+    counters_ptr: i64,
+    objects_ptr: i64,
+    obj_stride: i64,
+    consts_ptr: i64,
+    ics_ptr: i64,
+    cur_depth: i64,
+    max_depth: i64,
+    start_pc: i64,
+    cur_self_oid: i64,
+    has_open_uv: i64,
+    buffers_ptr: i64,
+    views_ptr: i64,
+    fn_cast_scratch: i64
+) -> i64 {
+    if !compile_enable_jit() || !table.compiled_in || table.hooks.len() == 0 {
+        return start_pc
+    }
+    let ihook = table.hooks.iter_get(0).invoke_hook
+    return ihook(table, entry, regs_ptr, reg_end_ptr, counters_ptr, objects_ptr, obj_stride, consts_ptr, ics_ptr, cur_depth, max_depth, start_pc, cur_self_oid, has_open_uv, buffers_ptr, views_ptr, fn_cast_scratch)
+}

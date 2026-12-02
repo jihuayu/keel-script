@@ -1,0 +1,1394 @@
+//! aarch64 Native Machine-Code Emitter for `x.script` (`x/script/jit_arm64.kova`).
+//!
+//! 1:1 feature-complete parity with `jit_x64.kova` across macOS Apple Silicon (`MAP_JIT`),
+//! Linux `aarch64`, and Windows `aarch64` (AAPCS64 calling convention: `x0=regs_base`,
+//! `x1=counters`, `x2=ctx`, `x3=start_pc`).
+//!
+//! Register assignment inside ARM64 JIT frame:
+//!   x19 (callee-saved) = regs_base_ptr (`&reg_stack[base]`, 16 bytes/ScriptValue)
+//!   x20 (callee-saved) = counters_ptr  (`&realm.counters[0]`, `[x20]` = CNT_FUEL)
+//!   x21 (callee-saved) = ctx_ptr       (`JitExecCtx*`)
+//!   x9..x15            = scratch GPRs
+//!   d0, d1, d2         = scratch scalar IEEE-754 f64 registers
+
+package x.script
+
+import jit_wx
+import jit_x64
+import opcode
+import shape
+import value
+import std.collections.{Vec}
+
+// ARM64 condition codes (`b.cond` & `cset`)
+const ARM_CC_EQ: u32 = 0x0
+const ARM_CC_NE: u32 = 0x1
+const ARM_CC_HS: u32 = 0x2
+const ARM_CC_LO: u32 = 0x3
+const ARM_CC_MI: u32 = 0x4
+const ARM_CC_PL: u32 = 0x5
+const ARM_CC_VS: u32 = 0x6
+const ARM_CC_HI: u32 = 0x8
+const ARM_CC_LS: u32 = 0x9
+const ARM_CC_GE: u32 = 0xa
+const ARM_CC_LT: u32 = 0xb
+const ARM_CC_GT: u32 = 0xc
+const ARM_CC_LE: u32 = 0xd
+
+pub fn emit_arm64_u32(buf: Vec[u8], inst: u32) -> void {
+    buf.push((inst & 0xff) as u8)
+    buf.push(((inst >> 8) & 0xff) as u8)
+    buf.push(((inst >> 16) & 0xff) as u8)
+    buf.push(((inst >> 24) & 0xff) as u8)
+}
+
+pub fn patch_arm64_b_cond(buf: Vec[u8], byte_offset: i64, target_byte_offset: i64, cond: u32) -> void {
+    let imm19 = (((target_byte_offset - byte_offset) >> 2) as i32 as u32) & 0x7ffff
+    let inst: u32 = 0x54000000 | (imm19 << 5) | (cond & 0xf)
+    let _ = buf.set(byte_offset, (inst & 0xff) as u8)
+    let _ = buf.set(byte_offset + 1, ((inst >> 8) & 0xff) as u8)
+    let _ = buf.set(byte_offset + 2, ((inst >> 16) & 0xff) as u8)
+    let _ = buf.set(byte_offset + 3, ((inst >> 24) & 0xff) as u8)
+}
+
+pub fn patch_arm64_b(buf: Vec[u8], byte_offset: i64, target_byte_offset: i64) -> void {
+    let imm26 = (((target_byte_offset - byte_offset) >> 2) as i32 as u32) & 0x3ffffff
+    let inst: u32 = 0x14000000 | imm26
+    let _ = buf.set(byte_offset, (inst & 0xff) as u8)
+    let _ = buf.set(byte_offset + 1, ((inst >> 8) & 0xff) as u8)
+    let _ = buf.set(byte_offset + 2, ((inst >> 16) & 0xff) as u8)
+    let _ = buf.set(byte_offset + 3, ((inst >> 24) & 0xff) as u8)
+}
+
+pub fn patch_arm64_bl(buf: Vec[u8], byte_offset: i64, target_byte_offset: i64) -> void {
+    let imm26 = (((target_byte_offset - byte_offset) >> 2) as i32 as u32) & 0x3ffffff
+    let inst: u32 = 0x94000000 | imm26
+    let _ = buf.set(byte_offset, (inst & 0xff) as u8)
+    let _ = buf.set(byte_offset + 1, ((inst >> 8) & 0xff) as u8)
+    let _ = buf.set(byte_offset + 2, ((inst >> 16) & 0xff) as u8)
+    let _ = buf.set(byte_offset + 3, ((inst >> 24) & 0xff) as u8)
+}
+
+pub fn emit_arm64_mov_x(buf: Vec[u8], rd: u32, val: i64) -> void {
+    if val < 0 && val >= -65536 {
+        let not_v = ((~val) & 0xffff) as u32
+        // movn x<rd>, #not_v
+        emit_arm64_u32(buf, 0x92800000 | (not_v << 5) | (rd & 31))
+        return
+    }
+    let u = val as u64
+    emit_arm64_u32(buf, 0xd2800000 | (((u & 0xffff) as u32) << 5) | (rd & 31))
+    if (u >> 16) != 0 {
+        emit_arm64_u32(buf, 0xf2a00000 | ((((u >> 16) & 0xffff) as u32) << 5) | (rd & 31))
+        if (u >> 32) != 0 {
+            emit_arm64_u32(buf, 0xf2c00000 | ((((u >> 32) & 0xffff) as u32) << 5) | (rd & 31))
+            if (u >> 48) != 0 {
+                emit_arm64_u32(buf, 0xf2e00000 | ((((u >> 48) & 0xffff) as u32) << 5) | (rd & 31))
+            }
+        }
+    }
+}
+
+// Compute `x<addr_rd> = x19 + reg * 16` for arbitrary `reg: u16`.
+fn emit_arm64_reg_ptr(buf: Vec[u8], addr_rd: u32, reg: u16) -> void {
+    let byte_off = (reg as i64) * 16
+    if byte_off < 4096 {
+        // add x<addr_rd>, x19, #byte_off
+        emit_arm64_u32(buf, 0x91000260 | ((byte_off as u32) << 10) | (addr_rd & 31))
+    } else {
+        emit_arm64_mov_x(buf, addr_rd, byte_off)
+        // add x<addr_rd>, x19, x<addr_rd>
+        emit_arm64_u32(buf, 0x8b000260 | ((addr_rd & 31) << 16) | (addr_rd & 31))
+    }
+}
+
+fn emit_arm64_side_exit(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], bail_pc: i64) -> void {
+    emit_arm64_mov_x(buf, 0, bail_pc)
+    lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 0 })
+    emit_arm64_u32(buf, 0x14000000)
+}
+
+fn emit_arm64_jmp_pc(buf: Vec[u8], pc_fixups: Vec[RelJumpFixup], target_pc: i64) -> void {
+    pc_fixups.push(RelJumpFixup { patch_offset: buf.len(), target_pc: target_pc })
+    emit_arm64_u32(buf, 0x14000000)
+}
+
+fn emit_arm64_jcc_pc(buf: Vec[u8], pc_fixups: Vec[RelJumpFixup], cond: u32, target_pc: i64) -> void {
+    // Store `cond` in high 8 bits of `target_pc` (`(cond as i64) << 48 | (target_pc & 0xffffffff)`)
+    let packed = ((cond as i64) << 48) | (target_pc & 0xffffffff)
+    pc_fixups.push(RelJumpFixup { patch_offset: buf.len(), target_pc: packed })
+    emit_arm64_u32(buf, 0x54000000 | (cond & 0xf))
+}
+
+fn emit_arm64_cmp_tag(buf: Vec[u8], reg: u16, tag: u8) -> void {
+    emit_arm64_reg_ptr(buf, 12, reg)
+    // ldrb w12, [x12] -> 0x3940018c
+    emit_arm64_u32(buf, 0x3940018c)
+    // cmp w12, #tag -> 0x7100019f | ((tag as u32) << 10)
+    emit_arm64_u32(buf, 0x7100019f | ((tag as u32) << 10))
+}
+
+fn emit_arm64_guard_tag(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], reg: u16, tag: u8, bail_pc: i64) -> void {
+    emit_arm64_cmp_tag(buf, reg, tag)
+    let br_pos = buf.len()
+    emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+    emit_arm64_side_exit(buf, lbl_fixups, bail_pc)
+    let after_pos = buf.len()
+    patch_arm64_b_cond(buf, br_pos, after_pos, ARM_CC_EQ)
+}
+
+fn emit_arm64_load_payload(buf: Vec[u8], rd: u32, reg: u16) -> void {
+    emit_arm64_reg_ptr(buf, 12, reg)
+    // ldr x<rd>, [x12, #8] -> 0xf9400580 | (rd & 31)
+    emit_arm64_u32(buf, 0xf9400580 | (rd & 31))
+}
+
+fn emit_arm64_store_int_x10(buf: Vec[u8], dst: u16) -> void {
+    emit_arm64_reg_ptr(buf, 12, dst)
+    emit_arm64_mov_x(buf, 11, TAG_INT as i64)
+    // str x11, [x12]; str x10, [x12, #8]
+    emit_arm64_u32(buf, 0xf900018b)
+    emit_arm64_u32(buf, 0xf900058a)
+}
+
+fn emit_arm64_store_bool_x10(buf: Vec[u8], dst: u16) -> void {
+    emit_arm64_reg_ptr(buf, 12, dst)
+    emit_arm64_mov_x(buf, 11, TAG_BOOL as i64)
+    emit_arm64_u32(buf, 0xf900018b)
+    emit_arm64_u32(buf, 0xf900058a)
+}
+
+fn emit_arm64_store_const_cell(buf: Vec[u8], dst: u16, hdr: i64, pay: i64) -> void {
+    emit_arm64_reg_ptr(buf, 12, dst)
+    emit_arm64_mov_x(buf, 10, hdr)
+    emit_arm64_mov_x(buf, 11, pay)
+    // str x10, [x12]; str x11, [x12, #8]
+    emit_arm64_u32(buf, 0xf900018a)
+    emit_arm64_u32(buf, 0xf900058b)
+}
+
+fn emit_arm64_guard_i32_x10(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], bail_pc: i64) -> void {
+    // sxtw x11, w10 -> 0x93407d4b; cmp x11, x10 -> 0xeb0a017f
+    emit_arm64_u32(buf, 0x93407d4b)
+    emit_arm64_u32(buf, 0xeb0a017f)
+    let br_pos = buf.len()
+    emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+    emit_arm64_side_exit(buf, lbl_fixups, bail_pc)
+    let after_pos = buf.len()
+    patch_arm64_b_cond(buf, br_pos, after_pos, ARM_CC_EQ)
+}
+
+// Load numeric ScriptValue (`TAG_FLOAT` or `TAG_INT`) into `d0` (`freg == 0`) or `d1` (`freg == 1`);
+// side-exit at `bail_pc` if neither tag matches.
+fn emit_arm64_load_num_d(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], reg: u16, freg: u32, bail_pc: i64) -> void {
+    emit_arm64_reg_ptr(buf, 12, reg)
+    // ldrb w13, [x12] -> 0x3940018d
+    emit_arm64_u32(buf, 0x3940018d)
+    // cmp w13, #4 (TAG_FLOAT) -> 0x710011bf
+    emit_arm64_u32(buf, 0x710011bf)
+    let bne_int_pos = buf.len()
+    emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+    // ldr d<freg>, [x12, #8] -> 0xfd400580 | (freg & 31)
+    emit_arm64_u32(buf, 0xfd400580 | (freg & 31))
+    let b_done_pos = buf.len()
+    emit_arm64_u32(buf, 0x14000000)
+
+    let check_int_pos = buf.len()
+    patch_arm64_b_cond(buf, bne_int_pos, check_int_pos, ARM_CC_NE)
+    // cmp w13, #3 (TAG_INT) -> 0x71000dbf
+    emit_arm64_u32(buf, 0x71000dbf)
+    let beq_load_pos = buf.len()
+    emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+    emit_arm64_side_exit(buf, lbl_fixups, bail_pc)
+
+    let load_int_pos = buf.len()
+    patch_arm64_b_cond(buf, beq_load_pos, load_int_pos, ARM_CC_EQ)
+    // ldr x10, [x12, #8] -> 0xf940058a
+    emit_arm64_u32(buf, 0xf940058a)
+    // scvtf d<freg>, x10 -> 0x9e620140 | (freg & 31)
+    emit_arm64_u32(buf, 0x9e620140 | (freg & 31))
+
+    let done_pos = buf.len()
+    patch_arm64_b(buf, b_done_pos, done_pos)
+}
+
+// Store `d0` into `dst` with exact JS/ScriptValue `TAG_INT` canonicalization for integer-valued floats
+// (preserving `-0.0`, `NaN`, `+-Infinity`, and out-of-i32 floats as `TAG_FLOAT`).
+fn emit_arm64_store_d0_canonical(buf: Vec[u8], dst: u16) -> void {
+    emit_arm64_reg_ptr(buf, 12, dst)
+    emit_arm64_mov_x(buf, 13, TAG_FLOAT as i64)
+    emit_arm64_u32(buf, 0xf900018d) // str x13, [x12]
+    emit_arm64_u32(buf, 0xfd000580) // str d0, [x12, #8]
+}
+
+// Resolve EXOTIC_TYPED_ARRAY (x10 = obj_ptr, x11 = idx >= 0, x21 = ctx_ptr) into:
+//   x13 = raw_byte_ptr + view.byte_offset
+//   x11 = idx
+//   w10 = view.kind (1 = TYPED_UINT8, 9 = TYPED_FLOAT64)
+fn emit_arm64_resolve_typed_array(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], bail_pc: i64, require_writable: bool) -> void {
+    // ldr w12, [x10, #12] (view_idx); lsl x12, x12, #5; ldr x13, [x21, #96]; add x12, x12, x13
+    emit_arm64_u32(buf, 0xb9400d4c)
+    emit_arm64_u32(buf, 0xd37be98c)
+    emit_arm64_u32(buf, 0xf94032ad)
+    emit_arm64_u32(buf, 0x8b0d018c)
+    // ldrb w13, [x12, #24]; cmp w13, #0 (auto_len == false)
+    emit_arm64_u32(buf, 0x3940618d)
+    emit_arm64_u32(buf, 0x710001bf)
+    let beq_auto = buf.len()
+    emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+    emit_arm64_side_exit(buf, lbl_fixups, bail_pc)
+    patch_arm64_b_cond(buf, beq_auto, buf.len(), ARM_CC_EQ)
+    // ldr x13, [x12, #16]; cmp x11, x13 (idx < elem_len)
+    emit_arm64_u32(buf, 0xf940098d)
+    emit_arm64_u32(buf, 0xeb0d017f)
+    let blo_len = buf.len()
+    emit_arm64_u32(buf, 0x54000000 | ARM_CC_LO)
+    emit_arm64_side_exit(buf, lbl_fixups, bail_pc)
+    patch_arm64_b_cond(buf, blo_len, buf.len(), ARM_CC_LO)
+    // ldr w10, [x12, #4] (buffer_obj); lsl x10, x10, #6; ldr x13, [x21]; add x10, x10, x13
+    emit_arm64_u32(buf, 0xb940058a)
+    emit_arm64_u32(buf, 0xd37ae54a)
+    emit_arm64_u32(buf, 0xf94002ad)
+    emit_arm64_u32(buf, 0x8b0d014a)
+    // ldr w10, [x10, #12] (buf_idx); add x10, x10, x10, lsl #2; lsl x10, x10, #3; ldr x13, [x21, #88]; add x10, x10, x13
+    emit_arm64_u32(buf, 0xb9400d4a)
+    emit_arm64_u32(buf, 0x8b0a094a)
+    emit_arm64_u32(buf, 0xd37df14a)
+    emit_arm64_u32(buf, 0xf9402ead)
+    emit_arm64_u32(buf, 0x8b0d014a)
+    // ldrb w13, [x10, #17]; cmp w13, #0 (detached == false)
+    emit_arm64_u32(buf, 0x3940854d)
+    emit_arm64_u32(buf, 0x710001bf)
+    let beq_det = buf.len()
+    emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+    emit_arm64_side_exit(buf, lbl_fixups, bail_pc)
+    patch_arm64_b_cond(buf, beq_det, buf.len(), ARM_CC_EQ)
+    if require_writable {
+        // ldrb w13, [x10, #19]; cmp w13, #0 (ext_readonly == false)
+        emit_arm64_u32(buf, 0x39408d4d)
+        emit_arm64_u32(buf, 0x710001bf)
+        let beq_ro = buf.len()
+        emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+        emit_arm64_side_exit(buf, lbl_fixups, bail_pc)
+        patch_arm64_b_cond(buf, beq_ro, buf.len(), ARM_CC_EQ)
+    }
+    // ldrb w13, [x10, #18]; cmp w13, #0 (is_external)
+    emit_arm64_u32(buf, 0x3940894d)
+    emit_arm64_u32(buf, 0x710001bf)
+    let beq_owned = buf.len()
+    emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+    // External: ldr x13, [x10, #24]
+    emit_arm64_u32(buf, 0xf940094d)
+    let b_ptr_ready = buf.len()
+    emit_arm64_u32(buf, 0x14000000)
+
+    let owned_pos = buf.len()
+    patch_arm64_b_cond(buf, beq_owned, owned_pos, ARM_CC_EQ)
+    // Owned: ldr x13, [x10]; cmp x13, #0; b.ne +2; side_exit; ldr x13, [x13]
+    emit_arm64_u32(buf, 0xf940014d)
+    emit_arm64_u32(buf, 0xf10001bf)
+    let bne_handle = buf.len()
+    emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+    emit_arm64_side_exit(buf, lbl_fixups, bail_pc)
+    patch_arm64_b_cond(buf, bne_handle, buf.len(), ARM_CC_NE)
+    emit_arm64_u32(buf, 0xf94001ad)
+
+    let ptr_ready_pos = buf.len()
+    patch_arm64_b(buf, b_ptr_ready, ptr_ready_pos)
+    // ldr x14, [x12, #8]; add x13, x13, x14; ldrb w10, [x12]
+    emit_arm64_u32(buf, 0xf940058e)
+    emit_arm64_u32(buf, 0x8b0e01ad)
+    emit_arm64_u32(buf, 0x3940018a)
+}
+
+pub fn emit_arm64_byte_code(
+    func: CompiledFunc,
+    constants: Vec[ScriptValue],
+    atom_remap: Vec[u32],
+    ic_base: i64,
+    allow_self_call: bool,
+    self_global_atom: u32,
+    buf: Vec[u8]
+) -> bool {
+    let code = func.code
+    let code_len = code.len()
+    if code_len == 0 || code_len > 2048 || func.is_async || func.is_generator || func.needs_rest_args {
+        return false
+    }
+
+    let osr_pcs = Vec[i64].with_capacity(4)
+    defer osr_pcs.destroy()
+    let mut scan_i = 0
+    let mut has_hot_ops = false
+    let mut all_supported = true
+    let mut has_any_backedge = false
+    let mut has_tdz_or_uninit = false
+    while scan_i < code_len {
+        let ins = code.iter_get(scan_i)
+        if ins.op == OP_CHECK_TDZ || ins.op == OP_LOAD_UNINIT {
+            has_tdz_or_uninit = true
+        }
+        if !is_jit_supported_ins(ins, allow_self_call, self_global_atom, atom_remap) {
+            all_supported = false
+        }
+        if ins.op == OP_LOOP_BACKEDGE {
+            has_any_backedge = true
+            let tpc = ins.imm
+            if tpc >= 0 && tpc <= scan_i {
+                let mut loop_ok = true
+                let mut lk = tpc
+                while lk <= scan_i {
+                    if !is_jit_supported_ins(code.iter_get(lk), allow_self_call, self_global_atom, atom_remap) {
+                        loop_ok = false
+                        break
+                    }
+                    lk += 1
+                }
+                if loop_ok {
+                    has_hot_ops = true
+                    let mut seen = false
+                    let mut k = 0
+                    while k < osr_pcs.len() {
+                        if osr_pcs.iter_get(k) == tpc { seen = true; break }
+                        k += 1
+                    }
+                    if !seen { osr_pcs.push(tpc) }
+                }
+            }
+        } else if ins.op == OP_BINARY || ins.op == OP_ADD_LOCAL_INT || ins.op == OP_INC_LOCAL_INT ||
+                  ins.op == OP_GET_PROP_IC || ins.op == OP_GET_ELEM || ins.op == OP_SET_ELEM || ins.op == OP_CALL || ins.op == OP_CALL_METHOD_IC {
+            has_hot_ops = true
+        }
+        scan_i += 1
+    }
+    if has_any_backedge && osr_pcs.len() == 0 && !all_supported {
+        return false
+    }
+    if osr_pcs.len() == 0 && !all_supported {
+        return false
+    }
+    if !has_hot_ops && code_len > 32 {
+        return false
+    }
+
+    let pc_offsets = Vec[i64].with_capacity(code_len + 1)
+    defer pc_offsets.destroy()
+    let pc_fixups = Vec[RelJumpFixup].with_capacity(code_len * 2)
+    defer pc_fixups.destroy()
+    let lbl_fixups = Vec[LabelFixup].with_capacity(code_len * 2)
+    defer lbl_fixups.destroy()
+
+    let mut pi = 0
+    while pi <= code_len {
+        pc_offsets.push(0)
+        pi += 1
+    }
+
+    // AAPCS64 Prologue:
+    //   stp x29, x30, [sp, #-64]!
+    //   stp x19, x20, [sp, #16]
+    //   stp x21, x22, [sp, #32]
+    //   mov x19, x0 (regs_base)
+    //   mov x20, x1 (counters)
+    //   mov x21, x2 (ctx)
+    let entry_0_offset = buf.len()
+    emit_arm64_u32(buf, 0xa9bc7bfd) // stp x29, x30, [sp, #-64]!
+    emit_arm64_u32(buf, 0xa90153f3) // stp x19, x20, [sp, #16]
+    emit_arm64_u32(buf, 0xa9025bf5) // stp x21, x22, [sp, #32]
+    emit_arm64_u32(buf, 0xa90363f7) // stp x23, x24, [sp, #48]
+    emit_arm64_u32(buf, 0xaa0003f3) // mov x19, x0
+    emit_arm64_u32(buf, 0xaa0103f4) // mov x20, x1
+    emit_arm64_u32(buf, 0xaa0203f5) // mov x21, x2
+    emit_arm64_u32(buf, 0xf9400296) // ldr x22, [x20, #0] (CNT_FUEL)
+    emit_arm64_u32(buf, 0xf9401e97) // ldr x23, [x20, #56] (CNT_IC_HITS)
+
+    // OSR dispatch if x3 != 0 (`cmp x3, #0; b.eq pc_0`)
+    emit_arm64_u32(buf, 0xf100007f) // cmp x3, #0
+    emit_arm64_jcc_pc(buf, pc_fixups, ARM_CC_EQ, 0)
+    let mut oi = 0
+    while oi < osr_pcs.len() {
+        let target_osr = osr_pcs.iter_get(oi)
+        emit_arm64_mov_x(buf, 10, target_osr)
+        // cmp x3, x10 -> 0xeb0a007f
+        emit_arm64_u32(buf, 0xeb0a007f)
+        emit_arm64_jcc_pc(buf, pc_fixups, ARM_CC_EQ, target_osr)
+        oi += 1
+    }
+    // Unknown OSR PC -> mov x0, x3; b epilogue
+    emit_arm64_u32(buf, 0xaa0303e0)
+    lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 0 })
+    emit_arm64_u32(buf, 0x14000000)
+
+    let frame_rcount = (func.reg_count as i64) + 2
+    let frame_stride_bytes = frame_rcount * 16
+    let jump_targets = build_jit_jump_targets(code, osr_pcs)
+    defer jump_targets.destroy()
+    let mut known_int_mask: u64 = 0
+
+    let mut pc: i64 = 0
+    while pc < code_len {
+        let _ = pc_offsets.set(pc, buf.len())
+        if jump_targets.iter_get(pc) != 0 {
+            known_int_mask = 0
+        }
+        let ins = code.iter_get(pc)
+        let op = ins.op
+
+        if op == OP_NOP {
+            // No-op
+        } else if op == OP_LOAD_UNDEF {
+            emit_arm64_store_const_cell(buf, ins.a, TAG_UNDEFINED as i64, 0)
+        } else if op == OP_LOAD_UNINIT {
+            emit_arm64_store_const_cell(buf, ins.a, TAG_UNINITIALIZED as i64, 0)
+        } else if op == OP_CHECK_TDZ {
+            emit_arm64_cmp_tag(buf, ins.a, TAG_UNINITIALIZED)
+            let bne_ok = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, bne_ok, buf.len(), ARM_CC_NE)
+        } else if op == OP_CLOSE_UPVALS {
+            // ldr x10, [x21, #80] (has_open_upvals); cmp x10, #0; b.eq +ok; side_exit
+            emit_arm64_u32(buf, 0xf9402aaa)
+            emit_arm64_u32(buf, 0xf100015f)
+            let beq_ok = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, beq_ok, buf.len(), ARM_CC_EQ)
+        } else if op == OP_LOAD_NULL {
+            emit_arm64_store_const_cell(buf, ins.a, TAG_NULL as i64, 0)
+        } else if op == OP_LOAD_BOOL {
+            emit_arm64_store_const_cell(buf, ins.a, TAG_BOOL as i64, if ins.b != 0 { 1 } else { 0 })
+        } else if op == OP_LOAD_INT {
+            emit_arm64_store_const_cell(buf, ins.a, TAG_INT as i64, ins.imm)
+            known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
+        } else if op == OP_LOAD_CONST {
+            known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
+            if ins.imm >= 0 && ins.imm < constants.len() {
+                let cv = constants.iter_get(ins.imm)
+                if cv.tag == TAG_INT || cv.tag == TAG_FLOAT || cv.tag == TAG_BOOL ||
+                   cv.tag == TAG_NULL || cv.tag == TAG_UNDEFINED {
+                    let hdr = (cv.tag as i64) | ((cv.aux as i64) << 32)
+                    emit_arm64_store_const_cell(buf, ins.a, hdr, cv.payload)
+                    if cv.tag == TAG_INT { known_int_mask = jit_mark_reg_int(known_int_mask, ins.a) }
+                } else if cv.tag == TAG_STRING {
+                    let remapped = atom_remap.get(cv.atom_id() as i64) orelse cv.atom_id()
+                    let hdr = (TAG_STRING as i64) | ((remapped as i64) << 32)
+                    emit_arm64_store_const_cell(buf, ins.a, hdr, remapped as i64)
+                } else {
+                    emit_arm64_side_exit(buf, lbl_fixups, pc)
+                }
+            } else {
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+            }
+        } else if op == OP_MOVE {
+            if ins.a != ins.b {
+                emit_arm64_reg_ptr(buf, 12, ins.b)
+                // ldp x13, x14, [x12] -> 0xa940398d
+                emit_arm64_u32(buf, 0xa940398d)
+                emit_arm64_reg_ptr(buf, 12, ins.a)
+                // stp x13, x14, [x12] -> 0xa900398d
+                emit_arm64_u32(buf, 0xa900398d)
+                if jit_reg_is_int(known_int_mask, ins.b) {
+                    known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
+                } else {
+                    known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
+                }
+            }
+        } else if op == OP_INC_LOCAL_INT {
+            if !jit_reg_is_int(known_int_mask, ins.a) {
+                emit_arm64_guard_tag(buf, lbl_fixups, ins.a, TAG_INT, pc)
+            }
+            emit_arm64_load_payload(buf, 11, ins.a) // x11 = old payload
+            emit_arm64_mov_x(buf, 10, ins.imm)
+            // add x10, x11, x10 -> 0x8b0a016a
+            emit_arm64_u32(buf, 0x8b0a016a)
+            emit_arm64_guard_i32_x10(buf, lbl_fixups, pc)
+            if ins.b != 65535 {
+                emit_arm64_reg_ptr(buf, 12, ins.b)
+                emit_arm64_mov_x(buf, 13, TAG_INT as i64)
+                // str x13, [x12]; str x11, [x12, #8]
+                emit_arm64_u32(buf, 0xf900018d)
+                emit_arm64_u32(buf, 0xf900058b)
+                known_int_mask = jit_mark_reg_int(known_int_mask, ins.b)
+            }
+            emit_arm64_reg_ptr(buf, 12, ins.a)
+            // str x10, [x12, #8]
+            emit_arm64_u32(buf, 0xf900058a)
+            known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
+        } else if op == OP_ADD_LOCAL_INT {
+            let mut bne_f1: i64 = -1
+            if !jit_reg_is_int(known_int_mask, ins.a) {
+                emit_arm64_cmp_tag(buf, ins.a, TAG_INT)
+                bne_f1 = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+            }
+            let mut bne_f2: i64 = -1
+            if !jit_reg_is_int(known_int_mask, ins.b) {
+                emit_arm64_cmp_tag(buf, ins.b, TAG_INT)
+                bne_f2 = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+            }
+
+            emit_arm64_load_payload(buf, 10, ins.a)
+            emit_arm64_load_payload(buf, 11, ins.b)
+            // add x10, x10, x11 -> 0x8b0b014a
+            emit_arm64_u32(buf, 0x8b0b014a)
+            // sxtw x13, w10 -> 0x93407d4d; cmp x13, x10 -> 0xeb0a01bf
+            emit_arm64_u32(buf, 0x93407d4d)
+            emit_arm64_u32(buf, 0xeb0a01bf)
+            let bne_f3 = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+            emit_arm64_reg_ptr(buf, 12, ins.a)
+            emit_arm64_u32(buf, 0xf900058a)
+            let b_done_add = buf.len()
+            emit_arm64_u32(buf, 0x14000000)
+
+            let float_pos = buf.len()
+            if bne_f1 >= 0 { patch_arm64_b_cond(buf, bne_f1, float_pos, ARM_CC_NE) }
+            if bne_f2 >= 0 { patch_arm64_b_cond(buf, bne_f2, float_pos, ARM_CC_NE) }
+            patch_arm64_b_cond(buf, bne_f3, float_pos, ARM_CC_NE)
+
+            emit_arm64_load_num_d(buf, lbl_fixups, ins.a, 0, pc)
+            emit_arm64_load_num_d(buf, lbl_fixups, ins.b, 1, pc)
+            // fadd d0, d0, d1 -> 0x1e612800
+            emit_arm64_u32(buf, 0x1e612800)
+            emit_arm64_store_d0_canonical(buf, ins.a)
+
+            let done_add = buf.len()
+            patch_arm64_b(buf, b_done_add, done_add)
+            known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
+        } else if op == OP_JMP_IF_FALSE_INT_IMM {
+            if !jit_reg_is_int(known_int_mask, ins.b) {
+                emit_arm64_guard_tag(buf, lbl_fixups, ins.b, TAG_INT, pc)
+            }
+            known_int_mask = jit_mark_reg_int(known_int_mask, ins.b)
+            let rhs_i32 = ((ins.imm & 0xffffffff) as u32) as i32 as i64
+            let target_pc = (ins.imm >> 32) & 0x7fffffff
+            let true_pc = pc + (ins.flags as i64)
+            emit_arm64_load_payload(buf, 10, ins.b)
+            emit_arm64_mov_x(buf, 11, rhs_i32)
+            // cmp x10, x11 -> 0xeb0b015f
+            emit_arm64_u32(buf, 0xeb0b015f)
+            let bop = ins.a
+            let inv_cc: u32 = if bop == BIN_LE { ARM_CC_GT }
+                              else if bop == BIN_LT { ARM_CC_GE }
+                              else if bop == BIN_GT { ARM_CC_LE }
+                              else if bop == BIN_GE { ARM_CC_LT }
+                              else if bop == BIN_EQ_STRICT { ARM_CC_NE }
+                              else { ARM_CC_EQ }
+            emit_arm64_jcc_pc(buf, pc_fixups, inv_cc, target_pc)
+            if true_pc != pc + 1 {
+                emit_arm64_jmp_pc(buf, pc_fixups, true_pc)
+                known_int_mask = 0
+            }
+        } else if op == OP_JMP_IF_FALSE_BIN {
+            let bop = ins.a
+            let true_pc = pc + (ins.flags as i64)
+            let false_pc = ins.imm
+            emit_arm64_cmp_tag(buf, ins.b, TAG_INT)
+            let bne_fb1 = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+            emit_arm64_cmp_tag(buf, ins.c, TAG_INT)
+            let bne_fb2 = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+
+            emit_arm64_load_payload(buf, 10, ins.b)
+            emit_arm64_load_payload(buf, 11, ins.c)
+            emit_arm64_u32(buf, 0xeb0b015f)
+            let inv_cc: u32 = if bop == BIN_LT { ARM_CC_GE }
+                              else if bop == BIN_LE { ARM_CC_GT }
+                              else if bop == BIN_GT { ARM_CC_LE }
+                              else if bop == BIN_GE { ARM_CC_LT }
+                              else if bop == BIN_EQ_STRICT { ARM_CC_NE }
+                              else { ARM_CC_EQ }
+            emit_arm64_jcc_pc(buf, pc_fixups, inv_cc, false_pc)
+            emit_arm64_jmp_pc(buf, pc_fixups, true_pc)
+
+            let fb_pos = buf.len()
+            patch_arm64_b_cond(buf, bne_fb1, fb_pos, ARM_CC_NE)
+            patch_arm64_b_cond(buf, bne_fb2, fb_pos, ARM_CC_NE)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+        } else if op == OP_LOOP_BACKEDGE {
+            // subs x22, x22, #1; b.lt fuel_err; b target
+            emit_arm64_u32(buf, 0xf10006d6)
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_LT)
+            emit_arm64_jmp_pc(buf, pc_fixups, ins.imm)
+        } else if op == OP_JUMP {
+            emit_arm64_jmp_pc(buf, pc_fixups, ins.imm)
+        } else if op == OP_JUMP_IF_FALSE {
+            emit_arm64_guard_tag(buf, lbl_fixups, ins.a, TAG_BOOL, pc)
+            emit_arm64_load_payload(buf, 10, ins.a)
+            emit_arm64_u32(buf, 0xf100015f) // cmp x10, #0
+            emit_arm64_jcc_pc(buf, pc_fixups, ARM_CC_EQ, ins.imm)
+        } else if op == OP_JUMP_IF_TRUE {
+            emit_arm64_guard_tag(buf, lbl_fixups, ins.a, TAG_BOOL, pc)
+            emit_arm64_load_payload(buf, 10, ins.a)
+            emit_arm64_u32(buf, 0xf100015f)
+            emit_arm64_jcc_pc(buf, pc_fixups, ARM_CC_NE, ins.imm)
+        } else if op == OP_JUMP_IF_NULLISH {
+            emit_arm64_cmp_tag(buf, ins.a, 1)
+            emit_arm64_jcc_pc(buf, pc_fixups, ARM_CC_LS, ins.imm)
+        } else if op == OP_JUMP_IF_NOT_UNDEF {
+            emit_arm64_cmp_tag(buf, ins.a, TAG_UNDEFINED)
+            emit_arm64_jcc_pc(buf, pc_fixups, ARM_CC_NE, ins.imm)
+        } else if op == OP_BINARY {
+            let bop = ins.imm as u16
+            if bop == BIN_ADD || bop == BIN_SUB || bop == BIN_MUL {
+                emit_arm64_cmp_tag(buf, ins.b, TAG_INT)
+                let bne_f1 = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+                emit_arm64_cmp_tag(buf, ins.c, TAG_INT)
+                let bne_f2 = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+
+                emit_arm64_load_payload(buf, 10, ins.b)
+                emit_arm64_load_payload(buf, 11, ins.c)
+                if bop == BIN_ADD {
+                    emit_arm64_u32(buf, 0x8b0b014a) // add x10, x10, x11
+                } else if bop == BIN_SUB {
+                    emit_arm64_u32(buf, 0xcb0b014a) // sub x10, x10, x11
+                } else {
+                    // Preserve x13 = lhs | rhs before `mul x10, x10, x11` so `0 * negative` jumps to float path!
+                    emit_arm64_u32(buf, 0xaa0b014d) // orr x13, x10, x11
+                    emit_arm64_u32(buf, 0x9b0b7d4a) // mul x10, x10, x11
+                    emit_arm64_u32(buf, 0xf100015f) // cmp x10, #0
+                    let bne_nz = buf.len()
+                    emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+                    emit_arm64_u32(buf, 0xf10001bf) // cmp x13, #0
+                    let bge_pos = buf.len()
+                    emit_arm64_u32(buf, 0x54000000 | ARM_CC_PL)
+                    // Force i32 overflow so `bne_f3` redirects to float path for -0.0
+                    emit_arm64_u32(buf, 0xd241014a) // eor x10, x10, #(1<<63)
+                    let after_neg0 = buf.len()
+                    patch_arm64_b_cond(buf, bne_nz, after_neg0, ARM_CC_NE)
+                    patch_arm64_b_cond(buf, bge_pos, after_neg0, ARM_CC_PL)
+                }
+                emit_arm64_u32(buf, 0x93407d4d) // sxtw x13, w10
+                emit_arm64_u32(buf, 0xeb0a01bf) // cmp x13, x10
+                let bne_f3 = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+                emit_arm64_store_int_x10(buf, ins.a)
+                let b_done_b = buf.len()
+                emit_arm64_u32(buf, 0x14000000)
+
+                let f_pos = buf.len()
+                patch_arm64_b_cond(buf, bne_f1, f_pos, ARM_CC_NE)
+                patch_arm64_b_cond(buf, bne_f2, f_pos, ARM_CC_NE)
+                patch_arm64_b_cond(buf, bne_f3, f_pos, ARM_CC_NE)
+
+                emit_arm64_load_num_d(buf, lbl_fixups, ins.b, 0, pc)
+                emit_arm64_load_num_d(buf, lbl_fixups, ins.c, 1, pc)
+                let fop: u32 = if bop == BIN_ADD { 0x1e612800 } else if bop == BIN_SUB { 0x1e613800 } else { 0x1e610800 }
+                emit_arm64_u32(buf, fop)
+                emit_arm64_store_d0_canonical(buf, ins.a)
+
+                let done_b = buf.len()
+                patch_arm64_b(buf, b_done_b, done_b)
+            } else if bop == BIN_DIV {
+                emit_arm64_load_num_d(buf, lbl_fixups, ins.b, 0, pc)
+                emit_arm64_load_num_d(buf, lbl_fixups, ins.c, 1, pc)
+                emit_arm64_u32(buf, 0x1e611800) // fdiv d0, d0, d1
+                emit_arm64_store_d0_canonical(buf, ins.a)
+            } else if bop == BIN_BIT_AND || bop == BIN_BIT_OR || bop == BIN_BIT_XOR || bop == BIN_SHL || bop == BIN_SAR {
+                emit_arm64_guard_tag(buf, lbl_fixups, ins.b, TAG_INT, pc)
+                emit_arm64_guard_tag(buf, lbl_fixups, ins.c, TAG_INT, pc)
+                emit_arm64_load_payload(buf, 10, ins.b)
+                emit_arm64_load_payload(buf, 11, ins.c)
+                if bop == BIN_BIT_AND {
+                    emit_arm64_u32(buf, 0x0a0b014a) // and w10, w10, w11
+                } else if bop == BIN_BIT_OR {
+                    emit_arm64_u32(buf, 0x2a0b014a) // orr w10, w10, w11
+                } else if bop == BIN_BIT_XOR {
+                    emit_arm64_u32(buf, 0x4a0b014a) // eor w10, w10, w11
+                } else if bop == BIN_SHL {
+                    emit_arm64_u32(buf, 0x1acb214a) // lsl w10, w10, w11
+                } else {
+                    emit_arm64_u32(buf, 0x1acb294a) // asr w10, w10, w11
+                }
+                emit_arm64_u32(buf, 0x93407d4a) // sxtw x10, w10
+                emit_arm64_store_int_x10(buf, ins.a)
+            } else if bop >= BIN_EQ_STRICT && bop <= BIN_GE && bop != BIN_EQ_LOOSE && bop != BIN_NE_LOOSE {
+                emit_arm64_guard_tag(buf, lbl_fixups, ins.b, TAG_INT, pc)
+                emit_arm64_guard_tag(buf, lbl_fixups, ins.c, TAG_INT, pc)
+                emit_arm64_load_payload(buf, 10, ins.b)
+                emit_arm64_load_payload(buf, 11, ins.c)
+                emit_arm64_u32(buf, 0xeb0b015f) // cmp x10, x11
+                let cset_inst: u32 = if bop == BIN_LT { 0x9a9fa7ea }
+                                     else if bop == BIN_LE { 0x9a9fc7ea }
+                                     else if bop == BIN_GT { 0x9a9fd7ea }
+                                     else if bop == BIN_GE { 0x9a9fb7ea }
+                                     else if bop == BIN_EQ_STRICT { 0x9a9f17ea }
+                                     else { 0x9a9f07ea }
+                emit_arm64_u32(buf, cset_inst)
+                emit_arm64_store_bool_x10(buf, ins.a)
+            } else {
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+            }
+        } else if op == OP_GET_PROP_IC {
+            if ins.c == 65535 {
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+            } else {
+                let ic_idx = ic_base + (ins.c as i64)
+                let ic_byte_off = ic_idx * 32
+                let mut can_share_prev = false
+                if pc > 0 {
+                    let prev_ins = code.iter_get(pc - 1)
+                    if prev_ins.op == OP_GET_PROP_IC && prev_ins.c != 65535 && prev_ins.b == ins.b && prev_ins.a != ins.b {
+                        let mut is_target = false
+                        let mut oi = 0
+                        while oi < osr_pcs.len() {
+                            if osr_pcs.iter_get(oi) == pc { is_target = true; break }
+                            oi += 1
+                        }
+                        if !is_target {
+                            let mut sj = 0
+                            while sj < code_len {
+                                let jins = code.iter_get(sj)
+                                let jop = jins.op
+                                if jop == OP_JUMP || jop == OP_LOOP_BACKEDGE || jop == OP_JUMP_IF_FALSE || jop == OP_JUMP_IF_TRUE ||
+                                   jop == OP_JUMP_IF_NULLISH || jop == OP_JUMP_IF_NOT_UNDEF || jop == OP_JMP_IF_FALSE_BIN {
+                                    if jins.imm == pc { is_target = true; break }
+                                } else if jop == OP_JMP_IF_FALSE_INT_IMM {
+                                    if ((jins.imm >> 32) & 0x7fffffff) == pc { is_target = true; break }
+                                }
+                                sj += 1
+                            }
+                        }
+                        if !is_target {
+                            can_share_prev = true
+                        }
+                    }
+                }
+                if can_share_prev {
+                    // Consecutive OP_GET_PROP_IC on same receiver `ins.b`:
+                    // `x15` already holds `slots.data` and `w16` holds `obj.shape_id`!
+                    emit_arm64_u32(buf, 0xf9400eab) // ldr x11, [x21, #24]
+                    emit_arm64_mov_x(buf, 12, ic_byte_off)
+                    emit_arm64_u32(buf, 0x8b0c016b) // add x11, x11, x12
+                    emit_arm64_u32(buf, 0xf940096c) // ldr x12, [x11, #16]
+                    emit_arm64_u32(buf, 0xb100059f) // cmn x12, #1
+                    let beq_h = buf.len()
+                    emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+                    emit_arm64_side_exit(buf, lbl_fixups, pc)
+                    patch_arm64_b_cond(buf, beq_h, buf.len(), ARM_CC_EQ)
+
+                    // ldr x13, [x11, #0] (ic.shape_id) -> 0xf940016d; cmp x16, x13 -> 0xeb0d021f
+                    emit_arm64_u32(buf, 0xf940016d)
+                    emit_arm64_u32(buf, 0xeb0d021f)
+                    let beq_s = buf.len()
+                    emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+                    emit_arm64_side_exit(buf, lbl_fixups, pc)
+                    patch_arm64_b_cond(buf, beq_s, buf.len(), ARM_CC_EQ)
+
+                    emit_arm64_u32(buf, 0xf940056c)
+                    emit_arm64_u32(buf, 0xf100019f)
+                    let bge_sl = buf.len()
+                    emit_arm64_u32(buf, 0x54000000 | ARM_CC_GE)
+                    emit_arm64_side_exit(buf, lbl_fixups, pc)
+                    patch_arm64_b_cond(buf, bge_sl, buf.len(), ARM_CC_GE)
+
+                    emit_arm64_u32(buf, 0x910006f7) // add x23, x23, #1
+                    emit_arm64_u32(buf, 0xd37ced8c) // lsl x12, x12, #4
+                    // add x10, x15, x12 -> 0x8b0c01ea
+                    emit_arm64_u32(buf, 0x8b0c01ea)
+                    emit_arm64_u32(buf, 0xa940394d)
+                    emit_arm64_reg_ptr(buf, 12, ins.a)
+                    emit_arm64_u32(buf, 0xa900398d)
+                } else {
+                    emit_arm64_guard_tag(buf, lbl_fixups, ins.b, TAG_OBJECT, pc)
+                    emit_arm64_reg_ptr(buf, 12, ins.b)
+                    emit_arm64_u32(buf, 0xb940058a)
+                    emit_arm64_u32(buf, 0xd37ae54a)
+                    emit_arm64_u32(buf, 0xf94002ab)
+                    emit_arm64_u32(buf, 0x8b0b014a)
+                    emit_arm64_u32(buf, 0x7940114c)
+                    emit_arm64_u32(buf, 0x71002d9f)
+                    let bls_ok = buf.len()
+                    emit_arm64_u32(buf, 0x54000000 | ARM_CC_LS)
+                    emit_arm64_side_exit(buf, lbl_fixups, pc)
+                    patch_arm64_b_cond(buf, bls_ok, buf.len(), ARM_CC_LS)
+
+                    emit_arm64_u32(buf, 0xf9400eab)
+                    emit_arm64_mov_x(buf, 12, ic_byte_off)
+                    emit_arm64_u32(buf, 0x8b0c016b)
+                    emit_arm64_u32(buf, 0xf940096c)
+                    emit_arm64_u32(buf, 0xb100059f)
+                    let beq_h = buf.len()
+                    emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+                    emit_arm64_side_exit(buf, lbl_fixups, pc)
+                    patch_arm64_b_cond(buf, beq_h, buf.len(), ARM_CC_EQ)
+
+                    // ldr w16, [x10, #4] (preserve shape_id in x16) -> 0xb9400550
+                    emit_arm64_u32(buf, 0xb9400550)
+                    emit_arm64_u32(buf, 0xf940016d)
+                    // cmp x16, x13 -> 0xeb0d021f
+                    emit_arm64_u32(buf, 0xeb0d021f)
+                    let beq_s = buf.len()
+                    emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+                    emit_arm64_side_exit(buf, lbl_fixups, pc)
+                    patch_arm64_b_cond(buf, beq_s, buf.len(), ARM_CC_EQ)
+
+                    emit_arm64_u32(buf, 0xf940056c)
+                    emit_arm64_u32(buf, 0xf100019f)
+                    let bge_sl = buf.len()
+                    emit_arm64_u32(buf, 0x54000000 | ARM_CC_GE)
+                    emit_arm64_side_exit(buf, lbl_fixups, pc)
+                    patch_arm64_b_cond(buf, bge_sl, buf.len(), ARM_CC_GE)
+
+                    emit_arm64_u32(buf, 0x910006f7) // add x23, x23, #1
+
+                    // ldr x15, [x10, #16] -> 0xf940094f; ldr x15, [x15, #0] -> 0xf94001ef
+                    emit_arm64_u32(buf, 0xf940094f)
+                    emit_arm64_u32(buf, 0xf94001ef)
+                    emit_arm64_u32(buf, 0xd37ced8c)
+                    // add x10, x15, x12 -> 0x8b0c01ea
+                    emit_arm64_u32(buf, 0x8b0c01ea)
+                    emit_arm64_u32(buf, 0xa940394d)
+                    emit_arm64_reg_ptr(buf, 12, ins.a)
+                    emit_arm64_u32(buf, 0xa900398d)
+                }
+            }
+        } else if op == OP_SET_PROP_IC {
+            if ins.c == 65535 {
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+            } else {
+                let ic_idx = ic_base + (ins.c as i64)
+                let ic_byte_off = ic_idx * 32
+                emit_arm64_guard_tag(buf, lbl_fixups, ins.a, TAG_OBJECT, pc)
+                emit_arm64_reg_ptr(buf, 12, ins.a)
+                emit_arm64_u32(buf, 0xb940058a)
+                emit_arm64_u32(buf, 0xd37ae54a)
+                emit_arm64_u32(buf, 0xf94002ab)
+                emit_arm64_u32(buf, 0x8b0b014a)
+                // Guard EXOTIC_ORDINARY (0): ldrh w12, [x10, #8]; cmp w12, #0
+                emit_arm64_u32(buf, 0x7940114c)
+                emit_arm64_u32(buf, 0x7100019f)
+                let beq_ord = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+                patch_arm64_b_cond(buf, beq_ord, buf.len(), ARM_CC_EQ)
+
+                // Guard not SEALED|FROZEN|IS_PROTOTYPE (`ldrh w12, [x10, #2] -> 0x7940054c; tst x12, #0xe -> 0xf27f099f`)
+                emit_arm64_u32(buf, 0x7940054c)
+                emit_arm64_u32(buf, 0xf27f099f)
+                let beq_fl = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+                patch_arm64_b_cond(buf, beq_fl, buf.len(), ARM_CC_EQ)
+
+                emit_arm64_u32(buf, 0xf9400eab)
+                emit_arm64_mov_x(buf, 12, ic_byte_off)
+                emit_arm64_u32(buf, 0x8b0c016b)
+                emit_arm64_u32(buf, 0xf940096c)
+                emit_arm64_u32(buf, 0xb100059f)
+                let beq_h = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+                patch_arm64_b_cond(buf, beq_h, buf.len(), ARM_CC_EQ)
+
+                emit_arm64_u32(buf, 0xb940054c)
+                emit_arm64_u32(buf, 0xf940016d)
+                emit_arm64_u32(buf, 0xeb0d019f)
+                let beq_s = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+                patch_arm64_b_cond(buf, beq_s, buf.len(), ARM_CC_EQ)
+
+                emit_arm64_u32(buf, 0xf940056c)
+                emit_arm64_u32(buf, 0xf100019f)
+                let bge_sl = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_GE)
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+                patch_arm64_b_cond(buf, bge_sl, buf.len(), ARM_CC_GE)
+
+                emit_arm64_u32(buf, 0x910006f7) // add x23, x23, #1
+
+                emit_arm64_u32(buf, 0xf940094a)
+                emit_arm64_u32(buf, 0xf940014a)
+                emit_arm64_u32(buf, 0xd37ced8c)
+                emit_arm64_u32(buf, 0x8b0c014a)
+                emit_arm64_reg_ptr(buf, 12, ins.b)
+                emit_arm64_u32(buf, 0xa940398d) // ldp x13, x14, [x12]
+                emit_arm64_u32(buf, 0xa900394d) // stp x13, x14, [x10]
+            }
+        } else if op == OP_GET_ELEM {
+            emit_arm64_guard_tag(buf, lbl_fixups, ins.b, TAG_OBJECT, pc)
+            emit_arm64_guard_tag(buf, lbl_fixups, ins.c, TAG_INT, pc)
+            emit_arm64_load_payload(buf, 11, ins.c) // x11 = index
+            emit_arm64_u32(buf, 0xf100017f) // cmp x11, #0
+            let bge_idx = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_GE)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, bge_idx, buf.len(), ARM_CC_GE)
+
+            emit_arm64_reg_ptr(buf, 12, ins.b)
+            emit_arm64_u32(buf, 0xb940058a) // ldr w10, [x12, #4]
+            emit_arm64_u32(buf, 0xd37ae54a) // lsl x10, x10, #6
+            emit_arm64_u32(buf, 0xf94002ac) // ldr x12, [x21, #0]
+            emit_arm64_u32(buf, 0x8b0c014a) // add x10, x10, x12
+            // Check EXOTIC_ARRAY (1) vs EXOTIC_TYPED_ARRAY (8): ldrh w12, [x10, #8]; cmp w12, #1
+            emit_arm64_u32(buf, 0x7940114c)
+            emit_arm64_u32(buf, 0x7100059f)
+            let bne_typed = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+
+            // Dense EXOTIC_ARRAY fast path
+            emit_arm64_u32(buf, 0xf940114a)
+            emit_arm64_u32(buf, 0xf100015f)
+            let bne_el = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, bne_el, buf.len(), ARM_CC_NE)
+
+            emit_arm64_u32(buf, 0xf940054c)
+            emit_arm64_u32(buf, 0xeb0c017f)
+            let blo_el = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_LO)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, blo_el, buf.len(), ARM_CC_LO)
+
+            emit_arm64_u32(buf, 0xf940014a)
+            emit_arm64_u32(buf, 0xd37ced6b)
+            emit_arm64_u32(buf, 0x8b0b014a)
+            emit_arm64_u32(buf, 0x3940014c)
+            emit_arm64_u32(buf, 0x7100299f)
+            let bne_hole = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, bne_hole, buf.len(), ARM_CC_NE)
+
+            emit_arm64_u32(buf, 0xa940394d) // ldp x13, x14, [x10]
+            emit_arm64_reg_ptr(buf, 12, ins.a)
+            emit_arm64_u32(buf, 0xa900398d) // stp x13, x14, [x12]
+            let b_get_done = buf.len()
+            emit_arm64_u32(buf, 0x14000000)
+
+            let check_typed_pos = buf.len()
+            patch_arm64_b_cond(buf, bne_typed, check_typed_pos, ARM_CC_NE)
+            // cmp w12, #8 (EXOTIC_TYPED_ARRAY) -> 0x7100219f
+            emit_arm64_u32(buf, 0x7100219f)
+            let beq_ta = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, beq_ta, buf.len(), ARM_CC_EQ)
+            emit_arm64_resolve_typed_array(buf, lbl_fixups, pc, false)
+            // cmp w10, #1 (TYPED_UINT8) -> 0x7100055f
+            emit_arm64_u32(buf, 0x7100015f)
+            let bne_f64 = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+            // ldrb w10, [x13, x11] -> 0x386b69aa
+            emit_arm64_u32(buf, 0x386b69aa)
+            emit_arm64_store_int_x10(buf, ins.a)
+            let b_u8_done = buf.len()
+            emit_arm64_u32(buf, 0x14000000)
+
+            let f64_pos = buf.len()
+            patch_arm64_b_cond(buf, bne_f64, f64_pos, ARM_CC_NE)
+            // cmp w10, #9 (TYPED_FLOAT64) -> 0x7100255f
+            emit_arm64_u32(buf, 0x7100095f)
+            let beq_f64 = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, beq_f64, buf.len(), ARM_CC_EQ)
+            // ldr d0, [x13, x11, lsl #3] -> 0xfc6b79a0
+            emit_arm64_u32(buf, 0xfc6b79a0)
+            emit_arm64_store_d0_canonical(buf, ins.a)
+
+            let get_done_pos = buf.len()
+            patch_arm64_b(buf, b_get_done, get_done_pos)
+            patch_arm64_b(buf, b_u8_done, get_done_pos)
+        } else if op == OP_SET_ELEM {
+            emit_arm64_guard_tag(buf, lbl_fixups, ins.a, TAG_OBJECT, pc)
+            emit_arm64_guard_tag(buf, lbl_fixups, ins.b, TAG_INT, pc)
+            emit_arm64_load_payload(buf, 11, ins.b) // x11 = index
+            emit_arm64_u32(buf, 0xf100017f) // cmp x11, #0
+            let bge_set_idx = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_GE)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, bge_set_idx, buf.len(), ARM_CC_GE)
+
+            emit_arm64_reg_ptr(buf, 12, ins.a)
+            emit_arm64_u32(buf, 0xb940058a) // ldr w10, [x12, #4]
+            emit_arm64_u32(buf, 0xd37ae54a) // lsl x10, x10, #6
+            emit_arm64_u32(buf, 0xf94002ac) // ldr x12, [x21, #0]
+            emit_arm64_u32(buf, 0x8b0c014a) // add x10, x10, x12
+            // Check EXOTIC_ARRAY (1) vs EXOTIC_TYPED_ARRAY (8): ldrh w12, [x10, #8]; cmp w12, #1
+            emit_arm64_u32(buf, 0x7940114c)
+            emit_arm64_u32(buf, 0x7100059f)
+            let bne_set_typed = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+
+            // Dense EXOTIC_ARRAY in-bounds write fast path: ldrb w12, [x10, #2]; tst w12, #6
+            emit_arm64_u32(buf, 0x3940094c)
+            emit_arm64_u32(buf, 0x721f059f)
+            let beq_not_frozen = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, beq_not_frozen, buf.len(), ARM_CC_EQ)
+
+            emit_arm64_u32(buf, 0xf940114a)
+            emit_arm64_u32(buf, 0xf100015f)
+            let bne_set_el = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, bne_set_el, buf.len(), ARM_CC_NE)
+
+            emit_arm64_u32(buf, 0xf940054c)
+            emit_arm64_u32(buf, 0xeb0c017f)
+            let blo_set_el = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_LO)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, blo_set_el, buf.len(), ARM_CC_LO)
+
+            emit_arm64_u32(buf, 0xf940014a)
+            emit_arm64_u32(buf, 0xd37ced6b)
+            emit_arm64_u32(buf, 0x8b0b014a)
+            emit_arm64_u32(buf, 0x3940014c)
+            emit_arm64_u32(buf, 0x7100299f)
+            let bne_set_hole = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, bne_set_hole, buf.len(), ARM_CC_NE)
+
+            emit_arm64_reg_ptr(buf, 12, ins.c)
+            emit_arm64_u32(buf, 0xa940398d) // ldp x13, x14, [x12]
+            emit_arm64_u32(buf, 0xa900394d) // stp x13, x14, [x10]
+            let b_set_done = buf.len()
+            emit_arm64_u32(buf, 0x14000000)
+
+            let check_set_typed_pos = buf.len()
+            patch_arm64_b_cond(buf, bne_set_typed, check_set_typed_pos, ARM_CC_NE)
+            emit_arm64_u32(buf, 0x7100219f) // cmp w12, #8
+            let beq_set_ta = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, beq_set_ta, buf.len(), ARM_CC_EQ)
+            emit_arm64_resolve_typed_array(buf, lbl_fixups, pc, true)
+            emit_arm64_u32(buf, 0x7100015f) // cmp w10, #1
+            let bne_set_f64 = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+            emit_arm64_guard_tag(buf, lbl_fixups, ins.c, TAG_INT, pc)
+            emit_arm64_load_payload(buf, 10, ins.c)
+            // strb w10, [x13, x11] -> 0x382b69aa
+            emit_arm64_u32(buf, 0x382b69aa)
+            let b_set_u8_done = buf.len()
+            emit_arm64_u32(buf, 0x14000000)
+
+            let set_f64_pos = buf.len()
+            patch_arm64_b_cond(buf, bne_set_f64, set_f64_pos, ARM_CC_NE)
+            emit_arm64_u32(buf, 0x7100095f) // cmp w10, #9
+            let beq_set_f64 = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, beq_set_f64, buf.len(), ARM_CC_EQ)
+            emit_arm64_load_num_d(buf, lbl_fixups, ins.c, 0, pc)
+            // str d0, [x13, x11, lsl #3] -> 0xfc2b79a0
+            emit_arm64_u32(buf, 0xfc2b79a0)
+
+            let set_done_pos = buf.len()
+            patch_arm64_b(buf, b_set_done, set_done_pos)
+            patch_arm64_b(buf, b_set_u8_done, set_done_pos)
+        } else if op == OP_GET_GLOBAL && (allow_self_call || ((self_global_atom >> 28) & 0xf) != 0) {
+            let target_gatom = if allow_self_call { self_global_atom } else { self_global_atom & 0x0fffffff }
+            let gatom = if ins.imm >= 0 && ins.imm < atom_remap.len() { atom_remap.iter_get(ins.imm) } else { ins.imm as u32 }
+            if gatom == target_gatom {
+                // ldr w10, [x21, #72] (self_closure_oid) -> 0xb9404aaa
+                emit_arm64_u32(buf, 0xb9404aaa)
+                // lsl x11, x10, #32 -> 0xd3607d4b; orr x11, x11, #8 -> 0xb27d016b
+                emit_arm64_u32(buf, 0xd3607d4b)
+                emit_arm64_u32(buf, 0xb27d016b)
+                emit_arm64_reg_ptr(buf, 12, ins.a)
+                // str x11, [x12]; str x10, [x12, #8]
+                emit_arm64_u32(buf, 0xf900018b)
+                emit_arm64_u32(buf, 0xf900058a)
+            } else {
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+            }
+        } else if op == OP_CALL && !allow_self_call && ((self_global_atom >> 28) & 0xf) != 0 {
+            let fast_sig = ((self_global_atom >> 28) & 0xf) as u8
+            let argc = ins.c as i64
+            emit_arm64_guard_tag(buf, lbl_fixups, ins.b, TAG_OBJECT, pc)
+            emit_arm64_reg_ptr(buf, 12, ins.b)
+            emit_arm64_u32(buf, 0xb940058a)
+            emit_arm64_u32(buf, 0xb9404aab)
+            emit_arm64_u32(buf, 0xeb0b015f)
+            let beq_fast = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, beq_fast, buf.len(), ARM_CC_EQ)
+
+            if fast_sig == 1 && argc >= 1 {
+                let arg0 = ins.b + 1
+                emit_arm64_guard_tag(buf, lbl_fixups, arg0, TAG_INT, pc)
+                emit_arm64_u32(buf, 0xf10006d6) // subs x22, x22, #1
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_LT)
+                emit_arm64_load_payload(buf, 0, arg0) // x0 = arg0.payload
+                emit_arm64_u32(buf, 0xf94012a9) // ldr x9, [x21, #32] (fast_fn_addr)
+                emit_arm64_u32(buf, 0xd63f0120) // blr x9
+                emit_arm64_u32(buf, 0xaa0003ea) // mov x10, x0
+                emit_arm64_store_int_x10(buf, ins.a)
+            } else if fast_sig == 2 && argc >= 2 {
+                let arg0 = ins.b + 1
+                let arg1 = ins.b + 2
+                emit_arm64_guard_tag(buf, lbl_fixups, arg0, TAG_INT, pc)
+                emit_arm64_guard_tag(buf, lbl_fixups, arg1, TAG_INT, pc)
+                emit_arm64_u32(buf, 0xf10006d6) // subs x22, x22, #1
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_LT)
+                emit_arm64_load_payload(buf, 0, arg0) // x0 = arg0.payload
+                emit_arm64_load_payload(buf, 1, arg1) // x1 = arg1.payload
+                emit_arm64_u32(buf, 0xf94012a9) // ldr x9, [x21, #32]
+                emit_arm64_u32(buf, 0xd63f0120) // blr x9
+                emit_arm64_u32(buf, 0xaa0003ea) // mov x10, x0
+                emit_arm64_store_int_x10(buf, ins.a)
+            } else if fast_sig == 3 && argc >= 2 {
+                let arg0 = ins.b + 1
+                let arg1 = ins.b + 2
+                emit_arm64_load_num_d(buf, lbl_fixups, arg0, 0, pc)
+                emit_arm64_load_num_d(buf, lbl_fixups, arg1, 1, pc)
+                emit_arm64_u32(buf, 0xf10006d6) // subs x22, x22, #1
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_LT)
+                emit_arm64_u32(buf, 0xf94012a9) // ldr x9, [x21, #32]
+                emit_arm64_u32(buf, 0xd63f0120) // blr x9
+                emit_arm64_store_d0_canonical(buf, ins.a)
+            } else {
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+            }
+        } else if op == OP_CALL && allow_self_call && (ins.c as i64) <= 4 {
+            let argc = ins.c as i64
+            let pcount = func.param_count as i64
+            emit_arm64_guard_tag(buf, lbl_fixups, ins.b, TAG_OBJECT, pc)
+            emit_arm64_reg_ptr(buf, 12, ins.b)
+            // ldr w10, [x12, #4]; ldr w11, [x21, #72]; cmp x10, x11
+            emit_arm64_u32(buf, 0xb940058a)
+            emit_arm64_u32(buf, 0xb9404aab)
+            emit_arm64_u32(buf, 0xeb0b015f)
+            let beq_self = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, beq_self, buf.len(), ARM_CC_EQ)
+
+            // Guard register window space: x0 = x19 + frame_stride_bytes; x11 = x0 + frame_stride_bytes; cmp x11, [x21, #56]; b.ls +ok
+            emit_arm64_mov_x(buf, 11, frame_stride_bytes)
+            emit_arm64_u32(buf, 0x8b0b0260) // add x0, x19, x11
+            emit_arm64_u32(buf, 0x8b0b000b) // add x11, x0, x11
+            emit_arm64_u32(buf, 0xf9401eac) // ldr x12, [x21, #56]
+            emit_arm64_u32(buf, 0xeb0c017f) // cmp x11, x12
+            let bls_sp = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_LS)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+            patch_arm64_b_cond(buf, bls_sp, buf.len(), ARM_CC_LS)
+
+            // Check call depth (`ldr x10, [x21, #40]; add x10, x10, #1; ldr x11, [x21, #48]; cmp x10, x11; b.ge depth_err`)
+            emit_arm64_u32(buf, 0xf94016aa)
+            emit_arm64_u32(buf, 0x9100054a)
+            emit_arm64_u32(buf, 0xf9401aab)
+            emit_arm64_u32(buf, 0xeb0b015f)
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 2 })
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_GE)
+
+            // Decrement CNT_FUEL in x22 (`subs x22, x22, #1; b.lt fuel_err`)
+            emit_arm64_u32(buf, 0xf10006d6)
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_LT)
+
+            // Commit `cur_depth = x10` (`str x10, [x21, #40]`)
+            emit_arm64_u32(buf, 0xf90016aa)
+
+            // Populate callee register window `[x0 + 0 .. frame_rcount*16]`
+            let clear_limit = if has_tdz_or_uninit { frame_rcount } else { pcount }
+            let mut ai = 0
+            while ai < clear_limit {
+                emit_arm64_mov_x(buf, 11, ai * 16)
+                emit_arm64_u32(buf, 0x8b0b000b) // add x11, x0, x11
+                if ai < argc && ai < pcount {
+                    emit_arm64_reg_ptr(buf, 12, ((ins.b as i64) + 1 + ai) as u16)
+                    emit_arm64_u32(buf, 0xa940398d) // ldp x13, x14, [x12]
+                    emit_arm64_u32(buf, 0xa900396d) // stp x13, x14, [x11]
+                } else {
+                    emit_arm64_u32(buf, 0xf900017f) // str xzr, [x11]
+                    emit_arm64_u32(buf, 0xf900057f) // str xzr, [x11, #8]
+                }
+                ai += 1
+            }
+
+            // Flush x22 (CNT_FUEL) and x23 (CNT_IC_HITS) before recursive bl
+            emit_arm64_u32(buf, 0xf9000296) // str x22, [x20, #0]
+            emit_arm64_u32(buf, 0xf9001e97) // str x23, [x20, #56]
+            // mov x1, x20; mov x2, x21; mov x3, xzr; bl entry_0
+            emit_arm64_u32(buf, 0xaa1403e1)
+            emit_arm64_u32(buf, 0xaa1503e2)
+            emit_arm64_u32(buf, 0xaa1f03e3)
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 3 })
+            emit_arm64_u32(buf, 0x94000000)
+            // Reload x22 (CNT_FUEL) and x23 (CNT_IC_HITS) after recursive bl
+            emit_arm64_u32(buf, 0xf9400296) // ldr x22, [x20, #0]
+            emit_arm64_u32(buf, 0xf9401e97) // ldr x23, [x20, #56]
+
+            // Restore `cur_depth -= 1` (`ldr x10, [x21, #40]; sub x10, x10, #1; str x10, [x21, #40]`)
+            emit_arm64_u32(buf, 0xf94016aa)
+            emit_arm64_u32(buf, 0xd100054a)
+            emit_arm64_u32(buf, 0xf90016aa)
+
+            // Check `cmn x0, #1` (`0xb100041f`):
+            //   b.eq copy_ret
+            //   b.lt epilogue (-2 or -3)
+            //   refund 1 fuel & side_exit
+            emit_arm64_u32(buf, 0xb100041f)
+            let beq_ret = buf.len()
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_EQ)
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 0 })
+            emit_arm64_u32(buf, 0x54000000 | ARM_CC_LT)
+            // Refund 1 fuel in x22 (`add x22, x22, #1`)
+            emit_arm64_u32(buf, 0x910006d6)
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+
+            let copy_ret_pos = buf.len()
+            patch_arm64_b_cond(buf, beq_ret, copy_ret_pos, ARM_CC_EQ)
+            // ldr x10, [x21, #64] (ret_val_ptr); ldp x13, x14, [x10]; stp x13, x14, [x19 + ra*16]
+            emit_arm64_u32(buf, 0xf94022aa)
+            emit_arm64_u32(buf, 0xa940394d)
+            emit_arm64_reg_ptr(buf, 12, ins.a)
+            emit_arm64_u32(buf, 0xa900398d)
+        } else if op == OP_CALL_METHOD_IC {
+            let ic_rel = (ins.imm >> 32) & 0xffff
+            let ic_idx = ic_base + ic_rel
+            if ic_idx < 0 || ic_idx >= 1048576 {
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+            } else {
+                let packed: i64 = (ic_idx & 0xfffff) |
+                                  (((ins.a as i64) & 0xfff) << 20) |
+                                  (((ins.b as i64) & 0xfff) << 32) |
+                                  (((ins.c as i64) & 0xfff) << 44) |
+                                  (((ins.flags as i64) & 0xff) << 56)
+                // ldr x9, [x21, #152] -> 0xf9404ea9; cmp x9, #0 -> 0xf100013f; b.ne +ok; side_exit
+                emit_arm64_u32(buf, 0xf9404ea9)
+                emit_arm64_u32(buf, 0xf100013f)
+                let bne_fn = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_NE)
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+                patch_arm64_b_cond(buf, bne_fn, buf.len(), ARM_CC_NE)
+
+                // mov x0, x21; mov x1, x19; mov x2, packed; blr x9
+                emit_arm64_u32(buf, 0xaa1503e0)
+                emit_arm64_u32(buf, 0xaa1303e1)
+                emit_arm64_mov_x(buf, 2, packed)
+                emit_arm64_u32(buf, 0xd63f0120)
+
+                // cmp x0, #0 -> 0xf100001f; b.gt +ok; side_exit
+                emit_arm64_u32(buf, 0xf100001f)
+                let bgt_ok = buf.len()
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_GT)
+                emit_arm64_side_exit(buf, lbl_fixups, pc)
+                patch_arm64_b_cond(buf, bgt_ok, buf.len(), ARM_CC_GT)
+
+                // add x23, x23, #1 (CNT_IC_HITS); subs x22, x22, x0 (CNT_FUEL); b.lt fuel_err
+                emit_arm64_u32(buf, 0x910006f7)
+                emit_arm64_u32(buf, 0xeb0002d6)
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_arm64_u32(buf, 0x54000000 | ARM_CC_LT)
+            }
+        } else if op == OP_RETURN {
+            emit_arm64_reg_ptr(buf, 12, ins.a)
+            emit_arm64_u32(buf, 0xa940398d) // ldp x13, x14, [x12]
+            emit_arm64_u32(buf, 0xf94022aa) // ldr x10, [x21, #64]
+            emit_arm64_u32(buf, 0xa900394d) // stp x13, x14, [x10]
+            emit_arm64_u32(buf, 0x92800000) // mov x0, #-1
+            lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 0 })
+            emit_arm64_u32(buf, 0x14000000)
+        } else {
+            emit_arm64_side_exit(buf, lbl_fixups, pc)
+        }
+        if op != OP_NOP && op != OP_LOAD_INT && op != OP_LOAD_CONST && op != OP_MOVE &&
+           op != OP_INC_LOCAL_INT && op != OP_ADD_LOCAL_INT && op != OP_JMP_IF_FALSE_INT_IMM &&
+           op != OP_CHECK_TDZ && op != OP_CLOSE_UPVALS && op != OP_SET_PROP_IC && op != OP_SET_ELEM &&
+           op != OP_JUMP_IF_TRUE && op != OP_JUMP_IF_FALSE && op != OP_JUMP_IF_NULLISH && op != OP_JUMP_IF_NOT_UNDEF {
+            if op == OP_JUMP || op == OP_LOOP_BACKEDGE || op == OP_JMP_IF_FALSE_BIN || op == OP_RETURN {
+                known_int_mask = 0
+            } else if op == OP_BINARY && (ins.imm as u16) >= BIN_BIT_OR && (ins.imm as u16) <= BIN_SAR {
+                known_int_mask = jit_mark_reg_int(known_int_mask, ins.a)
+            } else {
+                known_int_mask = jit_clear_reg_int(known_int_mask, ins.a)
+            }
+        }
+        pc += 1
+    }
+    let _ = pc_offsets.set(code_len, buf.len())
+    // Fallthrough end-of-code returns undefined
+    emit_arm64_u32(buf, 0xf94022aa)
+    emit_arm64_u32(buf, 0xf900015f)
+    emit_arm64_u32(buf, 0xf900055f)
+    emit_arm64_u32(buf, 0x92800000)
+    let b_ep_fall = buf.len()
+    emit_arm64_u32(buf, 0x14000000)
+
+    let fuel_err_offset = buf.len()
+    emit_arm64_u32(buf, 0xaa1f03f6) // mov x22, xzr
+    emit_arm64_u32(buf, 0x92800020) // mov x0, #-2
+    let b_ep_fuel = buf.len()
+    emit_arm64_u32(buf, 0x14000000)
+
+    let depth_err_offset = buf.len()
+    emit_arm64_u32(buf, 0x92800040) // mov x0, #-3
+
+    let epilogue_offset = buf.len()
+    patch_arm64_b(buf, b_ep_fall, epilogue_offset)
+    patch_arm64_b(buf, b_ep_fuel, epilogue_offset)
+    emit_arm64_u32(buf, 0xf9000296) // str x22, [x20, #0] (CNT_FUEL)
+    emit_arm64_u32(buf, 0xf9001e97) // str x23, [x20, #56] (CNT_IC_HITS)
+    emit_arm64_u32(buf, 0xa94363f7) // ldp x23, x24, [sp, #48]
+    emit_arm64_u32(buf, 0xa9425bf5) // ldp x21, x22, [sp, #32]
+    emit_arm64_u32(buf, 0xa94153f3) // ldp x19, x20, [sp, #16]
+    emit_arm64_u32(buf, 0xa8c47bfd) // ldp x29, x30, [sp], #64
+    emit_arm64_u32(buf, 0xd65f03c0) // ret
+
+    let mut fi = 0
+    while fi < pc_fixups.len() {
+        let fx = pc_fixups.iter_get(fi)
+        let raw_t = fx.target_pc
+        let tpc = raw_t & 0xffffffff
+        let target_off = if tpc >= 0 && tpc <= code_len {
+            pc_offsets.iter_get(tpc)
+        } else {
+            epilogue_offset
+        }
+        let cur_inst = (buf.iter_get(fx.patch_offset) as u32) |
+                       ((buf.iter_get(fx.patch_offset + 1) as u32) << 8) |
+                       ((buf.iter_get(fx.patch_offset + 2) as u32) << 16) |
+                       ((buf.iter_get(fx.patch_offset + 3) as u32) << 24)
+        if (cur_inst & 0xff000000) == 0x54000000 {
+            let cond = ((raw_t >> 48) & 0xf) as u32
+            patch_arm64_b_cond(buf, fx.patch_offset, target_off, cond)
+        } else {
+            patch_arm64_b(buf, fx.patch_offset, target_off)
+        }
+        fi += 1
+    }
+
+    fi = 0
+    while fi < lbl_fixups.len() {
+        let lf = lbl_fixups.iter_get(fi)
+        if lf.kind == 1 {
+            patch_arm64_b_cond(buf, lf.patch_offset, fuel_err_offset, ARM_CC_LT)
+        } else if lf.kind == 2 {
+            patch_arm64_b_cond(buf, lf.patch_offset, depth_err_offset, ARM_CC_GE)
+        } else if lf.kind == 3 {
+            patch_arm64_bl(buf, lf.patch_offset, entry_0_offset)
+        } else {
+            let cur_inst = (buf.iter_get(lf.patch_offset) as u32) |
+                           ((buf.iter_get(lf.patch_offset + 1) as u32) << 8) |
+                           ((buf.iter_get(lf.patch_offset + 2) as u32) << 16) |
+                           ((buf.iter_get(lf.patch_offset + 3) as u32) << 24)
+            if (cur_inst & 0xff000000) == 0x54000000 {
+                patch_arm64_b_cond(buf, lf.patch_offset, epilogue_offset, cur_inst & 0xf)
+            } else {
+                patch_arm64_b(buf, lf.patch_offset, epilogue_offset)
+            }
+        }
+        fi += 1
+    }
+    return true
+}

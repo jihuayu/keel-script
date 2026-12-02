@@ -22,16 +22,28 @@ pub struct Shape {
     pub id: u32,
     pub proto_obj: i64,
     pub props: Vec[ShapeProp],
+    pub json_key_prefixes: Vec[String],
+    pub json_fast_ok: i8,
 }
 
+// 32-byte inline cache cell (`holder_obj == -1` for own data properties;
+// `holder_obj >= 0` for prototype chain data properties guarded by `proto_epoch`;
+// for OP_SET_PROP_IC transitions: `shape_id == from_shape_id`, `slot == new_slot`,
+// `holder_obj == -2`, `proto_epoch == to_shape_id`).
+@repr(.c)
 pub struct InlineCache {
     pub shape_id: i64,
     pub slot: i64,
+    pub holder_obj: i64 = -1,
+    pub proto_epoch: i64 = -1,
 }
 
 pub struct ShapeTable {
     pub shapes: Vec[Shape],
     pub transitions: HashMap[i64, i64],
+    pub roots_by_proto: HashMap[i64, u32],
+    pub fast_roots: Vec[i32],
+    pub proto_epoch: Vec[i64],
 }
 
 fn pack_transition_key(from_shape: u32, prop_key: u32, attrs: u8) -> i64 {
@@ -41,18 +53,71 @@ fn pack_transition_key(from_shape: u32, prop_key: u32, attrs: u8) -> i64 {
 
 impl ShapeTable {
     pub fn create() -> ShapeTable {
+        let roots = HashMap[i64, u32].with_capacity(16)
+        let _ = roots.insert(-1, 0)
+        let fast = Vec[i32].with_capacity(32)
+        let mut i = 0
+        while i < 32 {
+            fast.push(-1)
+            i += 1
+        }
+        let epoch = Vec[i64].with_capacity(1)
+        epoch.push(1)
         let t = ShapeTable {
-            shapes: Vec[Shape].with_capacity(32),
+            shapes: Vec[Shape].with_capacity(64),
             transitions: HashMap[i64, i64].with_capacity(64),
+            roots_by_proto: roots,
+            fast_roots: fast,
+            proto_epoch: epoch,
         }
         // Shape 0: empty null-prototype root shape.
-        t.shapes.push(Shape { id: 0, proto_obj: -1, props: Vec[ShapeProp].new() })
+        t.shapes.push(Shape { id: 0, proto_obj: -1, props: Vec[ShapeProp].new(), json_key_prefixes: Vec[String].new(), json_fast_ok: 0 })
         return t
     }
 
+    @no_suspend
+    pub fn epoch(self) -> i64 {
+        return self.proto_epoch.iter_get(0)
+    }
+
+    @no_suspend
+    pub fn bump_epoch(self) -> void {
+        let _ = self.proto_epoch.set(0, self.proto_epoch.iter_get(0) + 1)
+    }
+
     pub fn new_root(self, proto_obj: i64) -> u32 {
+        if proto_obj == -1 {
+            return 0
+        }
+        if proto_obj >= 0 && proto_obj < 32 {
+            let cached = self.fast_roots.iter_get(proto_obj)
+            if cached >= 0 {
+                return cached as u32
+            }
+            let id = self.shapes.len() as u32
+            self.shapes.push(Shape { id: id, proto_obj: proto_obj, props: Vec[ShapeProp].new(), json_key_prefixes: Vec[String].new(), json_fast_ok: 0 })
+            let _ = self.fast_roots.set(proto_obj, id as i32)
+            return id
+        }
+        if let Some(existing) = self.roots_by_proto.get(proto_obj) {
+            return existing
+        }
         let id = self.shapes.len() as u32
-        self.shapes.push(Shape { id: id, proto_obj: proto_obj, props: Vec[ShapeProp].new() })
+        self.shapes.push(Shape { id: id, proto_obj: proto_obj, props: Vec[ShapeProp].new(), json_key_prefixes: Vec[String].new(), json_fast_ok: 0 })
+        let _ = self.roots_by_proto.insert(proto_obj, id)
+        return id
+    }
+
+    pub fn alloc_unique_shape(self, from_shape: u32, cap: i64) -> u32 {
+        let base = self.shapes.iter_get(from_shape as i64)
+        let id = self.shapes.len() as u32
+        self.shapes.push(Shape {
+            id: id,
+            proto_obj: base.proto_obj,
+            props: Vec[ShapeProp].with_capacity(cap),
+            json_key_prefixes: Vec[String].new(),
+            json_fast_ok: 0,
+        })
         return id
     }
 
@@ -93,16 +158,17 @@ impl ShapeTable {
         let next_slot = next_props.len() as u32
         next_props.push(ShapeProp { key: key, slot: next_slot, attrs: attrs })
         let next_id = self.shapes.len() as u32
-        self.shapes.push(Shape { id: next_id, proto_obj: base.proto_obj, props: next_props })
+        self.shapes.push(Shape { id: next_id, proto_obj: base.proto_obj, props: next_props, json_key_prefixes: Vec[String].new(), json_fast_ok: 0 })
         let _ = self.transitions.insert(tkey, next_id as i64)
         return next_id
     }
 
     // Re-shape an object when prototype or descriptor attributes mutate in place.
     pub fn fork_with_proto(self, from_shape: u32, new_proto: i64) -> u32 {
+        self.bump_epoch()
         let base = self.shapes.iter_get(from_shape as i64)
         let id = self.shapes.len() as u32
-        self.shapes.push(Shape { id: id, proto_obj: new_proto, props: base.props.clone() })
+        self.shapes.push(Shape { id: id, proto_obj: new_proto, props: base.props.clone(), json_key_prefixes: Vec[String].new(), json_fast_ok: 0 })
         return id
     }
 
@@ -119,7 +185,7 @@ impl ShapeTable {
             i += 1
         }
         let id = self.shapes.len() as u32
-        self.shapes.push(Shape { id: id, proto_obj: base.proto_obj, props: next_props })
+        self.shapes.push(Shape { id: id, proto_obj: base.proto_obj, props: next_props, json_key_prefixes: Vec[String].new(), json_fast_ok: 0 })
         return id
     }
 
@@ -135,20 +201,29 @@ impl ShapeTable {
             i += 1
         }
         let id = self.shapes.len() as u32
-        self.shapes.push(Shape { id: id, proto_obj: base.proto_obj, props: next_props })
+        self.shapes.push(Shape { id: id, proto_obj: base.proto_obj, props: next_props, json_key_prefixes: Vec[String].new(), json_fast_ok: 0 })
         return id
     }
 
     pub fn destroy(self) -> void {
         let shapes = self.shapes
         let transitions = self.transitions
+        let roots_by_proto = self.roots_by_proto
+        let fast_roots = self.fast_roots
+        let proto_epoch = self.proto_epoch
         let mut i = 0
         while i < shapes.len() {
-            let props = shapes.iter_get(i).props
+            let sh = shapes.iter_get(i)
+            let props = sh.props
+            let jkp = sh.json_key_prefixes
             props.destroy()
+            jkp.destroy()
             i += 1
         }
         shapes.destroy()
         transitions.destroy()
+        roots_by_proto.destroy()
+        fast_roots.destroy()
+        proto_epoch.destroy()
     }
 }

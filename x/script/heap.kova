@@ -4,15 +4,24 @@ package x.script
 
 import atom
 import diagnostic
+import jit
 import opcode
 import shape
 import value
 import std.collections.{Handle, HashMap, TaggedSlotMap, Vec}
-import std.mem.{ArenaMgr}
+import std.internal.rt.{kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_str_byte_at, kovar_str_byte_len}
+import std.mem.{ArenaMgr, FrozenIsland, __alloc_state, __free_state}
+import std.sync.{Channel, SyncErr}
+import std.task.{SpawnErr, TaskMgr, TaskScope}
+
+extern "c" fn kovar_island_get_root(handle: *mut void) -> *mut void
+extern "c" fn kovar_island_release_frozen(handle: *mut void) -> void
+extern "c" fn keel_str_data(s_ptr: i64) -> i64
 
 pub const OBJ_EXTENSIBLE: u16 = 1
 pub const OBJ_SEALED: u16 = 2
 pub const OBJ_FROZEN: u16 = 4
+pub const OBJ_IS_PROTOTYPE: u16 = 8
 
 pub const EXOTIC_ORDINARY: u16 = 0
 pub const EXOTIC_ARRAY: u16 = 1
@@ -29,6 +38,7 @@ pub const EXOTIC_REGEXP: u16 = 11
 pub const EXOTIC_PROXY: u16 = 12
 pub const EXOTIC_RAW_JSON: u16 = 13
 pub const EXOTIC_MODULE_NAMESPACE: u16 = 14
+pub const EXOTIC_HOST_OBJECT: u16 = 15
 
 pub const PROMISE_PENDING: u8 = 0
 pub const PROMISE_FULFILLED: u8 = 1
@@ -39,6 +49,17 @@ pub const SUSP_YIELD: u8 = 1
 pub const SUSP_AWAIT: u8 = 2
 pub const SUSP_RUNNING: u8 = 3
 pub const SUSP_DONE: u8 = 4
+pub const SUSP_AUTO_AWAIT: u8 = 5
+
+pub const HOST_WIRE_UNDEF: u8 = 0
+pub const HOST_WIRE_NULL: u8 = 1
+pub const HOST_WIRE_BOOL: u8 = 2
+pub const HOST_WIRE_INT: u8 = 3
+pub const HOST_WIRE_FLOAT: u8 = 4
+pub const HOST_WIRE_STRING: u8 = 5
+pub const HOST_WIRE_BYTES: u8 = 6
+pub const HOST_WIRE_JSON: u8 = 7
+pub const HOST_WIRE_ERR: u8 = 8
 
 pub const TYPED_UINT8: u8 = 0
 pub const TYPED_INT32: u8 = 1
@@ -86,10 +107,24 @@ pub const CNT_PROTO_UINT8ARRAY: i64 = 22
 pub const CNT_PROTO_FLOAT16ARRAY: i64 = 23
 pub const CNT_PROTO_ARRAYBUFFER: i64 = 24
 pub const CNT_PROTO_REGEXP: i64 = 25
-pub const CNT_INTRINSIC_PROMISE_RESOLVE: i64 = 26
-pub const CNT_INTRINSIC_PROMISE_ADOPT: i64 = 27
-pub const CNT_ARENA_BUDGET_BYTES: i64 = 28
-pub const CNT_COUNT: i64 = 29
+pub const CNT_PROTO_FLOAT64ARRAY: i64 = 26
+pub const CNT_INTRINSIC_PROMISE_RESOLVE: i64 = 27
+pub const CNT_INTRINSIC_PROMISE_ADOPT: i64 = 28
+pub const CNT_ARENA_BUDGET_BYTES: i64 = 29
+pub const CNT_JIT_ENABLED: i64 = 30
+pub const CNT_JIT_THRESHOLD: i64 = 31
+pub const CNT_JIT_COMPILES: i64 = 32
+pub const CNT_JIT_EXECS: i64 = 33
+pub const CNT_ASYNC_WORKERS: i64 = 34
+pub const CNT_ASYNC_CAPACITY: i64 = 35
+pub const CNT_COUNT: i64 = 36
+
+pub const FAST_SIG_NONE: u8 = 0
+pub const FAST_SIG_I64_1: u8 = 1
+pub const FAST_SIG_I64_2: u8 = 2
+pub const FAST_SIG_F64_2: u8 = 3
+pub const FAST_SIG_SLICE_F64: u8 = 4
+pub const FAST_SIG_SLICE_U8: u8 = 5
 
 pub struct ExternalResourceTag {}
 
@@ -118,6 +153,7 @@ pub struct HeapObject {
     pub elements: Vec[ScriptValue],
     pub private_keys: Vec[u32],
     pub private_vals: Vec[ScriptValue],
+    pub jit_pad: i64 = 0,
 }
 
 pub struct ClosureCell {
@@ -129,6 +165,10 @@ pub struct ClosureCell {
     pub bound_args: Vec[ScriptValue],
     pub home_obj: i64,
     pub super_ctor: i64,
+    pub jit_code_addr: usize = 0,
+    pub jit_rcount: i32 = 0,
+    pub jit_pcount: i32 = 0,
+    pub alive: bool = true,
 }
 
 pub struct NativeFnCell {
@@ -155,9 +195,24 @@ pub struct PromiseReaction {
     pub resume_module: i64,
 }
 
+impl PromiseReaction {
+    @pure @no_alloc @no_suspend
+    pub fn empty() -> PromiseReaction {
+        return PromiseReaction {
+            on_fulfilled: ScriptValue.undefined(),
+            on_rejected: ScriptValue.undefined(),
+            child_promise: -1,
+            resume_susp_obj: -1,
+            resume_module: -1,
+        }
+    }
+}
+
 pub struct PromiseCell {
     pub state: u8,
+    pub has_first_rx: bool = false,
     pub result: ScriptValue,
+    pub first_rx: PromiseReaction,
     pub reactions: Vec[PromiseReaction],
 }
 
@@ -217,6 +272,36 @@ pub struct ActiveFrameRoots {
     pub susp_obj: i64,
 }
 
+pub struct SavedCallerFrame {
+    pub mod_idx: u32,
+    pub func_idx: u32,
+    pub base_reg: i64,
+    pub reg_count: i64,
+    pub pc: i64,
+    pub ic_base: i64,
+    pub this_val: ScriptValue,
+    pub closure_idx: i64,
+    pub try_base: i64,
+    pub dispose_base: i64,
+    pub ret_dst_reg: i64,
+}
+
+pub struct SavedOpenUpval {
+    pub uid: u32,
+    pub rel_reg: i64,
+}
+
+pub struct AutoAwaitStackCell {
+    pub saved_callers: Vec[SavedCallerFrame],
+    pub saved_open_upvals: Vec[SavedOpenUpval],
+    pub leaf_base_rel: i64,
+    pub leaf_reg_count: i64,
+    pub leaf_closure_idx: i64,
+    pub leaf_try_base_rel: i64,
+    pub leaf_dispose_base_rel: i64,
+    pub await_dst_rel: i64,
+}
+
 pub struct SuspendedCell {
     pub status: u8,
     pub mod_idx: u32,
@@ -229,10 +314,13 @@ pub struct SuspendedCell {
     pub dispose_stack: Vec[DisposeEntry],
     pub dispose_work: Option[DisposeWork],
     pub async_promise_obj: i64,
+    pub auto_stack_idx: i32 = -1,
 }
 
 pub struct MapPair {
     pub alive: bool,
+    pub hash_next: i32,
+    pub hash: u32 = 0,
     pub key: ScriptValue,
     pub val: ScriptValue,
 }
@@ -241,16 +329,37 @@ pub struct OrderedMapCell {
     pub is_set: bool,
     pub is_weak: bool,
     pub entries: Vec[MapPair],
+    pub buckets: Vec[i32],
     pub live_len: i64,
 }
 
 pub struct ArrayBufferCell {
     pub bytes: Vec[u8],
     pub max_byte_len: i64,
+    pub ext_ptr: usize = 0,
+    pub ext_byte_len: i64 = 0,
     pub resizable: bool,
     pub detached: bool,
+    pub is_external: bool = false,
+    pub ext_readonly: bool = false,
 }
 
+impl ArrayBufferCell {
+    pub fn byte_len(self) -> i64 {
+        if self.detached { return 0 }
+        if self.is_external { return self.ext_byte_len }
+        return self.bytes.len()
+    }
+
+    pub fn read_u8(self, offset: i64) -> u8 {
+        if self.is_external {
+            return unsafe { ptr_load[u8](self.ext_ptr as i64, offset) }
+        }
+        return self.bytes.iter_get(offset)
+    }
+}
+
+@repr(.c)
 pub struct TypedViewCell {
     pub kind: u8,
     pub buffer_obj: u32,
@@ -284,6 +393,10 @@ pub struct ErrorCell {
 pub struct RegExpCell {
     pub pattern: String,
     pub flags: String,
+    pub pat_atom: u32 = 0,
+    pub flg_atom: u32 = 0,
+    pub flags_mask: u8 = 0,
+    pub compiled_idx: i32 = -1,
 }
 
 pub struct ProxyCell {
@@ -333,6 +446,9 @@ pub struct SandboxLimits {
     pub fuel: i64,
     pub max_call_depth: i64,
     pub max_objects: i64,
+    pub enable_jit: bool = true,
+    pub jit_threshold: i64 = 8,
+    pub compile_jit: bool = true,
 }
 
 impl SandboxLimits {
@@ -341,6 +457,18 @@ impl SandboxLimits {
             fuel: 1000000,
             max_call_depth: 256,
             max_objects: 65536,
+            enable_jit: true,
+            jit_threshold: 8,
+        }
+    }
+
+    pub fn without_jit() -> SandboxLimits {
+        return SandboxLimits {
+            fuel: 1000000,
+            max_call_depth: 256,
+            max_objects: 65536,
+            enable_jit: false,
+            jit_threshold: 0,
         }
     }
 }
@@ -350,11 +478,140 @@ pub struct HostCallCtx {
     pub this_val: ScriptValue,
 }
 
+// Zero-allocation borrowed view into `RegisterVm.reg_stack[base .. base + argc]`.
+pub struct HostArgsView {
+    pub regs: Vec[ScriptValue],
+    pub base: i64,
+    pub count: i64,
+}
+
+impl HostArgsView {
+    pub fn len(self) -> i64 {
+        return self.count
+    }
+
+    pub fn get(self, idx: i64) -> ScriptValue {
+        if idx < 0 || idx >= self.count {
+            return ScriptValue.undefined()
+        }
+        return self.regs.iter_get(self.base + idx)
+    }
+}
+
 pub type HostCallback = fn(HostCallCtx, Vec[ScriptValue]) -> Result[ScriptValue, ScriptError]
+pub type HostViewCallback = fn(HostCallCtx, HostArgsView) -> Result[ScriptValue, ScriptError]
+pub type FastHostI64_1 = extern "c" fn(i64) -> i64
+pub type FastHostI64_2 = extern "c" fn(i64, i64) -> i64
+pub type FastHostF64_2 = extern "c" fn(f64, f64) -> f64
+pub type FastHostSliceFn = extern "c" fn(usize, i64) -> f64
+pub type HostRegCallback = fn(RegisterVm, ScriptValue, i64, i64) -> Result[ScriptValue, ScriptError]
+pub type HostDropFn = fn(i64) -> void
 
 pub struct HostFnEntry {
     pub name: String,
-    pub callback: HostCallback,
+    pub callback: Option[HostCallback],
+    pub reg_callback: Option[HostRegCallback],
+    pub is_async: bool = false,
+    pub is_ctor: bool = false,
+    pub has_view_cb: bool = false,
+    pub view_cb: HostViewCallback,
+    pub fast_sig: u8 = 0,
+    pub fast_fn_addr: usize = 0,
+}
+
+pub fn default_host_view_cb(_ctx: HostCallCtx, _args: HostArgsView) -> Result[ScriptValue, ScriptError] {
+    return Ok(ScriptValue.undefined())
+}
+
+pub struct HostObjectCell {
+    pub class_id: u32,
+    pub ext_idx: u32,
+    pub ext_gen: u32,
+    pub inflight_pins: i32,
+    pub closed: bool,
+    pub pending_close: bool,
+    pub drop_fn: Option[HostDropFn],
+}
+
+pub struct RawStrSlice {
+    pub ptr: i64,
+    pub len: i64,
+}
+
+pub fn raw_copy_str(s: String) -> RawStrSlice {
+    let n = unsafe { kovar_str_byte_len(s) }
+    if n <= 0 {
+        return RawStrSlice { ptr: 0, len: 0 }
+    }
+    let ptr = __alloc_state(n)
+    let mut i = 0
+    while i < n {
+        let b = unsafe { kovar_str_byte_at(s, i) } as u8
+        unsafe { ptr_store[u8](ptr, i, b) }
+        i += 1
+    }
+    return RawStrSlice { ptr: ptr, len: n }
+}
+
+pub fn raw_take_str(ptr: i64, len: i64) -> String {
+    if ptr == 0 || len <= 0 {
+        if ptr != 0 { __free_state(ptr) }
+        return ""
+    }
+    let buf = unsafe { kovar_buf_new() }
+    let mut i = 0
+    while i < len {
+        let b = unsafe { ptr_load[u8](ptr, i) } as i64
+        unsafe { kovar_buf_push_byte(buf, b) }
+        i += 1
+    }
+    let out = unsafe { kovar_buf_as_str(buf) } ++ ""
+    unsafe { kovar_buf_free(buf) }
+    __free_state(ptr)
+    return out
+}
+
+pub struct HostAsyncPacket {
+    pub op_id: i64,
+    pub wire_kind: u8,
+    pub err_kind_code: u8,
+    pub int_val: i64,
+    pub float_bits: i64,
+    pub data_ptr: i64,
+    pub data_len: i64,
+    pub err_name_ptr: i64,
+    pub err_name_len: i64,
+}
+
+pub fn free_async_packet(packet_addr: i64) -> void {
+    if packet_addr == 0 { return }
+    let pkt = unsafe { ptr_load[HostAsyncPacket](packet_addr, 0) }
+    if pkt.data_ptr != 0 {
+        __free_state(pkt.data_ptr)
+    }
+    if pkt.err_name_ptr != 0 {
+        __free_state(pkt.err_name_ptr)
+    }
+    __free_state(packet_addr)
+}
+
+pub type HostCommitFn = fn(RegisterVm, i64, HostAsyncPacket) -> Result[ScriptValue, ScriptError]
+
+pub struct HostAsyncWaiter {
+    pub promise_obj: u32,
+    pub pinned_host_obj: i64,
+    pub raw_host_ptr: i64,
+    pub commit_fn: Option[HostCommitFn],
+}
+
+pub struct HostAsyncRuntimeState {
+    pub workers: i64,
+    pub capacity: i64,
+    pub next_op_id: i64,
+    pub inflight: i64,
+    pub mgr: TaskMgr,
+    pub scope: TaskScope,
+    pub done_chan: Channel,
 }
 
 pub struct Realm {
@@ -364,10 +621,17 @@ pub struct Realm {
     pub objects: Vec[HeapObject],
     pub free_objects: Vec[u32],
     pub closures: Vec[ClosureCell],
+    pub free_closures: Vec[u32],
     pub native_fns: Vec[NativeFnCell],
     pub upvalues: Vec[UpvalueCell],
     pub promises: Vec[PromiseCell],
+    pub free_promises: Vec[u32],
     pub suspended: Vec[SuspendedCell],
+    pub free_suspended: Vec[u32],
+    pub ephemeral_strs: Vec[String],
+    pub ephemeral_ascii: Vec[u8],
+    pub ephemeral_marks: Vec[u8],
+    pub free_ephemeral_strs: Vec[u32],
     pub maps: Vec[OrderedMapCell],
     pub buffers: Vec[ArrayBufferCell],
     pub views: Vec[TypedViewCell],
@@ -384,35 +648,77 @@ pub struct Realm {
     pub ics: Vec[InlineCache],
     pub microtasks: Vec[MicrotaskJob],
     pub host_fns: Vec[HostFnEntry],
+    pub host_objects: Vec[HostObjectCell],
+    pub host_class_protos: HashMap[i64, u32],
+    pub auto_stacks: Vec[AutoAwaitStackCell],
+    pub async_waiters: HashMap[i64, HostAsyncWaiter],
+    pub async_state_ptr: Vec[i64],
     pub externals: TaggedSlotMap[ExternalResourceTag, i64],
     pub pinned_roots: Vec[ScriptValue],
     pub active_frames: Vec[ActiveFrameRoots],
+    pub retained_islands: Vec[*mut void],
+    pub frozen_mod_cache: HashMap[i64, u32],
+    pub eval_cache: HashMap[String, u32],
+    pub jit: JitTable,
+    pub rx_codes: Vec[Vec[i64]],
+    pub rx_meta: Vec[i64],
+    pub rx_cache: HashMap[i64, i32],
+    pub rx_scratch: Vec[Vec[i64]],
+    pub rx_dfa: Vec[Vec[i32]],
+    pub bit_scratch: i64,
     pub arena: Option[ArenaMgr],
 }
 
 impl Realm {
     pub fn create(limits: SandboxLimits) -> Realm {
+        return Realm.create_with_jit_table(limits, JitTable.create())
+    }
+
+    pub fn create_stripped(limits: SandboxLimits) -> Realm {
+        return Realm.create_with_jit_table(limits, JitTable.create_stripped())
+    }
+
+    fn create_with_jit_table(limits: SandboxLimits, jit_tbl: JitTable) -> Realm {
         let counters = Vec[i64].with_capacity(CNT_COUNT)
         let mut i = 0
         while i < CNT_COUNT {
-            counters.push(if i >= CNT_PROTO_OBJECT { -1 } else { 0 })
+            counters.push(if i >= CNT_PROTO_OBJECT && i <= CNT_INTRINSIC_PROMISE_ADOPT { -1 } else { 0 })
             i += 1
         }
         let _ = counters.set(CNT_FUEL, limits.fuel)
         let _ = counters.set(CNT_MAX_DEPTH, limits.max_call_depth)
         let _ = counters.set(CNT_MAX_OBJECTS, limits.max_objects)
         let _ = counters.set(CNT_ARENA_BUDGET_BYTES, 0)
+        let jit_on = jit_tbl.compiled_in && limits.enable_jit
+        let _ = counters.set(CNT_JIT_ENABLED, if jit_on { 1 } else { 0 })
+        let _ = counters.set(CNT_JIT_THRESHOLD, if limits.jit_threshold > 0 { limits.jit_threshold } else { 8 })
+        let _ = counters.set(CNT_ASYNC_WORKERS, 2)
+        let _ = counters.set(CNT_ASYNC_CAPACITY, 128)
+        let async_ptr_cell = Vec[i64].with_capacity(1)
+        async_ptr_cell.push(0)
+        let scratch_mem = __alloc_state(48)
+        unsafe {
+            ptr_store[i64](scratch_mem, 0, 0)
+            ptr_store[i64](scratch_mem, 1, 0)
+        }
         return Realm {
             atoms: AtomTable.create(),
             shapes: ShapeTable.create(),
             counters: counters,
-            objects: Vec[HeapObject].with_capacity(64),
+            objects: Vec[HeapObject].with_capacity(288),
             free_objects: Vec[u32].with_capacity(16),
             closures: Vec[ClosureCell].with_capacity(16),
-            native_fns: Vec[NativeFnCell].with_capacity(64),
+            free_closures: Vec[u32].with_capacity(16),
+            native_fns: Vec[NativeFnCell].with_capacity(256),
             upvalues: Vec[UpvalueCell].with_capacity(16),
             promises: Vec[PromiseCell].with_capacity(16),
+            free_promises: Vec[u32].with_capacity(16),
             suspended: Vec[SuspendedCell].with_capacity(8),
+            free_suspended: Vec[u32].with_capacity(8),
+            ephemeral_strs: Vec[String].with_capacity(32),
+            ephemeral_ascii: Vec[u8].with_capacity(32),
+            ephemeral_marks: Vec[u8].with_capacity(32),
+            free_ephemeral_strs: Vec[u32].with_capacity(16),
             maps: Vec[OrderedMapCell].with_capacity(8),
             buffers: Vec[ArrayBufferCell].with_capacity(8),
             views: Vec[TypedViewCell].with_capacity(8),
@@ -429,10 +735,52 @@ impl Realm {
             ics: Vec[InlineCache].with_capacity(64),
             microtasks: Vec[MicrotaskJob].with_capacity(16),
             host_fns: Vec[HostFnEntry].with_capacity(8),
+            host_objects: Vec[HostObjectCell].with_capacity(8),
+            host_class_protos: HashMap[i64, u32].new(),
+            auto_stacks: Vec[AutoAwaitStackCell].new(),
+            async_waiters: HashMap[i64, HostAsyncWaiter].new(),
+            async_state_ptr: async_ptr_cell,
             externals: TaggedSlotMap[ExternalResourceTag, i64].with_capacity(8),
             pinned_roots: Vec[ScriptValue].with_capacity(16),
             active_frames: Vec[ActiveFrameRoots].with_capacity(16),
+            retained_islands: Vec[*mut void].with_capacity(4),
+            frozen_mod_cache: HashMap[i64, u32].with_capacity(4),
+            eval_cache: HashMap[String, u32].with_capacity(8),
+            jit: jit_tbl,
+            rx_codes: Vec[Vec[i64]].with_capacity(8),
+            rx_meta: Vec[i64].with_capacity(64),
+            rx_cache: HashMap[i64, i32].with_capacity(8),
+            rx_scratch: Vec[Vec[i64]].with_capacity(10),
+            rx_dfa: Vec[Vec[i32]].with_capacity(8),
+            bit_scratch: scratch_mem,
             arena: None,
+        }
+    }
+
+    pub fn is_jit_enabled(self) -> bool {
+        return jit_compiled_in() && jit_arch_supported() && self.counter(CNT_JIT_ENABLED) != 0
+    }
+
+    pub fn set_jit_enabled(self, enabled: bool) -> void {
+        let actual = jit_compiled_in() && jit_arch_supported() && enabled
+        self.set_counter(CNT_JIT_ENABLED, if actual { 1 } else { 0 })
+    }
+
+    pub fn jit_threshold(self) -> i64 {
+        return self.counter(CNT_JIT_THRESHOLD)
+    }
+
+    pub fn set_jit_threshold(self, threshold: i64) -> void {
+        self.set_counter(CNT_JIT_THRESHOLD, if threshold > 0 { threshold } else { 1 })
+    }
+
+    pub fn mark_prototype_obj(self, proto_obj: i64) -> void {
+        if proto_obj >= 0 && proto_obj < self.objects.len() {
+            let mut pobj = self.objects.iter_get(proto_obj)
+            if pobj.alive != 0 && (pobj.flags & OBJ_IS_PROTOTYPE) == 0 {
+                pobj.flags = pobj.flags | OBJ_IS_PROTOTYPE
+                let _ = self.objects.set(proto_obj, pobj)
+            }
         }
     }
 
@@ -484,13 +832,207 @@ impl Realm {
         return Ok(void)
     }
 
+    @no_suspend
+    pub fn empty_vec[T](self) -> Vec[T] {
+        return unsafe { ptr_load[Vec[T]](self.bit_scratch, 1) }
+    }
+
+    @no_suspend
+    pub fn vec_has_buf[T](self, v: Vec[T]) -> bool {
+        unsafe { ptr_store[Vec[T]](self.bit_scratch, 0, v) }
+        return unsafe { ptr_load[i64](self.bit_scratch, 0) != 0 }
+    }
+
+    // Pin `s` into `bit_scratch + 16` (24-byte `keel_str_t` slot) and return its contiguous UTF-8 byte pointer.
+        pub fn raw_str_bytes(self, s: String) -> i64 {
+        let slot = self.bit_scratch + 16
+        unsafe {
+            ptr_store[String](slot, 0, s)
+            return keel_str_data(slot)
+        }
+    }
+
+    pub fn alloc_str(self, s: String) -> ScriptValue {
+        let blen = unsafe { kovar_str_byte_len(s) }
+        if blen == 0 {
+            return ScriptValue.from_atom(ATOM_EMPTY)
+        }
+        if let Some(reused) = self.free_ephemeral_strs.pop() {
+            let idx = reused as i64
+            let _ = self.ephemeral_strs.set(idx, s)
+            let _ = self.ephemeral_ascii.set(idx, 0)
+            let _ = self.ephemeral_marks.set(idx, 0)
+            return ScriptValue.from_ephemeral_str(reused, blen)
+        }
+        let id = self.ephemeral_strs.len() as u32
+        self.ephemeral_strs.push(s)
+        self.ephemeral_ascii.push(0)
+        self.ephemeral_marks.push(0)
+        return ScriptValue.from_ephemeral_str(id, blen)
+    }
+
+    pub fn alloc_ascii_str(self, s: String) -> ScriptValue {
+        let blen = unsafe { kovar_str_byte_len(s) }
+        if blen == 0 {
+            return ScriptValue.from_atom(ATOM_EMPTY)
+        }
+        if let Some(reused) = self.free_ephemeral_strs.pop() {
+            let idx = reused as i64
+            let _ = self.ephemeral_strs.set(idx, s)
+            let _ = self.ephemeral_ascii.set(idx, 1)
+            let _ = self.ephemeral_marks.set(idx, 0)
+            return ScriptValue.from_ephemeral_str(reused, blen)
+        }
+        let id = self.ephemeral_strs.len() as u32
+        self.ephemeral_strs.push(s)
+        self.ephemeral_ascii.push(1)
+        self.ephemeral_marks.push(0)
+        return ScriptValue.from_ephemeral_str(id, blen)
+    }
+
+    pub fn resolve_str(self, val: ScriptValue) -> String {
+        if val.flags == 0 {
+            return self.atoms.resolve(val.aux)
+        }
+        return self.ephemeral_strs.get(val.aux as i64) orelse ""
+    }
+
+    pub fn is_str_ascii(self, val: ScriptValue) -> bool {
+        if val.flags == 0 {
+            return self.atoms.is_ascii(val.aux)
+        }
+        let idx = val.aux as i64
+        let st = self.ephemeral_ascii.get(idx) orelse 0
+        if st == 1 { return true }
+        if st == 2 { return false }
+        let asc = check_is_ascii(self.ephemeral_strs.get(idx) orelse "")
+        let _ = self.ephemeral_ascii.set(idx, if asc { 1 } else { 2 })
+        return asc
+    }
+
+    pub fn str_to_atom(self, val: ScriptValue) -> u32 {
+        if val.flags == 0 {
+            return val.aux
+        }
+        let idx = val.aux as i64
+        let s = self.ephemeral_strs.get(idx) orelse ""
+        if (self.ephemeral_ascii.get(idx) orelse 0) == 1 {
+            return self.atoms.intern_known_ascii(s)
+        }
+        return self.atoms.intern(s)
+    }
+
+    pub fn str_eq(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.flags == b.flags && a.aux == b.aux {
+            return true
+        }
+        if a.flags == 0 && b.flags == 0 {
+            return false
+        }
+        if a.flags != 0 && b.flags != 0 && a.payload != b.payload {
+            return false
+        }
+        let sa = self.resolve_str(a)
+        if a.flags == 0 && b.flags != 0 && unsafe { kovar_str_byte_len(sa) } != b.payload {
+            return false
+        }
+        let sb = self.resolve_str(b)
+        if b.flags == 0 && a.flags != 0 && unsafe { kovar_str_byte_len(sb) } != a.payload {
+            return false
+        }
+        return sa == sb
+    }
+
+    pub fn strict_eq_val(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.tag == TAG_STRING && b.tag == TAG_STRING {
+            return self.str_eq(a, b)
+        }
+        return a.strict_eq(b)
+    }
+
+    pub fn same_value_val(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.tag == TAG_STRING && b.tag == TAG_STRING {
+            return self.str_eq(a, b)
+        }
+        return a.same_value(b)
+    }
+
+    pub fn same_value_zero_val(self, a: ScriptValue, b: ScriptValue) -> bool {
+        if a.tag == TAG_STRING && b.tag == TAG_STRING {
+            return self.str_eq(a, b)
+        }
+        return a.same_value_zero(b)
+    }
+
+    pub fn alloc_closure_cell(self, cell: ClosureCell) -> u32 {
+        if let Some(reused) = self.free_closures.pop() {
+            let old = self.closures.iter_get(reused as i64)
+            if self.vec_has_buf(old.upvals) {
+                let old_uv = old.upvals
+                old_uv.destroy()
+            }
+            if self.vec_has_buf(old.bound_args) {
+                let old_ba = old.bound_args
+                old_ba.destroy()
+            }
+            let _ = self.closures.set(reused as i64, cell)
+            return reused
+        }
+        let idx = self.closures.len() as u32
+        self.closures.push(cell)
+        return idx
+    }
+
+    pub fn ensure_obj_slots(self, obj_id: u32, mut obj: HeapObject, init_cap: i64) -> HeapObject {
+        if !self.vec_has_buf(obj.slots) {
+            obj.slots = Vec[ScriptValue].with_capacity(if init_cap > 0 { init_cap } else { 4 })
+            let _ = self.objects.set(obj_id as i64, obj)
+        }
+        return obj
+    }
+
+    pub fn ensure_obj_private(self, obj_id: u32, mut obj: HeapObject) -> HeapObject {
+        if !self.vec_has_buf(obj.private_keys) {
+            obj.private_keys = Vec[u32].with_capacity(2)
+            obj.private_vals = Vec[ScriptValue].with_capacity(2)
+            let _ = self.objects.set(obj_id as i64, obj)
+        }
+        return obj
+    }
+
     pub fn alloc_object_with_proto(self, proto_obj: i64, exotic_kind: u16, exotic_idx: u32) -> Result[u32, ScriptError] {
         let live = self.counter(CNT_LIVE_OBJECTS)
         let max_objs = self.counter(CNT_MAX_OBJECTS)
         if max_objs > 0 && live >= max_objs {
             return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm object quota exceeded"))
         }
+        self.mark_prototype_obj(proto_obj)
         let shape_id = self.shapes.new_root(proto_obj)
+        self.set_counter(CNT_LIVE_OBJECTS, live + 1)
+        if let Some(reused) = self.free_objects.pop() {
+            let mut old = self.objects.iter_get(reused as i64)
+            old.alive = 1
+            old.gc_mark = 0
+            old.flags = OBJ_EXTENSIBLE
+            old.shape_id = shape_id
+            old.exotic_kind = exotic_kind
+            old.exotic_idx = exotic_idx
+            if self.vec_has_buf(old.slots) { old.slots.clear() }
+            if self.vec_has_buf(old.accessors) { old.accessors.clear() }
+            if exotic_kind == EXOTIC_ARRAY {
+                if self.vec_has_buf(old.elements) {
+                    old.elements.clear()
+                } else {
+                    old.elements = Vec[ScriptValue].with_capacity(4)
+                }
+            } else if self.vec_has_buf(old.elements) {
+                old.elements.clear()
+            }
+            if self.vec_has_buf(old.private_keys) { old.private_keys.clear() }
+            if self.vec_has_buf(old.private_vals) { old.private_vals.clear() }
+            let _ = self.objects.set(reused as i64, old)
+            return Ok(reused)
+        }
         let obj = HeapObject {
             alive: 1,
             gc_mark: 0,
@@ -498,16 +1040,11 @@ impl Realm {
             shape_id: shape_id,
             exotic_kind: exotic_kind,
             exotic_idx: exotic_idx,
-            slots: Vec[ScriptValue].new(),
-            accessors: Vec[AccessorPair].new(),
-            elements: Vec[ScriptValue].new(),
-            private_keys: Vec[u32].new(),
-            private_vals: Vec[ScriptValue].new(),
-        }
-        self.set_counter(CNT_LIVE_OBJECTS, live + 1)
-        if let Some(reused) = self.free_objects.pop() {
-            let _ = self.objects.set(reused as i64, obj)
-            return Ok(reused)
+            slots: self.empty_vec[ScriptValue](),
+            accessors: self.empty_vec[AccessorPair](),
+            elements: if exotic_kind == EXOTIC_ARRAY { Vec[ScriptValue].with_capacity(4) } else { self.empty_vec[ScriptValue]() },
+            private_keys: self.empty_vec[u32](),
+            private_vals: self.empty_vec[ScriptValue](),
         }
         let id = self.objects.len() as u32
         self.objects.push(obj)
@@ -518,18 +1055,158 @@ impl Realm {
         return self.alloc_object_with_proto(self.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
     }
 
-    pub fn alloc_array(self, cap: i64) -> Result[u32, ScriptError] {
-        let id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ARRAY), EXOTIC_ARRAY, 0)
-        if cap > 0 {
-            self.objects.iter_get(id as i64).elements.reserve(cap)
+    pub fn alloc_ordinary_with_cap(self, slot_cap: i64) -> Result[u32, ScriptError] {
+        if slot_cap <= 0 {
+            return self.alloc_ordinary()
+        }
+        let id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_OBJECT), EXOTIC_ORDINARY, 0)
+        let mut obj = self.objects.iter_get(id as i64)
+        if self.vec_has_buf(obj.slots) {
+            obj.slots.reserve(slot_cap)
+        } else {
+            obj.slots = Vec[ScriptValue].with_capacity(slot_cap)
+            let _ = self.objects.set(id as i64, obj)
         }
         return Ok(id)
     }
 
-    pub fn alloc_native_fn(self, name: String, builtin_id: i64, host_idx: i64) -> Result[u32, ScriptError] {
+    pub fn alloc_shaped_ordinary(self, shape_id: u32, slot_cap: i64) -> Result[u32, ScriptError] {
+        let live = self.counter(CNT_LIVE_OBJECTS)
+        let max_objs = self.counter(CNT_MAX_OBJECTS)
+        if max_objs > 0 && live >= max_objs {
+            return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm object quota exceeded"))
+        }
+        self.set_counter(CNT_LIVE_OBJECTS, live + 1)
+        if let Some(reused) = self.free_objects.pop() {
+            let mut old = self.objects.iter_get(reused as i64)
+            old.alive = 1
+            old.gc_mark = 0
+            old.flags = OBJ_EXTENSIBLE
+            old.shape_id = shape_id
+            old.exotic_kind = EXOTIC_ORDINARY
+            old.exotic_idx = 0
+            if slot_cap > 0 {
+                if self.vec_has_buf(old.slots) {
+                    old.slots.clear()
+                    old.slots.reserve(slot_cap)
+                } else {
+                    old.slots = Vec[ScriptValue].with_capacity(slot_cap)
+                }
+            } else if self.vec_has_buf(old.slots) {
+                old.slots.clear()
+            }
+            if self.vec_has_buf(old.accessors) { old.accessors.clear() }
+            if self.vec_has_buf(old.elements) { old.elements.clear() }
+            if self.vec_has_buf(old.private_keys) { old.private_keys.clear() }
+            if self.vec_has_buf(old.private_vals) { old.private_vals.clear() }
+            let _ = self.objects.set(reused as i64, old)
+            return Ok(reused)
+        }
+        let slots = if slot_cap > 0 { Vec[ScriptValue].with_capacity(slot_cap) } else { self.empty_vec[ScriptValue]() }
+        let obj = HeapObject {
+            alive: 1,
+            gc_mark: 0,
+            flags: OBJ_EXTENSIBLE,
+            shape_id: shape_id,
+            exotic_kind: EXOTIC_ORDINARY,
+            exotic_idx: 0,
+            slots: slots,
+            accessors: self.empty_vec[AccessorPair](),
+            elements: self.empty_vec[ScriptValue](),
+            private_keys: self.empty_vec[u32](),
+            private_vals: self.empty_vec[ScriptValue](),
+        }
+        let id = self.objects.len() as u32
+        self.objects.push(obj)
+        return Ok(id)
+    }
+
+    pub fn alloc_array(self, cap: i64) -> Result[u32, ScriptError] {
+        let live = self.counter(CNT_LIVE_OBJECTS)
+        let max_objs = self.counter(CNT_MAX_OBJECTS)
+        if max_objs > 0 && live >= max_objs {
+            return Err(ScriptError.runtime(ScriptErrKind.MemoryQuotaExceeded, "RangeError", "realm object quota exceeded"))
+        }
+        let proto_obj = self.counter(CNT_PROTO_ARRAY)
+        self.mark_prototype_obj(proto_obj)
+        let shape_id = self.shapes.new_root(proto_obj)
+        self.set_counter(CNT_LIVE_OBJECTS, live + 1)
+        let init_cap = if cap > 0 { cap } else { 4 }
+        if let Some(reused) = self.free_objects.pop() {
+            let mut old = self.objects.iter_get(reused as i64)
+            old.alive = 1
+            old.gc_mark = 0
+            old.flags = OBJ_EXTENSIBLE
+            old.shape_id = shape_id
+            old.exotic_kind = EXOTIC_ARRAY
+            old.exotic_idx = 0
+            if self.vec_has_buf(old.slots) { old.slots.clear() }
+            if self.vec_has_buf(old.accessors) { old.accessors.clear() }
+            if self.vec_has_buf(old.elements) {
+                old.elements.clear()
+                if cap > 0 { old.elements.reserve(cap) }
+            } else {
+                old.elements = Vec[ScriptValue].with_capacity(init_cap)
+            }
+            if self.vec_has_buf(old.private_keys) { old.private_keys.clear() }
+            if self.vec_has_buf(old.private_vals) { old.private_vals.clear() }
+            let _ = self.objects.set(reused as i64, old)
+            return Ok(reused)
+        }
+        let obj = HeapObject {
+            alive: 1,
+            gc_mark: 0,
+            flags: OBJ_EXTENSIBLE,
+            shape_id: shape_id,
+            exotic_kind: EXOTIC_ARRAY,
+            exotic_idx: 0,
+            slots: self.empty_vec[ScriptValue](),
+            accessors: self.empty_vec[AccessorPair](),
+            elements: Vec[ScriptValue].with_capacity(init_cap),
+            private_keys: self.empty_vec[u32](),
+            private_vals: self.empty_vec[ScriptValue](),
+        }
+        let id = self.objects.len() as u32
+        self.objects.push(obj)
+        return Ok(id)
+    }
+
+    pub fn alloc_intrinsic_fn_atom(self, name_atom: u32, builtin_id: i64) -> u32 {
+        let fn_idx = self.native_fns.len() as u32
+        self.native_fns.push(NativeFnCell {
+            name_atom: name_atom,
+            builtin_id: builtin_id,
+            host_idx: -1,
+            has_bound_recv: false,
+            bound_recv: ScriptValue.undefined(),
+            aux_i64: 0,
+            aux_val: ScriptValue.undefined(),
+        })
+        let proto_obj = self.counters.iter_get(CNT_PROTO_FUNCTION)
+        let shape_id = self.shapes.new_root(proto_obj)
+        self.counters.set(CNT_LIVE_OBJECTS, self.counters.iter_get(CNT_LIVE_OBJECTS) + 1)
+        let empty_sv = self.empty_vec[ScriptValue]()
+        let obj = HeapObject {
+            alive: 1,
+            gc_mark: 0,
+            flags: OBJ_EXTENSIBLE,
+            shape_id: shape_id,
+            exotic_kind: EXOTIC_NATIVE_FN,
+            exotic_idx: fn_idx,
+            slots: empty_sv,
+            accessors: self.empty_vec[AccessorPair](),
+            elements: empty_sv,
+            private_keys: self.empty_vec[u32](),
+            private_vals: empty_sv,
+        }
+        let id = self.objects.len() as u32
+        self.objects.push(obj)
+        return id
+    }
+
+    pub fn alloc_native_fn_atom(self, name_atom: u32, builtin_id: i64, host_idx: i64) -> Result[u32, ScriptError] {
         let fn_idx = self.native_fns.len() as u32
         let obj_id = try self.alloc_object_with_proto(self.counter(CNT_PROTO_FUNCTION), EXOTIC_NATIVE_FN, fn_idx)
-        let name_atom = self.atoms.intern(name)
         self.native_fns.push(NativeFnCell {
             name_atom: name_atom,
             builtin_id: builtin_id,
@@ -540,6 +1217,33 @@ impl Realm {
             aux_val: ScriptValue.undefined(),
         })
         return Ok(obj_id)
+    }
+
+    pub fn alloc_native_fn(self, name: String, builtin_id: i64, host_idx: i64) -> Result[u32, ScriptError] {
+        return self.alloc_native_fn_atom(self.atoms.intern(name), builtin_id, host_idx)
+    }
+
+    pub fn define_intrinsic_prop(self, obj_id: u32, key: u32, val: ScriptValue, attrs: u8) -> Result[void, ScriptError] {
+        let mut obj = self.objects.iter_get(obj_id as i64)
+        let mut sh = self.shapes.shapes.iter_get(obj.shape_id as i64)
+        let mut changed = false
+        if sh.props.len() == 0 {
+            let next_id = self.shapes.alloc_unique_shape(obj.shape_id, 8)
+            obj.shape_id = next_id
+            sh = self.shapes.shapes.iter_get(next_id as i64)
+            changed = true
+        }
+        if !self.vec_has_buf(obj.slots) {
+            obj.slots = Vec[ScriptValue].with_capacity(8)
+            changed = true
+        }
+        if changed {
+            let _ = self.objects.set(obj_id as i64, obj)
+        }
+        let slot = sh.props.len() as u32
+        sh.props.push(ShapeProp { key: key, slot: slot, attrs: attrs })
+        obj.slots.push(val)
+        return Ok(void)
     }
 
     pub fn alloc_error(self, err_name: String, msg: String, has_cause: bool, cause: ScriptValue) -> Result[u32, ScriptError] {
@@ -598,6 +1302,9 @@ impl Realm {
         let mut obj = self.get_object(obj_id) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
         }
+        if (obj.flags & OBJ_IS_PROTOTYPE) != 0 {
+            self.shapes.bump_epoch()
+        }
         if let Some(existing) = self.shapes.find_prop(obj.shape_id, key) {
             let _ = obj.slots.set(existing.slot as i64, val)
             if existing.attrs != attrs {
@@ -610,6 +1317,9 @@ impl Realm {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot add property to non-extensible object"))
         }
         let next_shape = self.shapes.transition_add(obj.shape_id, key, attrs)
+        if !self.vec_has_buf(obj.slots) {
+            obj.slots = Vec[ScriptValue].with_capacity(4)
+        }
         obj.slots.push(val)
         obj.shape_id = next_shape
         self.update_object(obj_id, obj)
@@ -619,6 +1329,9 @@ impl Realm {
     pub fn define_accessor(self, obj_id: u32, key: u32, getter: ScriptValue, setter: ScriptValue) -> Result[void, ScriptError] {
         let obj = self.get_object(obj_id) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
+        }
+        if (obj.flags & OBJ_IS_PROTOTYPE) != 0 {
+            self.shapes.bump_epoch()
         }
         if let Some(existing) = self.shapes.find_prop(obj.shape_id, key) {
             if (existing.attrs & PROP_ACCESSOR) != 0 {
@@ -634,15 +1347,24 @@ impl Realm {
             PROP_ACCESSOR | PROP_ENUMERABLE | PROP_CONFIGURABLE)
     }
 
-    fn add_accessor(self, obj_id: u32, obj: HeapObject, key: u32, pair: AccessorPair, attrs: u8) -> Result[void, ScriptError] {
-        try self.define_own_prop(obj_id, key, ScriptValue.from_i64(obj.accessors.len()), attrs)
-        obj.accessors.push(pair)
+    fn add_accessor(self, obj_id: u32, _obj: HeapObject, key: u32, pair: AccessorPair, attrs: u8) -> Result[void, ScriptError] {
+        let mut cur = self.objects.iter_get(obj_id as i64)
+        if !self.vec_has_buf(cur.accessors) {
+            cur.accessors = Vec[AccessorPair].with_capacity(2)
+            self.update_object(obj_id, cur)
+        }
+        let acc_len = cur.accessors.len()
+        try self.define_own_prop(obj_id, key, ScriptValue.from_i64(acc_len), attrs)
+        cur.accessors.push(pair)
         return Ok(void)
     }
 
     pub fn define_property(self, obj_id: u32, key: u32, desc: PropertyDescriptor) -> Result[void, ScriptError] {
         let obj = self.get_object(obj_id) orelse {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid object handle"))
+        }
+        if (obj.flags & OBJ_IS_PROTOTYPE) != 0 {
+            self.shapes.bump_epoch()
         }
         let mut accessor = false
         if let Some(_) = desc.getter { accessor = true }
@@ -675,7 +1397,7 @@ impl Realm {
             if was_accessor { pair = obj.accessors.iter_get(old_value.payload) }
             let getter = desc.getter orelse pair.getter
             let setter = desc.setter orelse pair.setter
-            if locked && (!pair.getter.same_value(getter) || !pair.setter.same_value(setter)) {
+            if locked && (!self.same_value_val(pair.getter, getter) || !self.same_value_val(pair.setter, setter)) {
                 return Err(invalid)
             }
             pair = AccessorPair { getter: getter, setter: setter }
@@ -689,7 +1411,7 @@ impl Realm {
 
         let value = desc.value orelse (if was_accessor { ScriptValue.undefined() } else { old_value })
         if locked && (old_attrs & PROP_WRITABLE) == 0 &&
-            ((attrs & PROP_WRITABLE) != 0 || !value.same_value(old_value)) {
+            ((attrs & PROP_WRITABLE) != 0 || !self.same_value_val(value, old_value)) {
             return Err(invalid)
         }
         return self.define_own_prop(obj_id, key, value, attrs)
@@ -698,12 +1420,20 @@ impl Realm {
     pub fn register_module_owned(self, module: ScriptModule, owns: bool) -> Result[u32, ScriptError] {
         errdefer { if owns { module.destroy() } }
         let idx = self.modules.len() as u32
-        let exports_obj = try self.alloc_object_with_proto(-1, EXOTIC_MODULE_NAMESPACE, idx)
+        let exports_obj = if module.is_module || module.exports.len() > 0 {
+            try self.alloc_object_with_proto(-1, EXOTIC_MODULE_NAMESPACE, idx)
+        } else {
+            0 as u32
+        }
         let remap = Vec[u32].with_capacity(module.atoms.strings.len())
         let mut i = 0
         while i < module.atoms.strings.len() {
-            let s = module.atoms.strings.iter_get(i)
-            remap.push(self.atoms.intern(s))
+            if i < ATOM_PREDEFINED_COUNT {
+                remap.push(i as u32)
+            } else {
+                let s = module.atoms.strings.iter_get(i)
+                remap.push(self.atoms.intern(s))
+            }
             i += 1
         }
         let ic_base = self.ics.len()
@@ -742,6 +1472,32 @@ impl Realm {
         return Ok(idx)
     }
 
+    // Zero-copy mount of an immutable FrozenIsland[ScriptModule]. Retains one share
+    // for the lifetime of the Realm and caches `(root_addr -> mod_idx)` so repeated
+    // evaluations skip deep cloning, atom re-interning, and IC re-allocation.
+    pub fn register_or_get_frozen_module(self, move frozen: FrozenIsland[ScriptModule]) -> Result[i64, ScriptError] {
+        let FrozenIsland { handle: raw_handle } = move frozen
+        let root_ptr = unsafe { kovar_island_get_root(raw_handle) }
+        unsafe { ptr_store[*mut void](self.bit_scratch, 0, root_ptr) }
+        let root_key = unsafe { ptr_load[i64](self.bit_scratch, 0) }
+        if let Some(existing_idx) = self.frozen_mod_cache.get(root_key) {
+            unsafe { kovar_island_release_frozen(raw_handle) }
+            // Encode cache hit in bit 32: `(1 << 32) | existing_idx`
+            return Ok(((1 as i64) << 32) | (existing_idx as i64))
+        }
+        let module_view = unsafe { *(root_ptr as *mut ScriptModule) }
+        let midx = match self.register_module_owned(module_view, false) {
+            Ok(idx) => idx,
+            Err(err) => {
+                unsafe { kovar_island_release_frozen(raw_handle) }
+                return Err(err)
+            },
+        }
+        self.retained_islands.push(raw_handle)
+        let _ = self.frozen_mod_cache.insert(root_key, midx)
+        return Ok(midx as i64)
+    }
+
     pub fn remap_atom(self, mod_idx: u32, local_key: u32) -> u32 {
         if is_symbol_prop_key(local_key) {
             return local_key
@@ -769,6 +1525,330 @@ impl Realm {
         }
         let h = Handle[ExternalResourceTag] { idx: val.payload as u32, generation: val.aux }
         return self.externals.remove(h)
+    }
+
+    pub fn register_host_class_proto(self, class_id: u32, proto_obj: u32) -> void {
+        self.mark_prototype_obj(proto_obj as i64)
+        let _ = self.host_class_protos.insert(class_id as i64, proto_obj)
+    }
+
+    pub fn get_host_class_proto(self, class_id: u32) -> i64 {
+        if let Some(pid) = self.host_class_protos.get(class_id as i64) {
+            return pid as i64
+        }
+        return self.counter(CNT_PROTO_OBJECT)
+    }
+
+    pub fn alloc_host_object(self, proto_obj: i64, class_id: u32, raw_ptr: i64, drop_fn: Option[HostDropFn]) -> Result[u32, ScriptError] {
+        let h: Handle[ExternalResourceTag] = self.externals.insert(raw_ptr)
+        let hidx = self.host_objects.len() as u32
+        let oid = match self.alloc_object_with_proto(proto_obj, EXOTIC_HOST_OBJECT, hidx) {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = self.externals.remove(h)
+                if let Some(df) = drop_fn {
+                    df(raw_ptr)
+                }
+                return Err(err)
+            },
+        }
+        self.host_objects.push(HostObjectCell {
+            class_id: class_id,
+            ext_idx: h.idx,
+            ext_gen: h.generation,
+            inflight_pins: 0,
+            closed: false,
+            pending_close: false,
+            drop_fn: drop_fn,
+        })
+        return Ok(oid)
+    }
+
+    pub fn resolve_host_object_ptr(self, val: ScriptValue, expected_class_id: u32, require_mut: bool) -> Result[i64, ScriptError] {
+        if !val.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected native host object receiver"))
+        }
+        let obj = self.get_object(val.obj_id()) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid host object handle"))
+        }
+        if obj.exotic_kind != EXOTIC_HOST_OBJECT {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "incompatible native host object receiver"))
+        }
+        let cell = self.host_objects.iter_get(obj.exotic_idx as i64)
+        if cell.class_id != expected_class_id {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "incompatible native host object brand"))
+        }
+        if cell.closed || cell.pending_close {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "native host object has been disposed"))
+        }
+        if require_mut && cell.inflight_pins > 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "native host object is borrowed by an in-flight async operation"))
+        }
+        let h = Handle[ExternalResourceTag] { idx: cell.ext_idx, generation: cell.ext_gen }
+        let raw_ptr = self.externals.get(h) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "stale native host object handle"))
+        }
+        return Ok(raw_ptr)
+    }
+
+    pub fn is_host_object_closed(self, val: ScriptValue, expected_class_id: u32) -> Result[bool, ScriptError] {
+        if !val.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected native host object receiver"))
+        }
+        let obj = self.get_object(val.obj_id()) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid host object handle"))
+        }
+        if obj.exotic_kind != EXOTIC_HOST_OBJECT {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "incompatible native host object receiver"))
+        }
+        let cell = self.host_objects.iter_get(obj.exotic_idx as i64)
+        if cell.class_id != expected_class_id {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "incompatible native host object brand"))
+        }
+        return Ok(cell.closed || cell.pending_close)
+    }
+
+    pub fn pin_host_object(self, val: ScriptValue, expected_class_id: u32) -> Result[i64, ScriptError] {
+        let raw_ptr = try self.resolve_host_object_ptr(val, expected_class_id, false)
+        let obj = self.objects.iter_get(val.obj_id() as i64)
+        let mut cell = self.host_objects.iter_get(obj.exotic_idx as i64)
+        cell.inflight_pins += 1
+        let _ = self.host_objects.set(obj.exotic_idx as i64, cell)
+        return Ok(raw_ptr)
+    }
+
+    pub fn unpin_host_object(self, obj_id: u32) -> void {
+        if let Some(obj) = self.objects.get(obj_id as i64) {
+            if obj.exotic_kind == EXOTIC_HOST_OBJECT {
+                let cidx = obj.exotic_idx as i64
+                let mut cell = self.host_objects.iter_get(cidx)
+                if cell.inflight_pins > 0 {
+                    cell.inflight_pins -= 1
+                }
+                let should_finalize = cell.inflight_pins == 0 && cell.pending_close && !cell.closed
+                let _ = self.host_objects.set(cidx, cell)
+                if should_finalize {
+                    self.finalize_host_object_cell(obj.exotic_idx)
+                }
+            }
+        }
+    }
+
+    pub fn finalize_host_object_cell(self, cell_idx: u32) -> void {
+        let idx = cell_idx as i64
+        if idx < 0 || idx >= self.host_objects.len() { return }
+        let mut cell = self.host_objects.iter_get(idx)
+        if cell.closed { return }
+        cell.closed = true
+        cell.pending_close = false
+        let drop_opt = cell.drop_fn
+        cell.drop_fn = None
+        let _ = self.host_objects.set(idx, cell)
+        let h = Handle[ExternalResourceTag] { idx: cell.ext_idx, generation: cell.ext_gen }
+        if let Some(raw_ptr) = self.externals.remove(h) {
+            if let Some(df) = drop_opt {
+                df(raw_ptr)
+            }
+        }
+    }
+
+    pub fn dispose_host_object(self, val: ScriptValue) -> Result[bool, ScriptError] {
+        if !val.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "expected native host object receiver"))
+        }
+        let obj = self.get_object(val.obj_id()) orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "invalid host object handle"))
+        }
+        if obj.exotic_kind != EXOTIC_HOST_OBJECT {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "dispose called on non-host object"))
+        }
+        let cidx = obj.exotic_idx as i64
+        let mut cell = self.host_objects.iter_get(cidx)
+        if cell.closed || cell.pending_close {
+            return Ok(false)
+        }
+        if cell.inflight_pins > 0 {
+            cell.pending_close = true
+            let _ = self.host_objects.set(cidx, cell)
+            return Ok(true)
+        }
+        self.finalize_host_object_cell(obj.exotic_idx)
+        return Ok(true)
+    }
+
+    pub fn alloc_borrowed_buffer(self, ptr: i64, byte_len: i64, immutable: bool) -> Result[u32, ScriptError] {
+        let bidx = self.buffers.len() as u32
+        let oid = try self.alloc_object_with_proto(self.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)
+        let blen = if byte_len > 0 { byte_len } else { 0 }
+        self.buffers.push(ArrayBufferCell {
+            bytes: Vec[u8].new(),
+            max_byte_len: blen,
+            ext_ptr: ptr as usize,
+            ext_byte_len: blen,
+            resizable: false,
+            detached: false,
+            is_external: true,
+            ext_readonly: immutable,
+        })
+        return Ok(oid)
+    }
+
+    pub fn detach_array_buffer(self, buf_obj_id: u32) -> void {
+        if let Some(obj) = self.objects.get(buf_obj_id as i64) {
+            if obj.alive != 0 && obj.exotic_kind == EXOTIC_ARRAY_BUFFER {
+                let mut ab = self.buffers.iter_get(obj.exotic_idx as i64)
+                ab.bytes.clear()
+                ab.ext_ptr = 0
+                ab.ext_byte_len = 0
+                ab.is_external = false
+                ab.detached = true
+                let _ = self.buffers.set(obj.exotic_idx as i64, ab)
+            }
+        }
+    }
+
+    pub fn configure_async_pool(self, workers: i64, capacity: i64) -> void {
+        self.set_counter(CNT_ASYNC_WORKERS, if workers > 0 { workers } else { 2 })
+        self.set_counter(CNT_ASYNC_CAPACITY, if capacity > 0 { capacity } else { 128 })
+    }
+
+    fn ensure_async_runtime_state(self) -> i64 {
+        let cur = self.async_state_ptr.iter_get(0)
+        if cur != 0 { return cur }
+        let workers = self.counter(CNT_ASYNC_WORKERS)
+        let cap = self.counter(CNT_ASYNC_CAPACITY)
+        let mgr = TaskMgr.isolated(workers, cap)
+        let scope = TaskScope.create(mgr, 0)
+        let chan = Channel.create(cap)
+        let ptr = __alloc_state(sizeof[HostAsyncRuntimeState]())
+        unsafe {
+            ptr_store[HostAsyncRuntimeState](ptr, 0, HostAsyncRuntimeState {
+                workers: workers,
+                capacity: cap,
+                next_op_id: 1,
+                inflight: 0,
+                mgr: mgr,
+                scope: scope,
+                done_chan: chan,
+            })
+        }
+        let _ = self.async_state_ptr.set(0, ptr)
+        return ptr
+    }
+
+    pub fn has_inflight_async(self) -> bool {
+        let ptr = self.async_state_ptr.iter_get(0)
+        if ptr == 0 { return false }
+        let st = unsafe { ptr_load[HostAsyncRuntimeState](ptr, 0) }
+        return st.inflight > 0
+    }
+
+    pub fn submit_async_work(
+        self,
+        promise_obj: u32,
+        pinned_host_obj: i64,
+        raw_host_ptr: i64,
+        commit_fn: Option[HostCommitFn],
+        work: fn() -> HostAsyncPacket
+    ) -> Result[void, ScriptError] {
+        let ptr = self.ensure_async_runtime_state()
+        let mut st = unsafe { ptr_load[HostAsyncRuntimeState](ptr, 0) }
+        let assigned_op = st.next_op_id
+        st.next_op_id = assigned_op + 1
+        st.inflight += 1
+        unsafe { ptr_store[HostAsyncRuntimeState](ptr, 0, st) }
+        let _ = self.async_waiters.insert(assigned_op, HostAsyncWaiter {
+            promise_obj: promise_obj,
+            pinned_host_obj: pinned_host_obj,
+            raw_host_ptr: raw_host_ptr,
+            commit_fn: commit_fn,
+        })
+        let chan_tok = st.done_chan.task_arg()
+        let spawn_res = st.scope.spawn(move || {
+            let mut pkt = work()
+            pkt.op_id = assigned_op
+            let pkt_addr = __alloc_state(sizeof[HostAsyncPacket]())
+            unsafe { ptr_store[HostAsyncPacket](pkt_addr, 0, pkt) }
+            if let Some(tx) = Channel.from_task_arg(chan_tok) {
+                match tx.send(pkt_addr) {
+                    Ok(_) => {},
+                    Err(_) => { free_async_packet(pkt_addr) },
+                }
+            } else {
+                free_async_packet(pkt_addr)
+            }
+        })
+        match spawn_res {
+            Ok(_) => { return Ok(void) },
+            Err(_) => {
+                let mut rollback = unsafe { ptr_load[HostAsyncRuntimeState](ptr, 0) }
+                rollback.inflight -= 1
+                unsafe { ptr_store[HostAsyncRuntimeState](ptr, 0, rollback) }
+                let _ = self.async_waiters.remove(assigned_op)
+                if pinned_host_obj >= 0 {
+                    self.unpin_host_object(pinned_host_obj as u32)
+                }
+                return Err(ScriptError.runtime(ScriptErrKind.HostError, "HostError", "async host task pool overloaded"))
+            },
+        }
+    }
+
+    pub fn try_pop_async_packet(self) -> Option[i64] {
+        let ptr = self.async_state_ptr.iter_get(0)
+        if ptr == 0 { return None }
+        let mut st = unsafe { ptr_load[HostAsyncRuntimeState](ptr, 0) }
+        if st.inflight <= 0 { return None }
+        if let Some(pkt_addr) = st.done_chan.try_recv() {
+            st.inflight -= 1
+            unsafe { ptr_store[HostAsyncRuntimeState](ptr, 0, st) }
+            return Some(pkt_addr)
+        }
+        return None
+    }
+
+    pub fn wait_next_async_packet(self) -> Result[i64, ScriptError] {
+        let ptr = self.async_state_ptr.iter_get(0)
+        if ptr == 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.HostError, "HostError", "async runtime is not active"))
+        }
+        let st = unsafe { ptr_load[HostAsyncRuntimeState](ptr, 0) }
+        let pkt_addr = match st.done_chan.recv() {
+            Ok(addr) => addr,
+            Err(err) => {
+                let msg = match err {
+                    SyncErr.Canceled => "async host operation was canceled",
+                    SyncErr.TimedOut => "async host operation timed out",
+                    _ => "async host completion channel closed unexpectedly",
+                }
+                return Err(ScriptError.runtime(ScriptErrKind.HostError, "HostError", msg))
+            },
+        }
+        let mut after = unsafe { ptr_load[HostAsyncRuntimeState](ptr, 0) }
+        if after.inflight > 0 {
+            after.inflight -= 1
+            unsafe { ptr_store[HostAsyncRuntimeState](ptr, 0, after) }
+        }
+        return Ok(pkt_addr)
+    }
+
+    pub fn destroy_async_driver(self) -> void {
+        let ptr = self.async_state_ptr.iter_get(0)
+        if ptr == 0 { return }
+        let _ = self.async_state_ptr.set(0, 0)
+        let st = unsafe { ptr_load[HostAsyncRuntimeState](ptr, 0) }
+        let chan = st.done_chan
+        let scope = st.scope
+        let mgr = st.mgr
+        chan.close()
+        scope.cancel()
+        let _ = scope.join()
+        while let Some(pkt_addr) = chan.try_recv() {
+            free_async_packet(pkt_addr)
+        }
+        chan.destroy()
+        scope.destroy()
+        mgr.destroy()
+        __free_state(ptr)
     }
 
     pub fn enqueue_microtask(self, job: MicrotaskJob) -> void {
@@ -804,6 +1884,11 @@ impl Realm {
                     self.update_object(oid, obj)
                     worklist.push(oid)
                 }
+            }
+        } else if val.tag == TAG_STRING && val.flags != 0 {
+            let sid = val.aux as i64
+            if sid >= 0 && sid < self.ephemeral_marks.len() {
+                let _ = self.ephemeral_marks.set(sid, 1)
             }
         }
     }
@@ -842,8 +1927,10 @@ impl Realm {
             self.push_mark_val(work, ScriptValue.from_object(frame.susp_obj as u32))
         }
         // Open upvalues point into these live register ranges.
+        // When `frame.count < 0`, scan all active registers from `frame.base` to `frame.regs.len()`.
+        let limit = if frame.count < 0 { frame.regs.len() - frame.base } else { frame.count }
         let mut i = 0
-        while i < frame.count {
+        while i < limit {
             self.push_mark_val(work, frame.regs.iter_get(frame.base + i))
             i += 1
         }
@@ -925,6 +2012,28 @@ impl Realm {
             self.push_mark_val(work, extra_roots.iter_get(i))
             i += 1
         }
+        if !self.host_class_protos.is_empty() {
+            let cprotos = self.host_class_protos.values()
+            i = 0
+            while i < cprotos.len() {
+                self.push_mark_val(work, ScriptValue.from_object(cprotos.iter_get(i)))
+                i += 1
+            }
+            cprotos.destroy()
+        }
+        if !self.async_waiters.is_empty() {
+            let wlist = self.async_waiters.values()
+            i = 0
+            while i < wlist.len() {
+                let w = wlist.iter_get(i)
+                self.push_mark_val(work, ScriptValue.from_object(w.promise_obj))
+                if w.pinned_host_obj >= 0 {
+                    self.push_mark_val(work, ScriptValue.from_object(w.pinned_host_obj as u32))
+                }
+                i += 1
+            }
+            wlist.destroy()
+        }
 
         // 2. Drain transitive mark stack + Ephemeron WeakMap fixpoint.
         let mut fixpoint = false
@@ -972,6 +2081,7 @@ impl Realm {
                                 alive: false,
                                 key: ScriptValue.undefined(),
                                 val: ScriptValue.undefined(),
+                                hash_next: pair.hash_next,
                             })
                             mc.live_len -= 1
                         }
@@ -993,15 +2103,64 @@ impl Realm {
                     obj.gc_mark = 0
                     let _ = self.objects.set(i, obj)
                 } else {
-                    obj.slots.clear()
-                    obj.accessors.clear()
-                    obj.elements.clear()
-                    obj.private_keys.clear()
-                    obj.private_vals.clear()
+                    if obj.exotic_kind == EXOTIC_HOST_OBJECT {
+                        self.finalize_host_object_cell(obj.exotic_idx)
+                    } else if obj.exotic_kind == EXOTIC_CLOSURE {
+                        let cidx = obj.exotic_idx as i64
+                        let mut cl = self.closures.iter_get(cidx)
+                        if cl.alive {
+                            cl.alive = false
+                            if self.vec_has_buf(cl.upvals) { cl.upvals.clear() }
+                            if self.vec_has_buf(cl.bound_args) { cl.bound_args.clear() }
+                            let _ = self.closures.set(cidx, cl)
+                            self.free_closures.push(obj.exotic_idx)
+                        }
+                    } else if obj.exotic_kind == EXOTIC_PROMISE {
+                        let pidx = obj.exotic_idx as i64
+                        let mut pr = self.promises.iter_get(pidx)
+                        pr.has_first_rx = false
+                        pr.result = ScriptValue.undefined()
+                        if self.vec_has_buf(pr.reactions) { pr.reactions.clear() }
+                        let _ = self.promises.set(pidx, pr)
+                        self.free_promises.push(obj.exotic_idx)
+                    } else if obj.exotic_kind == EXOTIC_SUSPENDED {
+                        let sidx = obj.exotic_idx as i64
+                        let mut sp = self.suspended.iter_get(sidx)
+                        sp.status = SUSP_DONE
+                        sp.this_val = ScriptValue.undefined()
+                        sp.dispose_work = None
+                        sp.async_promise_obj = -1
+                        if self.vec_has_buf(sp.regs) { sp.regs.clear() }
+                        if self.vec_has_buf(sp.upvals) { sp.upvals.clear() }
+                        if self.vec_has_buf(sp.try_stack) { sp.try_stack.clear() }
+                        if self.vec_has_buf(sp.dispose_stack) { sp.dispose_stack.clear() }
+                        let _ = self.suspended.set(sidx, sp)
+                        self.free_suspended.push(obj.exotic_idx)
+                    }
+                    if self.vec_has_buf(obj.slots) { obj.slots.clear() }
+                    if self.vec_has_buf(obj.accessors) { obj.accessors.clear() }
+                    if self.vec_has_buf(obj.elements) { obj.elements.clear() }
+                    if self.vec_has_buf(obj.private_keys) { obj.private_keys.clear() }
+                    if self.vec_has_buf(obj.private_vals) { obj.private_vals.clear() }
                     obj.alive = 0
                     let _ = self.objects.set(i, obj)
                     self.free_objects.push(i as u32)
                     reclaimed += 1
+                }
+            }
+            i += 1
+        }
+        // Sweep unmarked ephemeral strings back into `free_ephemeral_strs`.
+        i = 0
+        while i < self.ephemeral_strs.len() {
+            let asc_state = self.ephemeral_ascii.iter_get(i)
+            if asc_state != 3 {
+                if self.ephemeral_marks.iter_get(i) != 0 {
+                    let _ = self.ephemeral_marks.set(i, 0)
+                } else {
+                    let _ = self.ephemeral_strs.set(i, "")
+                    let _ = self.ephemeral_ascii.set(i, 3)
+                    self.free_ephemeral_strs.push(i as u32)
                 }
             }
             i += 1
@@ -1077,6 +2236,17 @@ impl Realm {
         } else if obj.exotic_kind == EXOTIC_PROMISE {
             let pr = self.promises.iter_get(eidx)
             self.push_mark_val(work, pr.result)
+            if pr.has_first_rx {
+                let rx0 = pr.first_rx
+                self.push_mark_val(work, rx0.on_fulfilled)
+                self.push_mark_val(work, rx0.on_rejected)
+                if rx0.child_promise >= 0 {
+                    self.push_mark_val(work, ScriptValue.from_object(rx0.child_promise as u32))
+                }
+                if rx0.resume_susp_obj >= 0 {
+                    self.push_mark_val(work, ScriptValue.from_object(rx0.resume_susp_obj as u32))
+                }
+            }
             let mut ri = 0
             while ri < pr.reactions.len() {
                 let rx = pr.reactions.iter_get(ri)
@@ -1113,6 +2283,31 @@ impl Realm {
                     DisposeAfter.Complete(completion) => { self.trace_completion(work, completion) },
                     DisposeAfter.CloseIterator(completion) => { self.trace_completion(work, completion) },
                     _ => {},
+                }
+            }
+            if sp.auto_stack_idx >= 0 {
+                let astk = self.auto_stacks.iter_get(sp.auto_stack_idx as i64)
+                let mut ci = 0
+                while ci < astk.saved_callers.len() {
+                    let caller = astk.saved_callers.iter_get(ci)
+                    self.push_mark_val(work, caller.this_val)
+                    if caller.closure_idx >= 0 {
+                        let ccl = self.closures.iter_get(caller.closure_idx)
+                        let mut cui = 0
+                        while cui < ccl.upvals.len() {
+                            let cuv = self.upvalues.iter_get(ccl.upvals.iter_get(cui) as i64)
+                            if !cuv.is_open { self.push_mark_val(work, cuv.closed) }
+                            cui += 1
+                        }
+                    }
+                    ci += 1
+                }
+                let mut uvi = 0
+                while uvi < astk.saved_open_upvals.len() {
+                    let sou = astk.saved_open_upvals.iter_get(uvi)
+                    let uv_cell = self.upvalues.iter_get(sou.uid as i64)
+                    if !uv_cell.is_open { self.push_mark_val(work, uv_cell.closed) }
+                    uvi += 1
                 }
             }
             self.trace_try_stack(work, sp.try_stack)
@@ -1158,16 +2353,29 @@ impl Realm {
     }
 
     pub fn destroy(self) -> void {
+        self.destroy_async_driver()
+        let mut h_idx = 0
+        while h_idx < self.host_objects.len() {
+            self.finalize_host_object_cell(h_idx as u32)
+            h_idx += 1
+        }
         let atoms = self.atoms
         let shapes = self.shapes
         let counters = self.counters
         let objects = self.objects
         let free_objects = self.free_objects
         let closures = self.closures
+        let free_closures = self.free_closures
         let native_fns = self.native_fns
         let upvalues = self.upvalues
         let promises = self.promises
+        let free_promises = self.free_promises
         let suspended = self.suspended
+        let free_suspended = self.free_suspended
+        let ephemeral_strs = self.ephemeral_strs
+        let ephemeral_ascii = self.ephemeral_ascii
+        let ephemeral_marks = self.ephemeral_marks
+        let free_ephemeral_strs = self.free_ephemeral_strs
         let maps = self.maps
         let buffers = self.buffers
         let views = self.views
@@ -1184,9 +2392,24 @@ impl Realm {
         let ics = self.ics
         let microtasks = self.microtasks
         let host_fns = self.host_fns
+        let host_objects = self.host_objects
+        let host_class_protos = self.host_class_protos
+        let auto_stacks = self.auto_stacks
+        let async_waiters = self.async_waiters
+        let async_state_ptr = self.async_state_ptr
         let externals = self.externals
         let pinned_roots = self.pinned_roots
         let active_frames = self.active_frames
+        let retained_islands = self.retained_islands
+        let frozen_mod_cache = self.frozen_mod_cache
+        let eval_cache = self.eval_cache
+        let jit = self.jit
+        let rx_codes = self.rx_codes
+        let rx_meta = self.rx_meta
+        let rx_cache = self.rx_cache
+        let rx_scratch = self.rx_scratch
+        let rx_dfa = self.rx_dfa
+        let bit_scratch = self.bit_scratch
 
         atoms.destroy()
         shapes.destroy()
@@ -1218,6 +2441,7 @@ impl Realm {
             i += 1
         }
         closures.destroy()
+        free_closures.destroy()
         native_fns.destroy()
         upvalues.destroy()
         i = 0
@@ -1227,6 +2451,7 @@ impl Realm {
             i += 1
         }
         promises.destroy()
+        free_promises.destroy()
         i = 0
         while i < suspended.len() {
             let sp = suspended.iter_get(i)
@@ -1241,10 +2466,18 @@ impl Realm {
             i += 1
         }
         suspended.destroy()
+        free_suspended.destroy()
+        ephemeral_strs.destroy()
+        ephemeral_ascii.destroy()
+        ephemeral_marks.destroy()
+        free_ephemeral_strs.destroy()
         i = 0
         while i < maps.len() {
-            let entries = maps.iter_get(i).entries
+            let cell = maps.iter_get(i)
+            let entries = cell.entries
+            let buckets = cell.buckets
             entries.destroy()
+            buckets.destroy()
             i += 1
         }
         maps.destroy()
@@ -1297,8 +2530,58 @@ impl Realm {
         ics.destroy()
         microtasks.destroy()
         host_fns.destroy()
+        host_objects.destroy()
+        host_class_protos.destroy()
+        i = 0
+        while i < auto_stacks.len() {
+            let astk = auto_stacks.iter_get(i)
+            let callers = astk.saved_callers
+            let open_uvs = astk.saved_open_upvals
+            callers.destroy()
+            open_uvs.destroy()
+            i += 1
+        }
+        auto_stacks.destroy()
+        async_waiters.destroy()
+        async_state_ptr.destroy()
         externals.destroy()
         pinned_roots.destroy()
         active_frames.destroy()
+        i = 0
+        while i < retained_islands.len() {
+            let raw_h = retained_islands.iter_get(i)
+            unsafe { kovar_island_release_frozen(raw_h) }
+            i += 1
+        }
+        retained_islands.destroy()
+        frozen_mod_cache.destroy()
+        eval_cache.destroy()
+        jit.destroy()
+        i = 0
+        while i < rx_codes.len() {
+            let rc = rx_codes.iter_get(i)
+            rc.destroy()
+            i += 1
+        }
+        rx_codes.destroy()
+        rx_meta.destroy()
+        rx_cache.destroy()
+        i = 0
+        while i < rx_scratch.len() {
+            let rs = rx_scratch.iter_get(i)
+            rs.destroy()
+            i += 1
+        }
+        rx_scratch.destroy()
+        i = 0
+        while i < rx_dfa.len() {
+            let rd = rx_dfa.iter_get(i)
+            rd.destroy()
+            i += 1
+        }
+        rx_dfa.destroy()
+        if bit_scratch != 0 {
+            __free_state(bit_scratch)
+        }
     }
 }

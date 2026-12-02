@@ -1,0 +1,786 @@
+//! RFC-0010 / KOV-52 end-to-end acceptance suite:
+//! Write-once native function/class/module binding across TypeScript (Promise mode)
+//! and a colorless Rule/Lua-style language (Auto-Await multi-frame suspension mode),
+//! including zero-copy ScopedBytes auto-detach, Shape IC hits, GC/using disposal,
+//! parallel worker-fiber execution, and zero memory/handle leaks.
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.internal.rt.{kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte}
+import std.mem.{__alloc_state, __free_state}
+import std.sync.{Mutex}
+import std.text.{contains}
+import x.script.{
+    ASYNC_MODE_AUTO_AWAIT, ATOM_MESSAGE, ATOM_NAME,
+    BIN_ADD, BIN_DIV, BIN_EQ_LOOSE, BIN_EQ_STRICT, BIN_GE, BIN_GT, BIN_LE, BIN_LT,
+    BIN_MOD, BIN_MUL, BIN_NE_LOOSE, BIN_NE_STRICT, BIN_SUB,
+    CNT_IC_HITS, EXOTIC_ARRAY, FromScript, HostBytes, HostBytesView, HostClass,
+    HostInstance, HostMut, HostObjBuilder, HostObjReader, HostRef, HostRegistry,
+    IntoScript, IterStepResult, LangSemantics, NativeFnCell, PolyglotRuntime,
+    PROP_DEFAULT, Realm, RegisterVm, SandboxLimits, ScriptErrKind, ScriptError,
+    RawStrSlice, ScriptValue, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, call_with_scoped_vec,
+    emit_struct_dts, format_f64_js, raw_copy_str,
+}
+import x.script.ts.{TsRuntime, compile_ts_module}
+
+extern "c" fn kovar_rt_audit_live_bytes() -> i64
+extern "c" fn kovar_rt_audit_live_handles() -> i64
+extern "c" fn usleep(usec: u32) -> i32
+
+struct LeakAudit {
+    bytes: i64,
+    handles: i64,
+}
+
+impl LeakAudit {
+    fn snapshot() -> LeakAudit {
+        return LeakAudit {
+            bytes: unsafe { kovar_rt_audit_live_bytes() },
+            handles: unsafe { kovar_rt_audit_live_handles() },
+        }
+    }
+
+    fn verify_zero_delta(self) -> void {
+        let now = LeakAudit.snapshot()
+        assert_msg(now.bytes - self.bytes == 0, "expected live_bytes_delta == 0")
+        assert_msg(now.handles - self.handles == 0, "expected live_handles_delta == 0")
+    }
+}
+
+// ============================================================================
+// 1. Shared Native Host Domain Types & Telemetry Tracker
+// ============================================================================
+
+struct ParallelTracker {
+    active: i64,
+    max_active: i64,
+    completed: i64,
+    closed_accounts: i64,
+}
+
+fn alloc_tracker() -> Mutex[ParallelTracker] {
+    return Mutex[ParallelTracker].create(ParallelTracker {
+        active: 0,
+        max_active: 0,
+        completed: 0,
+        closed_accounts: 0,
+    })
+}
+
+fn record_worker_enter(tracker: Mutex[ParallelTracker]) -> void {
+    let _ = tracker.update(|st: ParallelTracker| -> ParallelTracker {
+        let cur = st.active + 1
+        let next_max = if cur > st.max_active { cur } else { st.max_active }
+        return ParallelTracker {
+            active: cur,
+            max_active: next_max,
+            completed: st.completed,
+            closed_accounts: st.closed_accounts,
+        }
+    })
+}
+
+fn record_worker_exit(tracker: Mutex[ParallelTracker]) -> void {
+    let _ = tracker.update(|st: ParallelTracker| -> ParallelTracker {
+        return ParallelTracker {
+            active: st.active - 1,
+            max_active: st.max_active,
+            completed: st.completed + 1,
+            closed_accounts: st.closed_accounts,
+        }
+    })
+}
+
+fn record_account_closed(tracker: Mutex[ParallelTracker]) -> void {
+    let _ = tracker.update(|st: ParallelTracker| -> ParallelTracker {
+        return ParallelTracker {
+            active: st.active,
+            max_active: st.max_active,
+            completed: st.completed,
+            closed_accounts: st.closed_accounts + 1,
+        }
+    })
+}
+
+fn read_closed_count(tracker: Mutex[ParallelTracker]) -> i64 {
+    return tracker.get().closed_accounts
+}
+
+fn read_max_parallel(tracker: Mutex[ParallelTracker]) -> i64 {
+    return tracker.get().max_active
+}
+
+pub struct QuoteSummary {
+    pub symbol: String,
+    pub spread_bps: i64,
+    pub note: Option[String],
+}
+
+impl FromScript for QuoteSummary {
+    pub fn from_script(vm: RegisterVm, val: ScriptValue) -> Result[QuoteSummary, ScriptError] {
+        let r = try HostObjReader.open(vm, val)
+        let sym = try r.field[String]("symbol")
+        let spread = try r.field[i64]("spread_bps")
+        let note = try r.field[Option[String]]("note")
+        return Ok(QuoteSummary { symbol: sym, spread_bps: spread, note: note })
+    }
+    pub fn ts_input_type() -> String { return "QuoteSummary" }
+}
+
+impl IntoScript for QuoteSummary {
+    pub fn into_script(vm: RegisterVm, val: QuoteSummary) -> Result[ScriptValue, ScriptError] {
+        let b = try HostObjBuilder.create(vm)
+        try b.set_field[String]("symbol", val.symbol)
+        try b.set_field[i64]("spread_bps", val.spread_bps)
+        try b.set_field[Option[String]]("note", val.note)
+        return Ok(b.finish())
+    }
+    pub fn ts_return_type() -> String { return "QuoteSummary" }
+}
+
+const QUOTE_SUMMARY_DTS: String = comptime emit_struct_dts[QuoteSummary]()
+
+// Native Kovar business object bound once across all scripting languages.
+// Owns a C-heap tag buffer (`tag_ptr`, `tag_len`) to prove deterministic native resource cleanup!
+pub struct LedgerAccount {
+    pub balance: i64,
+    pub credit_limit: i64,
+    pub tx_count: i64,
+    pub tag_ptr: i64,
+    pub tag_len: i64,
+    pub tracker: Mutex[ParallelTracker],
+}
+
+fn raw_ascii_to_string(ptr: i64, len: i64) -> String {
+    if ptr == 0 || len <= 0 { return "" }
+    let buf = unsafe { kovar_buf_new() }
+    defer { unsafe { kovar_buf_free(buf) } }
+    let mut i = 0
+    while i < len {
+        let b = unsafe { ptr_load[u8](ptr, i) } as i64
+        unsafe { kovar_buf_push_byte(buf, b) }
+        i += 1
+    }
+    return unsafe { kovar_buf_as_str(buf) } ++ ""
+}
+
+impl LedgerAccount {
+    pub fn create(owner: String, initial_balance: i64, tracker: Mutex[ParallelTracker]) -> LedgerAccount {
+        let raw: RawStrSlice = raw_copy_str(owner)
+        let ptr = raw.ptr
+        let len = raw.len
+        return LedgerAccount {
+            balance: initial_balance,
+            credit_limit: 500,
+            tx_count: 0,
+            tag_ptr: ptr,
+            tag_len: len,
+            tracker: tracker,
+        }
+    }
+}
+
+impl HostClass for LedgerAccount {
+    pub fn class_id() -> u32 { return 7001 }
+    pub fn class_name() -> String { return "LedgerAccount" }
+    pub fn close_value(val: LedgerAccount) -> void {
+        if val.tag_ptr != 0 {
+            __free_state(val.tag_ptr)
+        }
+        record_account_closed(val.tracker)
+    }
+}
+
+struct SettleSnapshot {
+    base_balance: i64,
+    credit_limit: i64,
+    delta: i64,
+    tracker: Mutex[ParallelTracker],
+}
+
+// ============================================================================
+// 2. Single Write-Once HostRegistry Builder
+// ============================================================================
+
+fn build_shared_registry(tracker: Mutex[ParallelTracker]) -> HostRegistry {
+    let reg = HostRegistry.create()
+    reg.register_dts_block(QUOTE_SUMMARY_DTS)
+
+    // 1. Standalone sync functions (scalars, safe-int checks, Option/Vec, structs, native object refs)
+    reg.bind_fn2[i64, i64, i64]("fxCalcFee", |amount: i64, bps: i64| -> Result[i64, ScriptError] {
+        if bps < 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "negative fee bps"))
+        }
+        return Ok((amount * bps) / 10000)
+    })
+
+    reg.bind_fn2[Vec[i64], Option[String], String]("summarizeSeries", |nums: Vec[i64], label: Option[String]| -> Result[String, ScriptError] {
+        defer nums.destroy()
+        let mut total: i64 = 0
+        let mut i = 0
+        while i < nums.len() {
+            total += nums.iter_get(i)
+            i += 1
+        }
+        let prefix = label orelse "sum"
+        return Ok(prefix ++ "=" ++ fmt_i64(total) ++ "#" ++ fmt_i64(nums.len()))
+    })
+
+    // Zero-copy Script -> Host Uint8Array reader
+    reg.bind_vm_fn1[HostBytesView, i64]("checksumZeroCopy", |vm: RegisterVm, view: HostBytesView| -> Result[i64, ScriptError] {
+        let mut acc: i64 = 0
+        let mut i = 0
+        while i < view.len() {
+            let b = try view.read_u8(vm.realm, i)
+            acc = acc * 31 + (b as i64)
+            i += 1
+        }
+        return Ok(acc)
+    })
+
+    // Zero-copy Host -> Script scoped Uint8Array view with automatic detach on return
+    reg.bind_vm_fn1[ScriptValue, ScriptValue]("inspectHostPacket", |vm: RegisterVm, cb: ScriptValue| -> Result[ScriptValue, ScriptError] {
+        let packet = Vec[u8].with_capacity(4)
+        defer packet.destroy()
+        packet.push(10)
+        packet.push(20)
+        packet.push(30)
+        packet.push(40)
+        return call_with_scoped_vec(vm, packet, true, cb, ScriptValue.undefined())
+    })
+
+    // Native object instances passed as strongly-typed parameters & returned from factory functions
+    reg.bind_fn3[HostMut[LedgerAccount], HostMut[LedgerAccount], i64, i64](
+        "transferFunds",
+        |src: HostMut[LedgerAccount], dst: HostMut[LedgerAccount], amount: i64| -> Result[i64, ScriptError] {
+            if src.obj_id == dst.obj_id {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "cannot transfer to same account"))
+            }
+            let mut s = src.get()
+            let mut d = dst.get()
+            if s.balance + s.credit_limit < amount {
+                return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "insufficient balance and credit"))
+            }
+            s.balance -= amount
+            s.tx_count += 1
+            d.balance += amount
+            d.tx_count += 1
+            src.set(s)
+            dst.set(d)
+            return Ok(d.balance)
+        }
+    )
+
+    let tr_factory = tracker
+    reg.bind_fn1[String, HostInstance[LedgerAccount]]("openDefaultAccount", move |owner: String| -> Result[HostInstance[LedgerAccount], ScriptError] {
+        return Ok(HostInstance.of(LedgerAccount.create(owner, 250, tr_factory)))
+    })
+
+    // 2. Standalone concurrent fiber async function
+    let tr_async = tracker
+    reg.bind_async_fn2[String, i64, i64]("remoteRiskScore", move |name: String, delay_ms: i64| -> Result[i64, ScriptError] {
+        if delay_ms < 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "negative delay rejected"))
+        }
+        record_worker_enter(tr_async)
+        if delay_ms > 0 {
+            let _ = unsafe { usleep((delay_ms * 1000) as u32) }
+        }
+        record_worker_exit(tr_async)
+        return Ok((name.len() * 100) + delay_ms)
+    })
+
+    // 3. Native class `LedgerAccount` (exported globally AND via `"kovar:fin"` module)
+    let cls = reg.define_host_class[LedgerAccount](true)
+    let tr_ctor = tracker
+    cls.bind_ctor2[String, i64](move |owner: String, initial: i64| -> Result[LedgerAccount, ScriptError] {
+        return Ok(LedgerAccount.create(owner, initial, tr_ctor))
+    })
+    cls.bind_method0[String]("summary", |acct: LedgerAccount| -> Result[String, ScriptError] {
+        let owner = raw_ascii_to_string(acct.tag_ptr, acct.tag_len)
+        return Ok(owner ++ ":" ++ fmt_i64(acct.balance) ++ "@" ++ fmt_i64(acct.tx_count))
+    })
+    cls.bind_method1[i64, i64]("projectedBalance", |acct: LedgerAccount, delta: i64| -> Result[i64, ScriptError] {
+        return Ok(acct.balance + delta)
+    })
+    cls.bind_mut_method1[i64, i64]("deposit", |acct_mut: HostMut[LedgerAccount], amount: i64| -> Result[i64, ScriptError] {
+        let mut cur = acct_mut.get()
+        cur.balance += amount
+        cur.tx_count += 1
+        let nb = cur.balance
+        acct_mut.set(cur)
+        return Ok(nb)
+    })
+    cls.bind_getter[i64]("balance", |acct: LedgerAccount| -> Result[i64, ScriptError] {
+        return Ok(acct.balance)
+    })
+    cls.bind_getter[String]("owner", |acct: LedgerAccount| -> Result[String, ScriptError] {
+        return Ok(raw_ascii_to_string(acct.tag_ptr, acct.tag_len))
+    })
+    cls.bind_getter[i64]("creditLimit", |acct: LedgerAccount| -> Result[i64, ScriptError] {
+        return Ok(acct.credit_limit)
+    })
+    cls.bind_setter[i64]("creditLimit", |acct_mut: HostMut[LedgerAccount], lim: i64| -> Result[void, ScriptError] {
+        if lim < 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "creditLimit must be non-negative"))
+        }
+        let mut cur = acct_mut.get()
+        cur.credit_limit = lim
+        acct_mut.set(cur)
+        return Ok(void)
+    })
+
+    // 3-phase async method on native object: Extract -> Worker Fiber Execute -> Commit
+    cls.bind_async_method1[i64, SettleSnapshot, i64, i64](
+        "asyncSettle",
+        |acct: LedgerAccount, delta: i64| -> Result[SettleSnapshot, ScriptError] {
+            return Ok(SettleSnapshot {
+                base_balance: acct.balance,
+                credit_limit: acct.credit_limit,
+                delta: delta,
+                tracker: acct.tracker,
+            })
+        },
+        |snap: SettleSnapshot| -> Result[i64, ScriptError] {
+            record_worker_enter(snap.tracker)
+            let _ = unsafe { usleep(8000) }
+            record_worker_exit(snap.tracker)
+            if snap.base_balance + snap.credit_limit + snap.delta < 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "settlement exceeds credit limit"))
+            }
+            // Apply a +5 settlement bonus on the worker fiber
+            return Ok(snap.delta + 5)
+        },
+        |_vm: RegisterVm, acct_mut: HostMut[LedgerAccount], net_delta: i64| -> Result[i64, ScriptError] {
+            let mut cur = acct_mut.get()
+            cur.balance += net_delta
+            cur.tx_count += 1
+            let out = cur.balance
+            acct_mut.set(cur)
+            return Ok(out)
+        }
+    )
+
+    // 4. Synthetic polyglot host module `"kovar:fin"`
+    let fin_mod = reg.define_module("kovar:fin")
+    fin_mod.bind_const_str("ENGINE_VERSION", "kovar-fin-1.0")
+    fin_mod.bind_const_i64("MAX_LEVERAGE", 10)
+    fin_mod.export_class(cls)
+    fin_mod.bind_fn1[QuoteSummary, QuoteSummary]("enrichQuote", |q: QuoteSummary| -> Result[QuoteSummary, ScriptError] {
+        let next_note = match q.note {
+            Some(n) => Some(n ++ ":verified"),
+            None => Some("auto-verified"),
+        }
+        return Ok(QuoteSummary {
+            symbol: q.symbol,
+            spread_bps: q.spread_bps + 2,
+            note: next_note,
+        })
+    })
+    let tr_fx = tracker
+    fin_mod.bind_async_fn2[String, i64, HostBytes]("asyncFetchTicket", move |pair: String, code: i64| -> Result[HostBytes, ScriptError] {
+        record_worker_enter(tr_fx)
+        let _ = unsafe { usleep(5000) }
+        record_worker_exit(tr_fx)
+        let out = Vec[u8].with_capacity(3)
+        out.push((pair.len() & 0xff) as u8)
+        out.push((code & 0xff) as u8)
+        out.push(99)
+        return Ok(HostBytes.from_vec(out))
+    })
+
+    return reg
+}
+
+// ============================================================================
+// 3. Language 2: Colorless Rule / Lua-Style LangSemantics (`ASYNC_MODE_AUTO_AWAIT`)
+// ============================================================================
+
+struct ColorlessRuleLang {}
+
+fn colorless_err(msg: String) -> ScriptError {
+    return ScriptError.runtime(ScriptErrKind.TypeError, "RuleLangError", msg)
+}
+
+impl LangSemantics for ColorlessRuleLang {
+    pub fn lang_name(self) -> String { return "colorless-rule-lua" }
+
+    pub fn async_call_mode(self) -> u8 { return ASYNC_MODE_AUTO_AWAIT }
+
+    // Lua / Ruby truthiness: ONLY `null`, `undefined`, and `false` are falsy (`0` and `""` are truthy!)
+    pub fn is_truthy(self, _realm: Realm, val: ScriptValue) -> bool {
+        if val.is_nullish() { return false }
+        if val.is_bool() { return val.payload != 0 }
+        return true
+    }
+
+    pub fn typeof_str(self, _realm: Realm, val: ScriptValue) -> String {
+        if val.is_nullish() { return "nil" }
+        if val.is_bool() { return "boolean" }
+        if val.is_number() { return "number" }
+        if val.is_string() { return "string" }
+        return "table"
+    }
+
+    pub fn to_string_val(self, vm: RegisterVm, val: ScriptValue) -> Result[String, ScriptError] {
+        if val.is_string() { return Ok(vm.realm.resolve_str(val)) }
+        if val.is_int() { return Ok(fmt_i64(val.payload)) }
+        if val.is_float() { return Ok(format_f64_js(val.as_f64())) }
+        if val.is_bool() { return Ok(if val.payload != 0 { "true" } else { "false" }) }
+        if val.is_nullish() { return Ok("nil") }
+        return Ok("[object]")
+    }
+
+    pub fn to_prop_key(self, vm: RegisterVm, val: ScriptValue) -> Result[u32, ScriptError] {
+        let s = try self.to_string_val(vm, val)
+        return Ok(vm.realm.atoms.intern(s))
+    }
+
+    pub fn binary_op(self, vm: RegisterVm, op: u16, lhs: ScriptValue, rhs: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        if op == BIN_ADD && (lhs.is_string() || rhs.is_string()) {
+            let ls = try self.to_string_val(vm, lhs)
+            let rs = try self.to_string_val(vm, rhs)
+            return Ok(vm.realm.alloc_str(ls ++ rs))
+        }
+        if op == BIN_EQ_STRICT || op == BIN_EQ_LOOSE {
+            return Ok(ScriptValue.from_bool(vm.realm.strict_eq_val(lhs, rhs)))
+        }
+        if op == BIN_NE_STRICT || op == BIN_NE_LOOSE {
+            return Ok(ScriptValue.from_bool(!vm.realm.strict_eq_val(lhs, rhs)))
+        }
+        if lhs.is_number() && rhs.is_number() {
+            let a = lhs.as_f64()
+            let b = rhs.as_f64()
+            if op == BIN_ADD { return Ok(ScriptValue.from_f64(a + b)) }
+            if op == BIN_SUB { return Ok(ScriptValue.from_f64(a - b)) }
+            if op == BIN_MUL { return Ok(ScriptValue.from_f64(a * b)) }
+            if op == BIN_DIV { return Ok(ScriptValue.from_f64(a / b)) }
+            if op == BIN_MOD {
+                let q = (a / b) as i64
+                return Ok(ScriptValue.from_f64(a - (q as f64) * b))
+            }
+            if op == BIN_LT { return Ok(ScriptValue.from_bool(a < b)) }
+            if op == BIN_LE { return Ok(ScriptValue.from_bool(a <= b)) }
+            if op == BIN_GT { return Ok(ScriptValue.from_bool(a > b)) }
+            if op == BIN_GE { return Ok(ScriptValue.from_bool(a >= b)) }
+        }
+        return Err(colorless_err("unsupported binary op in colorless rule language"))
+    }
+
+    pub fn unary_op(self, vm: RegisterVm, op: u16, operand: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        if op == UN_NOT {
+            return Ok(ScriptValue.from_bool(!self.is_truthy(vm.realm, operand)))
+        }
+        if op == UN_NEG && operand.is_number() {
+            return Ok(ScriptValue.from_f64(-operand.as_f64()))
+        }
+        if op == UN_POS && operand.is_number() {
+            return Ok(ScriptValue.from_f64(operand.as_f64()))
+        }
+        if op == UN_TYPEOF {
+            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(self.typeof_str(vm.realm, operand))))
+        }
+        return Err(colorless_err("unsupported unary op"))
+    }
+
+    pub fn get_prop_slow(self, _vm: RegisterVm, _recv: ScriptValue, _key: u32) -> Result[ScriptValue, ScriptError] {
+        return Ok(ScriptValue.undefined())
+    }
+
+    pub fn set_prop_slow(self, vm: RegisterVm, recv: ScriptValue, key: u32, val: ScriptValue) -> Result[void, ScriptError] {
+        if !recv.is_object() {
+            return Err(colorless_err("cannot set property on non-object"))
+        }
+        return vm.realm.define_own_prop(recv.obj_id(), key, val, PROP_DEFAULT)
+    }
+
+    pub fn get_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        if recv.is_object() && index.is_int() && index.payload >= 0 {
+            let obj = vm.realm.objects.iter_get(recv.obj_id() as i64)
+            if obj.exotic_kind == EXOTIC_ARRAY {
+                return Ok(obj.elements.get(index.payload) orelse ScriptValue.undefined())
+            }
+        }
+        let k = try self.to_prop_key(vm, index)
+        return vm.get_prop_fast_or_slow(recv, k, -1)
+    }
+
+    pub fn set_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+        if recv.is_object() && index.is_int() && index.payload >= 0 {
+            let mut obj = vm.realm.objects.iter_get(recv.obj_id() as i64)
+            if obj.exotic_kind == EXOTIC_ARRAY {
+                while obj.elements.len() <= index.payload {
+                    obj.elements.push(ScriptValue.undefined())
+                }
+                let _ = obj.elements.set(index.payload, val)
+                vm.realm.update_object(recv.obj_id(), obj)
+                return Ok(void)
+            }
+        }
+        let k = try self.to_prop_key(vm, index)
+        return vm.set_prop_fast_or_slow(recv, k, val, -1)
+    }
+
+    pub fn delete_prop(self, _vm: RegisterVm, _recv: ScriptValue, _key: u32) -> Result[bool, ScriptError] {
+        return Ok(false)
+    }
+
+    pub fn delete_elem(self, _vm: RegisterVm, _recv: ScriptValue, _index: ScriptValue) -> Result[bool, ScriptError] {
+        return Ok(false)
+    }
+
+    pub fn call_builtin_regs(self, _vm: RegisterVm, _id: i64, _this_v: ScriptValue, _b: i64, _c: i64, _nf: NativeFnCell) -> Option[Result[ScriptValue, ScriptError]] {
+        return None
+    }
+
+    pub fn call_builtin(self, _vm: RegisterVm, _id: i64, _this_v: ScriptValue, _args: Vec[ScriptValue], _nf: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+        return Err(colorless_err("no language builtins installed"))
+    }
+
+    pub fn construct_builtin(self, _vm: RegisterVm, _id: i64, _args: Vec[ScriptValue], _nf: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+        return Err(colorless_err("no builtin constructors installed"))
+    }
+
+    pub fn get_iterator(self, _vm: RegisterVm, _it: ScriptValue, _is_async: bool) -> Result[ScriptValue, ScriptError] {
+        return Err(colorless_err("iterators unused"))
+    }
+
+    pub fn iter_next(self, _vm: RegisterVm, _it: ScriptValue) -> Result[IterStepResult, ScriptError] {
+        return Err(colorless_err("iterators unused"))
+    }
+
+    pub fn make_runtime_error_val(self, vm: RegisterVm, err: ScriptError) -> Result[ScriptValue, ScriptError] {
+        let oid = try vm.realm.alloc_ordinary()
+        try vm.realm.define_own_prop(oid, ATOM_NAME, ScriptValue.from_atom(vm.realm.atoms.intern(err.name)), PROP_DEFAULT)
+        try vm.realm.define_own_prop(oid, ATOM_MESSAGE, ScriptValue.from_atom(vm.realm.atoms.intern(err.message)), PROP_DEFAULT)
+        return Ok(ScriptValue.from_object(oid))
+    }
+
+    pub fn resolve_import(self, vm: RegisterVm, _referrer: String, specifier: String, _is_json: bool) -> Result[u32, ScriptError] {
+        if let Some(existing) = vm.realm.module_by_name.get(specifier) {
+            return Ok(existing as u32)
+        }
+        return Err(ScriptError.resolution(ScriptErrKind.ReferenceError, "ReferenceError", "unknown host module: " ++ specifier))
+    }
+}
+
+// ============================================================================
+// 4. Verification Scenarios
+// ============================================================================
+
+fn verify_dts_contract(reg: HostRegistry) -> void {
+    let dts = reg.emit_dts()
+    assert_msg(contains(dts, "export interface QuoteSummary {"), "comptime struct interface emitted")
+    assert_msg(contains(dts, "spread_bps: number;"), "comptime i64 field mapped to number")
+    assert_msg(contains(dts, "note?: string;"), "comptime Option field marked optional")
+    assert_msg(contains(dts, "declare function fxCalcFee(arg0: number, arg1: number): number;"), "sync global fn signature emitted")
+    assert_msg(contains(dts, "declare function remoteRiskScore(arg0: string, arg1: number): Promise<number>;"), "async global fn Promise signature emitted")
+    assert_msg(contains(dts, "declare module \"kovar:fin\" {"), "synthetic host module emitted")
+    assert_msg(contains(dts, "export class LedgerAccount {"), "module-exported native class emitted")
+    assert_msg(contains(dts, "readonly balance: number;"), "readonly getter emitted")
+    assert_msg(contains(dts, "creditLimit: number;"), "read-write getter/setter emitted")
+    assert_msg(contains(dts, "asyncSettle(arg0: number): Promise<number>;"), "3-phase async method emitted")
+    assert_msg(contains(dts, "[Symbol.dispose](): void;"), "Symbol.dispose lifecycle contract emitted")
+    assert_msg(contains(dts, "[Symbol.asyncDispose](): Promise<void>;"), "Symbol.asyncDispose lifecycle contract emitted")
+}
+
+fn verify_typescript_promise_mode(reg: HostRegistry, tracker: Mutex[ParallelTracker]) -> Result[void, ScriptError] {
+    let rt = try TsRuntime.create()
+    defer rt.destroy()
+    rt.configure_async_pool(4, 64)
+    try rt.install_registry(reg)
+
+    // 1. ESM host module import, native class construction, instanceof, Shape IC hits, getters/setters, struct & container marshaling
+    let sync_out = try rt.eval_to_string(
+        "import { ENGINE_VERSION, MAX_LEVERAGE, LedgerAccount as FinAccount, enrichQuote } from 'kovar:fin';\n" ++
+        "const a = new FinAccount('alice', 1000);\n" ++
+        "const b = openDefaultAccount('bob');\n" ++
+        "if (!(a instanceof FinAccount) || !(b instanceof LedgerAccount)) throw new Error('instanceof mismatch');\n" ++
+        "if (Object.prototype.toString.call(a) !== '[object LedgerAccount]') throw new Error('toStringTag mismatch');\n" ++
+        "a.creditLimit = 800;\n" ++
+        "a.deposit(200);\n" ++
+        "let loopSum = 0;\n" ++
+        "for (let i = 0; i < 32; i++) { loopSum += a.projectedBalance(i); }\n" ++
+        "const bobAfter = transferFunds(a, b, 300);\n" ++
+        "const q = enrichQuote({ symbol: 'BTC-USD', spread_bps: 5 });\n" ++
+        "const ser = summarizeSeries([10, 20, 30], 'batch');\n" ++
+        "const fee = fxCalcFee(10000, 25);\n" ++
+        "const viewSum = checksumZeroCopy(new Uint8Array([1, 2, 3]));\n" ++
+        "[ENGINE_VERSION, MAX_LEVERAGE, a.summary(), b.summary(), a.creditLimit, bobAfter, loopSum, q.spread_bps, q.note, ser, fee, viewSum].join('|');"
+    )
+    assert_msg(
+        sync_out == "kovar-fin-1.0|10|alice:900@2|bob:550@1|800|550|38896|7|auto-verified|batch=60#3|25|1026",
+        "TS sync bindings, ESM imports, getters/setters, transferFunds, and struct/slice marshaling match: got " ++ sync_out
+    )
+    assert_msg(rt.realm.counter(CNT_IC_HITS) >= 25, "native class prototype methods hit monomorphic Shape IC")
+
+    // 2. Safe-integer validation & brand mismatch rejection
+    let guard_out = try rt.eval_to_string(
+        "const errs: string[] = [];\n" ++
+        "try { fxCalcFee(1.25, 10); } catch (e: any) { errs.push(e.name); }\n" ++
+        "try { fxCalcFee(1e25, 10); } catch (e: any) { errs.push(e.name); }\n" ++
+        "try { LedgerAccount.prototype.summary.call({}); } catch (e: any) { errs.push(e.name); }\n" ++
+        "errs.join(',');"
+    )
+    assert_msg(guard_out == "TypeError,RangeError,TypeError", "safe-int and brand checks reject invalid inputs: got " ++ guard_out)
+
+    // 3. Zero-copy ScopedBytes read + immutable write guard + automatic post-call detach
+    let scoped_out = try rt.eval_to_string(
+        "let leakedView: Uint8Array | null = null;\n" ++
+        "const inside = inspectHostPacket((view: Uint8Array) => {\n" ++
+        "  leakedView = view;\n" ++
+        "  let writeBlocked = false;\n" ++
+        "  try { view[0] = 99; } catch (e: any) { writeBlocked = (e.name === 'TypeError'); }\n" ++
+        "  return `${view.byteLength}:${view[0]+view[3]}:${writeBlocked}`;\n" ++
+        "});\n" ++
+        "const afterLen = leakedView!.byteLength;\n" ++
+        "const afterDetached = (leakedView!.buffer as any).detached;\n" ++
+        "`${inside}|${afterLen}|${afterDetached}`;"
+    )
+    assert_msg(scoped_out == "4:50:true|0|true", "ScopedBytes enforces zero-copy read, write protection, and auto-detach: got " ++ scoped_out)
+
+    // 4. Deterministic `using` (`[Symbol.dispose]`), `.close()`, use-after-close TypeError, and GC sweep finalizer
+    let closed_before = read_closed_count(tracker)
+    let life_out = try rt.eval_to_string(
+        "let disposedRef: any = null;\n" ++
+        "{\n" ++
+        "  using scopedAcct = new LedgerAccount('temp-using', 50);\n" ++
+        "  disposedRef = scopedAcct;\n" ++
+        "}\n" ++
+        "let uafBlocked = false;\n" ++
+        "try { disposedRef.deposit(10); } catch (e: any) { uafBlocked = (e.name === 'TypeError'); }\n" ++
+        "for (let i = 0; i < 5; i++) { new LedgerAccount('ephemeral-' + i, i); }\n" ++
+        "`${disposedRef.isClosed}:${disposedRef.close()}:${uafBlocked}`;"
+    )
+    assert_msg(life_out == "true:false:true", "TS `using` disposes deterministically and blocks use-after-close: got " ++ life_out)
+    assert_msg(read_closed_count(tracker) == closed_before + 1, "using block fired native destructor exactly once")
+    let _ = rt.collect_gc()
+    assert_msg(read_closed_count(tracker) == closed_before + 6, "GC sweep finalized all 5 unreachable native instances")
+
+    // 5. Parallel worker-fiber Promise.all, 3-phase stateful async method, in-flight borrow lock, deferred close, and async rejection
+    let async_out = try rt.eval_to_string(
+        "import { asyncFetchTicket } from 'kovar:fin';\n" ++
+        "const scores = await Promise.all([\n" ++
+        "  remoteRiskScore('alpha', 25),\n" ++
+        "  remoteRiskScore('bravo', 25),\n" ++
+        "  remoteRiskScore('charlie', 25),\n" ++
+        "  remoteRiskScore('delta', 25),\n" ++
+        "]);\n" ++
+        "const acct = new LedgerAccount('async-owner', 400);\n" ++
+        "const pendingSettle = acct.asyncSettle(100);\n" ++
+        "let mutWhilePinnedBlocked = false;\n" ++
+        "try { acct.deposit(1); } catch (e: any) { mutWhilePinnedBlocked = (e.name === 'TypeError'); }\n" ++
+        "const settledBal = await pendingSettle;\n" ++
+        "const ticket = await asyncFetchTicket('ETHUSD', 42);\n" ++
+        "let rejectedMsg = '';\n" ++
+        "try { await remoteRiskScore('bad', -3); } catch (e: any) { rejectedMsg = e.name + ':' + e.message; }\n" ++
+        "const acctDoomed = new LedgerAccount('doomed', 100);\n" ++
+        "const doomedP = acctDoomed.asyncSettle(20);\n" ++
+        "const closeDeferred = acctDoomed.close();\n" ++
+        "let doomedRejected = false;\n" ++
+        "try { await doomedP; } catch (e: any) { doomedRejected = (e.name === 'TypeError'); }\n" ++
+        "acct.close();\n" ++
+        "[scores.join(','), mutWhilePinnedBlocked, settledBal, acct.isClosed, ticket[0]+':'+ticket[1]+':'+ticket[2], rejectedMsg, closeDeferred, doomedRejected].join('|');"
+    )
+    assert_msg(
+        async_out == "525,525,725,525|true|505|true|6:42:99|RangeError:negative delay rejected|true|true",
+        "TS async Promise.all, 3-phase commit, pin guard, deferred close, and rejection match: got " ++ async_out
+    )
+    assert_msg(read_max_parallel(tracker) >= 2, "Promise.all executed host tasks in parallel across worker fibers")
+    return Ok(void)
+}
+
+fn verify_colorless_auto_await_mode(reg: HostRegistry, tracker: Mutex[ParallelTracker]) -> Result[void, ScriptError] {
+    let lang: dyn LangSemantics = ColorlessRuleLang {}
+    let rt = PolyglotRuntime.create(lang, SandboxLimits.without_jit(), 8 * 1024 * 1024)
+    defer rt.destroy()
+    rt.configure_async_pool(3, 32)
+    try rt.install_registry(reg)
+    try rt.enable_require_global("useModule")
+
+    // Compile a colorless script (zero `async`, zero `await`, zero `new`!) using shared bytecode compiler:
+    // - Proves ColorlessRuleLang truthiness (`0` and `""` are truthy, unlike JS!)
+    // - Calls `fin.LedgerAccount('carol', 300)` WITHOUT `new`
+    // - Calls `remoteRiskScore`, `fin.asyncFetchTicket`, and `acct.asyncSettle` inside nested synchronous functions
+    //   with captured upvalues and loops, suspending & restoring the multi-frame VM stack transparently
+    // - Catches an async host rejection with a plain synchronous `try / catch`!
+    let colorless_src =
+        "const fin = useModule('kovar:fin');\n" ++
+        "const truthCheck = (0 && '') ? 'lua-truthy' : 'js-falsy';\n" ++
+        "const acct = fin.LedgerAccount('carol', 300);\n" ++
+        "acct.creditLimit = 600;\n" ++
+        "acct.deposit(50);\n" ++
+        "let icAcc = 0;\n" ++
+        "for (let i = 0; i < 20; i = i + 1) { icAcc = icAcc + acct.projectedBalance(i); }\n" ++
+        "function stepLeaf(tag, waitMs) {\n" ++
+        "  const r = remoteRiskScore(tag, waitMs);\n" ++
+        "  const settled = acct.asyncSettle(40);\n" ++
+        "  return r + settled;\n" ++
+        "}\n" ++
+        "function runWorkflow() {\n" ++
+        "  let captured = 10;\n" ++
+        "  const bump = () => { captured = captured + 5; return captured; };\n" ++
+        "  const first = stepLeaf('ruleA', 8) + bump();\n" ++
+        "  const second = stepLeaf('ruleBB', 6) + bump();\n" ++
+        "  let caughtErr = 'none';\n" ++
+        "  try {\n" ++
+        "    stepLeaf('fail', -9);\n" ++
+        "  } catch (e) {\n" ++
+        "    caughtErr = e.name;\n" ++
+        "  }\n" ++
+        "  const peer = openDefaultAccount('dave');\n" ++
+        "  const peerBal = transferFunds(acct, peer, 100);\n" ++
+        "  const summary = acct.summary() + '/' + peer.summary();\n" ++
+        "  acct.close();\n" ++
+        "  peer.close();\n" ++
+        "  return truthCheck + '|' + fin.ENGINE_VERSION + '|' + first + '|' + second + '|' + captured + '|' + caughtErr + '|' + peerBal + '|' + icAcc + '|' + summary;\n" ++
+        "}\n" ++
+        "runWorkflow();"
+
+    let compiled = try compile_ts_module("<workflow.rule>", colorless_src)
+    let closed_before = read_closed_count(tracker)
+    let res_val = try rt.eval_compiled(compiled)
+    let res_str = rt.realm.resolve_str(res_val)
+    // Math check:
+    //   acct starts at 300, deposit(50) -> 350 (tx=1).
+    //   icAcc: sum_{i=0..19} (350 + i) = 350*20 + 190 = 7190.
+    //   first: remoteRiskScore("ruleA", 8) = 508; acct.asyncSettle(40) -> 350 + 45 = 395 (tx=2); bump() -> 15 => 508 + 395 + 15 = 918.
+    //   second: remoteRiskScore("ruleBB", 6) = 606; acct.asyncSettle(40) -> 395 + 45 = 440 (tx=3); bump() -> 20 => 606 + 440 + 20 = 1066.
+    //   caughtErr: remoteRiskScore("fail", -9) throws RangeError -> caught by sync try/catch => "RangeError".
+    //   transferFunds(acct, peer, 100): acct = 340 (tx=4), peer = 250 + 100 = 350 (tx=1).
+    assert_msg(
+        res_str == "lua-truthy|kovar-fin-1.0|918|1066|20|RangeError|350|7190|carol:340@4/dave:350@1",
+        "Colorless AUTO_AWAIT multi-frame suspension, new-less ctor, upvalues, and sync try/catch match: got " ++ res_str
+    )
+    assert_msg(rt.realm.counter(CNT_IC_HITS) >= 15, "Colorless language shares monomorphic Shape IC hits on native class")
+    assert_msg(read_closed_count(tracker) == closed_before + 2, "Both accounts closed cleanly in colorless runtime")
+    return Ok(void)
+}
+
+fn run_suite() -> Result[void, ScriptError] {
+    let tracker = alloc_tracker()
+    defer tracker.destroy()
+
+    // Register native functions, classes, and modules ONCE in Kovar host code:
+    let reg = build_shared_registry(tracker)
+    defer reg.destroy()
+
+    verify_dts_contract(reg)
+    try verify_typescript_promise_mode(reg, tracker)
+    try verify_colorless_auto_await_mode(reg, tracker)
+    return Ok(void)
+}
+
+fn main() -> i32 {
+    let audit = LeakAudit.snapshot()
+    match run_suite() {
+        Ok(_) => {},
+        Err(err) => {
+            println("x_script_polyglot_host_test failed: " ++ err.format())
+            return 1
+        },
+    }
+    audit.verify_zero_delta()
+    println("x_script polyglot host binding & dual-mode async suite passed")
+    return 0
+}

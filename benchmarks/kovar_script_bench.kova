@@ -141,33 +141,39 @@ fn stat_json(name: String, stat: BenchStat) -> String {
 
 fn main() -> i64 {
     let arith_source =
-        "let total = 0;\n" ++
-        "for (let round = 0; round < 2; round++) {\n" ++
-        "  let sum = 0;\n" ++
-        "  for (let i = 1; i <= 10000; i++) sum += i;\n" ++
-        "  total = sum;\n" ++
-        "}\n" ++
-        "total;"
+        "(() => {\n" ++
+        "  let total = 0;\n" ++
+        "  for (let round = 0; round < 2; round++) {\n" ++
+        "    let sum = 0;\n" ++
+        "    for (let i = 1; i <= 10000; i++) sum += i;\n" ++
+        "    total = sum;\n" ++
+        "  }\n" ++
+        "  return total;\n" ++
+        "})();"
     let shape_source =
-        "const record = { x: 1, y: 2, z: 4 };\n" ++
-        "let total = 0;\n" ++
-        "for (let i = 0; i < 10000; i++) {\n" ++
-        "  total += record.x + record.y + record.z;\n" ++
-        "}\n" ++
-        "total;"
+        "(() => {\n" ++
+        "  const record = { x: 1, y: 2, z: 4 };\n" ++
+        "  let total = 0;\n" ++
+        "  for (let i = 0; i < 10000; i++) {\n" ++
+        "    total += record.x + record.y + record.z;\n" ++
+        "  }\n" ++
+        "  return total;\n" ++
+        "})();"
     let json_source =
-        "const input = JSON.stringify(Array.from({ length: 128 }, (_, i) => ({\n" ++
-        "  id: i, active: i % 3 !== 0, score: (i * 17) % 100\n" ++
-        "})));\n" ++
-        "let size = 0;\n" ++
-        "for (let round = 0; round < 5; round++) {\n" ++
-        "  const parsed = JSON.parse(input);\n" ++
-        "  const result = parsed\n" ++
-        "    .filter((item) => item.active)\n" ++
-        "    .map((item) => ({ id: item.id, score: item.score * 2 }));\n" ++
-        "  size = JSON.stringify(result).length;\n" ++
-        "}\n" ++
-        "size;"
+        "(() => {\n" ++
+        "  const input = JSON.stringify(Array.from({ length: 128 }, (_, i) => ({\n" ++
+        "    id: i, active: i % 3 !== 0, score: (i * 17) % 100\n" ++
+        "  })));\n" ++
+        "  let size = 0;\n" ++
+        "  for (let round = 0; round < 5; round++) {\n" ++
+        "    const parsed = JSON.parse(input);\n" ++
+        "    const result = parsed\n" ++
+        "      .filter((item) => item.active)\n" ++
+        "      .map((item) => ({ id: item.id, score: item.score * 2 }));\n" ++
+        "    size = JSON.stringify(result).length;\n" ++
+        "  }\n" ++
+        "  return size;\n" ++
+        "})();"
     let regexp_source =
         "(() => {\n" ++
         "  const text = 'a'.repeat(28) + '!';\n" ++

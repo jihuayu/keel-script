@@ -18,6 +18,7 @@ cd "$ROOT_DIR"
 RUN_FILES=(
   tests/fixtures/x_script_demo.kova
   tests/fixtures/x_script_conformance_test.kova
+  tests/fixtures/x_script_polyglot_host_test.kova
   tests/fixtures/x_script_security_stress.kova
   examples/rule_engine_host/main.kova
 )

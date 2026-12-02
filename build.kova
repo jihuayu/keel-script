@@ -1,0 +1,7 @@
+//! Programmable build graph for kovar-script with compile-time `-Djit=<bool>` gating.
+
+pub fn build(mut b: Build) -> void {
+    let _jit = b.option[bool]("jit", "Compile x.script with native micro-JIT support", true)
+    let eval = b.add_exe("kovar_script_eval", b.path("tools/kovar_script_project_eval.kova"))
+    b.install_artifact(eval)
+}

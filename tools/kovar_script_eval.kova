@@ -9,7 +9,7 @@ import std.text.{byte_slice, ends_with, parse_i64, replace_all, split_vec, start
 import x.script.{
     HostCallCtx, SandboxLimits, ScriptErrKind, ScriptErrPhase, ScriptError, ScriptValue,
 }
-import x.script.ts.{TsRuntime, compile_frozen_ts}
+import x.script.ts.{TsRuntime, compile_frozen_ts, is_jit_compiled_in}
 
 extern "c" fn kovar_rt_audit_live_bytes() -> i64
 extern "c" fn kovar_rt_audit_live_handles() -> i64
@@ -17,6 +17,7 @@ extern "c" fn kovar_rt_audit_live_handles() -> i64
 const DEFAULT_FUEL: i64 = 2000000
 const DEFAULT_MAX_OBJECTS: i64 = 65536
 const DEFAULT_MAX_CALL_DEPTH: i64 = 256
+const DEFAULT_JIT_THRESHOLD: i64 = 8
 const MAX_SOURCE_BYTES: i64 = 67108864
 
 struct Audit {
@@ -49,6 +50,9 @@ struct Options {
     fuel: i64,
     max_objects: i64,
     max_call_depth: i64,
+    enable_jit: bool,
+    jit_threshold: i64,
+    print_jit_status: bool,
     is_module: bool,
     strict_mode: bool,
     print_composed: bool,
@@ -58,6 +62,10 @@ struct Options {
 
 fn i64_text(value: i64) -> String {
     return fmt_i64(value)
+}
+
+fn bool_text(value: bool) -> String {
+    return if value { "true" } else { "false" }
 }
 
 fn fs_error_name(error: FsErr) -> String {
@@ -150,8 +158,8 @@ fn precheck_source(file: String, source: String) -> i64 {
 
 fn usage() -> void {
     println("usage: kovar-script-eval [--file] <path> [--harness <path>]... [--fuel <n>]")
-    println("       [--max-objects <n>] [--max-call-depth <n>] [--module] [--strict] [--print-composed]")
-    println("       [--check-leaks] [--async]")
+    println("       [--max-objects <n>] [--max-call-depth <n>] [--jit|--no-jit] [--jit-threshold <n>]")
+    println("       [--print-jit-status] [--module] [--strict] [--print-composed] [--check-leaks] [--async]")
 }
 
 fn parse_args(argv: Vec[String]) -> Result[Options, String] {
@@ -161,6 +169,9 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
     let mut fuel = DEFAULT_FUEL
     let mut max_objects = DEFAULT_MAX_OBJECTS
     let mut max_call_depth = DEFAULT_MAX_CALL_DEPTH
+    let mut enable_jit = true
+    let mut jit_threshold = DEFAULT_JIT_THRESHOLD
+    let mut print_jit_status = false
     let mut is_module = false
     let mut strict_mode = false
     let mut print_composed = false
@@ -208,6 +219,24 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
             }
             if max_call_depth <= 0 { return Err("--max-call-depth requires a positive integer") }
             index += 2
+        } else if arg == "--jit" {
+            enable_jit = true
+            index += 1
+        } else if arg == "--no-jit" {
+            enable_jit = false
+            index += 1
+        } else if arg == "--jit-threshold" {
+            if index + 1 >= argv.len() {
+                return Err("--jit-threshold requires a positive integer")
+            }
+            jit_threshold = parse_i64(argv.iter_get(index + 1)) orelse {
+                return Err("--jit-threshold requires a positive integer")
+            }
+            if jit_threshold <= 0 { return Err("--jit-threshold requires a positive integer") }
+            index += 2
+        } else if arg == "--print-jit-status" {
+            print_jit_status = true
+            index += 1
         } else if arg == "--module" {
             is_module = true
             index += 1
@@ -235,7 +264,7 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
             return Err("unexpected argument '" ++ arg ++ "'")
         }
     }
-    if file == "" {
+    if file == "" && !print_jit_status {
         return Err("missing input file")
     }
     return Ok(Options {
@@ -244,6 +273,9 @@ fn parse_args(argv: Vec[String]) -> Result[Options, String] {
         fuel: fuel,
         max_objects: max_objects,
         max_call_depth: max_call_depth,
+        enable_jit: enable_jit,
+        jit_threshold: jit_threshold,
+        print_jit_status: print_jit_status,
         is_module: is_module,
         strict_mode: strict_mode,
         print_composed: print_composed,
@@ -421,17 +453,32 @@ fn compose_source(harnesses: Vec[String], body: String, strict_mode: bool) -> Re
     return Ok(writer.finish())
 }
 
+fn emit_jit_status(rt: TsRuntime) -> void {
+    println("jit_compiled_in=" ++ bool_text(is_jit_compiled_in()) ++
+        " jit_enabled=" ++ bool_text(rt.is_jit_enabled()) ++
+        " jit_threshold=" ++ i64_text(rt.jit_threshold()) ++
+        " jit_compiles=" ++ i64_text(rt.jit_compile_count()) ++
+        " jit_execs=" ++ i64_text(rt.jit_exec_count()))
+}
+
 fn run_eval(options: Options, source: String) -> i64 {
     let baseline: Option[Audit] = if options.check_leaks { Some(Audit.read()) } else { None }
     let limits = SandboxLimits {
         fuel: options.fuel,
         max_call_depth: options.max_call_depth,
         max_objects: options.max_objects,
+        enable_jit: options.enable_jit,
+        jit_threshold: options.jit_threshold,
     }
     let rt = TsRuntime.with_limits(limits, 16 * 1024 * 1024) catch |error| {
         print_script_error(error)
         return if error.kind == ScriptErrKind.MemoryQuotaExceeded ||
             error.kind == ScriptErrKind.FuelExhausted { 3 } else { 4 }
+    }
+    if options.file == "" && options.print_jit_status {
+        emit_jit_status(rt)
+        rt.destroy()
+        return 0
     }
     let registered = rt.register_fn("$DONE", host_done)
     let register_error: Option[ScriptError] = match registered {
@@ -474,9 +521,15 @@ fn run_eval(options: Options, source: String) -> i64 {
         Err(error) => {
             print_script_error(error)
             let code = error_exit_code(error)
+            if options.print_jit_status {
+                emit_jit_status(rt)
+            }
             rt.destroy()
             return code
         },
+    }
+    if options.print_jit_status {
+        emit_jit_status(rt)
     }
     rt.destroy()
     if let Some(before) = baseline {
@@ -505,6 +558,9 @@ fn main() -> i64 {
         },
     }
     defer options.harnesses.destroy()
+    if options.file == "" && options.print_jit_status {
+        return run_eval(options, "")
+    }
     let source = read_file(options.file) catch |message| {
         print_error("IOError", "HostError", message)
         return 4

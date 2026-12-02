@@ -65,7 +65,7 @@ fn check_script(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue,
         return Ok(ScriptValue.undefined())
     }
     return Err(ScriptError.runtime(ScriptErrKind.TypeError, "ConformanceError",
-        ctx.realm.atoms.resolve(label.atom_id())))
+        ctx.realm.resolve_str(label)))
 }
 
 fn conformance_source() -> String {
