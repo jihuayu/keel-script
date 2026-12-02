@@ -13,8 +13,10 @@ import regexp
 import semantics
 
 import x.script.{
-    CNT_JIT_COMPILES, CNT_JIT_EXECS, HostCallback, LangSemantics, Realm, RegisterVm, SandboxLimits,
-    ScriptError, ScriptModule, ScriptValue, copy_frozen_module, freeze_module, jit_compiled_in,
+    CNT_JIT_COMPILES, CNT_JIT_EXECS, FastHostF64_2, FastHostI64_1, FastHostI64_2, FastHostSliceFn,
+    HostArgsView, HostCallback, HostViewCallback, LangSemantics, Realm, RegisterVm, SandboxLimits,
+    ScriptError, ScriptModule, ScriptValue, TYPED_FLOAT64, TYPED_UINT8, copy_frozen_module,
+    freeze_module, jit_compiled_in,
 }
 import std.collections.{Vec}
 import std.err.{TrapInfo, isolate}
@@ -116,6 +118,184 @@ impl TsRuntime {
             let resolved = resolve_module_specifier(".", specifier)
             let _ = self.realm.module_sources.insert(resolved, "" ++ source)
         }
+    }
+
+    pub fn register_view_fn(self, name: String, callback: HostViewCallback) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.register_host_view_fn("" ++ name, callback)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn register_fast_i64_1(self, name: String, callback: FastHostI64_1) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.register_fast_i64_1("" ++ name, callback)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn register_fast_i64_2(self, name: String, callback: FastHostI64_2) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.register_fast_i64_2("" ++ name, callback)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn register_fast_f64_2(self, name: String, callback: FastHostF64_2) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.register_fast_f64_2("" ++ name, callback)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn register_fast_slice_f64(self, name: String, callback: FastHostSliceFn) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.register_fast_slice_f64("" ++ name, callback)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn register_fast_slice_u8(self, name: String, callback: FastHostSliceFn) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.register_fast_slice_u8("" ++ name, callback)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn get_global(self, name: String) -> ScriptValue {
+        let arena = self.string_arena
+        return with (mem: arena) {
+            self.realm.get_global_by_name(name)
+        }
+    }
+
+    pub fn set_global(self, name: String, val: ScriptValue) -> void {
+        let arena = self.string_arena
+        with (mem: arena) {
+            self.realm.set_global("" ++ name, val, true)
+        }
+    }
+
+    pub fn call_fn_0(self, callee: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.vm.call_fn_0(callee)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn call_fn_1(self, callee: ScriptValue, a0: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.vm.call_fn_1(callee, a0)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn call_fn_2(self, callee: ScriptValue, a0: ScriptValue, a1: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.vm.call_fn_2(callee, a0, a1)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn alloc_i64_array(self, values: Vec[i64]) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.alloc_i64_array(values)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn alloc_f64_array(self, values: Vec[f64]) -> Result[ScriptValue, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.alloc_f64_array(values)
+        }
+        return match result {
+            Ok(value) => Ok(value),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn read_f64_array_into(self, arr_val: ScriptValue, out: Vec[f64]) -> Result[i64, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.read_f64_array_into(arr_val, out)
+        }
+        return match result {
+            Ok(n) => Ok(n),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn alloc_borrowed_f64_array(self, ext_ptr: usize, elem_len: i64, readonly: bool) -> Result[i64, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.alloc_borrowed_typed_array(TYPED_FLOAT64, ext_ptr, elem_len, readonly)
+        }
+        return match result {
+            Ok(packed) => Ok(packed),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn alloc_borrowed_u8_array(self, ext_ptr: usize, elem_len: i64, readonly: bool) -> Result[i64, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            self.realm.alloc_borrowed_typed_array(TYPED_UINT8, ext_ptr, elem_len, readonly)
+        }
+        return match result {
+            Ok(packed) => Ok(packed),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
+    pub fn detach_borrowed_buffer(self, packed_handles: i64) -> void {
+        let buf_oid = ((packed_handles >> 32) & 0xffffffff) as u32
+        self.realm.detach_array_buffer(buf_oid)
+    }
+
+    pub fn borrowed_view_value(self, packed_handles: i64) -> ScriptValue {
+        let view_oid = (packed_handles & 0xffffffff) as u32
+        return ScriptValue.from_object(view_oid)
     }
 
     pub fn register_fn(self, name: String, callback: HostCallback) -> Result[ScriptValue, ScriptError] {

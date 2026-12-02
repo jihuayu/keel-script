@@ -1,0 +1,307 @@
+//! OS-level W^X (Write-XOR-Execute) executable memory page lifecycle for `x.script`.
+//!
+//! Supported platforms:
+//! - Linux `x86_64` & `aarch64`: `mmap(PROT_READ | PROT_WRITE)` -> `mprotect(PROT_READ | PROT_EXEC)` +
+//!   `__clear_cache` (ARM64) -> `munmap`.
+//! - macOS `x86_64`: `mmap(MAP_PRIVATE | MAP_ANON, PROT_READ | PROT_WRITE)` -> `mprotect(PROT_READ | PROT_EXEC)` -> `munmap`.
+//! - macOS `aarch64` (Apple Silicon): `mmap(MAP_PRIVATE | MAP_ANON | MAP_JIT, PROT_READ | PROT_WRITE | PROT_EXEC)` +
+//!   `pthread_jit_write_protect_np(0/1)` + `sys_icache_invalidate` -> `munmap`.
+//! - Windows `x86_64` & `aarch64`: `VirtualAlloc(MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)` ->
+//!   `VirtualProtect(PAGE_EXECUTE_READ)` + `FlushInstructionCache` -> `VirtualFree(MEM_RELEASE)`.
+
+package x.script
+
+import std.collections.{Vec}
+import std.mem.{__alloc_state, __free_state}
+
+@cfg(target_os: "linux")
+extern "c" fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize
+@cfg(target_os: "linux")
+extern "c" fn mprotect(addr: usize, len: usize, prot: i32) -> i32
+@cfg(target_os: "linux")
+extern "c" fn munmap(addr: usize, len: usize) -> i32
+@cfg(target_os: "linux", target_arch: "aarch64")
+extern "c" fn __clear_cache(start: usize, end: usize) -> void
+
+@cfg(target_os: "macos")
+extern "c" fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize
+@cfg(target_os: "macos")
+extern "c" fn mprotect(addr: usize, len: usize, prot: i32) -> i32
+@cfg(target_os: "macos")
+extern "c" fn munmap(addr: usize, len: usize) -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+extern "c" fn pthread_jit_write_protect_np(enabled: i32) -> void
+@cfg(target_os: "macos", target_arch: "aarch64")
+extern "c" fn sys_icache_invalidate(start: usize, len: usize) -> void
+
+@cfg(target_os: "windows")
+extern "c" fn VirtualAlloc(addr: usize, size: usize, alloc_type: u32, protect: u32) -> usize
+@cfg(target_os: "windows")
+extern "c" fn VirtualProtect(addr: usize, size: usize, new_protect: u32, old_protect_ptr: usize) -> i32
+@cfg(target_os: "windows")
+extern "c" fn VirtualFree(addr: usize, size: usize, free_type: u32) -> i32
+@cfg(target_os: "windows")
+extern "c" fn FlushInstructionCache(process: usize, base_addr: usize, size: usize) -> i32
+
+pub struct JitCompiledEntry {
+    pub code_addr: usize,
+    pub code_cap: usize,
+    pub compiled: bool,
+    pub unjittable: bool,
+    pub has_self_call: bool,
+    pub self_global_atom: u32,
+    pub self_closure_oid: u32,
+    pub frame_rcount: i64,
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+pub fn jit_arch_supported() -> bool {
+    return true
+}
+
+@cfg(target_os: "macos", target_arch: "x86_64")
+pub fn jit_arch_supported() -> bool {
+    return true
+}
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+pub fn jit_arch_supported() -> bool {
+    return true
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+pub fn jit_arch_supported() -> bool {
+    return true
+}
+
+@cfg(target_os: "windows", target_arch: "x86_64")
+pub fn jit_arch_supported() -> bool {
+    return true
+}
+
+@cfg(target_os: "windows", target_arch: "aarch64")
+pub fn jit_arch_supported() -> bool {
+    return true
+}
+
+@cfg(target_os: "linux")
+pub fn jit_is_win64_abi() -> bool {
+    return false
+}
+
+@cfg(target_os: "macos")
+pub fn jit_is_win64_abi() -> bool {
+    return false
+}
+
+@cfg(target_os: "windows")
+pub fn jit_is_win64_abi() -> bool {
+    return true
+}
+
+@cfg(target_os: "linux", target_arch: "x86_64")
+pub fn alloc_wx_code(bytes: Vec[u8]) -> Option[JitCompiledEntry] {
+    let raw_len = bytes.len()
+    if raw_len <= 0 { return None }
+    let mut cap: usize = 4096
+    while (cap as i64) < raw_len {
+        cap = cap * 2
+    }
+    // PROT_READ | PROT_WRITE = 3, MAP_PRIVATE | MAP_ANONYMOUS = 0x22 (34)
+    let addr = unsafe { mmap(0, cap, 3, 34, -1, 0) }
+    if addr == 0 || addr == ((-1) as usize) {
+        return None
+    }
+    let mut i = 0
+    while i < raw_len {
+        unsafe { ptr_store[u8](addr as i64, i, bytes.iter_get(i)) }
+        i += 1
+    }
+    // Transition strictly from RW -> RX (PROT_READ | PROT_EXEC = 5).
+    let rc = unsafe { mprotect(addr, cap, 5) }
+    if rc != 0 {
+        let _ = unsafe { munmap(addr, cap) }
+        return None
+    }
+    return Some(JitCompiledEntry {
+        code_addr: addr,
+        code_cap: cap,
+        compiled: true,
+        unjittable: false,
+        has_self_call: false,
+        self_global_atom: 0,
+        self_closure_oid: 0,
+        frame_rcount: 0,
+    })
+}
+
+@cfg(target_os: "linux", target_arch: "aarch64")
+pub fn alloc_wx_code(bytes: Vec[u8]) -> Option[JitCompiledEntry] {
+    let raw_len = bytes.len()
+    if raw_len <= 0 { return None }
+    let mut cap: usize = 4096
+    while (cap as i64) < raw_len {
+        cap = cap * 2
+    }
+    let addr = unsafe { mmap(0, cap, 3, 34, -1, 0) }
+    if addr == 0 || addr == ((-1) as usize) {
+        return None
+    }
+    let mut i = 0
+    while i < raw_len {
+        unsafe { ptr_store[u8](addr as i64, i, bytes.iter_get(i)) }
+        i += 1
+    }
+    let rc = unsafe { mprotect(addr, cap, 5) }
+    if rc != 0 {
+        let _ = unsafe { munmap(addr, cap) }
+        return None
+    }
+    unsafe { __clear_cache(addr, addr + (raw_len as usize)) }
+    return Some(JitCompiledEntry {
+        code_addr: addr,
+        code_cap: cap,
+        compiled: true,
+        unjittable: false,
+        has_self_call: false,
+        self_global_atom: 0,
+        self_closure_oid: 0,
+        frame_rcount: 0,
+    })
+}
+
+@cfg(target_os: "macos", target_arch: "x86_64")
+pub fn alloc_wx_code(bytes: Vec[u8]) -> Option[JitCompiledEntry] {
+    let raw_len = bytes.len()
+    if raw_len <= 0 { return None }
+    let mut cap: usize = 4096
+    while (cap as i64) < raw_len {
+        cap = cap * 2
+    }
+    // MAP_PRIVATE | MAP_ANON = 0x1002
+    let addr = unsafe { mmap(0, cap, 3, 0x1002, -1, 0) }
+    if addr == 0 || addr == ((-1) as usize) {
+        return None
+    }
+    let mut i = 0
+    while i < raw_len {
+        unsafe { ptr_store[u8](addr as i64, i, bytes.iter_get(i)) }
+        i += 1
+    }
+    let rc = unsafe { mprotect(addr, cap, 5) }
+    if rc != 0 {
+        let _ = unsafe { munmap(addr, cap) }
+        return None
+    }
+    return Some(JitCompiledEntry {
+        code_addr: addr,
+        code_cap: cap,
+        compiled: true,
+        unjittable: false,
+        has_self_call: false,
+        self_global_atom: 0,
+        self_closure_oid: 0,
+        frame_rcount: 0,
+    })
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+pub fn alloc_wx_code(bytes: Vec[u8]) -> Option[JitCompiledEntry] {
+    let raw_len = bytes.len()
+    if raw_len <= 0 { return None }
+    let mut cap: usize = 16384
+    while (cap as i64) < raw_len {
+        cap = cap * 2
+    }
+    // MAP_PRIVATE | MAP_ANON | MAP_JIT = 0x1802, PROT_READ | PROT_WRITE | PROT_EXEC = 7 with pthread_jit_write_protect_np
+    let addr = unsafe { mmap(0, cap, 7, 0x1802, -1, 0) }
+    if addr == 0 || addr == ((-1) as usize) {
+        return None
+    }
+    unsafe { pthread_jit_write_protect_np(0) }
+    let mut i = 0
+    while i < raw_len {
+        unsafe { ptr_store[u8](addr as i64, i, bytes.iter_get(i)) }
+        i += 1
+    }
+    unsafe {
+        pthread_jit_write_protect_np(1)
+        sys_icache_invalidate(addr, raw_len as usize)
+    }
+    return Some(JitCompiledEntry {
+        code_addr: addr,
+        code_cap: cap,
+        compiled: true,
+        unjittable: false,
+        has_self_call: false,
+        self_global_atom: 0,
+        self_closure_oid: 0,
+        frame_rcount: 0,
+    })
+}
+
+@cfg(target_os: "windows")
+pub fn alloc_wx_code(bytes: Vec[u8]) -> Option[JitCompiledEntry] {
+    let raw_len = bytes.len()
+    if raw_len <= 0 { return None }
+    let mut cap: usize = 4096
+    while (cap as i64) < raw_len {
+        cap = cap * 2
+    }
+    // MEM_COMMIT | MEM_RESERVE = 0x3000, PAGE_READWRITE = 0x04
+    let addr = unsafe { VirtualAlloc(0, cap, 0x3000, 0x04) }
+    if addr == 0 {
+        return None
+    }
+    let mut i = 0
+    while i < raw_len {
+        unsafe { ptr_store[u8](addr as i64, i, bytes.iter_get(i)) }
+        i += 1
+    }
+    let old_prot_buf = __alloc_state(8)
+    // PAGE_EXECUTE_READ = 0x20
+    let ok = unsafe { VirtualProtect(addr, cap, 0x20, old_prot_buf as usize) }
+    __free_state(old_prot_buf)
+    if ok == 0 {
+        // MEM_RELEASE = 0x8000
+        let _ = unsafe { VirtualFree(addr, 0, 0x8000) }
+        return None
+    }
+    let _ = unsafe { FlushInstructionCache((-1) as usize, addr, raw_len as usize) }
+    return Some(JitCompiledEntry {
+        code_addr: addr,
+        code_cap: cap,
+        compiled: true,
+        unjittable: false,
+        has_self_call: false,
+        self_global_atom: 0,
+        self_closure_oid: 0,
+        frame_rcount: 0,
+    })
+}
+
+@cfg(target_os: "linux")
+pub fn free_wx_code(addr: usize, cap: usize) -> void {
+    if addr != 0 && cap != 0 {
+        let _ = unsafe { munmap(addr, cap) }
+    }
+}
+
+@cfg(target_os: "macos")
+pub fn free_wx_code(addr: usize, cap: usize) -> void {
+    if addr != 0 && cap != 0 {
+        let _ = unsafe { munmap(addr, cap) }
+    }
+}
+
+@cfg(target_os: "windows")
+pub fn free_wx_code(addr: usize, _cap: usize) -> void {
+    if addr != 0 {
+        // MEM_RELEASE = 0x8000 (dwSize must be 0 when MEM_RELEASE is specified)
+        let _ = unsafe { VirtualFree(addr, 0, 0x8000) }
+    }
+}
+
+pub const JIT_RC_RETURNED: i64 = -1
+pub const JIT_RC_FUEL_EXHAUSTED: i64 = -2
+pub const JIT_RC_STACK_OVERFLOW: i64 = -3

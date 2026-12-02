@@ -15,7 +15,7 @@ import x.script.{
     BIN_GE, BIN_GT, BIN_IN, BIN_INSTANCEOF, BIN_LE, BIN_LT, BIN_MOD, BIN_MUL,
     BIN_NE_LOOSE, BIN_NE_STRICT, BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
     CNT_INTRINSIC_PROMISE_ADOPT, CNT_INTRINSIC_PROMISE_RESOLVE, CNT_PROTO_ARRAY, CNT_PROTO_ARRAYBUFFER, CNT_PROTO_BOOLEAN, CNT_PROTO_ERROR,
-    CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_FUNCTION, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
+    CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_FLOAT64ARRAY, CNT_PROTO_FUNCTION, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
     CNT_PROTO_NUMBER, CNT_PROTO_OBJECT, CNT_PROTO_PROMISE, CNT_PROTO_REGEXP,
     CNT_PROTO_SET, CNT_PROTO_STRING, CNT_PROTO_UINT8ARRAY, CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
     EXOTIC_ARRAY, EXOTIC_ARRAY_BUFFER, EXOTIC_CLOSURE, EXOTIC_ERROR, EXOTIC_ITERATOR,
@@ -31,7 +31,7 @@ import x.script.{
     SYM_TO_PRIMITIVE, SYM_TO_STRING_TAG,
     TAG_BIGINT, TAG_BOOL, TAG_EXTERNAL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_OBJECT,
     TAG_STRING, TAG_SYMBOL, TAG_UNDEFINED,
-    TYPED_FLOAT16, TYPED_UINT8,
+    TYPED_FLOAT16, TYPED_FLOAT64, TYPED_UINT8,
     UN_BIT_NOT, UN_NEG, UN_NOT, UN_POS, UN_TYPEOF, UN_VOID,
     ClosureCell, IterStepResult, IteratorCell, LangSemantics, MicrotaskJob, NativeFnCell, ProxyCell,
     Realm, RegExpCell, RegisterVm, ScriptErrKind, ScriptError, ScriptValue,
@@ -477,7 +477,8 @@ impl LangSemantics for TsSemantics {
         if obj.exotic_kind == EXOTIC_ARRAY_BUFFER && !is_symbol_prop_key(key) {
             let kname = vm.realm.atoms.resolve(key)
             let ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
-            if kname == "byteLength" { return Ok(ScriptValue.from_i64(if ab.detached { 0 } else { ab.bytes.len() })) }
+            let blen = array_buffer_live_len(ab)
+            if kname == "byteLength" { return Ok(ScriptValue.from_i64(blen)) }
             if kname == "maxByteLength" { return Ok(ScriptValue.from_i64(if ab.detached { 0 } else { ab.max_byte_len })) }
             if kname == "resizable" { return Ok(ScriptValue.from_bool(ab.resizable)) }
             if kname == "detached" { return Ok(ScriptValue.from_bool(ab.detached)) }
@@ -486,7 +487,7 @@ impl LangSemantics for TsSemantics {
             let kname = vm.realm.atoms.resolve(key)
             let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
             let tlen = typed_array_len(vm, oid)
-            let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
+            let esz = typed_elem_size(tv.kind)
             if kname == "length" { return Ok(ScriptValue.from_i64(tlen)) }
             if kname == "byteLength" { return Ok(ScriptValue.from_i64(tlen * esz)) }
             if kname == "byteOffset" { return Ok(ScriptValue.from_i64(if typed_array_in_bounds(vm, oid) { tv.byte_offset } else { 0 })) }
@@ -917,8 +918,9 @@ impl LangSemantics for TsSemantics {
             }
             return Ok(ScriptValue.from_object(try alloc_array_buffer(vm, blen, max_len, resizable)))
         }
-        if builtin_id == BI_UINT8_CTOR || builtin_id == BI_FLOAT16_CTOR {
-            return construct_typed_array(vm, if builtin_id == BI_UINT8_CTOR { TYPED_UINT8 } else { TYPED_FLOAT16 }, args)
+        if builtin_id == BI_UINT8_CTOR || builtin_id == BI_FLOAT16_CTOR || builtin_id == BI_FLOAT64_CTOR {
+            let k = if builtin_id == BI_UINT8_CTOR { TYPED_UINT8 } else if builtin_id == BI_FLOAT64_CTOR { TYPED_FLOAT64 } else { TYPED_FLOAT16 }
+            return construct_typed_array(vm, k, args)
         }
         if builtin_id == BI_REGEXP_CTOR {
             let pat = if arg_at(args, 0).is_undefined() { "" } else { try self.to_string_val(vm, arg_at(args, 0)) }
@@ -1031,6 +1033,32 @@ impl LangSemantics for TsSemantics {
                         return Some(Ok(if popped.is_uninitialized() { ScriptValue.undefined() } else { popped }))
                     }
                     return Some(Ok(ScriptValue.undefined()))
+                }
+            }
+        }
+        if builtin_id == BI_ARRAY_FROM && argc == 2 {
+            let src = vm.reg_stack.iter_get(arg_base)
+            let map_fn = vm.reg_stack.iter_get(arg_base + 1)
+            if src.is_object() && map_fn.is_object() {
+                let soid = src.obj_id()
+                let sobj = vm.realm.objects.iter_get(soid as i64)
+                let sproto = vm.realm.shapes.get_proto(sobj.shape_id)
+                if sobj.exotic_kind == EXOTIC_ORDINARY && sobj.slots.len() == 1 &&
+                   (sproto < 0 || sproto == vm.realm.counter(CNT_PROTO_OBJECT)) {
+                    if let Some(lprop) = vm.realm.shapes.find_prop(sobj.shape_id, ATOM_LENGTH) {
+                        if (lprop.attrs & PROP_ACCESSOR) == 0 &&
+                           vm.realm.shapes.find_prop(sobj.shape_id, SYM_ITERATOR) == None {
+                            let lv = sobj.slots.iter_get(lprop.slot as i64)
+                            if lv.is_int() && lv.payload >= 0 && lv.payload <= 65536 {
+                                if let Some(fres) = vm.run_array_from_length(lv.payload, map_fn, ScriptValue.undefined()) {
+                                    return Some(match fres {
+                                        Ok(v) => Ok(v),
+                                        Err(e) => Err(e),
+                                    })
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1224,7 +1252,7 @@ impl LangSemantics for TsSemantics {
         }
 
         // 11. Binary Data (ArrayBuffer, Uint8Array Hex/Base64, Float16Array)
-        if builtin_id >= BI_ARRAY_BUFFER_CTOR && builtin_id <= BI_TYPED_SET {
+        if builtin_id >= BI_ARRAY_BUFFER_CTOR && builtin_id <= BI_FLOAT64_CTOR {
             return dispatch_binary_builtin(self, vm, builtin_id, this_val, args)
         }
 
@@ -1845,7 +1873,7 @@ fn dispatch_array_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val: 
             let soid = src.obj_id()
             let sobj = vm.realm.objects.iter_get(soid as i64)
             if sobj.exotic_kind == EXOTIC_ORDINARY && sobj.slots.len() == 1 &&
-               vm.realm.shapes.get_proto(sobj.shape_id) == vm.realm.counter(CNT_PROTO_OBJECT) {
+               (vm.realm.shapes.get_proto(sobj.shape_id) < 0 || vm.realm.shapes.get_proto(sobj.shape_id) == vm.realm.counter(CNT_PROTO_OBJECT)) {
                 if let Some(lprop) = vm.realm.shapes.find_prop(sobj.shape_id, ATOM_LENGTH) {
                     if (lprop.attrs & PROP_ACCESSOR) == 0 &&
                        vm.realm.shapes.find_prop(sobj.shape_id, SYM_ITERATOR) == None {
@@ -3977,6 +4005,8 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     realm.set_counter(CNT_PROTO_UINT8ARRAY, u8_proto as i64)
     let f16_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
     realm.set_counter(CNT_PROTO_FLOAT16ARRAY, f16_proto as i64)
+    let f64_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
+    realm.set_counter(CNT_PROTO_FLOAT64ARRAY, f64_proto as i64)
     let rx_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
     realm.set_counter(CNT_PROTO_REGEXP, rx_proto as i64)
 
@@ -4287,6 +4317,7 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, u8_proto, "toHex", BI_UINT8_TO_HEX)
     try put_method(realm, u8_proto, "toBase64", BI_UINT8_TO_BASE64)
     try put_method(realm, u8_proto, "slice", BI_TYPED_SLICE)
+    try put_method(realm, u8_proto, "subarray", BI_TYPED_SLICE)
     try put_method(realm, u8_proto, "set", BI_TYPED_SET)
     let u8_ctor = try realm.alloc_native_fn("Uint8Array", BI_UINT8_CTOR, -1)
     try realm.define_own_prop(u8_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(u8_proto), 0)
@@ -4295,10 +4326,18 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     realm.set_global("Uint8Array", ScriptValue.from_object(u8_ctor), false)
 
     try put_method(realm, f16_proto, "slice", BI_TYPED_SLICE)
+    try put_method(realm, f16_proto, "subarray", BI_TYPED_SLICE)
     try put_method(realm, f16_proto, "set", BI_TYPED_SET)
     let f16_ctor = try realm.alloc_native_fn("Float16Array", BI_FLOAT16_CTOR, -1)
     try realm.define_own_prop(f16_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(f16_proto), 0)
     realm.set_global("Float16Array", ScriptValue.from_object(f16_ctor), false)
+
+    try put_method(realm, f64_proto, "slice", BI_TYPED_SLICE)
+    try put_method(realm, f64_proto, "subarray", BI_TYPED_SLICE)
+    try put_method(realm, f64_proto, "set", BI_TYPED_SET)
+    let f64_ctor = try realm.alloc_native_fn("Float64Array", BI_FLOAT64_CTOR, -1)
+    try realm.define_own_prop(f64_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(f64_proto), 0)
+    realm.set_global("Float64Array", ScriptValue.from_object(f64_ctor), false)
 
     // JSON (with ES2026 rawJSON & isRawJSON), RegExp (with ES2025 escape), Proxy & Reflect
     let json_obj = try realm.alloc_ordinary()

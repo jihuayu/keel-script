@@ -1,0 +1,322 @@
+//! Host <-> Script Function Binding & Array Data Transfer Benchmark Suite (`benchmarks/host_interop_bench.kova`).
+//!
+//! Compares Baseline vs Tier A (transparent zero-allocation / batch standard path) vs
+//! Tier B (explicit zero-copy borrowed TypedArray & C-ABI typed fast callbacks) across 5 workloads:
+//! 1. `script_to_host_100k`: Script loop invoking Host function 100,000 times.
+//! 2. `host_to_script_100k`: Host loop invoking Script function 100,000 times.
+//! 3. `host_to_script_f64_4096`: Host transferring two 4,096-element `f64` arrays to Script dot product (100 rounds).
+//! 4. `bidi_u8_frame_64k`: Bidirectional 64 KB `u8` frame mutation between Host and Script (100 rounds).
+//! 5. `script_ta_to_host_slice_16k`: Script passing 16,384-element `Float64Array` to Host reduction operator (500 calls).
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.task.{monotonic_now_ns}
+import x.script.{
+    HostArgsView, HostCallCtx, SandboxLimits, ScriptError, ScriptValue,
+    bits_to_f64, vec_raw_data_ptr,
+}
+import x.script.ts.{TsRuntime}
+
+fn sort_i64(vals: Vec[i64]) -> void {
+    let n = vals.len()
+    let mut i = 1
+    while i < n {
+        let key = vals.iter_get(i)
+        let mut j = i - 1
+        while j >= 0 && vals.iter_get(j) > key {
+            let _ = vals.set(j + 1, vals.iter_get(j))
+            j -= 1
+        }
+        let _ = vals.set(j + 1, key)
+        i += 1
+    }
+}
+
+fn median_us(samples_ns: Vec[i64]) -> i64 {
+    sort_i64(samples_ns)
+    return samples_ns.iter_get(samples_ns.len() / 2) / 1000
+}
+
+fn std_host_mad(_ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let a = if args.len() > 0 { args.iter_get(0).payload } else { 0 }
+    let b = if args.len() > 1 { args.iter_get(1).payload } else { 0 }
+    return Ok(ScriptValue.from_i64(a * 3 + b))
+}
+
+fn view_host_mad(_ctx: HostCallCtx, args: HostArgsView) -> Result[ScriptValue, ScriptError] {
+    let a = if args.len() > 0 { args.get(0).payload } else { 0 }
+    let b = if args.len() > 1 { args.get(1).payload } else { 0 }
+    return Ok(ScriptValue.from_i64(a * 3 + b))
+}
+
+fn fast_host_mad(a: i64, b: i64) -> i64 {
+    return a * 3 + b
+}
+
+fn std_host_sum_ta(ctx: HostCallCtx, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let ta = args.iter_get(0)
+    let obj = ctx.realm.objects.iter_get(ta.aux as i64)
+    let tv = ctx.realm.views.iter_get(obj.exotic_idx as i64)
+    let ptr = ctx.realm.array_buffer_data_ptr(tv.buffer_obj) + (tv.byte_offset as usize)
+    let mut sum = 0.0
+    let mut i = 0
+    while i < tv.elem_len {
+        // Simulate per-element ScriptValue boxing/unboxing cost in standard callback
+        let d = unsafe { ptr_load[f64]((ptr as i64) + i * 8, 0) }
+        let sv = ScriptValue.from_f64(d)
+        sum = sum + sv.as_f64()
+        i += 1
+    }
+    return Ok(ScriptValue.from_f64(sum))
+}
+
+fn fast_host_sum_slice_f64(ptr: usize, len: i64) -> f64 {
+    let mut sum = 0.0
+    let mut i = 0
+    while i < len {
+        let d = unsafe { ptr_load[f64]((ptr as i64) + i * 8, 0) }
+        sum = sum + d
+        i += 1
+    }
+    return sum
+}
+
+fn run_benchmarks() -> Result[void, ScriptError] {
+    let rt = try TsRuntime.with_limits(SandboxLimits {
+        fuel: 500000000,
+        max_call_depth: 96,
+        max_objects: 262144,
+        enable_jit: true,
+        jit_threshold: 4,
+    }, 128 * 1024 * 1024)
+    defer rt.destroy()
+
+    let _ = try rt.register_fn("stdMad", std_host_mad)
+    let _ = try rt.register_view_fn("viewMad", view_host_mad)
+    let _ = try rt.register_fast_i64_2("fastMad", fast_host_mad)
+    let _ = try rt.register_fn("stdSumTa", std_host_sum_ta)
+    let _ = try rt.register_fast_slice_f64("fastSumTa", fast_host_sum_slice_f64)
+
+    let _ = try rt.eval(
+        "function benchStdMad() { let s = 0; for (let i = 0; i < 100000; i = i + 1) { s = s + stdMad(i, 7); } return s; }\n" ++
+        "function benchViewMad() { let s = 0; for (let i = 0; i < 100000; i = i + 1) { s = s + viewMad(i, 7); } return s; }\n" ++
+        "function benchFastMad() { let s = 0; for (let i = 0; i < 100000; i = i + 1) { s = s + fastMad(i, 7); } return s; }\n" ++
+        "function scriptAdd(a, b) { return a * 3 + b; }\n" ++
+        "function dotArr(a, b) { let s = 0.0; for (let i = 0; i < 4096; i = i + 1) { s = s + a[i] * b[i]; } return s; }\n" ++
+        "function dotTa(a, b) { let s = 0.0; for (let i = 0; i < 4096; i = i + 1) { s = s + a[i] * b[i]; } return s; }\n" ++
+        "function mutateFrame(buf, n) { for (let i = 0; i < n; i = i + 1) { buf[i] = (buf[i] + 1) & 255; } return buf[0] + buf[n - 1]; }\n" ++
+        "const bigTa = new Float64Array(16384); for (let i = 0; i < 16384; i = i + 1) { bigTa[i] = (i & 63) * 0.25; }\n" ++
+        "function benchStdSlice() { let s = 0.0; for (let i = 0; i < 500; i = i + 1) { s = s + stdSumTa(bigTa); } return s; }\n" ++
+        "function benchFastSlice() { let s = 0.0; for (let i = 0; i < 500; i = i + 1) { s = s + fastSumTa(bigTa); } return s; }\n"
+    )
+
+    let fn_std_mad = rt.get_global("benchStdMad")
+    let fn_view_mad = rt.get_global("benchViewMad")
+    let fn_fast_mad = rt.get_global("benchFastMad")
+    let fn_script_add = rt.get_global("scriptAdd")
+    let fn_dot_arr = rt.get_global("dotArr")
+    let fn_dot_ta = rt.get_global("dotTa")
+    let fn_mutate_frame = rt.get_global("mutateFrame")
+    let fn_std_slice = rt.get_global("benchStdSlice")
+    let fn_fast_slice = rt.get_global("benchFastSlice")
+
+    // 1. Script -> Host 100k calls
+    let s1_base = Vec[i64].with_capacity(7)
+    let s1_tier_a = Vec[i64].with_capacity(7)
+    let s1_tier_b = Vec[i64].with_capacity(7)
+    defer s1_base.destroy(); defer s1_tier_a.destroy(); defer s1_tier_b.destroy()
+    let mut r = 0
+    while r < 7 {
+        let t0 = monotonic_now_ns()
+        let _ = try rt.call_fn_0(fn_std_mad)
+        let t1 = monotonic_now_ns()
+        let _ = try rt.call_fn_0(fn_view_mad)
+        let t2 = monotonic_now_ns()
+        let _ = try rt.call_fn_0(fn_fast_mad)
+        let t3 = monotonic_now_ns()
+        s1_base.push(t1 - t0)
+        s1_tier_a.push(t2 - t1)
+        s1_tier_b.push(t3 - t2)
+        r += 1
+    }
+
+    // 2. Host -> Script 100k calls
+    let s2_base = Vec[i64].with_capacity(7)
+    let s2_tier_a_no_jit = Vec[i64].with_capacity(7)
+    let s2_tier_a_jit = Vec[i64].with_capacity(7)
+    defer s2_base.destroy(); defer s2_tier_a_no_jit.destroy(); defer s2_tier_a_jit.destroy()
+    r = 0
+    while r < 7 {
+        rt.set_jit_enabled(false)
+        let t0 = monotonic_now_ns()
+        let mut i = 0
+        while i < 100000 {
+            let args = Vec[ScriptValue].with_capacity(2)
+            args.push(ScriptValue.from_i64(i))
+            args.push(ScriptValue.from_i64(7))
+            let _ = try rt.vm.call_value(fn_script_add, ScriptValue.undefined(), args)
+            args.destroy()
+            i += 1
+        }
+        let t1 = monotonic_now_ns()
+        i = 0
+        while i < 100000 {
+            let _ = try rt.vm.call_fn_2(fn_script_add, ScriptValue.from_i64(i), ScriptValue.from_i64(7))
+            i += 1
+        }
+        let t2 = monotonic_now_ns()
+        rt.set_jit_enabled(true)
+        i = 0
+        while i < 100000 {
+            let _ = try rt.vm.call_fn_2(fn_script_add, ScriptValue.from_i64(i), ScriptValue.from_i64(7))
+            i += 1
+        }
+        let t3 = monotonic_now_ns()
+        s2_base.push(t1 - t0)
+        s2_tier_a_no_jit.push(t2 - t1)
+        s2_tier_a_jit.push(t3 - t2)
+        r += 1
+    }
+
+    // 3. Host -> Script f64[4096] dot product (100 rounds)
+    let host_v1 = Vec[f64].with_capacity(4096)
+    let host_v2 = Vec[f64].with_capacity(4096)
+    defer host_v1.destroy(); defer host_v2.destroy()
+    let mut k = 0
+    while k < 4096 {
+        host_v1.push(((k & 31) as f64) * 0.5)
+        host_v2.push(((k & 15) as f64) * 0.25)
+        k += 1
+    }
+    let ptr_v1 = vec_raw_data_ptr(host_v1, rt.realm.bit_scratch) as usize
+    let ptr_v2 = vec_raw_data_ptr(host_v2, rt.realm.bit_scratch) as usize
+
+    let s3_tier_a = Vec[i64].with_capacity(7)
+    let s3_tier_b = Vec[i64].with_capacity(7)
+    defer s3_tier_a.destroy(); defer s3_tier_b.destroy()
+    r = 0
+    while r < 7 {
+        let t0 = monotonic_now_ns()
+        let mut iter = 0
+        while iter < 100 {
+            let a1 = try rt.alloc_f64_array(host_v1)
+            let a2 = try rt.alloc_f64_array(host_v2)
+            let _ = try rt.call_fn_2(fn_dot_arr, a1, a2)
+            if (iter & 7) == 7 { let _ = rt.collect_gc() }
+            iter += 1
+        }
+        let t1 = monotonic_now_ns()
+        iter = 0
+        while iter < 100 {
+            let b1 = try rt.alloc_borrowed_f64_array(ptr_v1, 4096, true)
+            let b2 = try rt.alloc_borrowed_f64_array(ptr_v2, 4096, true)
+            let v1 = rt.borrowed_view_value(b1)
+            let v2 = rt.borrowed_view_value(b2)
+            let _ = try rt.call_fn_2(fn_dot_ta, v1, v2)
+            rt.detach_borrowed_buffer(b1)
+            rt.detach_borrowed_buffer(b2)
+            iter += 1
+        }
+        let t2 = monotonic_now_ns()
+        s3_tier_a.push(t1 - t0)
+        s3_tier_b.push(t2 - t1)
+        r += 1
+    }
+
+    // 4. Bidirectional 64 KB u8 frame mutation (50 rounds)
+    let frame_u8 = Vec[u8].with_capacity(65536)
+    defer frame_u8.destroy()
+    k = 0
+    while k < 65536 {
+        frame_u8.push((k & 255) as u8)
+        k += 1
+    }
+    let ptr_frame = vec_raw_data_ptr(frame_u8, rt.realm.bit_scratch) as usize
+
+    let s4_copy = Vec[i64].with_capacity(7)
+    let s4_zc = Vec[i64].with_capacity(7)
+    defer s4_copy.destroy(); defer s4_zc.destroy()
+    let _ = try rt.eval("const ownedFrame = new Uint8Array(65536);")
+    let owned_frame = rt.get_global("ownedFrame")
+    let owned_obj = rt.realm.objects.iter_get(owned_frame.aux as i64)
+    let owned_tv = rt.realm.views.iter_get(owned_obj.exotic_idx as i64)
+    r = 0
+    while r < 7 {
+        let t0 = monotonic_now_ns()
+        let mut iter = 0
+        while iter < 50 {
+            // Copy-in 64 KB + mutate + copy-out 64 KB
+            let dst_ptr = rt.realm.array_buffer_data_ptr(owned_tv.buffer_obj) as i64
+            let mut bi = 0
+            while bi < 65536 {
+                unsafe { ptr_store[u8](dst_ptr, bi, frame_u8.iter_get(bi)) }
+                bi += 1
+            }
+            let _ = try rt.call_fn_2(fn_mutate_frame, owned_frame, ScriptValue.from_i64(65536))
+            let mut sum_back: i64 = 0
+            bi = 0
+            while bi < 65536 {
+                sum_back = sum_back + (unsafe { ptr_load[u8](dst_ptr, bi) } as i64)
+                bi += 1
+            }
+            iter += 1
+        }
+        let t1 = monotonic_now_ns()
+        iter = 0
+        while iter < 50 {
+            let b_u8 = try rt.alloc_borrowed_u8_array(ptr_frame, 65536, false)
+            let v_u8 = rt.borrowed_view_value(b_u8)
+            let _ = try rt.call_fn_2(fn_mutate_frame, v_u8, ScriptValue.from_i64(65536))
+            rt.detach_borrowed_buffer(b_u8)
+            iter += 1
+        }
+        let t2 = monotonic_now_ns()
+        s4_copy.push(t1 - t0)
+        s4_zc.push(t2 - t1)
+        r += 1
+    }
+
+    // 5. Script Float64Array[16384] -> Host slice reduction (500 calls)
+    let s5_std = Vec[i64].with_capacity(7)
+    let s5_fast = Vec[i64].with_capacity(7)
+    defer s5_std.destroy(); defer s5_fast.destroy()
+    r = 0
+    while r < 7 {
+        let t0 = monotonic_now_ns()
+        let _ = try rt.call_fn_0(fn_std_slice)
+        let t1 = monotonic_now_ns()
+        let _ = try rt.call_fn_0(fn_fast_slice)
+        let t2 = monotonic_now_ns()
+        s5_std.push(t1 - t0)
+        s5_fast.push(t2 - t1)
+        r += 1
+    }
+
+    println("==========================================================================")
+    println("kovar-script Host <-> Script Function Binding & Array Interop Benchmarks")
+    println("==========================================================================")
+    println("1. script_to_host_100k (100,000 Script -> Host calls):")
+    println("   - Baseline (Vec[ScriptValue] alloc): " ++ fmt_i64(median_us(s1_base)) ++ " us")
+    println("   - Tier A   (HostArgsView zero-alloc): " ++ fmt_i64(median_us(s1_tier_a)) ++ " us")
+    println("   - Tier B   (register_fast_i64_2 C-ABI): " ++ fmt_i64(median_us(s1_tier_b)) ++ " us")
+    println("2. host_to_script_100k (100,000 Host -> Script calls):")
+    println("   - Baseline (call_value Vec, --no-jit): " ++ fmt_i64(median_us(s2_base)) ++ " us")
+    println("   - Tier A   (call_fn_2, --no-jit):      " ++ fmt_i64(median_us(s2_tier_a_no_jit)) ++ " us")
+    println("   - Tier A+B (call_fn_2 + Micro-JIT):    " ++ fmt_i64(median_us(s2_tier_a_jit)) ++ " us")
+    println("3. host_to_script_f64_4096 (100 rounds x 2 x 4,096 f64 dot product):")
+    println("   - Tier A   (alloc_f64_array copy + JIT): " ++ fmt_i64(median_us(s3_tier_a)) ++ " us")
+    println("   - Tier B   (zero-copy borrowed Float64Array + JIT): " ++ fmt_i64(median_us(s3_tier_b)) ++ " us")
+    println("4. bidi_u8_frame_64k (50 rounds x 64 KB u8 in-place frame mutation):")
+    println("   - Baseline (copy-in + JIT mutate + copy-out): " ++ fmt_i64(median_us(s4_copy)) ++ " us")
+    println("   - Tier B   (zero-copy borrowed Uint8Array + JIT): " ++ fmt_i64(median_us(s4_zc)) ++ " us")
+    println("5. script_ta_to_host_slice_16k (500 calls x 16,384 f64 reduction):")
+    println("   - Baseline (per-element ScriptValue box/unbox): " ++ fmt_i64(median_us(s5_std)) ++ " us")
+    println("   - Tier B   (register_fast_slice_f64 raw ptr):   " ++ fmt_i64(median_us(s5_fast)) ++ " us")
+    println("==========================================================================")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    run_benchmarks() catch |e| { println(e.format()); return 1 }
+    return 0
+}

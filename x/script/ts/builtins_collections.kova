@@ -5,7 +5,7 @@ package x.script.ts
 import builtins_ids
 import x.script.{
     ATOM_DONE, ATOM_LENGTH, ATOM_NEXT, ATOM_RAW_JSON, ATOM_RETURN, ATOM_SOURCE, ATOM_VALUE,
-    CNT_PROTO_ARRAYBUFFER, CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
+    CNT_PROTO_ARRAYBUFFER, CNT_PROTO_FLOAT16ARRAY, CNT_PROTO_FLOAT64ARRAY, CNT_PROTO_ITERATOR, CNT_PROTO_MAP,
     CNT_PROTO_OBJECT, CNT_PROTO_REGEXP, CNT_PROTO_SET, CNT_PROTO_UINT8ARRAY,
     CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
     EXOTIC_ARRAY, EXOTIC_ARRAY_BUFFER, EXOTIC_ITERATOR, EXOTIC_MAP, EXOTIC_RAW_JSON, EXOTIC_REGEXP, EXOTIC_TYPED_ARRAY,
@@ -13,7 +13,7 @@ import x.script.{
     ITER_HELPER_CONCAT, ITER_HELPER_DROP, ITER_HELPER_FILTER, ITER_HELPER_MAP, ITER_HELPER_TAKE,
     ITER_MAP_ENTRIES, ITER_MAP_KEYS, ITER_MAP_VALUES, ITER_SET_VALUES, ITER_STRING_CHARS,
     OBJ_FROZEN, OBJ_SEALED, PROP_ACCESSOR, PROP_DEFAULT, PROP_ENUMERABLE, SYM_ITERATOR,
-    TYPED_FLOAT16, TYPED_UINT8,
+    TYPED_FLOAT16, TYPED_FLOAT64, TYPED_UINT8,
     ArrayBufferCell, IterStepResult, IteratorCell, MapPair, OrderedMapCell, RegExpCell,
     RegisterVm, ScriptErrKind, ScriptError, ScriptValue, TypedViewCell,
     bits_to_f64, f16_bits_to_f64, f64_to_bits, is_neg_zero_f64, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint, symbol_to_prop_key,
@@ -708,8 +708,17 @@ pub fn alloc_array_buffer(vm: RegisterVm, byte_len: i64, max_len: i64, resizable
     return Ok(oid)
 }
 
+pub fn typed_elem_size(kind: u8) -> i64 {
+    return if kind == TYPED_FLOAT64 { 8 } else if kind == TYPED_FLOAT16 { 2 } else { 1 }
+}
+
+pub fn array_buffer_live_len(ab: ArrayBufferCell) -> i64 {
+    if ab.detached { return 0 }
+    return if ab.is_external { ab.ext_byte_len } else { ab.bytes.len() }
+}
+
 pub fn alloc_typed_array_view(vm: RegisterVm, kind: u8, buffer: u32, offset: i64, length: i64) -> Result[ScriptValue, ScriptError] {
-    let elem_size: i64 = if kind == TYPED_FLOAT16 { 2 } else { 1 }
+    let elem_size = typed_elem_size(kind)
     let bobj = vm.realm.objects.iter_get(buffer as i64)
     if bobj.exotic_kind != EXOTIC_ARRAY_BUFFER || offset < 0 {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "TypedArray view requires a buffer and a valid offset"))
@@ -718,14 +727,17 @@ pub fn alloc_typed_array_view(vm: RegisterVm, kind: u8, buffer: u32, offset: i64
     if bytes.detached {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot construct TypedArray on detached ArrayBuffer"))
     }
-    let remaining = bytes.bytes.len() - offset
+    let total_blen = array_buffer_live_len(bytes)
+    let remaining = total_blen - offset
     let auto_len = length < 0 && bytes.resizable
     if offset % elem_size != 0 || remaining < 0 || length > remaining / elem_size ||
         (length < 0 && !auto_len && remaining % elem_size != 0) {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid TypedArray view"))
     }
     let vidx = vm.realm.views.len() as u32
-    let proto = if kind == TYPED_FLOAT16 { CNT_PROTO_FLOAT16ARRAY } else { CNT_PROTO_UINT8ARRAY }
+    let proto = if kind == TYPED_FLOAT64 { CNT_PROTO_FLOAT64ARRAY }
+                else if kind == TYPED_FLOAT16 { CNT_PROTO_FLOAT16ARRAY }
+                else { CNT_PROTO_UINT8ARRAY }
     let oid = try vm.realm.alloc_object_with_proto(vm.realm.counter(proto), EXOTIC_TYPED_ARRAY, vidx)
     vm.realm.views.push(TypedViewCell {
         kind: kind, buffer_obj: buffer, byte_offset: offset,
@@ -735,7 +747,7 @@ pub fn alloc_typed_array_view(vm: RegisterVm, kind: u8, buffer: u32, offset: i64
 }
 
 pub fn alloc_typed_array(vm: RegisterVm, kind: u8, length: i64) -> Result[ScriptValue, ScriptError] {
-    let elem_size: i64 = if kind == TYPED_FLOAT16 { 2 } else { 1 }
+    let elem_size = typed_elem_size(kind)
     let bytes = length.checked_mul(elem_size) orelse {
         return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Invalid TypedArray length"))
     }
@@ -748,8 +760,8 @@ pub fn typed_array_in_bounds(vm: RegisterVm, view_oid: u32) -> bool {
     let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
-    let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
-    let remaining = ab.bytes.len() - tv.byte_offset
+    let esz = typed_elem_size(tv.kind)
+    let remaining = array_buffer_live_len(ab) - tv.byte_offset
     return !ab.detached && remaining >= 0 && (tv.auto_len || tv.elem_len <= remaining / esz)
 }
 
@@ -760,8 +772,8 @@ pub fn typed_array_len(vm: RegisterVm, view_oid: u32) -> i64 {
     if !tv.auto_len { return tv.elem_len }
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
-    let esz: i64 = if tv.kind == TYPED_FLOAT16 { 2 } else { 1 }
-    return (ab.bytes.len() - tv.byte_offset) / esz
+    let esz = typed_elem_size(tv.kind)
+    return (array_buffer_live_len(ab) - tv.byte_offset) / esz
 }
 
 fn round_to_float16(value: f64) -> u16 {
@@ -793,12 +805,22 @@ pub fn typed_array_read(vm: RegisterVm, view_oid: u32, index: i64) -> ScriptValu
     let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+    let raw_ptr = if ab.is_external {
+        ab.ext_ptr as i64
+    } else {
+        vec_raw_data_ptr(ab.bytes, vm.realm.bit_scratch)
+    }
     if tv.kind == TYPED_UINT8 {
-        return ScriptValue.from_i64(ab.bytes.iter_get(tv.byte_offset + index) as i64)
+        let b = unsafe { ptr_load[u8](raw_ptr, tv.byte_offset + index) }
+        return ScriptValue.from_i64(b as i64)
+    }
+    if tv.kind == TYPED_FLOAT64 {
+        let d = unsafe { ptr_load[f64](raw_ptr + tv.byte_offset + index * 8, 0) }
+        return ScriptValue.from_f64_scratch(vm.realm.bit_scratch, d)
     }
     let off = tv.byte_offset + index * 2
-    let lo = ab.bytes.iter_get(off) as u16
-    let hi = ab.bytes.iter_get(off + 1) as u16
+    let lo = (unsafe { ptr_load[u8](raw_ptr, off) }) as u16
+    let hi = (unsafe { ptr_load[u8](raw_ptr, off + 1) }) as u16
     return ScriptValue.from_f64(f16_bits_to_f64(lo | (hi << 8)))
 }
 
@@ -811,15 +833,29 @@ pub fn typed_array_write(vm: RegisterVm, view_oid: u32, index: i64, num: f64) ->
     let tv = vm.realm.views.iter_get(obj.exotic_idx as i64)
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
+    if ab.is_external && ab.ext_readonly {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot write to read-only borrowed TypedArray"))
+    }
+    let raw_ptr = if ab.is_external {
+        ab.ext_ptr as i64
+    } else {
+        vec_raw_data_ptr(ab.bytes, vm.realm.bit_scratch)
+    }
     if tv.kind == TYPED_UINT8 {
         let byte_v = if is_nan(num) || abs_f64(num) >= 9223372036854775808.0 { 0 as u8 } else { ((num as i64) & 0xff) as u8 }
-        let _ = ab.bytes.set(tv.byte_offset + index, byte_v)
+        unsafe { ptr_store[u8](raw_ptr, tv.byte_offset + index, byte_v) }
+        return Ok(void)
+    }
+    if tv.kind == TYPED_FLOAT64 {
+        unsafe { ptr_store[f64](raw_ptr + tv.byte_offset + index * 8, 0, num) }
         return Ok(void)
     }
     let h16 = round_to_float16(num)
     let off = tv.byte_offset + index * 2
-    let _ = ab.bytes.set(off, (h16 & 0xff) as u8)
-    let _ = ab.bytes.set(off + 1, ((h16 >> 8) & 0xff) as u8)
+    unsafe {
+        ptr_store[u8](raw_ptr, off, (h16 & 0xff) as u8)
+        ptr_store[u8](raw_ptr, off + 1, ((h16 >> 8) & 0xff) as u8)
+    }
     return Ok(void)
 }
 
@@ -1703,9 +1739,78 @@ fn stringify_into(vm: RegisterVm, buf: i64, val: ScriptValue, replacer: ScriptVa
         return Ok(true)
     }
 
-    // Ordinary object
+    // Ordinary object: check pre-baked Shape JSON key prefix fast path when no replacer is active!
+    let mut shape = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64)
+    if obj.exotic_kind == 0 && replacer.is_undefined() {
+        if shape.json_fast_ok == 0 {
+            let mut can_bake = true
+            let mut pi = 0
+            while pi < shape.props.len() {
+                let sp = shape.props.iter_get(pi)
+                if (sp.attrs & PROP_ACCESSOR) != 0 || (sp.attrs & PROP_ENUMERABLE) == 0 || is_symbol_prop_key(sp.key) || (sp.slot as i64) != pi {
+                    can_bake = false
+                    break
+                }
+                pi += 1
+            }
+            if can_bake && shape.props.len() > 0 && shape.props.len() <= 16 {
+                pi = 0
+                while pi < shape.props.len() {
+                    let sp = shape.props.iter_get(pi)
+                    let kbuf = unsafe { kovar_buf_new() }
+                    push_json_escaped_str(kbuf, vm.realm.atoms.resolve(sp.key))
+                    unsafe { kovar_buf_push_byte(kbuf, 58) }
+                    let baked = (unsafe { kovar_buf_as_str(kbuf) }) ++ ""
+                    unsafe { kovar_buf_free(kbuf) }
+                    shape.json_key_prefixes.push(baked)
+                    pi += 1
+                }
+                shape.json_fast_ok = 1
+            } else {
+                shape.json_fast_ok = -1
+            }
+            let _ = vm.realm.shapes.shapes.set(obj.shape_id as i64, shape)
+        }
+        if shape.json_fast_ok == 1 {
+            // Check if all slots are JSON-primitive (`TAG_INT`, `TAG_BOOL`, `TAG_NULL`, `TAG_STRING`)
+            let nprops = shape.props.len()
+            let slots = obj.slots
+            let mut all_prim = slots.len() >= nprops
+            let mut si = 0
+            while all_prim && si < nprops {
+                let sv = slots.iter_get(si)
+                let st = sv.tag
+                if st != 3 && st != 2 && st != 1 && st != 5 {
+                    all_prim = false
+                }
+                si += 1
+            }
+            if all_prim {
+                unsafe { kovar_buf_push_byte(buf, 123) }
+                let prefixes = shape.json_key_prefixes
+                si = 0
+                while si < nprops {
+                    if si > 0 { unsafe { kovar_buf_push_byte(buf, 44) } }
+                    unsafe { kovar_buf_push_str(buf, prefixes.iter_get(si)) }
+                    let sv = slots.iter_get(si)
+                    let st = sv.tag
+                    if st == 3 {
+                        unsafe { kovar_buf_push_i64(buf, sv.payload) }
+                    } else if st == 2 {
+                        unsafe { kovar_buf_push_str(buf, if sv.payload != 0 { "true" } else { "false" }) }
+                    } else if st == 5 {
+                        push_json_escaped_str(buf, vm.realm.atoms.resolve(sv.atom_id()))
+                    } else {
+                        unsafe { kovar_buf_push_str(buf, "null") }
+                    }
+                    si += 1
+                }
+                unsafe { kovar_buf_push_byte(buf, 125) }
+                return Ok(true)
+            }
+        }
+    }
     unsafe { kovar_buf_push_byte(buf, 123) }
-    let shape = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64)
     let mut first = true
     let mut i = 0
     while i < shape.props.len() {

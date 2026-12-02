@@ -488,6 +488,91 @@ impl RegisterVm {
         }
     }
 
+    pub fn call_fn_0(self, callee: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return self.call_fn_regs(callee, ScriptValue.undefined(), 0, ScriptValue.undefined(), ScriptValue.undefined())
+    }
+
+    pub fn call_fn_1(self, callee: ScriptValue, a0: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return self.call_fn_regs(callee, ScriptValue.undefined(), 1, a0, ScriptValue.undefined())
+    }
+
+    pub fn call_fn_2(self, callee: ScriptValue, a0: ScriptValue, a1: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return self.call_fn_regs(callee, ScriptValue.undefined(), 2, a0, a1)
+    }
+
+    fn call_fn_regs(self, callee: ScriptValue, this_val: ScriptValue, argc: i64, a0: ScriptValue, a1: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        if callee.tag != TAG_OBJECT {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "value is not a function"))
+        }
+        let cobj = self.realm.objects.iter_get(callee.aux as i64)
+        if cobj.alive == 0 || cobj.exotic_kind != EXOTIC_CLOSURE {
+            let args = Vec[ScriptValue].with_capacity(argc)
+            defer args.destroy()
+            if argc >= 1 { args.push(a0) }
+            if argc >= 2 { args.push(a1) }
+            return self.call_value(callee, this_val, args)
+        }
+        let cl = self.realm.closures.iter_get(cobj.exotic_idx as i64)
+        let lm = self.realm.modules.iter_get(cl.mod_idx as i64)
+        let func = lm.module.funcs.iter_get(cl.func_idx as i64)
+        if cl.bound_args.len() != 0 || func.is_async || func.is_generator || func.needs_rest_args {
+            let args = Vec[ScriptValue].with_capacity(argc)
+            defer args.destroy()
+            if argc >= 1 { args.push(a0) }
+            if argc >= 2 { args.push(a1) }
+            return self.call_value(callee, this_val, args)
+        }
+        let cur_depth = self.depth()
+        let configured_depth = self.realm.counter(CNT_MAX_DEPTH)
+        if cur_depth + 1 >= configured_depth {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum call stack size exceeded"))
+        }
+        let rem_f = self.realm.counters.iter_get(CNT_FUEL) - 1
+        if rem_f < 0 {
+            let _ = self.realm.counters.set(CNT_FUEL, 0)
+            return Err(ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+        }
+        let _ = self.realm.counters.set(CNT_FUEL, rem_f)
+        let eff_this = if cl.has_bound_this { cl.bound_this } else { this_val }
+        let base_reg = self.reg_stack.len()
+        let rcount = (func.reg_count as i64) + 2
+        let pcount = func.param_count as i64
+        let mut i = 0
+        while i < rcount {
+            if i == 0 && argc >= 1 && pcount >= 1 {
+                self.reg_stack.push(a0)
+            } else if i == 1 && argc >= 2 && pcount >= 2 {
+                self.reg_stack.push(a1)
+            } else if i == (func.reg_count as i64) + 1 {
+                self.reg_stack.push(eff_this)
+            } else {
+                self.reg_stack.push(ScriptValue.undefined())
+            }
+            i += 1
+        }
+        defer {
+            if self.open_upvals.len() > 0 { self.close_upvals_from(base_reg) }
+            while self.reg_stack.len() > base_reg { let _ = self.reg_stack.pop() }
+        }
+        let cb_frame = ExecFrame {
+            mod_idx: cl.mod_idx,
+            func_idx: cl.func_idx,
+            base_reg: base_reg,
+            reg_count: 0,
+            pc: 0,
+            this_val: eff_this,
+            upvals: cl.upvals,
+            try_stack: self.try_pool,
+            dispose_stack: self.dispose_pool,
+            susp_obj: -1,
+            owns_stacks: false,
+            closure_idx: cobj.exotic_idx as i64,
+            try_base: self.try_pool.len(),
+            dispose_base: self.dispose_pool.len(),
+        }
+        return self.exec_batch_callback(cb_frame, base_reg + rcount)
+    }
+
     pub fn call_value(self, callee: ScriptValue, this_val: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
         let roots = self.realm.pinned_roots
         let base = roots.len()
@@ -532,6 +617,12 @@ impl RegisterVm {
             let eff_this = if nf.has_bound_recv { nf.bound_recv } else { this_val }
             if nf.host_idx >= 0 {
                 let entry = self.realm.host_fns.iter_get(nf.host_idx)
+                if entry.has_view_cb {
+                    let ctx = HostCallCtx { realm: self.realm, this_val: eff_this }
+                    let view = HostArgsView { regs: args, base: 0, count: args.len() }
+                    let vcb = entry.view_cb
+                    return vcb(ctx, view)
+                }
                 let ctx = HostCallCtx { realm: self.realm, this_val: eff_this }
                 let cb = entry.callback
                 return cb(ctx, args)
@@ -1597,6 +1688,76 @@ impl RegisterVm {
         self.cleanup_frame_stack(initial_base_reg, frame)
     }
 
+    fn dispatch_fast_host_fn(
+        self,
+        entry: HostFnEntry,
+        eff_this: ScriptValue,
+        arg_start: i64,
+        argc: i64
+    ) -> Option[Result[ScriptValue, ScriptError]] {
+        let sig = entry.fast_sig
+        if sig != FAST_SIG_NONE && entry.fast_fn_addr != 0 {
+            let scratch = self.realm.bit_scratch
+            if sig == FAST_SIG_I64_1 && argc >= 1 {
+                let a0 = self.reg_stack.iter_get(arg_start)
+                if a0.tag == TAG_INT {
+                    unsafe { ptr_store[usize](scratch, 0, entry.fast_fn_addr) }
+                    let f = unsafe { ptr_load[FastHostI64_1](scratch, 0) }
+                    let r = unsafe { f(a0.payload) }
+                    return Some(Ok(ScriptValue.from_i64(r)))
+                }
+            } else if sig == FAST_SIG_I64_2 && argc >= 2 {
+                let a0 = self.reg_stack.iter_get(arg_start)
+                let a1 = self.reg_stack.iter_get(arg_start + 1)
+                if a0.tag == TAG_INT && a1.tag == TAG_INT {
+                    unsafe { ptr_store[usize](scratch, 0, entry.fast_fn_addr) }
+                    let f = unsafe { ptr_load[FastHostI64_2](scratch, 0) }
+                    let r = unsafe { f(a0.payload, a1.payload) }
+                    return Some(Ok(ScriptValue.from_i64(r)))
+                }
+            } else if sig == FAST_SIG_F64_2 && argc >= 2 {
+                let a0 = self.reg_stack.iter_get(arg_start)
+                let a1 = self.reg_stack.iter_get(arg_start + 1)
+                if a0.is_number() && a1.is_number() {
+                    let d0 = a0.as_f64_scratch(scratch)
+                    let d1 = a1.as_f64_scratch(scratch)
+                    unsafe { ptr_store[usize](scratch, 0, entry.fast_fn_addr) }
+                    let f = unsafe { ptr_load[FastHostF64_2](scratch, 0) }
+                    let r = unsafe { f(d0, d1) }
+                    return Some(Ok(ScriptValue.from_f64_scratch(scratch, r)))
+                }
+            } else if (sig == FAST_SIG_SLICE_F64 || sig == FAST_SIG_SLICE_U8) && argc >= 1 {
+                let a0 = self.reg_stack.iter_get(arg_start)
+                if a0.tag == TAG_OBJECT {
+                    let obj = self.realm.objects.iter_get(a0.aux as i64)
+                    if obj.exotic_kind == EXOTIC_TYPED_ARRAY {
+                        let tv = self.realm.views.iter_get(obj.exotic_idx as i64)
+                        let expected_k = if sig == FAST_SIG_SLICE_F64 { TYPED_FLOAT64 } else { TYPED_UINT8 }
+                        if tv.kind == expected_k {
+                            let bobj = self.realm.objects.iter_get(tv.buffer_obj as i64)
+                            let ab = self.realm.buffers.iter_get(bobj.exotic_idx as i64)
+                            if ab.detached {
+                                return Some(Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "TypedArray buffer is detached")))
+                            }
+                            let ptr = self.realm.array_buffer_data_ptr(tv.buffer_obj) + (tv.byte_offset as usize)
+                            unsafe { ptr_store[usize](scratch, 0, entry.fast_fn_addr) }
+                            let f = unsafe { ptr_load[FastHostSliceFn](scratch, 0) }
+                            let r = unsafe { f(ptr, tv.elem_len) }
+                            return Some(Ok(ScriptValue.from_f64_scratch(scratch, r)))
+                        }
+                    }
+                }
+            }
+        }
+        if entry.has_view_cb {
+            let ctx = HostCallCtx { realm: self.realm, this_val: eff_this }
+            let view = HostArgsView { regs: self.reg_stack, base: arg_start, count: argc }
+            let vcb = entry.view_cb
+            return Some(vcb(ctx, view))
+        }
+        return None
+    }
+
     fn try_jit_step(
         self,
         mod_idx: u32,
@@ -1688,13 +1849,16 @@ impl RegisterVm {
         let objects_ptr = vec_raw_data_ptr(self.realm.objects, bit_scratch)
         let consts_ptr = vec_raw_data_ptr(lm.module.constants, bit_scratch)
         let ics_ptr = vec_raw_data_ptr(self.realm.ics, bit_scratch)
+        let buffers_ptr = vec_raw_data_ptr(self.realm.buffers, bit_scratch)
+        let views_ptr = vec_raw_data_ptr(self.realm.views, bit_scratch)
         let has_open_uv: i64 = if self.open_upvals.len() > 0 { 1 } else { 0 }
 
         self.realm.set_counter(CNT_JIT_EXECS, self.realm.counter(CNT_JIT_EXECS) + 1)
         let rc = jit_invoke(
             self.realm.jit, entry, regs_ptr, reg_end_ptr, counters_ptr,
             objects_ptr, sizeof[HeapObject](), consts_ptr, ics_ptr,
-            cur_vdepth, configured_depth, start_pc, cur_self_oid, has_open_uv, bit_scratch
+            cur_vdepth, configured_depth, start_pc, cur_self_oid, has_open_uv,
+            buffers_ptr, views_ptr, bit_scratch
         )
         if rc == start_pc && next_hot > self.realm.jit_threshold() + 8 {
             // Only blacklist if JIT side-exited at the exact entry PC without advancing.
@@ -2001,7 +2165,7 @@ impl RegisterVm {
         }
         let _ = self.realm.counters.set(CNT_FUEL, rem_f)
 
-        if jit_compiled_in() {
+        if jit_compiled_in() && self.realm.is_jit_enabled() {
             if let Some(rc) = self.try_jit_step(
                 frame.mod_idx, frame.func_idx, lm, func, frame.base_reg, lm.ic_base,
                 frame.closure_idx, cur_depth + 1, configured_depth, 0
@@ -2086,6 +2250,7 @@ impl RegisterVm {
         let mut cur_closure_idx = frame.closure_idx
         let mut try_base = frame.try_base
         let mut dispose_base = frame.dispose_base
+        let jit_active = jit_compiled_in() && self.realm.is_jit_enabled()
 
         let mut pending_err: Option[ScriptError] = None
         let mut disposal = resumed_disposal
@@ -2373,7 +2538,7 @@ impl RegisterVm {
             }
 
             // Micro-JIT function-entry fast path when starting at pc == 0 without active unwind handlers.
-            if jit_compiled_in() && frame.pc == 0 && frame.susp_obj < 0 &&
+            if jit_active && frame.pc == 0 && frame.susp_obj < 0 &&
                frame.try_stack.len() == try_base && frame.dispose_stack.len() == dispose_base {
                 let cur_vdepth = cur_depth + 1 + (self.call_stack_pool.len() - caller_pool_base)
                 if let Some(rc) = self.try_jit_step(
@@ -2556,7 +2721,7 @@ impl RegisterVm {
                     }
                     let _ = self.realm.counters.set(CNT_FUEL, rem)
                     frame.pc = ins.imm
-                    if jit_compiled_in() && frame.susp_obj < 0 &&
+                    if jit_active && frame.susp_obj < 0 &&
                        frame.try_stack.len() == try_base && frame.dispose_stack.len() == dispose_base {
                         if local_ic_hits > 0 {
                             self.realm.set_counter(CNT_IC_HITS, self.realm.counter(CNT_IC_HITS) + local_ic_hits)
@@ -2937,7 +3102,7 @@ impl RegisterVm {
                                     func = callee_fn
                                     code = func.code
                                     code_len = code.len()
-                                    if jit_compiled_in() && frame.susp_obj < 0 &&
+                                    if jit_active && frame.susp_obj < 0 &&
                                        frame.try_stack.len() == try_base && frame.dispose_stack.len() == dispose_base {
                                         if let Some(rc) = self.try_jit_step(
                                             frame.mod_idx, frame.func_idx, lm, func, base, ic_base,
@@ -2990,10 +3155,25 @@ impl RegisterVm {
                         let nobj = self.realm.objects.iter_get(callee.aux as i64)
                         if nobj.alive != 0 && nobj.exotic_kind == EXOTIC_NATIVE_FN {
                             let nf = self.realm.native_fns.iter_get(nobj.exotic_idx as i64)
+                            let eff_this = if nf.has_bound_recv { nf.bound_recv } else { recv }
                             if nf.host_idx < 0 {
-                                let eff_this = if nf.has_bound_recv { nf.bound_recv } else { recv }
                                 if let Some(fast_res) = self.lang.call_builtin_regs(self, nf.builtin_id, eff_this, arg_start, argc, nf) {
                                     match fast_res {
+                                        Ok(v) => { let _ = self.reg_stack.set(ra, v); continue },
+                                        Err(e) => { pending_err = Some(e); break },
+                                    }
+                                }
+                            } else {
+                                let rem_hf = self.realm.counters.iter_get(CNT_FUEL) - 1
+                                if rem_hf < 0 {
+                                    let _ = self.realm.counters.set(CNT_FUEL, 0)
+                                    pending_err = Some(ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+                                    break
+                                }
+                                let _ = self.realm.counters.set(CNT_FUEL, rem_hf)
+                                let hentry = self.realm.host_fns.iter_get(nf.host_idx)
+                                if let Some(hres) = self.dispatch_fast_host_fn(hentry, eff_this, arg_start, argc) {
+                                    match hres {
                                         Ok(v) => { let _ = self.reg_stack.set(ra, v); continue },
                                         Err(e) => { pending_err = Some(e); break },
                                     }
@@ -3256,12 +3436,31 @@ impl RegisterVm {
                     let recv = self.reg_stack.iter_get(rb)
                     let idx_v = self.reg_stack.iter_get(rc)
                     if recv.tag == TAG_OBJECT && idx_v.tag == TAG_INT && idx_v.payload >= 0 {
+                        let idx = idx_v.payload
                         let aobj = self.realm.objects.iter_get(recv.aux as i64)
-                        if aobj.exotic_kind == EXOTIC_ARRAY && idx_v.payload < aobj.elements.len() {
-                            let elem = aobj.elements.iter_get(idx_v.payload)
+                        if aobj.exotic_kind == EXOTIC_ARRAY && idx < aobj.elements.len() {
+                            let elem = aobj.elements.iter_get(idx)
                             if !elem.is_uninitialized() {
                                 let _ = self.reg_stack.set(ra, elem)
                                 continue
+                            }
+                        } else if aobj.exotic_kind == EXOTIC_TYPED_ARRAY {
+                            let tv = self.realm.views.iter_get(aobj.exotic_idx as i64)
+                            if !tv.auto_len && idx < tv.elem_len {
+                                let bobj = self.realm.objects.iter_get(tv.buffer_obj as i64)
+                                let ab = self.realm.buffers.iter_get(bobj.exotic_idx as i64)
+                                if !ab.detached {
+                                    let raw_ptr = if ab.is_external { ab.ext_ptr as i64 } else { vec_raw_data_ptr(ab.bytes, bit_scratch) }
+                                    if tv.kind == TYPED_UINT8 {
+                                        let b = unsafe { ptr_load[u8](raw_ptr, tv.byte_offset + idx) }
+                                        let _ = self.reg_stack.set(ra, ScriptValue.from_i64(b as i64))
+                                        continue
+                                    } else if tv.kind == TYPED_FLOAT64 {
+                                        let d = unsafe { ptr_load[f64](raw_ptr + tv.byte_offset + idx * 8, 0) }
+                                        let _ = self.reg_stack.set(ra, ScriptValue.from_f64_scratch(bit_scratch, d))
+                                        continue
+                                    }
+                                }
                             }
                         }
                     }
@@ -3273,6 +3472,31 @@ impl RegisterVm {
                     let recv = self.reg_stack.iter_get(ra)
                     let idx_v = self.reg_stack.iter_get(rb)
                     let val = self.reg_stack.iter_get(rc)
+                    if recv.tag == TAG_OBJECT && idx_v.tag == TAG_INT && idx_v.payload >= 0 {
+                        let idx = idx_v.payload
+                        let aobj = self.realm.objects.iter_get(recv.aux as i64)
+                        if aobj.exotic_kind == EXOTIC_ARRAY && (aobj.flags & (OBJ_FROZEN | OBJ_SEALED)) == 0 && idx < aobj.elements.len() {
+                            let _ = aobj.elements.set(idx, val)
+                            continue
+                        } else if aobj.exotic_kind == EXOTIC_TYPED_ARRAY && val.is_number() {
+                            let tv = self.realm.views.iter_get(aobj.exotic_idx as i64)
+                            if !tv.auto_len && idx < tv.elem_len {
+                                let bobj = self.realm.objects.iter_get(tv.buffer_obj as i64)
+                                let ab = self.realm.buffers.iter_get(bobj.exotic_idx as i64)
+                                if !ab.detached && !(ab.is_external && ab.ext_readonly) {
+                                    let raw_ptr = if ab.is_external { ab.ext_ptr as i64 } else { vec_raw_data_ptr(ab.bytes, bit_scratch) }
+                                    if tv.kind == TYPED_UINT8 && val.tag == TAG_INT {
+                                        unsafe { ptr_store[u8](raw_ptr, tv.byte_offset + idx, (val.payload & 0xff) as u8) }
+                                        continue
+                                    } else if tv.kind == TYPED_FLOAT64 {
+                                        let d = val.as_f64_scratch(bit_scratch)
+                                        unsafe { ptr_store[f64](raw_ptr + tv.byte_offset + idx * 8, 0, d) }
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
                     match self.lang.set_elem(self, recv, idx_v, val) {
                         Ok(_) => {},
                         Err(e) => { pending_err = Some(e); break },
