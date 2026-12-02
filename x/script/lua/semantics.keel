@@ -1,0 +1,2387 @@
+//! LuaSemantics: Lua 5.4 LangSemantics implementation, metatables, 1-based tables, coroutines, and standard libraries.
+
+package lua
+
+import compiler
+import parser
+import x.script.{
+    ATOM_EMPTY,
+    BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_LOOSE, BIN_EQ_STRICT,
+    BIN_GE, BIN_GT, BIN_LE, BIN_LT, BIN_MOD, BIN_MUL, BIN_NE_LOOSE, BIN_NE_STRICT,
+    BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
+    EXOTIC_ARRAY, EXOTIC_CLOSURE, EXOTIC_ERROR, EXOTIC_ITERATOR, EXOTIC_NATIVE_FN,
+    EXOTIC_ORDINARY, EXOTIC_SUSPENDED,
+    PROP_DEFAULT, PROP_PRIVATE,
+    SUSP_DONE, SUSP_RUNNING, SUSP_START, SUSP_YIELD,
+    SYM_DISPOSE,
+    TAG_BOOL, TAG_FLOAT, TAG_INT, TAG_NULL, TAG_OBJECT, TAG_STRING, TAG_UNDEFINED,
+    UN_BIT_NOT, UN_NEG, UN_NOT,
+    AtomTable, ClosureCell, CompiledFunc, DisposeEntry, ExportBinding, ImportBinding,
+    Instr, IterStepResult, LangSemantics, LineMap, NativeFnCell,
+    OP_CALL, OP_GET_GLOBAL, OP_MOVE, OP_REST_ARGS, OP_RETURN, OP_YIELD,
+    Realm, RegisterVm, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
+    SuspendedCell, TryEntry, UpvalDesc,
+    format_f64_js, is_symbol_prop_key, parse_f64_str, push_utf8_codepoint,
+    symbol_to_prop_key, utf8_next,
+}
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str, keel_str_byte_at, keel_str_byte_len}
+import std.math.{abs_f64, ceil, cos, exp, floor, is_inf, is_nan, log, max_f64, min_f64, pow, sin, sqrt, tan}
+import std.text.{contains, find_byte_offset, replace_all, to_lower, to_upper, trim}
+
+// Builtin function IDs for Lua 5.4 runtime helpers & standard libraries
+pub const LBI_INTERNAL_SINGLE: i64 = 1
+pub const LBI_INTERNAL_PICK: i64 = 2
+pub const LBI_INTERNAL_NOT_NIL: i64 = 3
+pub const LBI_INTERNAL_PACK_MRET: i64 = 4
+pub const LBI_INTERNAL_PACK_MRET_TAIL: i64 = 5
+pub const LBI_INTERNAL_WRAP_VARARGS: i64 = 6
+pub const LBI_INTERNAL_CALL_EXPAND: i64 = 7
+pub const LBI_INTERNAL_TABLE_SPREAD_TAIL: i64 = 8
+pub const LBI_INTERNAL_PREP_CLOSE: i64 = 9
+pub const LBI_INTERNAL_RUN_CLOSE: i64 = 10
+pub const LBI_INTERNAL_CALL: i64 = 11
+
+pub const LBI_TYPE: i64 = 20
+pub const LBI_TOSTRING: i64 = 21
+pub const LBI_TONUMBER: i64 = 22
+pub const LBI_ASSERT: i64 = 23
+pub const LBI_ERROR: i64 = 24
+pub const LBI_PCALL: i64 = 25
+pub const LBI_XPCALL: i64 = 26
+pub const LBI_SELECT: i64 = 27
+pub const LBI_SETMETATABLE: i64 = 28
+pub const LBI_GETMETATABLE: i64 = 29
+pub const LBI_RAWGET: i64 = 30
+pub const LBI_RAWSET: i64 = 31
+pub const LBI_RAWEQUAL: i64 = 32
+pub const LBI_RAWLEN: i64 = 33
+pub const LBI_NEXT: i64 = 34
+pub const LBI_PAIRS: i64 = 35
+pub const LBI_IPAIRS: i64 = 36
+pub const LBI_IPAIRS_ITER: i64 = 37
+pub const LBI_PRINT: i64 = 38
+pub const LBI_REQUIRE: i64 = 39
+pub const LBI_COLLECTGARBAGE: i64 = 40
+
+pub const LBI_TABLE_INSERT: i64 = 50
+pub const LBI_TABLE_REMOVE: i64 = 51
+pub const LBI_TABLE_CONCAT: i64 = 52
+pub const LBI_TABLE_SORT: i64 = 53
+pub const LBI_TABLE_PACK: i64 = 54
+pub const LBI_TABLE_UNPACK: i64 = 55
+pub const LBI_TABLE_MOVE: i64 = 56
+
+pub const LBI_STRING_LEN: i64 = 70
+pub const LBI_STRING_SUB: i64 = 71
+pub const LBI_STRING_UPPER: i64 = 72
+pub const LBI_STRING_LOWER: i64 = 73
+pub const LBI_STRING_REP: i64 = 74
+pub const LBI_STRING_REVERSE: i64 = 75
+pub const LBI_STRING_BYTE: i64 = 76
+pub const LBI_STRING_CHAR: i64 = 77
+pub const LBI_STRING_FIND: i64 = 78
+pub const LBI_STRING_FORMAT: i64 = 79
+pub const LBI_STRING_GSUB: i64 = 80
+
+pub const LBI_MATH_ABS: i64 = 90
+pub const LBI_MATH_FLOOR: i64 = 91
+pub const LBI_MATH_CEIL: i64 = 92
+pub const LBI_MATH_SQRT: i64 = 93
+pub const LBI_MATH_SIN: i64 = 94
+pub const LBI_MATH_COS: i64 = 95
+pub const LBI_MATH_TAN: i64 = 96
+pub const LBI_MATH_EXP: i64 = 97
+pub const LBI_MATH_LOG: i64 = 98
+pub const LBI_MATH_MAX: i64 = 99
+pub const LBI_MATH_MIN: i64 = 100
+pub const LBI_MATH_TYPE: i64 = 101
+pub const LBI_MATH_TOINTEGER: i64 = 102
+pub const LBI_MATH_FMOD: i64 = 103
+
+pub const LBI_CORO_CREATE: i64 = 110
+pub const LBI_CORO_RESUME: i64 = 111
+pub const LBI_CORO_YIELD: i64 = 112
+pub const LBI_CORO_STATUS: i64 = 113
+pub const LBI_CORO_WRAP: i64 = 114
+pub const LBI_CORO_WRAP_CALL: i64 = 115
+pub const LBI_CORO_ISYIELDABLE: i64 = 116
+
+pub const LBI_UTF8_LEN: i64 = 120
+pub const LBI_UTF8_CHAR: i64 = 121
+pub const LBI_UTF8_CODEPOINT: i64 = 122
+
+pub const LUA_META_PRIV_KEY: String = "#lua_metatable"
+pub const LUA_MRET_PRIV_KEY: String = "#lua_mret"
+pub const LUA_CORO_MRET_PRIV_KEY: String = "#lua_coro_mret"
+
+pub struct LuaSemantics {
+    pub dummy: u8,
+}
+
+fn arg_at(args: Vec[ScriptValue], idx: i64) -> ScriptValue {
+    return args.get(idx) orelse ScriptValue.undefined()
+}
+
+// Check if `val` is a multi-return tuple object created by `__lua_pack_mret`.
+pub fn is_lua_mret(realm: Realm, val: ScriptValue) -> bool {
+    if !val.is_object() {
+        return false
+    }
+    let obj = realm.objects.iter_get(val.obj_id() as i64)
+    if obj.exotic_kind != EXOTIC_ARRAY {
+        return false
+    }
+    let mkey = realm.atoms.intern(LUA_MRET_PRIV_KEY)
+    let mut i = 0
+    while i < obj.private_keys.len() {
+        if obj.private_keys.iter_get(i) == mkey {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn make_lua_mret(realm: Realm, items: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let aid = try realm.alloc_array(items.len())
+    let mkey = realm.atoms.intern(LUA_MRET_PRIV_KEY)
+    let mut obj = realm.objects.iter_get(aid as i64)
+    obj.elements.extend(items)
+    obj.private_keys.push(mkey)
+    obj.private_vals.push(ScriptValue.from_bool(true))
+    realm.update_object(aid, obj)
+    return Ok(ScriptValue.from_object(aid))
+}
+
+pub fn unwrap_lua_single(realm: Realm, val: ScriptValue) -> ScriptValue {
+    if is_lua_mret(realm, val) {
+        let obj = realm.objects.iter_get(val.obj_id() as i64)
+        return obj.elements.get(0) orelse ScriptValue.undefined()
+    }
+    return val
+}
+
+pub fn pick_lua_mret(realm: Realm, val: ScriptValue, idx: i64) -> ScriptValue {
+    if is_lua_mret(realm, val) {
+        let obj = realm.objects.iter_get(val.obj_id() as i64)
+        return obj.elements.get(idx) orelse ScriptValue.undefined()
+    }
+    if idx == 0 {
+        return val
+    }
+    return ScriptValue.undefined()
+}
+
+// Read or set a table's metatable stored in its private slot `#lua_metatable`.
+pub fn get_lua_metatable(realm: Realm, val: ScriptValue) -> Option[ScriptValue] {
+    if !val.is_object() {
+        return None
+    }
+    let obj = realm.objects.iter_get(val.obj_id() as i64)
+    let mkey = realm.atoms.intern(LUA_META_PRIV_KEY)
+    let mut i = 0
+    while i < obj.private_keys.len() {
+        if obj.private_keys.iter_get(i) == mkey {
+            let mv = obj.private_vals.iter_get(i)
+            if mv.is_object() {
+                return Some(mv)
+            }
+            return None
+        }
+        i += 1
+    }
+    return None
+}
+
+pub fn set_lua_metatable(realm: Realm, tbl_oid: u32, mt: ScriptValue) -> void {
+    let mut obj = realm.objects.iter_get(tbl_oid as i64)
+    let mkey = realm.atoms.intern(LUA_META_PRIV_KEY)
+    let mut i = 0
+    while i < obj.private_keys.len() {
+        if obj.private_keys.iter_get(i) == mkey {
+            let _ = obj.private_vals.set(i, mt)
+            realm.update_object(tbl_oid, obj)
+            return
+        }
+        i += 1
+    }
+    obj.private_keys.push(mkey)
+    obj.private_vals.push(mt)
+    realm.update_object(tbl_oid, obj)
+}
+
+fn lookup_metamethod(vm: RegisterVm, val: ScriptValue, event_name: String) -> Option[ScriptValue] {
+    if let Some(mt) = get_lua_metatable(vm.realm, val) {
+        let katom = vm.realm.atoms.intern(event_name)
+        let mt_obj = vm.realm.objects.iter_get(mt.obj_id() as i64)
+        if let Some(prop) = vm.realm.shapes.find_prop(mt_obj.shape_id, katom) {
+            let mm = mt_obj.slots.iter_get(prop.slot as i64)
+            if !mm.is_nullish() {
+                return Some(mm)
+            }
+        }
+    }
+    return None
+}
+
+fn is_callable_lua(realm: Realm, val: ScriptValue) -> bool {
+    if !val.is_object() { return false }
+    if let Some(obj) = realm.get_object(val.obj_id()) {
+        if obj.exotic_kind == EXOTIC_CLOSURE || obj.exotic_kind == EXOTIC_NATIVE_FN {
+            return true
+        }
+    }
+    return false
+}
+
+// Call a Lua value, supporting the `__call` metamethod on tables!
+pub fn call_lua_callable(vm: RegisterVm, callee: ScriptValue, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if is_callable_lua(vm.realm, callee) {
+        return vm.call_value(callee, ScriptValue.undefined(), args)
+    }
+    if let Some(mm) = lookup_metamethod(vm, callee, "__call") {
+        let margs = Vec[ScriptValue].with_capacity(args.len() + 1)
+        defer margs.destroy()
+        margs.push(callee)
+        margs.extend(args)
+        return call_lua_callable(vm, mm, margs)
+    }
+    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "attempt to call a " ++ lua_typeof(vm.realm, callee) ++ " value"))
+}
+
+pub fn lua_typeof(realm: Realm, val: ScriptValue) -> String {
+    let v = unwrap_lua_single(realm, val)
+    if v.tag == TAG_UNDEFINED || v.tag == TAG_NULL { return "nil" }
+    if v.tag == TAG_BOOL { return "boolean" }
+    if v.tag == TAG_INT || v.tag == TAG_FLOAT { return "number" }
+    if v.tag == TAG_STRING { return "string" }
+    if v.tag == TAG_OBJECT {
+        if let Some(obj) = realm.get_object(v.obj_id()) {
+            if obj.exotic_kind == EXOTIC_CLOSURE || obj.exotic_kind == EXOTIC_NATIVE_FN {
+                return "function"
+            }
+            if obj.exotic_kind == EXOTIC_SUSPENDED {
+                return "thread"
+            }
+        }
+        return "table"
+    }
+    return "userdata"
+}
+
+// Coerce a Lua number or numeric string into `(is_int, int_val, float_val)`.
+struct LuaNumCoerce {
+    ok: bool,
+    is_int: bool,
+    ival: i64,
+    fval: f64,
+}
+
+fn coerce_lua_number(realm: Realm, val: ScriptValue) -> LuaNumCoerce {
+    if val.is_int() {
+        return LuaNumCoerce { ok: true, is_int: true, ival: val.payload, fval: val.payload as f64 }
+    }
+    if val.is_float() {
+        let d = val.as_f64()
+        return LuaNumCoerce { ok: true, is_int: false, ival: d as i64, fval: d }
+    }
+    if val.is_string() {
+        let s = trim(realm.atoms.resolve(val.atom_id()))
+        let slen = unsafe { keel_str_byte_len(s) }
+        if slen == 0 {
+            return LuaNumCoerce { ok: false, is_int: false, ival: 0, fval: 0.0 }
+        }
+        let mut idx = 0
+        let mut neg = false
+        let b0 = unsafe { keel_str_byte_at(s, 0) }
+        if b0 == 45 { neg = true; idx = 1 }
+        else if b0 == 43 { idx = 1 }
+        if idx < slen {
+            let mut all_digits = true
+            let mut acc: i64 = 0
+            let mut j = idx
+            while j < slen {
+                let ch = unsafe { keel_str_byte_at(s, j) }
+                if ch >= 48 && ch <= 57 {
+                    acc = acc * 10 + (ch - 48)
+                } else {
+                    all_digits = false
+                    break
+                }
+                j += 1
+            }
+            if all_digits {
+                let signed = if neg { -acc } else { acc }
+                return LuaNumCoerce { ok: true, is_int: true, ival: signed, fval: signed as f64 }
+            }
+            // Check valid float characters
+            let mut has_digit = false
+            let mut valid_float = true
+            j = idx
+            while j < slen {
+                let ch = unsafe { keel_str_byte_at(s, j) }
+                if ch >= 48 && ch <= 57 { has_digit = true }
+                else if ch == 46 || ch == 101 || ch == 69 || ch == 43 || ch == 45 {}
+                else { valid_float = false; break }
+                j += 1
+            }
+            if has_digit && valid_float {
+                let d = parse_f64_str(s)
+                if !is_nan(d) {
+                    return LuaNumCoerce { ok: true, is_int: false, ival: d as i64, fval: d }
+                }
+            }
+        }
+    }
+    return LuaNumCoerce { ok: false, is_int: false, ival: 0, fval: 0.0 }
+}
+
+// Raw 1-based integer or named/arbitrary key lookup on a Lua table without triggering `__index`.
+pub fn lua_rawget(vm: RegisterVm, tbl_val: ScriptValue, key: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    if !tbl_val.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "table expected"))
+    }
+    if key.is_nullish() {
+        return Ok(ScriptValue.undefined())
+    }
+    let oid = tbl_val.obj_id()
+    let obj = vm.realm.objects.iter_get(oid as i64)
+
+    // Positive 1-based integer index checks dense 1-based elements first, then falls back to property slot.
+    let mut pos_int: i64 = -1
+    if key.is_int() && key.payload >= 1 {
+        pos_int = key.payload
+    } else if key.is_float() {
+        let d = key.as_f64()
+        let i = d as i64
+        if (i as f64) == d && i >= 1 {
+            pos_int = i
+        }
+    }
+    if pos_int >= 1 {
+        let zero_based = pos_int - 1
+        if zero_based < obj.elements.len() {
+            let elem = obj.elements.iter_get(zero_based)
+            if !elem.is_nullish() {
+                return Ok(elem)
+            }
+        }
+    }
+
+    let pkey = try lua_key_to_atom(vm, key)
+    if let Some(prop) = vm.realm.shapes.find_prop(obj.shape_id, pkey) {
+        let v = obj.slots.iter_get(prop.slot as i64)
+        if v.is_nullish() {
+            return Ok(ScriptValue.undefined())
+        }
+        return Ok(v)
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+// Raw 1-based integer or named/arbitrary key write on a Lua table without triggering `__newindex`.
+pub fn lua_rawset(vm: RegisterVm, tbl_val: ScriptValue, key: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+    if !tbl_val.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "table expected"))
+    }
+    if key.is_nullish() || (key.is_float() && is_nan(key.as_f64())) {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "table index is nil or NaN"))
+    }
+    let oid = tbl_val.obj_id()
+    let mut obj = vm.realm.objects.iter_get(oid as i64)
+    let clean_val = if val.is_nullish() { ScriptValue.undefined() } else { val }
+
+    let mut pos_int: i64 = -1
+    if key.is_int() && key.payload >= 1 {
+        pos_int = key.payload
+    } else if key.is_float() {
+        let d = key.as_f64()
+        let i = d as i64
+        if (i as f64) == d && i >= 1 {
+            pos_int = i
+        }
+    }
+
+    // Store dense 1-based sequences in `obj.elements` when index is within reasonable sequence range.
+    if pos_int >= 1 && pos_int <= obj.elements.len() + 32 {
+        let zero_based = pos_int - 1
+        while obj.elements.len() <= zero_based {
+            obj.elements.push(ScriptValue.undefined())
+        }
+        let _ = obj.elements.set(zero_based, clean_val)
+        // Trim trailing nil elements so `#t` reflects the exact 1-based border.
+        while obj.elements.len() > 0 {
+            let last = obj.elements.last() orelse ScriptValue.undefined()
+            if last.is_nullish() {
+                let _ = obj.elements.pop()
+            } else {
+                break
+            }
+        }
+        vm.realm.update_object(oid, obj)
+        return Ok(void)
+    }
+
+    let pkey = try lua_key_to_atom(vm, key)
+    if clean_val.is_undefined() {
+        // Assigning `nil` deletes the key from the table's shape!
+        if let Some(prop) = vm.realm.shapes.find_prop(obj.shape_id, pkey) {
+            let _ = obj.slots.remove(prop.slot as i64)
+            let next_shape = vm.realm.shapes.fork_remove_prop(obj.shape_id, pkey)
+            let mut sh = vm.realm.shapes.shapes.iter_get(next_shape as i64)
+            let mut si = 0
+            while si < sh.props.len() {
+                let mut sp = sh.props.iter_get(si)
+                sp.slot = si as u32
+                let _ = sh.props.set(si, sp)
+                si += 1
+            }
+            let _ = vm.realm.shapes.shapes.set(next_shape as i64, sh)
+            obj.shape_id = next_shape
+            vm.realm.update_object(oid, obj)
+        }
+        return Ok(void)
+    }
+    return vm.realm.define_own_prop(oid, pkey, clean_val, PROP_DEFAULT)
+}
+
+pub fn lua_rawlen(vm: RegisterVm, tbl_val: ScriptValue) -> i64 {
+    if tbl_val.is_string() {
+        let s = vm.realm.atoms.resolve(tbl_val.atom_id())
+        return unsafe { keel_str_byte_len(s) }
+    }
+    if !tbl_val.is_object() {
+        return 0
+    }
+    let obj = vm.realm.objects.iter_get(tbl_val.obj_id() as i64)
+    let mut n = obj.elements.len()
+    while n > 0 && obj.elements.iter_get(n - 1).is_nullish() {
+        n -= 1
+    }
+    // Check if consecutive integer keys `n + 1, n + 2, ...` exist in property slots.
+    while true {
+        let katom = vm.realm.atoms.intern("#i:" ++ fmt_i64(n + 1))
+        if let Some(prop) = vm.realm.shapes.find_prop(obj.shape_id, katom) {
+            if !obj.slots.iter_get(prop.slot as i64).is_nullish() {
+                n += 1
+                continue
+            }
+        }
+        break
+    }
+    return n
+}
+
+fn lua_key_to_atom(vm: RegisterVm, key: ScriptValue) -> Result[u32, ScriptError] {
+    if key.is_string() {
+        return Ok(key.atom_id())
+    }
+    if key.is_int() {
+        return Ok(vm.realm.atoms.intern("#i:" ++ fmt_i64(key.payload)))
+    }
+    if key.is_float() {
+        let d = key.as_f64()
+        let i = d as i64
+        if (i as f64) == d {
+            return Ok(vm.realm.atoms.intern("#i:" ++ fmt_i64(i)))
+        }
+        return Ok(vm.realm.atoms.intern("#f:" ++ format_f64_js(d)))
+    }
+    if key.is_bool() {
+        return Ok(vm.realm.atoms.intern(if key.payload != 0 { "#b:true" } else { "#b:false" }))
+    }
+    if key.is_object() {
+        return Ok(vm.realm.atoms.intern("#o:" ++ fmt_i64(key.obj_id() as i64)))
+    }
+    let s = try vm.lang.to_string_val(vm, key)
+    return Ok(vm.realm.atoms.intern(s))
+}
+
+fn atom_to_lua_key(realm: Realm, atom_id: u32) -> ScriptValue {
+    let s = realm.atoms.resolve(atom_id)
+    let slen = unsafe { keel_str_byte_len(s) }
+    if slen > 3 && unsafe { keel_str_byte_at(s, 0) } == 35 && unsafe { keel_str_byte_at(s, 2) } == 58 {
+        let tag = unsafe { keel_str_byte_at(s, 1) }
+        let rest = byte_slice_raw(s, 3, slen)
+        if tag == 105 {
+            // `#i:<int>`
+            let rlen = unsafe { keel_str_byte_len(rest) }
+            let mut neg = false
+            let mut idx = 0
+            if rlen > 0 && unsafe { keel_str_byte_at(rest, 0) } == 45 {
+                neg = true
+                idx = 1
+            }
+            let mut acc: i64 = 0
+            while idx < rlen {
+                acc = acc * 10 + (unsafe { keel_str_byte_at(rest, idx) } - 48)
+                idx += 1
+            }
+            return ScriptValue.from_i64(if neg { -acc } else { acc })
+        }
+        if tag == 102 {
+            return ScriptValue.from_f64_raw(parse_f64_str(rest))
+        }
+        if tag == 98 {
+            return ScriptValue.from_bool(rest == "true")
+        }
+        if tag == 111 {
+            let rlen = unsafe { keel_str_byte_len(rest) }
+            let mut oid: u32 = 0
+            let mut idx = 0
+            while idx < rlen {
+                oid = oid * 10 + ((unsafe { keel_str_byte_at(rest, idx) } - 48) as u32)
+                idx += 1
+            }
+            return ScriptValue.from_object(oid)
+        }
+    }
+    return ScriptValue.from_atom(atom_id)
+}
+
+// Table access with `__index` metamethod chain (function or table).
+pub fn lua_table_get(vm: RegisterVm, recv: ScriptValue, key: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    let mut cur = recv
+    let mut depth = 0
+    while depth < 32 {
+        if cur.is_object() {
+            let raw = try lua_rawget(vm, cur, key)
+            if !raw.is_nullish() {
+                return Ok(raw)
+            }
+            if let Some(mm) = lookup_metamethod(vm, cur, "__index") {
+                if is_callable_lua(vm.realm, mm) {
+                    let args = Vec[ScriptValue].with_capacity(2)
+                    defer args.destroy()
+                    args.push(cur)
+                    args.push(key)
+                    let out = try call_lua_callable(vm, mm, args)
+                    return Ok(unwrap_lua_single(vm.realm, out))
+                }
+                cur = mm
+                depth += 1
+                continue
+            }
+            return Ok(ScriptValue.undefined())
+        }
+        if cur.is_string() {
+            // Strings delegate methods (`("hello"):upper()`) to the global `string` library table!
+            let str_lib = vm.realm.get_global_by_name("string")
+            if str_lib.is_object() {
+                return lua_rawget(vm, str_lib, key)
+            }
+        }
+        break
+    }
+    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "attempt to index a " ++ lua_typeof(vm.realm, recv) ++ " value"))
+}
+
+// Table assignment with `__newindex` metamethod chain (function or table).
+pub fn lua_table_set(vm: RegisterVm, recv: ScriptValue, key: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+    let mut cur = recv
+    let mut depth = 0
+    while depth < 32 {
+        if !cur.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "attempt to index a " ++ lua_typeof(vm.realm, cur) ++ " value"))
+        }
+        let existing = try lua_rawget(vm, cur, key)
+        if !existing.is_nullish() {
+            return lua_rawset(vm, cur, key, val)
+        }
+        if let Some(mm) = lookup_metamethod(vm, cur, "__newindex") {
+            if is_callable_lua(vm.realm, mm) {
+                let args = Vec[ScriptValue].with_capacity(3)
+                defer args.destroy()
+                args.push(cur)
+                args.push(key)
+                args.push(val)
+                let _ = try call_lua_callable(vm, mm, args)
+                return Ok(void)
+            }
+            cur = mm
+            depth += 1
+            continue
+        }
+        return lua_rawset(vm, cur, key, val)
+    }
+    return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "'__newindex' chain too long; possible loop"))
+}
+
+fn try_binary_metamethod(vm: RegisterVm, lhs: ScriptValue, rhs: ScriptValue, event: String) -> Result[Option[ScriptValue], ScriptError] {
+    let mm_opt = match lookup_metamethod(vm, lhs, event) {
+        Some(m) => Some(m),
+        None => lookup_metamethod(vm, rhs, event),
+    }
+    if let Some(mm) = mm_opt {
+        let args = Vec[ScriptValue].with_capacity(2)
+        defer args.destroy()
+        args.push(lhs)
+        args.push(rhs)
+        let res = try call_lua_callable(vm, mm, args)
+        return Ok(Some(unwrap_lua_single(vm.realm, res)))
+    }
+    return Ok(None)
+}
+
+fn lua_floor_idiv_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) {
+        return q - 1
+    }
+    return q
+}
+
+fn lua_floor_mod_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) {
+        return r + b
+    }
+    return r
+}
+
+impl LangSemantics for LuaSemantics {
+    pub fn lang_name(self) -> String {
+        return "lua"
+    }
+
+    // In Lua, ONLY `false` and `nil` (`undefined`/`null`) are falsy; `0` and `""` are truthy!
+    pub fn is_truthy(self, realm: Realm, val: ScriptValue) -> bool {
+        let v = unwrap_lua_single(realm, val)
+        if v.tag == TAG_UNDEFINED || v.tag == TAG_NULL {
+            return false
+        }
+        if v.tag == TAG_BOOL {
+            return v.payload != 0
+        }
+        return true
+    }
+
+    pub fn typeof_str(self, realm: Realm, val: ScriptValue) -> String {
+        return lua_typeof(realm, val)
+    }
+
+    pub fn to_string_val(self, vm: RegisterVm, val: ScriptValue) -> Result[String, ScriptError] {
+        let v = unwrap_lua_single(vm.realm, val)
+        if v.tag == TAG_STRING {
+            return Ok(vm.realm.atoms.resolve(v.atom_id()))
+        }
+        if v.tag == TAG_UNDEFINED || v.tag == TAG_NULL {
+            return Ok("nil")
+        }
+        if v.tag == TAG_BOOL {
+            return Ok(if v.payload != 0 { "true" } else { "false" })
+        }
+        if v.tag == TAG_INT {
+            return Ok(fmt_i64(v.payload))
+        }
+        if v.tag == TAG_FLOAT {
+            let d = v.as_f64()
+            let i = d as i64
+            if !is_nan(d) && !is_inf(d) && (i as f64) == d {
+                return Ok(fmt_i64(i) ++ ".0")
+            }
+            return Ok(format_f64_js(d))
+        }
+        if v.is_object() {
+            if let Some(mm) = lookup_metamethod(vm, v, "__tostring") {
+                let args = Vec[ScriptValue].with_capacity(1)
+                defer args.destroy()
+                args.push(v)
+                let res = unwrap_lua_single(vm.realm, try call_lua_callable(vm, mm, args))
+                if res.is_string() {
+                    return Ok(vm.realm.atoms.resolve(res.atom_id()))
+                }
+                return self.to_string_val(vm, res)
+            }
+            let obj = vm.realm.objects.iter_get(v.obj_id() as i64)
+            if obj.exotic_kind == EXOTIC_ERROR {
+                let ec = vm.realm.errors.iter_get(obj.exotic_idx as i64)
+                return Ok(ec.message)
+            }
+            return Ok(lua_typeof(vm.realm, v) ++ ": 0x" ++ fmt_i64((v.obj_id() as i64) + 1000))
+        }
+        return Ok("userdata")
+    }
+
+    pub fn to_prop_key(self, vm: RegisterVm, val: ScriptValue) -> Result[u32, ScriptError] {
+        return lua_key_to_atom(vm, val)
+    }
+
+    pub fn unary_op(self, vm: RegisterVm, op: u16, operand: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        let v = unwrap_lua_single(vm.realm, operand)
+        if op == UN_NOT {
+            return Ok(ScriptValue.from_bool(!self.is_truthy(vm.realm, v)))
+        }
+        if op == LUN_LEN {
+            if v.is_string() {
+                let s = vm.realm.atoms.resolve(v.atom_id())
+                return Ok(ScriptValue.from_i64(unsafe { keel_str_byte_len(s) }))
+            }
+            if let Some(mm) = lookup_metamethod(vm, v, "__len") {
+                let args = Vec[ScriptValue].with_capacity(1)
+                defer args.destroy()
+                args.push(v)
+                return Ok(unwrap_lua_single(vm.realm, try call_lua_callable(vm, mm, args)))
+            }
+            if v.is_object() {
+                return Ok(ScriptValue.from_i64(lua_rawlen(vm, v)))
+            }
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "attempt to get length of a " ++ lua_typeof(vm.realm, v) ++ " value"))
+        }
+        if op == UN_NEG {
+            let nc = coerce_lua_number(vm.realm, v)
+            if nc.ok {
+                if nc.is_int {
+                    return Ok(ScriptValue.from_i64(-nc.ival))
+                }
+                return Ok(ScriptValue.from_f64_raw(-nc.fval))
+            }
+            if let Some(mm) = lookup_metamethod(vm, v, "__unm") {
+                let args = Vec[ScriptValue].with_capacity(2)
+                defer args.destroy()
+                args.push(v)
+                args.push(v)
+                return Ok(unwrap_lua_single(vm.realm, try call_lua_callable(vm, mm, args)))
+            }
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "attempt to perform arithmetic on a " ++ lua_typeof(vm.realm, v) ++ " value"))
+        }
+        if op == UN_BIT_NOT {
+            let nc = coerce_lua_number(vm.realm, v)
+            if nc.ok && nc.is_int {
+                return Ok(ScriptValue.from_i64(~nc.ival))
+            }
+            if let Some(mm) = lookup_metamethod(vm, v, "__bnot") {
+                let args = Vec[ScriptValue].with_capacity(1)
+                defer args.destroy()
+                args.push(v)
+                return Ok(unwrap_lua_single(vm.realm, try call_lua_callable(vm, mm, args)))
+            }
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "attempt to perform bitwise operation on a " ++ lua_typeof(vm.realm, v) ++ " value"))
+        }
+        return Ok(ScriptValue.undefined())
+    }
+
+    pub fn binary_op(self, vm: RegisterVm, op: u16, raw_lhs: ScriptValue, raw_rhs: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        let lhs = unwrap_lua_single(vm.realm, raw_lhs)
+        let rhs = unwrap_lua_single(vm.realm, raw_rhs)
+
+        // Equality (`==` and `~=`)
+        if op == BIN_EQ_STRICT || op == BIN_NE_STRICT || op == BIN_EQ_LOOSE || op == BIN_NE_LOOSE {
+            let is_ne = op == BIN_NE_STRICT || op == BIN_NE_LOOSE
+            let mut eq = false
+            if lhs.is_nullish() && rhs.is_nullish() {
+                eq = true
+            } else if lhs.is_number() && rhs.is_number() {
+                eq = lhs.as_f64() == rhs.as_f64()
+            } else if lhs.tag == rhs.tag {
+                eq = lhs.payload == rhs.payload && lhs.aux == rhs.aux
+                if !eq && lhs.is_object() && rhs.is_object() {
+                    if let Some(mm_res) = try try_binary_metamethod(vm, lhs, rhs, "__eq") {
+                        eq = self.is_truthy(vm.realm, mm_res)
+                    }
+                }
+            }
+            return Ok(ScriptValue.from_bool(if is_ne { !eq } else { eq }))
+        }
+
+        // String / number concatenation `..`
+        if op == LBIN_CONCAT {
+            if (lhs.is_string() || lhs.is_number()) && (rhs.is_string() || rhs.is_number()) {
+                let ls = try self.to_string_val(vm, lhs)
+                let rs = try self.to_string_val(vm, rhs)
+                let total_bytes = unsafe { keel_str_byte_len(ls) + keel_str_byte_len(rs) }
+                try vm.realm.reserve_arena_bytes(total_bytes)
+                try vm.realm.consume_fuel(1 + total_bytes / 4096)
+                return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(ls ++ rs)))
+            }
+            if let Some(res) = try try_binary_metamethod(vm, lhs, rhs, "__concat") {
+                return Ok(res)
+            }
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "attempt to concatenate a " ++ lua_typeof(vm.realm, lhs) ++ " with a " ++ lua_typeof(vm.realm, rhs)))
+        }
+
+        // Relational comparisons (`<`, `<=`, `>`, `>=`)
+        if op == BIN_LT || op == BIN_LE || op == BIN_GT || op == BIN_GE {
+            if lhs.is_number() && rhs.is_number() {
+                let a = lhs.as_f64()
+                let b = rhs.as_f64()
+                let r = if op == BIN_LT { a < b }
+                        else if op == BIN_LE { a <= b }
+                        else if op == BIN_GT { a > b }
+                        else { a >= b }
+                return Ok(ScriptValue.from_bool(r))
+            }
+            if lhs.is_string() && rhs.is_string() {
+                let ls = vm.realm.atoms.resolve(lhs.atom_id())
+                let rs = vm.realm.atoms.resolve(rhs.atom_id())
+                let cmp = compare_bytes_lex(ls, rs)
+                let r = if op == BIN_LT { cmp < 0 }
+                        else if op == BIN_LE { cmp <= 0 }
+                        else if op == BIN_GT { cmp > 0 }
+                        else { cmp >= 0 }
+                return Ok(ScriptValue.from_bool(r))
+            }
+            if op == BIN_LT {
+                if let Some(res) = try try_binary_metamethod(vm, lhs, rhs, "__lt") {
+                    return Ok(ScriptValue.from_bool(self.is_truthy(vm.realm, res)))
+                }
+            } else if op == BIN_LE {
+                if let Some(res) = try try_binary_metamethod(vm, lhs, rhs, "__le") {
+                    return Ok(ScriptValue.from_bool(self.is_truthy(vm.realm, res)))
+                }
+            } else if op == BIN_GT {
+                if let Some(res) = try try_binary_metamethod(vm, rhs, lhs, "__lt") {
+                    return Ok(ScriptValue.from_bool(self.is_truthy(vm.realm, res)))
+                }
+            } else if op == BIN_GE {
+                if let Some(res) = try try_binary_metamethod(vm, rhs, lhs, "__le") {
+                    return Ok(ScriptValue.from_bool(self.is_truthy(vm.realm, res)))
+                }
+            }
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "attempt to compare " ++ lua_typeof(vm.realm, lhs) ++ " with " ++ lua_typeof(vm.realm, rhs)))
+        }
+
+        // Arithmetic & Bitwise operators (with Lua string-to-number coercion)
+        let lc = coerce_lua_number(vm.realm, lhs)
+        let rc = coerce_lua_number(vm.realm, rhs)
+        if lc.ok && rc.ok {
+            let both_int = lc.is_int && rc.is_int
+            if op == BIN_ADD {
+                if both_int { return Ok(ScriptValue.from_i64(lc.ival + rc.ival)) }
+                return Ok(ScriptValue.from_f64_raw(lc.fval + rc.fval))
+            }
+            if op == BIN_SUB {
+                if both_int { return Ok(ScriptValue.from_i64(lc.ival - rc.ival)) }
+                return Ok(ScriptValue.from_f64_raw(lc.fval - rc.fval))
+            }
+            if op == BIN_MUL {
+                if both_int { return Ok(ScriptValue.from_i64(lc.ival * rc.ival)) }
+                return Ok(ScriptValue.from_f64_raw(lc.fval * rc.fval))
+            }
+            // In Lua 5.4, `/` and `^` always produce a float!
+            if op == BIN_DIV {
+                return Ok(ScriptValue.from_f64_raw(lc.fval / rc.fval))
+            }
+            if op == BIN_POW {
+                return Ok(ScriptValue.from_f64_raw(unsafe { pow(lc.fval, rc.fval) }))
+            }
+            if op == LBIN_IDIV {
+                if both_int {
+                    if rc.ival == 0 {
+                        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "attempt to divide by zero"))
+                    }
+                    return Ok(ScriptValue.from_i64(lua_floor_idiv_i64(lc.ival, rc.ival)))
+                }
+                return Ok(ScriptValue.from_f64_raw(unsafe { floor(lc.fval / rc.fval) }))
+            }
+            if op == BIN_MOD {
+                if both_int {
+                    if rc.ival == 0 {
+                        return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "attempt to perform 'n%0'"))
+                    }
+                    return Ok(ScriptValue.from_i64(lua_floor_mod_i64(lc.ival, rc.ival)))
+                }
+                let q = unsafe { floor(lc.fval / rc.fval) }
+                return Ok(ScriptValue.from_f64_raw(lc.fval - q * rc.fval))
+            }
+            if op == BIN_BIT_AND {
+                return Ok(ScriptValue.from_i64(lc.ival & rc.ival))
+            }
+            if op == BIN_BIT_OR {
+                return Ok(ScriptValue.from_i64(lc.ival | rc.ival))
+            }
+            if op == BIN_BIT_XOR {
+                return Ok(ScriptValue.from_i64(lc.ival ^ rc.ival))
+            }
+            if op == BIN_SHL {
+                return Ok(ScriptValue.from_i64(lc.ival << (rc.ival & 63)))
+            }
+            if op == BIN_SHR || op == BIN_SAR {
+                let u = (lc.ival as u64) >> ((rc.ival & 63) as u64)
+                return Ok(ScriptValue.from_i64(u as i64))
+            }
+        }
+
+        let mm_name = if op == BIN_ADD { "__add" }
+                      else if op == BIN_SUB { "__sub" }
+                      else if op == BIN_MUL { "__mul" }
+                      else if op == BIN_DIV { "__div" }
+                      else if op == LBIN_IDIV { "__idiv" }
+                      else if op == BIN_MOD { "__mod" }
+                      else if op == BIN_POW { "__pow" }
+                      else if op == BIN_BIT_AND { "__band" }
+                      else if op == BIN_BIT_OR { "__bor" }
+                      else if op == BIN_BIT_XOR { "__bxor" }
+                      else if op == BIN_SHL { "__shl" }
+                      else if op == BIN_SHR { "__shr" }
+                      else { "" }
+        if mm_name != "" {
+            if let Some(res) = try try_binary_metamethod(vm, lhs, rhs, mm_name) {
+                return Ok(res)
+            }
+        }
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "attempt to perform arithmetic on a " ++ lua_typeof(vm.realm, lhs) ++ " and " ++ lua_typeof(vm.realm, rhs)))
+    }
+
+    pub fn get_prop_slow(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[ScriptValue, ScriptError] {
+        return lua_table_get(vm, recv, ScriptValue.from_atom(key))
+    }
+
+    pub fn set_prop_slow(self, vm: RegisterVm, recv: ScriptValue, key: u32, val: ScriptValue) -> Result[void, ScriptError] {
+        return lua_table_set(vm, recv, ScriptValue.from_atom(key), val)
+    }
+
+    pub fn get_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        return lua_table_get(vm, recv, index)
+    }
+
+    pub fn set_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue, val: ScriptValue) -> Result[void, ScriptError] {
+        return lua_table_set(vm, recv, index, val)
+    }
+
+    pub fn delete_prop(self, vm: RegisterVm, recv: ScriptValue, key: u32) -> Result[bool, ScriptError] {
+        try lua_rawset(vm, recv, ScriptValue.from_atom(key), ScriptValue.undefined())
+        return Ok(true)
+    }
+
+    pub fn delete_elem(self, vm: RegisterVm, recv: ScriptValue, index: ScriptValue) -> Result[bool, ScriptError] {
+        try lua_rawset(vm, recv, index, ScriptValue.undefined())
+        return Ok(true)
+    }
+
+    pub fn get_iterator(self, _vm: RegisterVm, _iterable: ScriptValue, _is_async: bool) -> Result[ScriptValue, ScriptError] {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "native JS iterator not used in Lua"))
+    }
+
+    pub fn iter_next(self, _vm: RegisterVm, _iter_val: ScriptValue) -> Result[IterStepResult, ScriptError] {
+        return Ok(IterStepResult { value: ScriptValue.undefined(), done: true })
+    }
+
+    pub fn make_runtime_error_val(self, vm: RegisterVm, err: ScriptError) -> Result[ScriptValue, ScriptError] {
+        let oid = try vm.realm.alloc_error(err.name, err.message, false, ScriptValue.undefined())
+        return Ok(ScriptValue.from_object(oid))
+    }
+
+    pub fn resolve_import(self, _vm: RegisterVm, _referrer: String, specifier: String, _is_json: bool) -> Result[u32, ScriptError] {
+        return Err(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "module '" ++ specifier ++ "' not found"))
+    }
+
+    pub fn construct_builtin(self, vm: RegisterVm, builtin_id: i64, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+        return self.call_builtin(vm, builtin_id, ScriptValue.undefined(), args, nf_cell)
+    }
+
+    pub fn call_builtin(self, vm: RegisterVm, builtin_id: i64, _this_val: ScriptValue, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+        return dispatch_lua_builtin(vm, builtin_id, args, nf_cell)
+    }
+}
+
+fn compare_bytes_lex(a: String, b: String) -> i64 {
+    let la = unsafe { keel_str_byte_len(a) }
+    let lb = unsafe { keel_str_byte_len(b) }
+    let min_l = if la < lb { la } else { lb }
+    let mut i = 0
+    while i < min_l {
+        let ba = unsafe { keel_str_byte_at(a, i) }
+        let bb = unsafe { keel_str_byte_at(b, i) }
+        if ba != bb {
+            return if ba < bb { -1 } else { 1 }
+        }
+        i += 1
+    }
+    if la == lb { return 0 }
+    return if la < lb { -1 } else { 1 }
+}
+
+fn dispatch_lua_builtin(vm: RegisterVm, id: i64, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+    // 1. Internal VM / Multi-return / Varargs / <close> helpers
+    if id == LBI_INTERNAL_SINGLE {
+        return Ok(unwrap_lua_single(vm.realm, arg_at(args, 0)))
+    }
+    if id == LBI_INTERNAL_PICK {
+        let idx = arg_at(args, 1).payload
+        return Ok(pick_lua_mret(vm.realm, arg_at(args, 0), idx))
+    }
+    if id == LBI_INTERNAL_NOT_NIL {
+        let v = unwrap_lua_single(vm.realm, arg_at(args, 0))
+        return Ok(ScriptValue.from_bool(!v.is_nullish()))
+    }
+    if id == LBI_INTERNAL_PACK_MRET {
+        let items = Vec[ScriptValue].with_capacity(args.len())
+        defer items.destroy()
+        let mut i = 0
+        while i < args.len() {
+            items.push(unwrap_lua_single(vm.realm, args.iter_get(i)))
+            i += 1
+        }
+        return make_lua_mret(vm.realm, items)
+    }
+    if id == LBI_INTERNAL_PACK_MRET_TAIL {
+        let items = Vec[ScriptValue].with_capacity(args.len() + 4)
+        defer items.destroy()
+        let n = args.len()
+        let mut i = 0
+        while i < n - 1 {
+            items.push(unwrap_lua_single(vm.realm, args.iter_get(i)))
+            i += 1
+        }
+        if n > 0 {
+            let tail = args.iter_get(n - 1)
+            if is_lua_mret(vm.realm, tail) {
+                let tobj = vm.realm.objects.iter_get(tail.obj_id() as i64)
+                items.extend(tobj.elements)
+            } else {
+                items.push(tail)
+            }
+        }
+        return make_lua_mret(vm.realm, items)
+    }
+    if id == LBI_INTERNAL_WRAP_VARARGS {
+        let arr = arg_at(args, 0)
+        let items = Vec[ScriptValue].new()
+        defer items.destroy()
+        if arr.is_object() {
+            let aobj = vm.realm.objects.iter_get(arr.obj_id() as i64)
+            items.extend(aobj.elements)
+        }
+        return make_lua_mret(vm.realm, items)
+    }
+    if id == LBI_INTERNAL_CALL {
+        let callee = arg_at(args, 0)
+        let call_args = Vec[ScriptValue].with_capacity(args.len())
+        defer call_args.destroy()
+        let mut i = 1
+        while i < args.len() {
+            call_args.push(args.iter_get(i))
+            i += 1
+        }
+        return call_lua_callable(vm, callee, call_args)
+    }
+    if id == LBI_INTERNAL_CALL_EXPAND {
+        let callee = arg_at(args, 0)
+        let call_args = Vec[ScriptValue].with_capacity(args.len() + 4)
+        defer call_args.destroy()
+        let n = args.len()
+        let mut i = 1
+        while i < n - 1 {
+            call_args.push(unwrap_lua_single(vm.realm, args.iter_get(i)))
+            i += 1
+        }
+        if n > 1 {
+            let tail = args.iter_get(n - 1)
+            if is_lua_mret(vm.realm, tail) {
+                let tobj = vm.realm.objects.iter_get(tail.obj_id() as i64)
+                call_args.extend(tobj.elements)
+            } else {
+                call_args.push(tail)
+            }
+        }
+        return call_lua_callable(vm, callee, call_args)
+    }
+    if id == LBI_INTERNAL_TABLE_SPREAD_TAIL {
+        let tbl = arg_at(args, 0)
+        let mut start_idx = arg_at(args, 1).payload
+        let tail = arg_at(args, 2)
+        if is_lua_mret(vm.realm, tail) {
+            let elems = vm.realm.objects.iter_get(tail.obj_id() as i64).elements.clone()
+            defer elems.destroy()
+            let mut i = 0
+            while i < elems.len() {
+                try lua_rawset(vm, tbl, ScriptValue.from_i64(start_idx), elems.iter_get(i))
+                start_idx += 1
+                i += 1
+            }
+        } else {
+            try lua_rawset(vm, tbl, ScriptValue.from_i64(start_idx), tail)
+        }
+        return Ok(ScriptValue.undefined())
+    }
+    if id == LBI_INTERNAL_PREP_CLOSE {
+        let res_val = unwrap_lua_single(vm.realm, arg_at(args, 0))
+        if res_val.is_nullish() || (res_val.is_bool() && res_val.payload == 0) {
+            return Ok(ScriptValue.undefined())
+        }
+        let close_mm = lookup_metamethod(vm, res_val, "__close") orelse {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "variable got a non-closable value"))
+        }
+        let wrapper_oid = try vm.realm.alloc_ordinary()
+        let fn_oid = try vm.realm.alloc_native_fn("__lua_run_close", LBI_INTERNAL_RUN_CLOSE, -1)
+        let fn_obj = vm.realm.objects.iter_get(fn_oid as i64)
+        let mut nf = vm.realm.native_fns.iter_get(fn_obj.exotic_idx as i64)
+        nf.aux_val = res_val
+        nf.bound_recv = close_mm
+        nf.has_bound_recv = true
+        let _ = vm.realm.native_fns.set(fn_obj.exotic_idx as i64, nf)
+        try vm.realm.define_own_prop(wrapper_oid, symbol_to_prop_key(SYM_DISPOSE), ScriptValue.from_object(fn_oid), PROP_DEFAULT)
+        return Ok(ScriptValue.from_object(wrapper_oid))
+    }
+    if id == LBI_INTERNAL_RUN_CLOSE {
+        let close_mm = nf_cell.bound_recv
+        let res_val = nf_cell.aux_val
+        let cargs = Vec[ScriptValue].with_capacity(2)
+        defer cargs.destroy()
+        cargs.push(res_val)
+        cargs.push(ScriptValue.undefined())
+        let _ = try call_lua_callable(vm, close_mm, cargs)
+        return Ok(ScriptValue.undefined())
+    }
+
+    // 2. Global Core Builtins
+    if id == LBI_TYPE {
+        if args.len() == 0 {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "bad argument #1 to 'type' (value expected)"))
+        }
+        let tname = lua_typeof(vm.realm, arg_at(args, 0))
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(tname)))
+    }
+    if id == LBI_TOSTRING {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(s)))
+    }
+    if id == LBI_TONUMBER {
+        let v = unwrap_lua_single(vm.realm, arg_at(args, 0))
+        if args.len() >= 2 && !arg_at(args, 1).is_nullish() {
+            let base = arg_at(args, 1).payload
+            if !v.is_string() || base < 2 || base > 36 {
+                return Ok(ScriptValue.undefined())
+            }
+            let s = trim(vm.realm.atoms.resolve(v.atom_id()))
+            let slen = unsafe { keel_str_byte_len(s) }
+            if slen == 0 { return Ok(ScriptValue.undefined()) }
+            let mut idx = 0
+            let mut neg = false
+            let b0 = unsafe { keel_str_byte_at(s, 0) }
+            if b0 == 45 { neg = true; idx = 1 }
+            else if b0 == 43 { idx = 1 }
+            if idx >= slen { return Ok(ScriptValue.undefined()) }
+            let mut acc: i64 = 0
+            while idx < slen {
+                let ch = unsafe { keel_str_byte_at(s, idx) }
+                let dv = if ch >= 48 && ch <= 57 { ch - 48 }
+                         else if ch >= 65 && ch <= 90 { ch - 55 }
+                         else if ch >= 97 && ch <= 122 { ch - 87 }
+                         else { -1 }
+                if dv < 0 || dv >= base {
+                    return Ok(ScriptValue.undefined())
+                }
+                acc = acc * base + dv
+                idx += 1
+            }
+            return Ok(ScriptValue.from_i64(if neg { -acc } else { acc }))
+        }
+        let nc = coerce_lua_number(vm.realm, v)
+        if !nc.ok {
+            return Ok(ScriptValue.undefined())
+        }
+        if nc.is_int {
+            return Ok(ScriptValue.from_i64(nc.ival))
+        }
+        return Ok(ScriptValue.from_f64_raw(nc.fval))
+    }
+    if id == LBI_ASSERT {
+        let cond = unwrap_lua_single(vm.realm, arg_at(args, 0))
+        if !vm.lang.is_truthy(vm.realm, cond) {
+            let msg = if args.len() >= 2 && !arg_at(args, 1).is_nullish() {
+                try vm.lang.to_string_val(vm, arg_at(args, 1))
+            } else {
+                "assertion failed!"
+            }
+            return Err(ScriptError.runtime(ScriptErrKind.HostError, "LuaError", msg))
+        }
+        if args.len() <= 1 {
+            return Ok(cond)
+        }
+        return make_lua_mret(vm.realm, args)
+    }
+    if id == LBI_ERROR {
+        let msg = if args.len() > 0 && !arg_at(args, 0).is_nullish() {
+            try vm.lang.to_string_val(vm, arg_at(args, 0))
+        } else {
+            "error"
+        }
+        return Err(ScriptError.runtime(ScriptErrKind.HostError, "LuaError", msg))
+    }
+    if id == LBI_PCALL || id == LBI_XPCALL {
+        let callee = arg_at(args, 0)
+        let start_arg = if id == LBI_XPCALL { 2 } else { 1 }
+        let cargs = Vec[ScriptValue].new()
+        defer cargs.destroy()
+        let mut i = start_arg
+        while i < args.len() {
+            cargs.push(args.iter_get(i))
+            i += 1
+        }
+        let out_items = Vec[ScriptValue].new()
+        defer out_items.destroy()
+        match call_lua_callable(vm, callee, cargs) {
+            Ok(res) => {
+                out_items.push(ScriptValue.from_bool(true))
+                if is_lua_mret(vm.realm, res) {
+                    let robj = vm.realm.objects.iter_get(res.obj_id() as i64)
+                    out_items.extend(robj.elements)
+                } else {
+                    out_items.push(res)
+                }
+            },
+            Err(err) => {
+                if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                    return Err(err)
+                }
+                out_items.push(ScriptValue.from_bool(false))
+                let err_val = ScriptValue.from_atom(vm.realm.atoms.intern(err.message))
+                if id == LBI_XPCALL {
+                    let msgh = arg_at(args, 1)
+                    let hargs = Vec[ScriptValue].with_capacity(1)
+                    defer hargs.destroy()
+                    hargs.push(err_val)
+                    let transformed = call_lua_callable(vm, msgh, hargs) catch |_| {
+                        out_items.push(ScriptValue.from_atom(vm.realm.atoms.intern("error in error handling")))
+                        return make_lua_mret(vm.realm, out_items)
+                    }
+                    out_items.push(unwrap_lua_single(vm.realm, transformed))
+                } else {
+                    out_items.push(err_val)
+                }
+            },
+        }
+        return make_lua_mret(vm.realm, out_items)
+    }
+    if id == LBI_SELECT {
+        let sel = arg_at(args, 0)
+        if sel.is_string() && vm.realm.atoms.resolve(sel.atom_id()) == "#" {
+            return Ok(ScriptValue.from_i64(if args.len() > 0 { args.len() - 1 } else { 0 }))
+        }
+        let mut idx = sel.payload
+        let total = args.len() - 1
+        if idx < 0 {
+            idx = total + 1 + idx
+        }
+        if idx < 1 {
+            return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "bad argument #1 to 'select' (index out of range)"))
+        }
+        let out = Vec[ScriptValue].new()
+        defer out.destroy()
+        let mut k = idx
+        while k <= total {
+            out.push(args.iter_get(k))
+            k += 1
+        }
+        return make_lua_mret(vm.realm, out)
+    }
+    if id == LBI_SETMETATABLE {
+        let tbl = arg_at(args, 0)
+        let mt = arg_at(args, 1)
+        if !tbl.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "bad argument #1 to 'setmetatable' (table expected)"))
+        }
+        if lookup_metamethod(vm, tbl, "__metatable") != None {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "cannot change a protected metatable"))
+        }
+        set_lua_metatable(vm.realm, tbl.obj_id(), if mt.is_nullish() { ScriptValue.undefined() } else { mt })
+        return Ok(tbl)
+    }
+    if id == LBI_GETMETATABLE {
+        let tbl = arg_at(args, 0)
+        if let Some(protected) = lookup_metamethod(vm, tbl, "__metatable") {
+            return Ok(protected)
+        }
+        return Ok(get_lua_metatable(vm.realm, tbl) orelse ScriptValue.undefined())
+    }
+    if id == LBI_RAWGET {
+        return lua_rawget(vm, arg_at(args, 0), arg_at(args, 1))
+    }
+    if id == LBI_RAWSET {
+        let tbl = arg_at(args, 0)
+        try lua_rawset(vm, tbl, arg_at(args, 1), arg_at(args, 2))
+        return Ok(tbl)
+    }
+    if id == LBI_RAWEQUAL {
+        let a = unwrap_lua_single(vm.realm, arg_at(args, 0))
+        let b = unwrap_lua_single(vm.realm, arg_at(args, 1))
+        if a.is_nullish() && b.is_nullish() { return Ok(ScriptValue.from_bool(true)) }
+        if a.is_number() && b.is_number() { return Ok(ScriptValue.from_bool(a.as_f64() == b.as_f64())) }
+        return Ok(ScriptValue.from_bool(a.tag == b.tag && a.payload == b.payload && a.aux == b.aux))
+    }
+    if id == LBI_RAWLEN {
+        return Ok(ScriptValue.from_i64(lua_rawlen(vm, arg_at(args, 0))))
+    }
+    if id == LBI_NEXT {
+        return lua_builtin_next(vm, arg_at(args, 0), arg_at(args, 1))
+    }
+    if id == LBI_PAIRS {
+        let tbl = arg_at(args, 0)
+        if let Some(mm) = lookup_metamethod(vm, tbl, "__pairs") {
+            let cargs = Vec[ScriptValue].with_capacity(1)
+            defer cargs.destroy()
+            cargs.push(tbl)
+            return call_lua_callable(vm, mm, cargs)
+        }
+        let next_fn = vm.realm.get_global_by_name("next")
+        let out = Vec[ScriptValue].with_capacity(3)
+        defer out.destroy()
+        out.push(next_fn)
+        out.push(tbl)
+        out.push(ScriptValue.undefined())
+        return make_lua_mret(vm.realm, out)
+    }
+    if id == LBI_IPAIRS {
+        let tbl = arg_at(args, 0)
+        let iter_fn = vm.realm.get_global_by_name("__lua_ipairs_iter")
+        let out = Vec[ScriptValue].with_capacity(3)
+        defer out.destroy()
+        out.push(iter_fn)
+        out.push(tbl)
+        out.push(ScriptValue.from_i64(0))
+        return make_lua_mret(vm.realm, out)
+    }
+    if id == LBI_IPAIRS_ITER {
+        let tbl = arg_at(args, 0)
+        let next_i = arg_at(args, 1).payload + 1
+        let k = ScriptValue.from_i64(next_i)
+        let v = try lua_table_get(vm, tbl, k)
+        if v.is_nullish() {
+            return Ok(ScriptValue.undefined())
+        }
+        let out = Vec[ScriptValue].with_capacity(2)
+        defer out.destroy()
+        out.push(k)
+        out.push(v)
+        return make_lua_mret(vm.realm, out)
+    }
+    if id == LBI_PRINT {
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        let mut i = 0
+        while i < args.len() {
+            if i > 0 { unsafe { keel_buf_push_byte(buf, 9) } }
+            let s = try vm.lang.to_string_val(vm, args.iter_get(i))
+            unsafe { keel_buf_push_str(buf, s) }
+            i += 1
+        }
+        println(unsafe { keel_buf_as_str(buf) } ++ "")
+        return Ok(ScriptValue.undefined())
+    }
+    if id == LBI_REQUIRE {
+        return lua_builtin_require(vm, arg_at(args, 0))
+    }
+    if id == LBI_COLLECTGARBAGE {
+        let empty = Vec[ScriptValue].new()
+        defer empty.destroy()
+        let reclaimed = vm.realm.collect_gc(empty)
+        return Ok(ScriptValue.from_i64(reclaimed))
+    }
+
+    // 3. `table.*` library
+    if id >= 50 && id < 70 {
+        return dispatch_lua_table_builtin(vm, id, args)
+    }
+    // 4. `string.*` library
+    if id >= 70 && id < 90 {
+        return dispatch_lua_string_builtin(vm, id, args)
+    }
+    // 5. `math.*` library
+    if id >= 90 && id < 110 {
+        return dispatch_lua_math_builtin(vm, id, args)
+    }
+    // 6. `coroutine.*` library
+    if id >= 110 && id < 120 {
+        return dispatch_lua_coroutine_builtin(vm, id, args, nf_cell)
+    }
+    // 7. `utf8.*` library
+    if id >= 120 && id < 130 {
+        return dispatch_lua_utf8_builtin(vm, id, args)
+    }
+
+    return Ok(ScriptValue.undefined())
+}
+
+fn lua_builtin_next(vm: RegisterVm, tbl_val: ScriptValue, cur_key: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    if !tbl_val.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "bad argument #1 to 'next' (table expected)"))
+    }
+    let obj = vm.realm.objects.iter_get(tbl_val.obj_id() as i64)
+    let keys = Vec[ScriptValue].new()
+    defer keys.destroy()
+    let vals = Vec[ScriptValue].new()
+    defer vals.destroy()
+
+    let mut i = 0
+    while i < obj.elements.len() {
+        let ev = obj.elements.iter_get(i)
+        if !ev.is_nullish() {
+            keys.push(ScriptValue.from_i64(i + 1))
+            vals.push(ev)
+        }
+        i += 1
+    }
+    let shape = vm.realm.shapes.shapes.iter_get(obj.shape_id as i64)
+    i = 0
+    while i < shape.props.len() {
+        let p = shape.props.iter_get(i)
+        if (p.attrs & PROP_PRIVATE) == 0 && !is_symbol_prop_key(p.key) {
+            let sv = obj.slots.iter_get(p.slot as i64)
+            if !sv.is_nullish() {
+                keys.push(atom_to_lua_key(vm.realm, p.key))
+                vals.push(sv)
+            }
+        }
+        i += 1
+    }
+
+    let mut target_idx: i64 = -1
+    if cur_key.is_nullish() {
+        if keys.len() > 0 { target_idx = 0 }
+    } else {
+        i = 0
+        while i < keys.len() {
+            let k = keys.iter_get(i)
+            let matched = if k.is_number() && cur_key.is_number() {
+                k.as_f64() == cur_key.as_f64()
+            } else {
+                k.tag == cur_key.tag && k.payload == cur_key.payload && k.aux == cur_key.aux
+            }
+            if matched {
+                if i + 1 < keys.len() {
+                    target_idx = i + 1
+                }
+                break
+            }
+            i += 1
+        }
+    }
+
+    if target_idx < 0 {
+        return Ok(ScriptValue.undefined())
+    }
+    let out = Vec[ScriptValue].with_capacity(2)
+    defer out.destroy()
+    out.push(keys.iter_get(target_idx))
+    out.push(vals.iter_get(target_idx))
+    return make_lua_mret(vm.realm, out)
+}
+
+fn lua_builtin_require(vm: RegisterVm, name_val: ScriptValue) -> Result[ScriptValue, ScriptError] {
+    let mod_name = try vm.lang.to_string_val(vm, name_val)
+    let pkg = vm.realm.get_global_by_name("package")
+    if pkg.is_object() {
+        let loaded_atom = vm.realm.atoms.intern("loaded")
+        let loaded = try lua_rawget(vm, pkg, ScriptValue.from_atom(loaded_atom))
+        if loaded.is_object() {
+            let cached = try lua_rawget(vm, loaded, ScriptValue.from_atom(vm.realm.atoms.intern(mod_name)))
+            if !cached.is_nullish() {
+                return Ok(cached)
+            }
+        }
+    }
+    let src = vm.realm.module_sources.get(mod_name) orelse {
+        return Err(ScriptError.runtime(ScriptErrKind.ReferenceError, "ReferenceError", "module '" ++ mod_name ++ "' not found"))
+    }
+    let compiled = try compile_lua_module(mod_name, src)
+    let midx = try vm.realm.register_module_owned(compiled, true)
+    let res = unwrap_lua_single(vm.realm, try vm.eval_module(midx))
+    let final_val = if res.is_nullish() { ScriptValue.from_bool(true) } else { res }
+    if pkg.is_object() {
+        let loaded = try lua_rawget(vm, pkg, ScriptValue.from_atom(vm.realm.atoms.intern("loaded")))
+        if loaded.is_object() {
+            try lua_rawset(vm, loaded, ScriptValue.from_atom(vm.realm.atoms.intern(mod_name)), final_val)
+        }
+    }
+    return Ok(final_val)
+}
+
+fn dispatch_lua_table_builtin(vm: RegisterVm, id: i64, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if id == LBI_TABLE_INSERT {
+        let tbl = arg_at(args, 0)
+        let len = lua_rawlen(vm, tbl)
+        if args.len() == 2 {
+            try lua_rawset(vm, tbl, ScriptValue.from_i64(len + 1), arg_at(args, 1))
+        } else if args.len() >= 3 {
+            let pos = arg_at(args, 1).payload
+            let val = arg_at(args, 2)
+            let mut k = len
+            while k >= pos {
+                let prev = try lua_rawget(vm, tbl, ScriptValue.from_i64(k))
+                try lua_rawset(vm, tbl, ScriptValue.from_i64(k + 1), prev)
+                k -= 1
+            }
+            try lua_rawset(vm, tbl, ScriptValue.from_i64(pos), val)
+        }
+        return Ok(ScriptValue.undefined())
+    }
+    if id == LBI_TABLE_REMOVE {
+        let tbl = arg_at(args, 0)
+        let len = lua_rawlen(vm, tbl)
+        if len == 0 {
+            return Ok(ScriptValue.undefined())
+        }
+        let pos = if args.len() >= 2 && !arg_at(args, 1).is_nullish() { arg_at(args, 1).payload } else { len }
+        if pos < 1 || pos > len {
+            return Ok(ScriptValue.undefined())
+        }
+        let removed = try lua_rawget(vm, tbl, ScriptValue.from_i64(pos))
+        let mut k = pos
+        while k < len {
+            let nxt = try lua_rawget(vm, tbl, ScriptValue.from_i64(k + 1))
+            try lua_rawset(vm, tbl, ScriptValue.from_i64(k), nxt)
+            k += 1
+        }
+        try lua_rawset(vm, tbl, ScriptValue.from_i64(len), ScriptValue.undefined())
+        return Ok(removed)
+    }
+    if id == LBI_TABLE_CONCAT {
+        let tbl = arg_at(args, 0)
+        let sep = if args.len() >= 2 && !arg_at(args, 1).is_nullish() {
+            try vm.lang.to_string_val(vm, arg_at(args, 1))
+        } else {
+            ""
+        }
+        let i_start = if args.len() >= 3 && !arg_at(args, 2).is_nullish() { arg_at(args, 2).payload } else { 1 }
+        let i_end = if args.len() >= 4 && !arg_at(args, 3).is_nullish() { arg_at(args, 3).payload } else { lua_rawlen(vm, tbl) }
+        if i_start > i_end {
+            return Ok(ScriptValue.from_atom(ATOM_EMPTY))
+        }
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        let mut k = i_start
+        while k <= i_end {
+            if k > i_start && sep != "" {
+                unsafe { keel_buf_push_str(buf, sep) }
+            }
+            let item = try lua_table_get(vm, tbl, ScriptValue.from_i64(k))
+            let s = try vm.lang.to_string_val(vm, item)
+            unsafe { keel_buf_push_str(buf, s) }
+            k += 1
+        }
+        let res = unsafe { keel_buf_as_str(buf) } ++ ""
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(res)))
+    }
+    if id == LBI_TABLE_SORT {
+        let tbl = arg_at(args, 0)
+        let comp = arg_at(args, 1)
+        let has_comp = !comp.is_nullish()
+        let n = lua_rawlen(vm, tbl)
+        // Insertion sort (1-based indexing `1..n`)
+        let mut i: i64 = 2
+        while i <= n {
+            let key_v = try lua_rawget(vm, tbl, ScriptValue.from_i64(i))
+            let mut j = i - 1
+            while j >= 1 {
+                let cur_v = try lua_rawget(vm, tbl, ScriptValue.from_i64(j))
+                let less = if has_comp {
+                    let cargs = Vec[ScriptValue].with_capacity(2)
+                    cargs.push(key_v)
+                    cargs.push(cur_v)
+                    let r = call_lua_callable(vm, comp, cargs)
+                    cargs.destroy()
+                    let rv = try r
+                    vm.lang.is_truthy(vm.realm, rv)
+                } else {
+                    let cmp_v = try vm.lang.binary_op(vm, BIN_LT, key_v, cur_v)
+                    vm.lang.is_truthy(vm.realm, cmp_v)
+                }
+                if less {
+                    try lua_rawset(vm, tbl, ScriptValue.from_i64(j + 1), cur_v)
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            try lua_rawset(vm, tbl, ScriptValue.from_i64(j + 1), key_v)
+            i += 1
+        }
+        return Ok(ScriptValue.undefined())
+    }
+    if id == LBI_TABLE_PACK {
+        let oid = try vm.realm.alloc_ordinary()
+        let tbl = ScriptValue.from_object(oid)
+        let mut i = 0
+        while i < args.len() {
+            try lua_rawset(vm, tbl, ScriptValue.from_i64(i + 1), args.iter_get(i))
+            i += 1
+        }
+        try vm.realm.define_own_prop(oid, vm.realm.atoms.intern("n"), ScriptValue.from_i64(args.len()), PROP_DEFAULT)
+        return Ok(tbl)
+    }
+    if id == LBI_TABLE_UNPACK {
+        let tbl = arg_at(args, 0)
+        let i_start = if args.len() >= 2 && !arg_at(args, 1).is_nullish() { arg_at(args, 1).payload } else { 1 }
+        let i_end = if args.len() >= 3 && !arg_at(args, 2).is_nullish() { arg_at(args, 2).payload } else { lua_rawlen(vm, tbl) }
+        let items = Vec[ScriptValue].new()
+        defer items.destroy()
+        let mut k = i_start
+        while k <= i_end {
+            items.push(try lua_table_get(vm, tbl, ScriptValue.from_i64(k)))
+            k += 1
+        }
+        return make_lua_mret(vm.realm, items)
+    }
+    if id == LBI_TABLE_MOVE {
+        let a1 = arg_at(args, 0)
+        let f = arg_at(args, 1).payload
+        let e = arg_at(args, 2).payload
+        let t = arg_at(args, 3).payload
+        let a2 = if args.len() >= 5 && !arg_at(args, 4).is_nullish() { arg_at(args, 4) } else { a1 }
+        if e >= f {
+            let count = e - f + 1
+            let tmp = Vec[ScriptValue].with_capacity(count)
+            defer tmp.destroy()
+            let mut k: i64 = 0
+            while k < count {
+                tmp.push(try lua_table_get(vm, a1, ScriptValue.from_i64(f + k)))
+                k += 1
+            }
+            k = 0
+            while k < count {
+                try lua_table_set(vm, a2, ScriptValue.from_i64(t + k), tmp.iter_get(k))
+                k += 1
+            }
+        }
+        return Ok(a2)
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn resolve_lua_slice_bounds(slen: i64, raw_i: i64, raw_j: i64) -> (i64, i64) {
+    let mut i = if raw_i >= 0 { raw_i } else { slen + raw_i + 1 }
+    let mut j = if raw_j >= 0 { raw_j } else { slen + raw_j + 1 }
+    if i < 1 { i = 1 }
+    if j > slen { j = slen }
+    return (i, j)
+}
+
+fn dispatch_lua_string_builtin(vm: RegisterVm, id: i64, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if id == LBI_STRING_LEN {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        return Ok(ScriptValue.from_i64(unsafe { keel_str_byte_len(s) }))
+    }
+    if id == LBI_STRING_SUB {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        let slen = unsafe { keel_str_byte_len(s) }
+        let raw_i = arg_at(args, 1).payload
+        let raw_j = if args.len() >= 3 && !arg_at(args, 2).is_nullish() { arg_at(args, 2).payload } else { -1 }
+        let (i, j) = resolve_lua_slice_bounds(slen, raw_i, raw_j)
+        if i > j {
+            return Ok(ScriptValue.from_atom(ATOM_EMPTY))
+        }
+        let sub = byte_slice_raw(s, i - 1, j)
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(sub)))
+    }
+    if id == LBI_STRING_UPPER {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(to_upper(s))))
+    }
+    if id == LBI_STRING_LOWER {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(to_lower(s))))
+    }
+    if id == LBI_STRING_REP {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        let n = arg_at(args, 1).payload
+        let sep = if args.len() >= 3 && !arg_at(args, 2).is_nullish() {
+            try vm.lang.to_string_val(vm, arg_at(args, 2))
+        } else {
+            ""
+        }
+        if n <= 0 {
+            return Ok(ScriptValue.from_atom(ATOM_EMPTY))
+        }
+        let s_bytes = unsafe { keel_str_byte_len(s) }
+        let sep_bytes = unsafe { keel_str_byte_len(sep) }
+        let total = s_bytes * n + sep_bytes * (n - 1)
+        try vm.realm.reserve_arena_bytes(total)
+        try vm.realm.consume_fuel(1 + total / 4096)
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        let mut k: i64 = 0
+        while k < n {
+            if k > 0 && sep_bytes > 0 {
+                unsafe { keel_buf_push_str(buf, sep) }
+            }
+            unsafe { keel_buf_push_str(buf, s) }
+            k += 1
+        }
+        let out = unsafe { keel_buf_as_str(buf) } ++ ""
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+    }
+    if id == LBI_STRING_REVERSE {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        let slen = unsafe { keel_str_byte_len(s) }
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        let mut i = slen - 1
+        while i >= 0 {
+            unsafe { keel_buf_push_byte(buf, keel_str_byte_at(s, i)) }
+            i -= 1
+        }
+        let out = unsafe { keel_buf_as_str(buf) } ++ ""
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+    }
+    if id == LBI_STRING_BYTE {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        let slen = unsafe { keel_str_byte_len(s) }
+        let raw_i = if args.len() >= 2 && !arg_at(args, 1).is_nullish() { arg_at(args, 1).payload } else { 1 }
+        let raw_j = if args.len() >= 3 && !arg_at(args, 2).is_nullish() { arg_at(args, 2).payload } else { raw_i }
+        let (i, j) = resolve_lua_slice_bounds(slen, raw_i, raw_j)
+        if i > j {
+            return Ok(ScriptValue.undefined())
+        }
+        let items = Vec[ScriptValue].with_capacity(j - i + 1)
+        defer items.destroy()
+        let mut k = i - 1
+        while k < j {
+            items.push(ScriptValue.from_i64(unsafe { keel_str_byte_at(s, k) }))
+            k += 1
+        }
+        return make_lua_mret(vm.realm, items)
+    }
+    if id == LBI_STRING_CHAR {
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        let mut i = 0
+        while i < args.len() {
+            let b = args.iter_get(i).payload
+            unsafe { keel_buf_push_byte(buf, b & 0xff) }
+            i += 1
+        }
+        let out = unsafe { keel_buf_as_str(buf) } ++ ""
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+    }
+    if id == LBI_STRING_FIND {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        let pat = try vm.lang.to_string_val(vm, arg_at(args, 1))
+        let slen = unsafe { keel_str_byte_len(s) }
+        let plen = unsafe { keel_str_byte_len(pat) }
+        let raw_init = if args.len() >= 3 && !arg_at(args, 2).is_nullish() { arg_at(args, 2).payload } else { 1 }
+        let mut start_idx = if raw_init >= 0 { raw_init - 1 } else { slen + raw_init }
+        if start_idx < 0 { start_idx = 0 }
+        if start_idx > slen {
+            return Ok(ScriptValue.undefined())
+        }
+        let tail = byte_slice_raw(s, start_idx, slen)
+        if let Some(rel) = find_byte_offset(tail, pat, 0) {
+            let one_based_start = start_idx + rel + 1
+            let one_based_end = one_based_start + plen - 1
+            let items = Vec[ScriptValue].with_capacity(2)
+            defer items.destroy()
+            items.push(ScriptValue.from_i64(one_based_start))
+            items.push(ScriptValue.from_i64(one_based_end))
+            return make_lua_mret(vm.realm, items)
+        }
+        return Ok(ScriptValue.undefined())
+    }
+    if id == LBI_STRING_GSUB {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        let pat = try vm.lang.to_string_val(vm, arg_at(args, 1))
+        let repl = try vm.lang.to_string_val(vm, arg_at(args, 2))
+        let replaced = replace_all(s, pat, repl)
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(replaced)))
+    }
+    if id == LBI_STRING_FORMAT {
+        return lua_string_format(vm, args)
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn lua_string_format(vm: RegisterVm, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let fmt = try vm.lang.to_string_val(vm, arg_at(args, 0))
+    let flen = unsafe { keel_str_byte_len(fmt) }
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut pos: i64 = 0
+    let mut arg_idx: i64 = 1
+
+    while pos < flen {
+        let ch = unsafe { keel_str_byte_at(fmt, pos) }
+        if ch != 37 {
+            unsafe { keel_buf_push_byte(buf, ch) }
+            pos += 1
+            continue
+        }
+        pos += 1
+        if pos >= flen { break }
+        if unsafe { keel_str_byte_at(fmt, pos) } == 37 {
+            unsafe { keel_buf_push_byte(buf, 37) }
+            pos += 1
+            continue
+        }
+        // Skip optional flags/width/precision (`%02d`, `%.2f`, etc.)
+        let mut zero_pad = false
+        let mut width: i64 = 0
+        let mut prec: i64 = -1
+        if unsafe { keel_str_byte_at(fmt, pos) } == 48 {
+            zero_pad = true
+            pos += 1
+        }
+        while pos < flen {
+            let b = unsafe { keel_str_byte_at(fmt, pos) }
+            if b >= 48 && b <= 57 {
+                width = width * 10 + (b - 48)
+                pos += 1
+            } else {
+                break
+            }
+        }
+        if pos < flen && unsafe { keel_str_byte_at(fmt, pos) } == 46 {
+            pos += 1
+            prec = 0
+            while pos < flen {
+                let b = unsafe { keel_str_byte_at(fmt, pos) }
+                if b >= 48 && b <= 57 {
+                    prec = prec * 10 + (b - 48)
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+        }
+        if pos >= flen { break }
+        let spec = unsafe { keel_str_byte_at(fmt, pos) }
+        pos += 1
+        let val = arg_at(args, arg_idx)
+        arg_idx += 1
+
+        let mut formatted = ""
+        if spec == 100 || spec == 105 {
+            let nc = coerce_lua_number(vm.realm, val)
+            formatted = fmt_i64(nc.ival)
+        } else if spec == 120 || spec == 88 {
+            let nc = coerce_lua_number(vm.realm, val)
+            formatted = format_hex_i64(nc.ival, spec == 88)
+        } else if spec == 102 {
+            let nc = coerce_lua_number(vm.realm, val)
+            if prec == 0 {
+                formatted = fmt_i64(nc.fval as i64)
+            } else if prec > 0 {
+                formatted = format_fixed_f64(nc.fval, prec)
+            } else {
+                formatted = format_f64_js(nc.fval)
+            }
+        } else if spec == 113 {
+            let s = try vm.lang.to_string_val(vm, val)
+            formatted = "\"" ++ s ++ "\""
+        } else {
+            formatted = try vm.lang.to_string_val(vm, val)
+        }
+
+        let cur_len = unsafe { keel_str_byte_len(formatted) }
+        if width > cur_len {
+            let pad_ch: i64 = if zero_pad { 48 } else { 32 }
+            let mut p: i64 = 0
+            while p < width - cur_len {
+                unsafe { keel_buf_push_byte(buf, pad_ch) }
+                p += 1
+            }
+        }
+        unsafe { keel_buf_push_str(buf, formatted) }
+    }
+    let out = unsafe { keel_buf_as_str(buf) } ++ ""
+    return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+}
+
+fn format_hex_i64(v: i64, upper: bool) -> String {
+    if v == 0 { return "0" }
+    let mut u = v as u64
+    let digits = Vec[i64].new()
+    defer digits.destroy()
+    while u > 0 {
+        let d = (u & 0xf) as i64
+        let ch = if d < 10 { 48 + d } else if upper { 55 + d } else { 87 + d }
+        digits.push(ch)
+        u = u >> 4
+    }
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut i = digits.len() - 1
+    while i >= 0 {
+        unsafe { keel_buf_push_byte(buf, digits.iter_get(i)) }
+        i -= 1
+    }
+    return unsafe { keel_buf_as_str(buf) } ++ ""
+}
+
+fn format_fixed_f64(v: f64, prec: i64) -> String {
+    let neg = v < 0.0
+    let mag = abs_f64(v)
+    let mut scale: f64 = 1.0
+    let mut k: i64 = 0
+    while k < prec {
+        scale *= 10.0
+        k += 1
+    }
+    let scaled = (mag * scale + 0.5) as i64
+    let scale_i = scale as i64
+    let int_part = scaled / scale_i
+    let frac_part = scaled % scale_i
+    let mut frac_str = fmt_i64(frac_part)
+    while unsafe { keel_str_byte_len(frac_str) } < prec {
+        frac_str = "0" ++ frac_str
+    }
+    return (if neg { "-" } else { "" }) ++ fmt_i64(int_part) ++ "." ++ frac_str
+}
+
+fn dispatch_lua_math_builtin(vm: RegisterVm, id: i64, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    let v0 = unwrap_lua_single(vm.realm, arg_at(args, 0))
+    if id == LBI_MATH_TYPE {
+        if v0.is_int() { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("integer"))) }
+        if v0.is_float() { return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("float"))) }
+        return Ok(ScriptValue.undefined())
+    }
+    if id == LBI_MATH_TOINTEGER {
+        let nc = coerce_lua_number(vm.realm, v0)
+        if !nc.ok { return Ok(ScriptValue.undefined()) }
+        if nc.is_int { return Ok(ScriptValue.from_i64(nc.ival)) }
+        let i = nc.fval as i64
+        if (i as f64) == nc.fval {
+            return Ok(ScriptValue.from_i64(i))
+        }
+        return Ok(ScriptValue.undefined())
+    }
+    let nc0 = coerce_lua_number(vm.realm, v0)
+    if id == LBI_MATH_ABS {
+        if nc0.is_int {
+            return Ok(ScriptValue.from_i64(if nc0.ival < 0 { -nc0.ival } else { nc0.ival }))
+        }
+        return Ok(ScriptValue.from_f64_raw(abs_f64(nc0.fval)))
+    }
+    if id == LBI_MATH_FLOOR {
+        if nc0.is_int { return Ok(ScriptValue.from_i64(nc0.ival)) }
+        let f = unsafe { floor(nc0.fval) }
+        return Ok(ScriptValue.from_i64(f as i64))
+    }
+    if id == LBI_MATH_CEIL {
+        if nc0.is_int { return Ok(ScriptValue.from_i64(nc0.ival)) }
+        let c = unsafe { ceil(nc0.fval) }
+        return Ok(ScriptValue.from_i64(c as i64))
+    }
+    if id == LBI_MATH_SQRT {
+        return Ok(ScriptValue.from_f64_raw(unsafe { sqrt(nc0.fval) }))
+    }
+    if id == LBI_MATH_SIN {
+        return Ok(ScriptValue.from_f64_raw(unsafe { sin(nc0.fval) }))
+    }
+    if id == LBI_MATH_COS {
+        return Ok(ScriptValue.from_f64_raw(unsafe { cos(nc0.fval) }))
+    }
+    if id == LBI_MATH_TAN {
+        return Ok(ScriptValue.from_f64_raw(unsafe { tan(nc0.fval) }))
+    }
+    if id == LBI_MATH_EXP {
+        return Ok(ScriptValue.from_f64_raw(unsafe { exp(nc0.fval) }))
+    }
+    if id == LBI_MATH_LOG {
+        let raw = unsafe { log(nc0.fval) }
+        if args.len() >= 2 && !arg_at(args, 1).is_nullish() {
+            let base = coerce_lua_number(vm.realm, arg_at(args, 1)).fval
+            return Ok(ScriptValue.from_f64_raw(raw / (unsafe { log(base) })))
+        }
+        return Ok(ScriptValue.from_f64_raw(raw))
+    }
+    if id == LBI_MATH_FMOD {
+        let nc1 = coerce_lua_number(vm.realm, arg_at(args, 1))
+        if nc0.is_int && nc1.is_int {
+            return Ok(ScriptValue.from_i64(nc0.ival % nc1.ival))
+        }
+        let q = (nc0.fval / nc1.fval) as i64
+        return Ok(ScriptValue.from_f64_raw(nc0.fval - (q as f64) * nc1.fval))
+    }
+    if id == LBI_MATH_MAX || id == LBI_MATH_MIN {
+        let mut best = arg_at(args, 0)
+        let mut i = 1
+        while i < args.len() {
+            let cand = args.iter_get(i)
+            let op = if id == LBI_MATH_MAX { BIN_GT } else { BIN_LT }
+            let cmp = try vm.lang.binary_op(vm, op, cand, best)
+            if vm.lang.is_truthy(vm.realm, cmp) {
+                best = cand
+            }
+            i += 1
+        }
+        return Ok(best)
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+// Coroutine management backed by `EXOTIC_SUSPENDED` (`SuspendedCell`) on `RegisterVm`.
+fn dispatch_lua_coroutine_builtin(vm: RegisterVm, id: i64, args: Vec[ScriptValue], nf_cell: NativeFnCell) -> Result[ScriptValue, ScriptError] {
+    if id == LBI_CORO_CREATE {
+        let fn_val = arg_at(args, 0)
+        if !fn_val.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "bad argument #1 to 'create' (function expected)"))
+        }
+        let fobj = vm.realm.objects.iter_get(fn_val.obj_id() as i64)
+        if fobj.exotic_kind != EXOTIC_CLOSURE {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "bad argument #1 to 'create' (Lua function expected)"))
+        }
+        let cl = vm.realm.closures.iter_get(fobj.exotic_idx as i64)
+        let lm = vm.realm.modules.iter_get(cl.mod_idx as i64)
+        let fn_meta = lm.module.funcs.iter_get(cl.func_idx as i64)
+        let rcount = (fn_meta.reg_count as i64) + 2
+        let regs = Vec[ScriptValue].with_capacity(rcount)
+        let mut i = 0
+        while i < rcount {
+            regs.push(ScriptValue.undefined())
+            i += 1
+        }
+        let sidx = vm.realm.suspended.len() as u32
+        vm.realm.suspended.push(SuspendedCell {
+            status: SUSP_START,
+            mod_idx: cl.mod_idx,
+            func_idx: cl.func_idx,
+            pc: 0,
+            regs: regs,
+            this_val: ScriptValue.undefined(),
+            upvals: cl.upvals.clone(),
+            try_stack: Vec[TryEntry].new(),
+            dispose_stack: Vec[DisposeEntry].new(),
+            dispose_work: None,
+            async_promise_obj: -1,
+        })
+        let susp_oid = try vm.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx)
+        return Ok(ScriptValue.from_object(susp_oid))
+    }
+    if id == LBI_CORO_STATUS {
+        let co = arg_at(args, 0)
+        if !co.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "bad argument #1 to 'status' (thread expected)"))
+        }
+        let obj = vm.realm.objects.iter_get(co.obj_id() as i64)
+        if obj.exotic_kind != EXOTIC_SUSPENDED {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "bad argument #1 to 'status' (thread expected)"))
+        }
+        let sp = vm.realm.suspended.iter_get(obj.exotic_idx as i64)
+        let st_str = if sp.status == SUSP_RUNNING { "running" }
+                     else if sp.status == SUSP_DONE { "dead" }
+                     else { "suspended" }
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(st_str)))
+    }
+    if id == LBI_CORO_ISYIELDABLE {
+        return Ok(ScriptValue.from_bool(true))
+    }
+    if id == LBI_CORO_RESUME {
+        let co = arg_at(args, 0)
+        let pass_args = Vec[ScriptValue].new()
+        defer pass_args.destroy()
+        let mut i = 1
+        while i < args.len() {
+            pass_args.push(args.iter_get(i))
+            i += 1
+        }
+        return resume_lua_coroutine(vm, co, pass_args, false)
+    }
+    if id == LBI_CORO_WRAP {
+        let create_res = try dispatch_lua_coroutine_builtin(vm, LBI_CORO_CREATE, args, nf_cell)
+        let fn_oid = try vm.realm.alloc_native_fn("coroutine_wrapped", LBI_CORO_WRAP_CALL, -1)
+        let fn_obj = vm.realm.objects.iter_get(fn_oid as i64)
+        let mut nf = vm.realm.native_fns.iter_get(fn_obj.exotic_idx as i64)
+        nf.aux_val = create_res
+        let _ = vm.realm.native_fns.set(fn_obj.exotic_idx as i64, nf)
+        return Ok(ScriptValue.from_object(fn_oid))
+    }
+    if id == LBI_CORO_WRAP_CALL {
+        return resume_lua_coroutine(vm, nf_cell.aux_val, args, true)
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn resume_lua_coroutine(vm: RegisterVm, co: ScriptValue, pass_args: Vec[ScriptValue], is_wrapped: bool) -> Result[ScriptValue, ScriptError] {
+    if !co.is_object() {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "bad argument #1 to 'resume' (thread expected)"))
+    }
+    let obj = vm.realm.objects.iter_get(co.obj_id() as i64)
+    if obj.exotic_kind != EXOTIC_SUSPENDED {
+        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "bad argument #1 to 'resume' (thread expected)"))
+    }
+    let mut sp = vm.realm.suspended.iter_get(obj.exotic_idx as i64)
+    if sp.status == SUSP_DONE {
+        if is_wrapped {
+            return Err(ScriptError.runtime(ScriptErrKind.HostError, "LuaError", "cannot resume dead coroutine"))
+        }
+        let out = Vec[ScriptValue].with_capacity(2)
+        defer out.destroy()
+        out.push(ScriptValue.from_bool(false))
+        out.push(ScriptValue.from_atom(vm.realm.atoms.intern("cannot resume dead coroutine")))
+        return make_lua_mret(vm.realm, out)
+    }
+
+    let mut sent = ScriptValue.undefined()
+    if sp.status == SUSP_START {
+        // Seed initial coroutine parameters in `sp.regs`!
+        let lm = vm.realm.modules.iter_get(sp.mod_idx as i64)
+        let fn_meta = lm.module.funcs.iter_get(sp.func_idx as i64)
+        let mut i = 0
+        while i < (fn_meta.param_count as i64) && i < pass_args.len() {
+            let _ = sp.regs.set(i, pass_args.iter_get(i))
+            i += 1
+        }
+        if pass_args.len() > 0 {
+            let arr_id = try vm.realm.alloc_array(pass_args.len())
+            let mut arr_obj = vm.realm.objects.iter_get(arr_id as i64)
+            arr_obj.elements.extend(pass_args)
+            vm.realm.update_object(arr_id, arr_obj)
+            let _ = sp.regs.set(fn_meta.reg_count as i64, ScriptValue.from_object(arr_id))
+        }
+        let _ = vm.realm.suspended.set(obj.exotic_idx as i64, sp)
+    } else {
+        sent = if pass_args.len() == 0 {
+            ScriptValue.undefined()
+        } else if pass_args.len() == 1 {
+            pass_args.iter_get(0)
+        } else {
+            try make_lua_mret(vm.realm, pass_args)
+        }
+    }
+
+    match vm.step_generator(co.obj_id(), sent, 0) {
+        Ok(step) => {
+            if is_wrapped {
+                return Ok(step.value)
+            }
+            let out = Vec[ScriptValue].with_capacity(4)
+            defer out.destroy()
+            out.push(ScriptValue.from_bool(true))
+            if is_lua_mret(vm.realm, step.value) {
+                let robj = vm.realm.objects.iter_get(step.value.obj_id() as i64)
+                out.extend(robj.elements)
+            } else if !step.value.is_undefined() {
+                out.push(step.value)
+            }
+            return make_lua_mret(vm.realm, out)
+        },
+        Err(err) => {
+            if is_wrapped || err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                return Err(err)
+            }
+            let out = Vec[ScriptValue].with_capacity(2)
+            defer out.destroy()
+            out.push(ScriptValue.from_bool(false))
+            out.push(ScriptValue.from_atom(vm.realm.atoms.intern(err.message)))
+            return make_lua_mret(vm.realm, out)
+        },
+    }
+}
+
+fn dispatch_lua_utf8_builtin(vm: RegisterVm, id: i64, args: Vec[ScriptValue]) -> Result[ScriptValue, ScriptError] {
+    if id == LBI_UTF8_LEN {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        let n = unsafe { keel_str_byte_len(s) }
+        let mut pos = 0
+        let mut count = 0
+        while pos < n {
+            let step = utf8_next(s, pos, n)
+            count += 1
+            pos += step.width
+        }
+        return Ok(ScriptValue.from_i64(count))
+    }
+    if id == LBI_UTF8_CHAR {
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        let mut i = 0
+        while i < args.len() {
+            push_utf8_codepoint(buf, args.iter_get(i).payload)
+            i += 1
+        }
+        let out = unsafe { keel_buf_as_str(buf) } ++ ""
+        return Ok(ScriptValue.from_atom(vm.realm.atoms.intern(out)))
+    }
+    if id == LBI_UTF8_CODEPOINT {
+        let s = try vm.lang.to_string_val(vm, arg_at(args, 0))
+        let n = unsafe { keel_str_byte_len(s) }
+        if n == 0 { return Ok(ScriptValue.undefined()) }
+        let step = utf8_next(s, 0, n)
+        return Ok(ScriptValue.from_i64(step.code))
+    }
+    return Ok(ScriptValue.undefined())
+}
+
+fn bind_global_fn(realm: Realm, name: String, id: i64) -> Result[void, ScriptError] {
+    let oid = try realm.alloc_native_fn(name, id, -1)
+    realm.set_global(name, ScriptValue.from_object(oid), false)
+    return Ok(void)
+}
+
+fn bind_table_fn(realm: Realm, tbl_oid: u32, name: String, id: i64) -> Result[void, ScriptError] {
+    let oid = try realm.alloc_native_fn(name, id, -1)
+    try realm.define_own_prop(tbl_oid, realm.atoms.intern(name), ScriptValue.from_object(oid), PROP_DEFAULT)
+    return Ok(void)
+}
+
+// Install `coroutine.yield` as a tiny compiled Lua function executing `OP_YIELD` directly on the VM frame!
+fn install_coroutine_yield_fn(realm: Realm, coro_tbl_oid: u32) -> Result[void, ScriptError] {
+    let atoms = AtomTable.create()
+    let name_atom = atoms.intern("yield")
+    let pack_atom = atoms.intern("__lua_pack_mret")
+    let wrap_atom = atoms.intern("__lua_wrap_varargs")
+    let code = Vec[Instr].with_capacity(8)
+    // r0: raw varargs array from OP_REST_ARGS
+    // r1: `__lua_wrap_varargs`, r2: arg -> r3: packed mret
+    // r4: OP_YIELD result
+    code.push(Instr.make(OP_REST_ARGS, 0, 0, 0, 0, 0))
+    code.push(Instr.make(OP_GET_GLOBAL, 1, 0, 0, wrap_atom as i64, 0))
+    code.push(Instr.make(OP_MOVE, 2, 0, 0, 0, 0))
+    code.push(Instr.make(OP_CALL, 3, 1, 1, 0, 0))
+    code.push(Instr.make(OP_YIELD, 4, 3, 0, 0, 0))
+    code.push(Instr.make(OP_RETURN, 4, 0, 0, 0, 0))
+    let _ = pack_atom
+
+    let funcs = Vec[CompiledFunc].with_capacity(1)
+    funcs.push(CompiledFunc {
+        name_atom: name_atom,
+        param_count: 0,
+        reg_count: 6,
+        is_arrow: false,
+        is_async: false,
+        is_generator: false,
+        is_constructor: false,
+        is_derived_ctor: false,
+        ic_count: 0,
+        code: code,
+        upvals: Vec[UpvalDesc].new(),
+    })
+    let mod = ScriptModule {
+        name: "<lua:coroutine.yield>",
+        atoms: atoms,
+        constants: Vec[ScriptValue].new(),
+        funcs: funcs,
+        imports: Vec[ImportBinding].new(),
+        exports: Vec[ExportBinding].new(),
+        is_module: false,
+        line_map: LineMap { line_starts: Vec[i64].new() },
+        instantiate_func: None,
+        entry_func: 0,
+        total_ic_slots: 0,
+    }
+    let mod_idx = try realm.register_module_owned(mod, true)
+    let cidx = realm.closures.len() as u32
+    realm.closures.push(ClosureCell {
+        mod_idx: mod_idx,
+        func_idx: 0,
+        upvals: Vec[u32].new(),
+        has_bound_this: false,
+        bound_this: ScriptValue.undefined(),
+        bound_args: Vec[ScriptValue].new(),
+        home_obj: -1,
+        super_ctor: -1,
+    })
+    let fn_oid = try realm.alloc_object_with_proto(-1, EXOTIC_CLOSURE, cidx)
+    try realm.define_own_prop(coro_tbl_oid, realm.atoms.intern("yield"), ScriptValue.from_object(fn_oid), PROP_DEFAULT)
+    return Ok(void)
+}
+
+pub fn install_lua_intrinsics(realm: Realm) -> Result[void, ScriptError] {
+    // Internal multi-return & `<close>` helpers
+    try bind_global_fn(realm, "__lua_single", LBI_INTERNAL_SINGLE)
+    try bind_global_fn(realm, "__lua_pick", LBI_INTERNAL_PICK)
+    try bind_global_fn(realm, "__lua_not_nil", LBI_INTERNAL_NOT_NIL)
+    try bind_global_fn(realm, "__lua_pack_mret", LBI_INTERNAL_PACK_MRET)
+    try bind_global_fn(realm, "__lua_pack_mret_tail", LBI_INTERNAL_PACK_MRET_TAIL)
+    try bind_global_fn(realm, "__lua_wrap_varargs", LBI_INTERNAL_WRAP_VARARGS)
+    try bind_global_fn(realm, "__lua_call", LBI_INTERNAL_CALL)
+    try bind_global_fn(realm, "__lua_call_expand", LBI_INTERNAL_CALL_EXPAND)
+    try bind_global_fn(realm, "__lua_table_spread_tail", LBI_INTERNAL_TABLE_SPREAD_TAIL)
+    try bind_global_fn(realm, "__lua_prep_close", LBI_INTERNAL_PREP_CLOSE)
+    try bind_global_fn(realm, "__lua_ipairs_iter", LBI_IPAIRS_ITER)
+
+    // Core globals
+    realm.set_global("_VERSION", ScriptValue.from_atom(realm.atoms.intern("Lua 5.4")), false)
+    try bind_global_fn(realm, "type", LBI_TYPE)
+    try bind_global_fn(realm, "tostring", LBI_TOSTRING)
+    try bind_global_fn(realm, "tonumber", LBI_TONUMBER)
+    try bind_global_fn(realm, "assert", LBI_ASSERT)
+    try bind_global_fn(realm, "error", LBI_ERROR)
+    try bind_global_fn(realm, "pcall", LBI_PCALL)
+    try bind_global_fn(realm, "xpcall", LBI_XPCALL)
+    try bind_global_fn(realm, "select", LBI_SELECT)
+    try bind_global_fn(realm, "setmetatable", LBI_SETMETATABLE)
+    try bind_global_fn(realm, "getmetatable", LBI_GETMETATABLE)
+    try bind_global_fn(realm, "rawget", LBI_RAWGET)
+    try bind_global_fn(realm, "rawset", LBI_RAWSET)
+    try bind_global_fn(realm, "rawequal", LBI_RAWEQUAL)
+    try bind_global_fn(realm, "rawlen", LBI_RAWLEN)
+    try bind_global_fn(realm, "next", LBI_NEXT)
+    try bind_global_fn(realm, "pairs", LBI_PAIRS)
+    try bind_global_fn(realm, "ipairs", LBI_IPAIRS)
+    try bind_global_fn(realm, "print", LBI_PRINT)
+    try bind_global_fn(realm, "require", LBI_REQUIRE)
+    try bind_global_fn(realm, "collectgarbage", LBI_COLLECTGARBAGE)
+
+    // `table` library
+    let tbl_oid = try realm.alloc_ordinary()
+    try bind_table_fn(realm, tbl_oid, "insert", LBI_TABLE_INSERT)
+    try bind_table_fn(realm, tbl_oid, "remove", LBI_TABLE_REMOVE)
+    try bind_table_fn(realm, tbl_oid, "concat", LBI_TABLE_CONCAT)
+    try bind_table_fn(realm, tbl_oid, "sort", LBI_TABLE_SORT)
+    try bind_table_fn(realm, tbl_oid, "pack", LBI_TABLE_PACK)
+    try bind_table_fn(realm, tbl_oid, "unpack", LBI_TABLE_UNPACK)
+    try bind_table_fn(realm, tbl_oid, "move", LBI_TABLE_MOVE)
+    realm.set_global("table", ScriptValue.from_object(tbl_oid), false)
+
+    // `string` library
+    let str_oid = try realm.alloc_ordinary()
+    try bind_table_fn(realm, str_oid, "len", LBI_STRING_LEN)
+    try bind_table_fn(realm, str_oid, "sub", LBI_STRING_SUB)
+    try bind_table_fn(realm, str_oid, "upper", LBI_STRING_UPPER)
+    try bind_table_fn(realm, str_oid, "lower", LBI_STRING_LOWER)
+    try bind_table_fn(realm, str_oid, "rep", LBI_STRING_REP)
+    try bind_table_fn(realm, str_oid, "reverse", LBI_STRING_REVERSE)
+    try bind_table_fn(realm, str_oid, "byte", LBI_STRING_BYTE)
+    try bind_table_fn(realm, str_oid, "char", LBI_STRING_CHAR)
+    try bind_table_fn(realm, str_oid, "find", LBI_STRING_FIND)
+    try bind_table_fn(realm, str_oid, "format", LBI_STRING_FORMAT)
+    try bind_table_fn(realm, str_oid, "gsub", LBI_STRING_GSUB)
+    realm.set_global("string", ScriptValue.from_object(str_oid), false)
+
+    // `math` library
+    let math_oid = try realm.alloc_ordinary()
+    try bind_table_fn(realm, math_oid, "abs", LBI_MATH_ABS)
+    try bind_table_fn(realm, math_oid, "floor", LBI_MATH_FLOOR)
+    try bind_table_fn(realm, math_oid, "ceil", LBI_MATH_CEIL)
+    try bind_table_fn(realm, math_oid, "sqrt", LBI_MATH_SQRT)
+    try bind_table_fn(realm, math_oid, "sin", LBI_MATH_SIN)
+    try bind_table_fn(realm, math_oid, "cos", LBI_MATH_COS)
+    try bind_table_fn(realm, math_oid, "tan", LBI_MATH_TAN)
+    try bind_table_fn(realm, math_oid, "exp", LBI_MATH_EXP)
+    try bind_table_fn(realm, math_oid, "log", LBI_MATH_LOG)
+    try bind_table_fn(realm, math_oid, "max", LBI_MATH_MAX)
+    try bind_table_fn(realm, math_oid, "min", LBI_MATH_MIN)
+    try bind_table_fn(realm, math_oid, "type", LBI_MATH_TYPE)
+    try bind_table_fn(realm, math_oid, "tointeger", LBI_MATH_TOINTEGER)
+    try bind_table_fn(realm, math_oid, "fmod", LBI_MATH_FMOD)
+    try realm.define_own_prop(math_oid, realm.atoms.intern("pi"), ScriptValue.from_f64_raw(3.14159265358979323846), PROP_DEFAULT)
+    try realm.define_own_prop(math_oid, realm.atoms.intern("huge"), ScriptValue.from_f64_raw(1.0 / 0.0), PROP_DEFAULT)
+    try realm.define_own_prop(math_oid, realm.atoms.intern("maxinteger"), ScriptValue.from_i64(9223372036854775807), PROP_DEFAULT)
+    try realm.define_own_prop(math_oid, realm.atoms.intern("mininteger"), ScriptValue.from_i64(-9223372036854775807 - 1), PROP_DEFAULT)
+    realm.set_global("math", ScriptValue.from_object(math_oid), false)
+
+    // `coroutine` library
+    let coro_oid = try realm.alloc_ordinary()
+    try bind_table_fn(realm, coro_oid, "create", LBI_CORO_CREATE)
+    try bind_table_fn(realm, coro_oid, "resume", LBI_CORO_RESUME)
+    try bind_table_fn(realm, coro_oid, "status", LBI_CORO_STATUS)
+    try bind_table_fn(realm, coro_oid, "wrap", LBI_CORO_WRAP)
+    try bind_table_fn(realm, coro_oid, "isyieldable", LBI_CORO_ISYIELDABLE)
+    try install_coroutine_yield_fn(realm, coro_oid)
+    realm.set_global("coroutine", ScriptValue.from_object(coro_oid), false)
+
+    // `utf8` library
+    let utf8_oid = try realm.alloc_ordinary()
+    try bind_table_fn(realm, utf8_oid, "len", LBI_UTF8_LEN)
+    try bind_table_fn(realm, utf8_oid, "char", LBI_UTF8_CHAR)
+    try bind_table_fn(realm, utf8_oid, "codepoint", LBI_UTF8_CODEPOINT)
+    realm.set_global("utf8", ScriptValue.from_object(utf8_oid), false)
+
+    // `package` library
+    let pkg_oid = try realm.alloc_ordinary()
+    let loaded_oid = try realm.alloc_ordinary()
+    try realm.define_own_prop(loaded_oid, realm.atoms.intern("table"), ScriptValue.from_object(tbl_oid), PROP_DEFAULT)
+    try realm.define_own_prop(loaded_oid, realm.atoms.intern("string"), ScriptValue.from_object(str_oid), PROP_DEFAULT)
+    try realm.define_own_prop(loaded_oid, realm.atoms.intern("math"), ScriptValue.from_object(math_oid), PROP_DEFAULT)
+    try realm.define_own_prop(loaded_oid, realm.atoms.intern("coroutine"), ScriptValue.from_object(coro_oid), PROP_DEFAULT)
+    try realm.define_own_prop(loaded_oid, realm.atoms.intern("utf8"), ScriptValue.from_object(utf8_oid), PROP_DEFAULT)
+    try realm.define_own_prop(pkg_oid, realm.atoms.intern("loaded"), ScriptValue.from_object(loaded_oid), PROP_DEFAULT)
+    realm.set_global("package", ScriptValue.from_object(pkg_oid), false)
+
+    return Ok(void)
+}

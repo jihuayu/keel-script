@@ -1,0 +1,1245 @@
+//! Lua 5.4 Bytecode Compiler targeting x.script.RegisterVm.
+
+package x.script.lua
+
+import ast
+import lexer
+import parser
+import x.script.{
+    AtomTable, BIN_ADD, BIN_GE, BIN_LE, BIN_LT,
+    CompiledFunc, ExportBinding, ImportBinding, Instr, LineMap,
+    OP_ARR_PUSH, OP_ARR_SPREAD, OP_BINARY, OP_CALL, OP_CLOSE_UPVALS, OP_CLOSURE,
+    OP_DEF_GLOBAL, OP_GET_ELEM, OP_GET_GLOBAL, OP_GET_ITER, OP_GET_PROP_IC,
+    OP_GET_UPVAL, OP_ITER_NEXT, OP_JUMP, OP_JUMP_IF_FALSE, OP_JUMP_IF_TRUE,
+    OP_JUMP_UNWIND, OP_LOAD_BOOL, OP_LOAD_CONST, OP_LOAD_INT, OP_LOAD_UNDEF,
+    OP_LOOP_BACKEDGE, OP_MOVE, OP_NEW_ARR, OP_NEW_OBJ, OP_PUSH_DISPOSE,
+    OP_REST_ARGS, OP_RETURN, OP_RUN_DISPOSE, OP_SET_ELEM, OP_SET_GLOBAL,
+    OP_SET_PROP_IC, OP_SET_UPVAL, OP_UNARY, OP_YIELD,
+    ScriptErrKind, ScriptError, ScriptModule, ScriptValue, UpvalDesc,
+}
+import std.collections.{HashMap, Vec}
+import std.mem.{ArenaMgr}
+
+pub const LUA_MRET_MARKER_KEY: String = "__lua_mret__"
+
+struct LuaLocalVar {
+    name: String,
+    reg: u16,
+    depth: i64,
+    is_const: bool,
+}
+
+struct LuaLoopCtx {
+    scope_depth: i64,
+    dispose_depth: i64,
+    try_depth: i64,
+    break_jumps: Vec[i64],
+}
+
+struct LuaFuncState {
+    name_atom: u32,
+    param_count: u16,
+    next_reg: u16,
+    max_reg: u16,
+    scope_depth: i64,
+    dispose_depth: i64,
+    try_depth: i64,
+    code: Vec[Instr],
+    locals: Vec[LuaLocalVar],
+    upvals: Vec[UpvalDesc],
+    upval_names: Vec[String],
+    upval_consts: Vec[u8],
+    loops: Vec[LuaLoopCtx],
+}
+
+enum LuaVarLoc {
+    Local(u16, bool),
+    Upval(u16, bool),
+    Global(u32),
+}
+
+pub struct LuaModuleCompiler {
+    pub file: String,
+    pub ast: LuaAstArena,
+    pub line_map: LineMap,
+    pub atoms: AtomTable,
+    pub constants: Vec[ScriptValue],
+    pub funcs: Vec[CompiledFunc],
+    pub active_frames: Vec[LuaFuncState],
+    pub counters: Vec[i64], // [0]: next_ic_slot
+}
+
+impl LuaModuleCompiler {
+    fn next_ic(self) -> u16 {
+        let cur = self.counters.iter_get(0)
+        let _ = self.counters.set(0, cur + 1)
+        if cur >= 65534 { return 65535 }
+        return cur as u16
+    }
+
+    fn add_const(self, v: ScriptValue) -> i64 {
+        let idx = self.constants.len()
+        self.constants.push(v)
+        return idx
+    }
+
+    fn add_str_const(self, s: String) -> i64 {
+        let a = self.atoms.intern(s)
+        return self.add_const(ScriptValue.from_atom(a))
+    }
+
+    fn top_idx(self) -> i64 {
+        return self.active_frames.len() - 1
+    }
+
+    fn alloc_reg(self) -> u16 {
+        let idx = self.top_idx()
+        let mut f = self.active_frames.iter_get(idx)
+        let r = f.next_reg
+        f.next_reg += 1
+        if f.next_reg > f.max_reg {
+            f.max_reg = f.next_reg
+        }
+        let _ = self.active_frames.set(idx, f)
+        return r
+    }
+
+    fn alloc_reg_block(self, count: u16) -> u16 {
+        let idx = self.top_idx()
+        let mut f = self.active_frames.iter_get(idx)
+        let base = f.next_reg
+        f.next_reg += count
+        if f.next_reg > f.max_reg {
+            f.max_reg = f.next_reg
+        }
+        let _ = self.active_frames.set(idx, f)
+        return base
+    }
+
+    fn emit(self, op: u8, a: u16, b: u16, c: u16, imm: i64, off: i32) -> i64 {
+        let idx = self.top_idx()
+        let f = self.active_frames.iter_get(idx)
+        let pc = f.code.len()
+        f.code.push(Instr.make(op, a, b, c, imm, off))
+        return pc
+    }
+
+    fn cur_pc(self) -> i64 {
+        return self.active_frames.iter_get(self.top_idx()).code.len()
+    }
+
+    fn patch_jump(self, pc: i64, target: i64) -> void {
+        let f = self.active_frames.iter_get(self.top_idx())
+        let mut ins = f.code.iter_get(pc)
+        ins.imm = target
+        let _ = f.code.set(pc, ins)
+    }
+
+    fn enter_block_scope(self) -> void {
+        let idx = self.top_idx()
+        let mut f = self.active_frames.iter_get(idx)
+        f.scope_depth += 1
+        let _ = self.active_frames.set(idx, f)
+    }
+
+    fn leave_block_scope(self, off: i32) -> void {
+        let idx = self.top_idx()
+        let mut f = self.active_frames.iter_get(idx)
+        let cur_d = f.scope_depth
+        let mut min_reg: i64 = -1
+        while f.locals.len() > 0 {
+            let last = f.locals.last() orelse { break }
+            if last.depth < cur_d { break }
+            if min_reg < 0 || (last.reg as i64) < min_reg {
+                min_reg = last.reg as i64
+            }
+            let _ = f.locals.pop()
+        }
+        f.scope_depth -= 1
+        let _ = self.active_frames.set(idx, f)
+        if min_reg >= 0 {
+            let _ = self.emit(OP_CLOSE_UPVALS, min_reg as u16, 0, 0, 0, off)
+        }
+    }
+
+    fn declare_local(self, name: String, is_const: bool) -> u16 {
+        let r = self.alloc_reg()
+        let idx = self.top_idx()
+        let f = self.active_frames.iter_get(idx)
+        f.locals.push(LuaLocalVar {
+            name: name,
+            reg: r,
+            depth: f.scope_depth,
+            is_const: is_const,
+        })
+        return r
+    }
+
+    fn resolve_local_in_frame(self, frame_idx: i64, name: String) -> Option[LuaLocalVar] {
+        let f = self.active_frames.iter_get(frame_idx)
+        let mut i = f.locals.len() - 1
+        while i >= 0 {
+            let lv = f.locals.iter_get(i)
+            if lv.name == name {
+                return Some(lv)
+            }
+            i -= 1
+        }
+        return None
+    }
+
+    fn add_upval_to_frame(self, frame_idx: i64, name: String, is_local: bool, index: u16, is_const: bool) -> u16 {
+        let f = self.active_frames.iter_get(frame_idx)
+        let mut i = 0
+        while i < f.upvals.len() {
+            let d = f.upvals.iter_get(i)
+            if d.is_local == is_local && d.index == index {
+                return i as u16
+            }
+            i += 1
+        }
+        let uid = f.upvals.len() as u16
+        f.upvals.push(UpvalDesc { is_local: is_local, index: index })
+        f.upval_names.push(name)
+        f.upval_consts.push(if is_const { 1 } else { 0 })
+        return uid
+    }
+
+    fn resolve_upval_in_frame(self, frame_idx: i64, name: String) -> Option[u16] {
+        if frame_idx <= 0 {
+            return None
+        }
+        let parent_idx = frame_idx - 1
+        if let Some(ploc) = self.resolve_local_in_frame(parent_idx, name) {
+            return Some(self.add_upval_to_frame(frame_idx, name, true, ploc.reg, ploc.is_const))
+        }
+        if let Some(puv) = self.resolve_upval_in_frame(parent_idx, name) {
+            let pconst = self.active_frames.iter_get(parent_idx).upval_consts.iter_get(puv as i64) != 0
+            return Some(self.add_upval_to_frame(frame_idx, name, false, puv, pconst))
+        }
+        return None
+    }
+
+    fn resolve_var(self, name: String) -> LuaVarLoc {
+        let top = self.top_idx()
+        if let Some(loc) = self.resolve_local_in_frame(top, name) {
+            return LuaVarLoc.Local(loc.reg, loc.is_const)
+        }
+        if let Some(uv) = self.resolve_upval_in_frame(top, name) {
+            let is_c = self.active_frames.iter_get(top).upval_consts.iter_get(uv as i64) != 0
+            return LuaVarLoc.Upval(uv, is_c)
+        }
+        return LuaVarLoc.Global(self.atoms.intern(name))
+    }
+
+    fn push_frame(self, name: String, param_count: u16) -> void {
+        let name_atom = self.atoms.intern(name)
+        self.active_frames.push(LuaFuncState {
+            name_atom: name_atom,
+            param_count: param_count,
+            next_reg: 0,
+            max_reg: 0,
+            scope_depth: 0,
+            dispose_depth: 0,
+            try_depth: 0,
+            code: Vec[Instr].with_capacity(64),
+            locals: Vec[LuaLocalVar].with_capacity(16),
+            upvals: Vec[UpvalDesc].new(),
+            upval_names: Vec[String].new(),
+            upval_consts: Vec[u8].new(),
+            loops: Vec[LuaLoopCtx].new(),
+        })
+    }
+
+    fn pop_frame_and_register(self) -> u32 {
+        let f = self.active_frames.pop() orelse { return 0 }
+        let locals = f.locals
+        let upval_names = f.upval_names
+        let upval_consts = f.upval_consts
+        let loops = f.loops
+        locals.destroy()
+        upval_names.destroy()
+        upval_consts.destroy()
+        loops.destroy()
+
+        let fn_idx = self.funcs.len() as u32
+        self.funcs.push(CompiledFunc {
+            name_atom: f.name_atom,
+            param_count: f.param_count,
+            reg_count: if f.max_reg > f.param_count { f.max_reg } else { f.param_count },
+            is_arrow: false,
+            is_async: false,
+            is_generator: false,
+            is_constructor: false,
+            is_derived_ctor: false,
+            ic_count: 0,
+            code: f.code,
+            upvals: f.upvals,
+        })
+        return fn_idx
+    }
+
+    pub fn compile_chunk(self) -> Result[u32, ScriptError] {
+        self.push_frame("<chunk>", 0)
+        let root_id = self.ast.root_block.iter_get(0)
+        let last_reg = try self.compile_block_with_last_val(root_id)
+        let _ = self.emit(OP_RETURN, last_reg, 0, 0, 0, 0)
+        let entry_idx = self.pop_frame_and_register()
+        return Ok(entry_idx)
+    }
+
+    fn compile_block_with_last_val(self, block_id: i32) -> Result[u16, ScriptError] {
+        let block = self.ast.stmts.iter_get(block_id as i64)
+        let mut last_reg = self.alloc_reg()
+        let _ = self.emit(OP_LOAD_UNDEF, last_reg, 0, 0, 0, block.offset)
+
+        let idx = self.top_idx()
+        let saved_disp = self.active_frames.iter_get(idx).dispose_depth
+        self.enter_block_scope()
+
+        let mut i = 0
+        while i < block.stmts.len() {
+            let st_id = block.stmts.iter_get(i)
+            let st = self.ast.stmts.iter_get(st_id as i64)
+            if i + 1 == block.stmts.len() && st.kind == LST_EXPR {
+                last_reg = try self.compile_expr_single(st.a)
+            } else {
+                try self.compile_stmt(st_id)
+            }
+            i += 1
+        }
+
+        let cur_disp = self.active_frames.iter_get(idx).dispose_depth
+        if cur_disp > saved_disp {
+            let mut f = self.active_frames.iter_get(idx)
+            f.dispose_depth = saved_disp
+            let _ = self.active_frames.set(idx, f)
+            let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, saved_disp, block.offset)
+        }
+        self.leave_block_scope(block.offset)
+        return Ok(last_reg)
+    }
+
+    fn compile_block(self, block_id: i32) -> Result[void, ScriptError] {
+        let block = self.ast.stmts.iter_get(block_id as i64)
+        let idx = self.top_idx()
+        let saved_disp = self.active_frames.iter_get(idx).dispose_depth
+        self.enter_block_scope()
+
+        let mut i = 0
+        while i < block.stmts.len() {
+            try self.compile_stmt(block.stmts.iter_get(i))
+            i += 1
+        }
+
+        let cur_disp = self.active_frames.iter_get(idx).dispose_depth
+        if cur_disp > saved_disp {
+            let mut f = self.active_frames.iter_get(idx)
+            f.dispose_depth = saved_disp
+            let _ = self.active_frames.set(idx, f)
+            let _ = self.emit(OP_RUN_DISPOSE, 0, 0, 0, saved_disp, block.offset)
+        }
+        self.leave_block_scope(block.offset)
+        return Ok(void)
+    }
+
+    fn is_multi_result_expr(self, expr_id: i32) -> bool {
+        let e = self.ast.exprs.iter_get(expr_id as i64)
+        return e.kind == LEX_CALL || e.kind == LEX_METHOD_CALL || e.kind == LEX_VARARG
+    }
+
+    // Extract single value (first return value if multi-return packet).
+    fn emit_unwrap_single(self, val_reg: u16, off: i32) -> u16 {
+        let dst = self.alloc_reg()
+        let b_base = self.alloc_reg_block(2)
+        let g_atom = self.atoms.intern("__lua_single")
+        let _ = self.emit(OP_GET_GLOBAL, b_base, 0, 0, g_atom as i64, off)
+        let _ = self.emit(OP_MOVE, b_base + 1, val_reg, 0, 0, off)
+        let _ = self.emit(OP_CALL, dst, b_base, 1, 0, off)
+        return dst
+    }
+
+    // Evaluate a list of RHS expressions into `target_count` consecutive registers starting at `dst_base`.
+    fn compile_expr_list_to_regs(self, exprs: Vec[i32], target_count: i64, off: i32) -> Result[u16, ScriptError] {
+        if target_count <= 0 {
+            return Ok(self.alloc_reg())
+        }
+        let dst_base = self.alloc_reg_block(target_count as u16)
+        if exprs.len() == 0 {
+            let mut k: i64 = 0
+            while k < target_count {
+                let _ = self.emit(OP_LOAD_UNDEF, dst_base + (k as u16), 0, 0, 0, off)
+                k += 1
+            }
+            return Ok(dst_base)
+        }
+
+        let n = exprs.len()
+        let mut i: i64 = 0
+        while i < n - 1 {
+            let r = try self.compile_expr_single(exprs.iter_get(i))
+            if i < target_count {
+                let _ = self.emit(OP_MOVE, dst_base + (i as u16), r, 0, 0, off)
+            }
+            i += 1
+        }
+
+        let last_expr = exprs.iter_get(n - 1)
+        if n - 1 >= target_count {
+            let _ = try self.compile_expr_raw(last_expr)
+            return Ok(dst_base)
+        }
+        let rem = target_count - (n - 1)
+        if rem == 1 {
+            let r = try self.compile_expr_single(last_expr)
+            let _ = self.emit(OP_MOVE, dst_base + ((n - 1) as u16), r, 0, 0, off)
+            return Ok(dst_base)
+        }
+        if self.is_multi_result_expr(last_expr) {
+            let raw_reg = try self.compile_expr_raw(last_expr)
+            let mut k: i64 = 0
+            while k < rem {
+                let call_base = self.alloc_reg_block(3)
+                let g_atom = self.atoms.intern("__lua_pick")
+                let _ = self.emit(OP_GET_GLOBAL, call_base, 0, 0, g_atom as i64, off)
+                let _ = self.emit(OP_MOVE, call_base + 1, raw_reg, 0, 0, off)
+                let _ = self.emit(OP_LOAD_INT, call_base + 2, 0, 0, k, off)
+                let _ = self.emit(OP_CALL, dst_base + ((n - 1 + k) as u16), call_base, 2, 0, off)
+                k += 1
+            }
+        } else {
+            let r = try self.compile_expr_single(last_expr)
+            let _ = self.emit(OP_MOVE, dst_base + ((n - 1) as u16), r, 0, 0, off)
+            let mut k: i64 = 1
+            while k < rem {
+                let _ = self.emit(OP_LOAD_UNDEF, dst_base + ((n - 1 + k) as u16), 0, 0, 0, off)
+                k += 1
+            }
+        }
+        return Ok(dst_base)
+    }
+
+    fn compile_stmt(self, stmt_id: i32) -> Result[void, ScriptError] {
+        let st = self.ast.stmts.iter_get(stmt_id as i64)
+        if st.kind == LST_BLOCK || st.kind == LST_DO {
+            let blk = if st.kind == LST_DO { st.a } else { stmt_id }
+            return self.compile_block(blk)
+        }
+        if st.kind == LST_EXPR {
+            let _ = try self.compile_expr_raw(st.a)
+            return Ok(void)
+        }
+        if st.kind == LST_LOCAL {
+            let count = st.names.len()
+            let val_base = try self.compile_expr_list_to_regs(st.rhs_exprs, count, st.offset)
+            let mut i = 0
+            while i < count {
+                let nm = st.names.iter_get(i)
+                let attr = st.attr_flags.iter_get(i)
+                let is_const = attr == 1 || attr == 2
+                let reg = self.declare_local(nm, is_const)
+                let _ = self.emit(OP_MOVE, reg, val_base + (i as u16), 0, 0, st.offset)
+                if attr == 2 {
+                    // Lua 5.4 `<close>` to-be-closed variable: bridge to OP_PUSH_DISPOSE!
+                    let prep_base = self.alloc_reg_block(2)
+                    let g_atom = self.atoms.intern("__lua_prep_close")
+                    let _ = self.emit(OP_GET_GLOBAL, prep_base, 0, 0, g_atom as i64, st.offset)
+                    let _ = self.emit(OP_MOVE, prep_base + 1, reg, 0, 0, st.offset)
+                    let disp_reg = self.alloc_reg()
+                    let _ = self.emit(OP_CALL, disp_reg, prep_base, 1, 0, st.offset)
+                    let _ = self.emit(OP_PUSH_DISPOSE, disp_reg, 0, 0, 0, st.offset)
+                    let fidx = self.top_idx()
+                    let mut f = self.active_frames.iter_get(fidx)
+                    f.dispose_depth += 1
+                    let _ = self.active_frames.set(fidx, f)
+                }
+                i += 1
+            }
+            return Ok(void)
+        }
+        if st.kind == LST_LOCAL_FUNC {
+            // Declare local before compiling function body so recursive calls capture local!
+            let reg = self.declare_local(st.name, false)
+            let fn_reg = try self.compile_func_data(st.a)
+            let _ = self.emit(OP_MOVE, reg, fn_reg, 0, 0, st.offset)
+            return Ok(void)
+        }
+        if st.kind == LST_FUNC_DECL {
+            let fn_reg = try self.compile_func_data(st.b)
+            try self.assign_to_lhs(st.a, fn_reg)
+            return Ok(void)
+        }
+        if st.kind == LST_ASSIGN {
+            // Evaluate all LHS receiver/key pairs & all RHS values before writing!
+            let lhs_count = st.lhs_exprs.len()
+            let val_base = try self.compile_expr_list_to_regs(st.rhs_exprs, lhs_count, st.offset)
+            let mut i = 0
+            while i < lhs_count {
+                try self.assign_to_lhs(st.lhs_exprs.iter_get(i), val_base + (i as u16))
+                i += 1
+            }
+            return Ok(void)
+        }
+        if st.kind == LST_IF {
+            let end_jumps = Vec[i64].new()
+            defer end_jumps.destroy()
+            let mut i = 0
+            while i < st.branches.len() {
+                let br = st.branches.iter_get(i)
+                let cond_reg = try self.compile_expr_single(br.cond_expr)
+                let jfalse = self.emit(OP_JUMP_IF_FALSE, cond_reg, 0, 0, 0, st.offset)
+                try self.compile_block(br.body_block)
+                end_jumps.push(self.emit(OP_JUMP, 0, 0, 0, 0, st.offset))
+                self.patch_jump(jfalse, self.cur_pc())
+                i += 1
+            }
+            if st.a >= 0 {
+                try self.compile_block(st.a)
+            }
+            let end_pc = self.cur_pc()
+            i = 0
+            while i < end_jumps.len() {
+                self.patch_jump(end_jumps.iter_get(i), end_pc)
+                i += 1
+            }
+            return Ok(void)
+        }
+        if st.kind == LST_WHILE {
+            let loop_start = self.cur_pc()
+            let cond_reg = try self.compile_expr_single(st.a)
+            let jexit = self.emit(OP_JUMP_IF_FALSE, cond_reg, 0, 0, 0, st.offset)
+            self.push_loop()
+            try self.compile_block(st.b)
+            let _ = self.emit(OP_LOOP_BACKEDGE, 0, 0, 0, loop_start, st.offset)
+            let after_pc = self.cur_pc()
+            self.patch_jump(jexit, after_pc)
+            self.pop_loop(after_pc)
+            return Ok(void)
+        }
+        if st.kind == LST_REPEAT {
+            let loop_start = self.cur_pc()
+            self.push_loop()
+            self.enter_block_scope()
+            let blk = self.ast.stmts.iter_get(st.a as i64)
+            let mut i = 0
+            while i < blk.stmts.len() {
+                try self.compile_stmt(blk.stmts.iter_get(i))
+                i += 1
+            }
+            // In Lua `repeat ... until cond`, `cond` can reference locals declared inside the repeat block!
+            let cond_reg = try self.compile_expr_single(st.b)
+            self.leave_block_scope(st.offset)
+            let jdone = self.emit(OP_JUMP_IF_TRUE, cond_reg, 0, 0, 0, st.offset)
+            let _ = self.emit(OP_LOOP_BACKEDGE, 0, 0, 0, loop_start, st.offset)
+            let after_pc = self.cur_pc()
+            self.patch_jump(jdone, after_pc)
+            self.pop_loop(after_pc)
+            return Ok(void)
+        }
+        if st.kind == LST_FOR_NUM {
+            return self.compile_for_num(st)
+        }
+        if st.kind == LST_FOR_IN {
+            return self.compile_for_in(st)
+        }
+        if st.kind == LST_BREAK {
+            return self.compile_break(st.offset)
+        }
+        if st.kind == LST_RETURN {
+            return self.compile_return(st)
+        }
+        return Ok(void)
+    }
+
+    fn push_loop(self) -> void {
+        let idx = self.top_idx()
+        let f = self.active_frames.iter_get(idx)
+        f.loops.push(LuaLoopCtx {
+            scope_depth: f.scope_depth,
+            dispose_depth: f.dispose_depth,
+            try_depth: f.try_depth,
+            break_jumps: Vec[i64].new(),
+        })
+    }
+
+    fn pop_loop(self, break_target: i64) -> void {
+        let idx = self.top_idx()
+        let f = self.active_frames.iter_get(idx)
+        if let Some(lp) = f.loops.pop() {
+            let jumps = lp.break_jumps
+            let mut i = 0
+            while i < jumps.len() {
+                self.patch_jump(jumps.iter_get(i), break_target)
+                i += 1
+            }
+            jumps.destroy()
+        }
+    }
+
+    fn compile_break(self, off: i32) -> Result[void, ScriptError] {
+        let idx = self.top_idx()
+        let f = self.active_frames.iter_get(idx)
+        if f.loops.len() == 0 {
+            let loc = self.line_map.locate(off as i64)
+            return Err(ScriptError.syntax(self.file, loc.line, loc.col, "break outside loop"))
+        }
+        let lp = f.loops.iter_get(f.loops.len() - 1)
+        let mut close_reg: u16 = 65535
+        let mut i = 0
+        while i < f.locals.len() {
+            let lv = f.locals.iter_get(i)
+            if lv.depth > lp.scope_depth {
+                close_reg = lv.reg
+                break
+            }
+            i += 1
+        }
+        let jpc = self.emit(OP_JUMP_UNWIND, lp.try_depth as u16, lp.dispose_depth as u16, close_reg, 0, off)
+        lp.break_jumps.push(jpc)
+        return Ok(void)
+    }
+
+    fn compile_for_num(self, st: LuaStmtNode) -> Result[void, ScriptError] {
+        let init_reg = try self.compile_expr_single(st.a)
+        let limit_reg = try self.compile_expr_single(st.b)
+        let step_reg = if st.c >= 0 {
+            try self.compile_expr_single(st.c)
+        } else {
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_LOAD_INT, r, 0, 0, 1, st.offset)
+            r
+        }
+        let idx_reg = self.alloc_reg()
+        let _ = self.emit(OP_MOVE, idx_reg, init_reg, 0, 0, st.offset)
+        let zero_reg = self.alloc_reg()
+        let _ = self.emit(OP_LOAD_INT, zero_reg, 0, 0, 0, st.offset)
+
+        let loop_head = self.cur_pc()
+        // Check step >= 0 ? (idx <= limit) : (idx >= limit)
+        let step_pos = self.alloc_reg()
+        let _ = self.emit(OP_BINARY, step_pos, step_reg, zero_reg, BIN_GE as i64, st.offset)
+        let jneg = self.emit(OP_JUMP_IF_FALSE, step_pos, 0, 0, 0, st.offset)
+        let cmp_reg = self.alloc_reg()
+        let _ = self.emit(OP_BINARY, cmp_reg, idx_reg, limit_reg, BIN_LE as i64, st.offset)
+        let jcheck = self.emit(OP_JUMP, 0, 0, 0, 0, st.offset)
+        self.patch_jump(jneg, self.cur_pc())
+        let _ = self.emit(OP_BINARY, cmp_reg, idx_reg, limit_reg, BIN_GE as i64, st.offset)
+        self.patch_jump(jcheck, self.cur_pc())
+
+        let jexit = self.emit(OP_JUMP_IF_FALSE, cmp_reg, 0, 0, 0, st.offset)
+
+        self.push_loop()
+        self.enter_block_scope()
+        // Per-iteration visible loop variable so closures capture each iteration independently!
+        let var_reg = self.declare_local(st.name, false)
+        let _ = self.emit(OP_MOVE, var_reg, idx_reg, 0, 0, st.offset)
+        try self.compile_block(st.d)
+        self.leave_block_scope(st.offset)
+
+        let _ = self.emit(OP_BINARY, idx_reg, idx_reg, step_reg, BIN_ADD as i64, st.offset)
+        let _ = self.emit(OP_LOOP_BACKEDGE, 0, 0, 0, loop_head, st.offset)
+        let after_pc = self.cur_pc()
+        self.patch_jump(jexit, after_pc)
+        self.pop_loop(after_pc)
+        return Ok(void)
+    }
+
+    fn compile_for_in(self, st: LuaStmtNode) -> Result[void, ScriptError] {
+        // Generic for: evaluate `f, s, var` into 3 hidden loop control registers!
+        let ctrl_base = try self.compile_expr_list_to_regs(st.rhs_exprs, 3, st.offset)
+        let fn_reg = ctrl_base
+        let state_reg = ctrl_base + 1
+        let ctrl_var_reg = ctrl_base + 2
+
+        let loop_head = self.cur_pc()
+        let call_base = self.alloc_reg_block(3)
+        let _ = self.emit(OP_MOVE, call_base, fn_reg, 0, 0, st.offset)
+        let _ = self.emit(OP_MOVE, call_base + 1, state_reg, 0, 0, st.offset)
+        let _ = self.emit(OP_MOVE, call_base + 2, ctrl_var_reg, 0, 0, st.offset)
+        let raw_res = self.alloc_reg()
+        let _ = self.emit(OP_CALL, raw_res, call_base, 2, 0, st.offset)
+
+        self.push_loop()
+        self.enter_block_scope()
+        let vcount = st.names.len()
+        let mut first_var_reg: u16 = 0
+        let mut i = 0
+        while i < vcount {
+            let vr = self.declare_local(st.names.iter_get(i), false)
+            if i == 0 { first_var_reg = vr }
+            let pick_base = self.alloc_reg_block(3)
+            let g_atom = self.atoms.intern("__lua_pick")
+            let _ = self.emit(OP_GET_GLOBAL, pick_base, 0, 0, g_atom as i64, st.offset)
+            let _ = self.emit(OP_MOVE, pick_base + 1, raw_res, 0, 0, st.offset)
+            let _ = self.emit(OP_LOAD_INT, pick_base + 2, 0, 0, i, st.offset)
+            let _ = self.emit(OP_CALL, vr, pick_base, 2, 0, st.offset)
+            i += 1
+        }
+
+        // If first loop variable is `nil`, terminate the generic-for loop!
+        let is_nil_base = self.alloc_reg_block(2)
+        let g_nil = self.atoms.intern("__lua_not_nil")
+        let _ = self.emit(OP_GET_GLOBAL, is_nil_base, 0, 0, g_nil as i64, st.offset)
+        let _ = self.emit(OP_MOVE, is_nil_base + 1, first_var_reg, 0, 0, st.offset)
+        let has_next_reg = self.alloc_reg()
+        let _ = self.emit(OP_CALL, has_next_reg, is_nil_base, 1, 0, st.offset)
+        let jexit = self.emit(OP_JUMP_IF_FALSE, has_next_reg, 0, 0, 0, st.offset)
+
+        let _ = self.emit(OP_MOVE, ctrl_var_reg, first_var_reg, 0, 0, st.offset)
+        try self.compile_block(st.a)
+        self.leave_block_scope(st.offset)
+
+        let _ = self.emit(OP_LOOP_BACKEDGE, 0, 0, 0, loop_head, st.offset)
+        let after_pc = self.cur_pc()
+        self.patch_jump(jexit, after_pc)
+        self.leave_block_scope_only_upvals(st.offset)
+        self.pop_loop(after_pc)
+        return Ok(void)
+    }
+
+    fn leave_block_scope_only_upvals(self, off: i32) -> void {
+        let idx = self.top_idx()
+        let f = self.active_frames.iter_get(idx)
+        let _ = self.emit(OP_CLOSE_UPVALS, f.next_reg, 0, 0, 0, off)
+    }
+
+    fn compile_return(self, st: LuaStmtNode) -> Result[void, ScriptError] {
+        let count = st.rhs_exprs.len()
+        if count == 0 {
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_LOAD_UNDEF, r, 0, 0, 0, st.offset)
+            let _ = self.emit(OP_RETURN, r, 0, 0, 0, st.offset)
+            return Ok(void)
+        }
+        if count == 1 {
+            let e0 = st.rhs_exprs.iter_get(0)
+            let r = if self.ast.exprs.iter_get(e0 as i64).kind == LEX_PAREN {
+                try self.compile_expr_single(e0)
+            } else {
+                try self.compile_expr_raw(e0)
+            }
+            let _ = self.emit(OP_RETURN, r, 0, 0, 0, st.offset)
+            return Ok(void)
+        }
+        // Multiple return values: pack into a multi-return tuple via `__lua_pack_mret(...)`
+        // (expanding the final expression if it is a call or `...`).
+        let last_e = st.rhs_exprs.iter_get(count - 1)
+        let expand_last = self.is_multi_result_expr(last_e)
+        let pack_base = self.alloc_reg_block((count + 2) as u16)
+        let g_atom = self.atoms.intern(if expand_last { "__lua_pack_mret_tail" } else { "__lua_pack_mret" })
+        let _ = self.emit(OP_GET_GLOBAL, pack_base, 0, 0, g_atom as i64, st.offset)
+        let mut i = 0
+        while i < count - 1 {
+            let r = try self.compile_expr_single(st.rhs_exprs.iter_get(i))
+            let _ = self.emit(OP_MOVE, pack_base + 1 + (i as u16), r, 0, 0, st.offset)
+            i += 1
+        }
+        let last_r = if expand_last {
+            try self.compile_expr_raw(last_e)
+        } else {
+            try self.compile_expr_single(last_e)
+        }
+        let _ = self.emit(OP_MOVE, pack_base + (count as u16), last_r, 0, 0, st.offset)
+        let out_reg = self.alloc_reg()
+        let _ = self.emit(OP_CALL, out_reg, pack_base, count as u16, 0, st.offset)
+        let _ = self.emit(OP_RETURN, out_reg, 0, 0, 0, st.offset)
+        return Ok(void)
+    }
+
+    fn assign_to_lhs(self, lhs_id: i32, val_reg: u16) -> Result[void, ScriptError] {
+        let lhs = self.ast.exprs.iter_get(lhs_id as i64)
+        if lhs.kind == LEX_IDENT {
+            match self.resolve_var(lhs.text) {
+                LuaVarLoc.Local(reg, is_const) => {
+                    if is_const {
+                        let loc = self.line_map.locate(lhs.offset as i64)
+                        return Err(ScriptError.syntax(self.file, loc.line, loc.col, "attempt to assign to const variable '" ++ lhs.text ++ "'"))
+                    }
+                    let _ = self.emit(OP_MOVE, reg, val_reg, 0, 0, lhs.offset)
+                },
+                LuaVarLoc.Upval(uv, is_const) => {
+                    if is_const {
+                        let loc = self.line_map.locate(lhs.offset as i64)
+                        return Err(ScriptError.syntax(self.file, loc.line, loc.col, "attempt to assign to const variable '" ++ lhs.text ++ "'"))
+                    }
+                    let _ = self.emit(OP_SET_UPVAL, val_reg, uv, 0, 0, lhs.offset)
+                },
+                LuaVarLoc.Global(gatom) => {
+                    // Check if `_ENV` is a local or upvalue!
+                    if let Some(env_reg) = self.try_load_lexical_env(lhs.offset) {
+                        let ic = self.next_ic()
+                        let _ = self.emit(OP_SET_PROP_IC, env_reg, val_reg, ic, gatom as i64, lhs.offset)
+                    } else {
+                        let _ = self.emit(OP_DEF_GLOBAL, val_reg, 0, 0, gatom as i64, lhs.offset)
+                    }
+                },
+            }
+            return Ok(void)
+        }
+        if lhs.kind == LEX_FIELD {
+            let recv_reg = try self.compile_expr_single(lhs.a)
+            let katom = self.atoms.intern(lhs.text)
+            let ic = self.next_ic()
+            let _ = self.emit(OP_SET_PROP_IC, recv_reg, val_reg, ic, katom as i64, lhs.offset)
+            return Ok(void)
+        }
+        if lhs.kind == LEX_INDEX {
+            let recv_reg = try self.compile_expr_single(lhs.a)
+            let idx_reg = try self.compile_expr_single(lhs.b)
+            let _ = self.emit(OP_SET_ELEM, recv_reg, idx_reg, val_reg, 0, lhs.offset)
+            return Ok(void)
+        }
+        let loc = self.line_map.locate(lhs.offset as i64)
+        return Err(ScriptError.syntax(self.file, loc.line, loc.col, "invalid assignment target"))
+    }
+
+    fn try_load_lexical_env(self, off: i32) -> Option[u16] {
+        let top = self.top_idx()
+        if let Some(loc) = self.resolve_local_in_frame(top, "_ENV") {
+            return Some(loc.reg)
+        }
+        if let Some(uv) = self.resolve_upval_in_frame(top, "_ENV") {
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_GET_UPVAL, r, uv, 0, 0, off)
+            return Some(r)
+        }
+        return None
+    }
+
+    fn compile_func_data(self, func_id: i32) -> Result[u16, ScriptError] {
+        let fd = self.ast.funcs.iter_get(func_id as i64)
+        let explicit_params = fd.params.len() + (if fd.has_self { 1 } else { 0 })
+        // If `is_vararg`, accept extra varargs via `OP_REST_ARGS` and store them in hidden local `...`
+        self.push_frame(fd.name, explicit_params as u16)
+        if fd.has_self {
+            let _ = self.declare_local("self", false)
+        }
+        let mut i = 0
+        while i < fd.params.len() {
+            let _ = self.declare_local(fd.params.iter_get(i), false)
+            i += 1
+        }
+        if fd.is_vararg {
+            let vreg = self.declare_local("...", true)
+            let raw_arr = self.alloc_reg()
+            let _ = self.emit(OP_REST_ARGS, raw_arr, explicit_params as u16, 0, 0, fd.offset)
+            let wrap_base = self.alloc_reg_block(2)
+            let g_atom = self.atoms.intern("__lua_wrap_varargs")
+            let _ = self.emit(OP_GET_GLOBAL, wrap_base, 0, 0, g_atom as i64, fd.offset)
+            let _ = self.emit(OP_MOVE, wrap_base + 1, raw_arr, 0, 0, fd.offset)
+            let _ = self.emit(OP_CALL, vreg, wrap_base, 1, 0, fd.offset)
+        }
+        try self.compile_block(fd.body_block)
+        let undef_reg = self.alloc_reg()
+        let _ = self.emit(OP_LOAD_UNDEF, undef_reg, 0, 0, 0, fd.offset)
+        let _ = self.emit(OP_RETURN, undef_reg, 0, 0, 0, fd.offset)
+        let compiled_idx = self.pop_frame_and_register()
+        let out_reg = self.alloc_reg()
+        let _ = self.emit(OP_CLOSURE, out_reg, 0, 0, compiled_idx as i64, fd.offset)
+        return Ok(out_reg)
+    }
+
+    // Compile expression ensuring a multi-return call/vararg is reduced to its first value.
+    fn compile_expr_single(self, expr_id: i32) -> Result[u16, ScriptError] {
+        let raw = try self.compile_expr_raw(expr_id)
+        if self.is_multi_result_expr(expr_id) {
+            return Ok(self.emit_unwrap_single(raw, self.ast.exprs.iter_get(expr_id as i64).offset))
+        }
+        return Ok(raw)
+    }
+
+    // Compile expression returning raw value (which may be a multi-return packet for calls/varargs).
+    fn compile_expr_raw(self, expr_id: i32) -> Result[u16, ScriptError] {
+        let e = self.ast.exprs.iter_get(expr_id as i64)
+        if e.kind == LEX_PAREN {
+            return self.compile_expr_single(e.a)
+        }
+        if e.kind == LEX_NIL {
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_LOAD_UNDEF, r, 0, 0, 0, e.offset)
+            return Ok(r)
+        }
+        if e.kind == LEX_BOOL {
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_LOAD_BOOL, r, if e.int_val != 0 { 1 } else { 0 }, 0, 0, e.offset)
+            return Ok(r)
+        }
+        if e.kind == LEX_INT {
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_LOAD_INT, r, 0, 0, e.int_val, e.offset)
+            return Ok(r)
+        }
+        if e.kind == LEX_FLOAT {
+            let r = self.alloc_reg()
+            let cidx = self.add_const(ScriptValue.from_f64_raw(e.num_val))
+            let _ = self.emit(OP_LOAD_CONST, r, 0, 0, cidx, e.offset)
+            return Ok(r)
+        }
+        if e.kind == LEX_STRING {
+            let r = self.alloc_reg()
+            let cidx = self.add_str_const(e.text)
+            let _ = self.emit(OP_LOAD_CONST, r, 0, 0, cidx, e.offset)
+            return Ok(r)
+        }
+        if e.kind == LEX_VARARG {
+            match self.resolve_var("...") {
+                LuaVarLoc.Local(reg, _) => { return Ok(reg) },
+                LuaVarLoc.Upval(uv, _) => {
+                    let r = self.alloc_reg()
+                    let _ = self.emit(OP_GET_UPVAL, r, uv, 0, 0, e.offset)
+                    return Ok(r)
+                },
+                _ => {
+                    let loc = self.line_map.locate(e.offset as i64)
+                    return Err(ScriptError.syntax(self.file, loc.line, loc.col, "cannot use '...' outside a vararg function"))
+                },
+            }
+        }
+        if e.kind == LEX_IDENT {
+            match self.resolve_var(e.text) {
+                LuaVarLoc.Local(reg, _) => { return Ok(reg) },
+                LuaVarLoc.Upval(uv, _) => {
+                    let r = self.alloc_reg()
+                    let _ = self.emit(OP_GET_UPVAL, r, uv, 0, 0, e.offset)
+                    return Ok(r)
+                },
+                LuaVarLoc.Global(gatom) => {
+                    let r = self.alloc_reg()
+                    if let Some(env_reg) = self.try_load_lexical_env(e.offset) {
+                        let ic = self.next_ic()
+                        let _ = self.emit(OP_GET_PROP_IC, r, env_reg, ic, gatom as i64, e.offset)
+                    } else {
+                        let _ = self.emit(OP_GET_GLOBAL, r, 0, 0, gatom as i64, e.offset)
+                    }
+                    return Ok(r)
+                },
+            }
+        }
+        if e.kind == LEX_FUNC {
+            return self.compile_func_data(e.a)
+        }
+        if e.kind == LEX_FIELD {
+            let recv = try self.compile_expr_single(e.a)
+            let r = self.alloc_reg()
+            let katom = self.atoms.intern(e.text)
+            let ic = self.next_ic()
+            let _ = self.emit(OP_GET_PROP_IC, r, recv, ic, katom as i64, e.offset)
+            return Ok(r)
+        }
+        if e.kind == LEX_INDEX {
+            let recv = try self.compile_expr_single(e.a)
+            let idx = try self.compile_expr_single(e.b)
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_GET_ELEM, r, recv, idx, 0, e.offset)
+            return Ok(r)
+        }
+        if e.kind == LEX_UNARY {
+            let opd = try self.compile_expr_single(e.a)
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_UNARY, r, opd, 0, e.op as i64, e.offset)
+            return Ok(r)
+        }
+        if e.kind == LEX_BINARY {
+            let lhs = try self.compile_expr_single(e.a)
+            let rhs = try self.compile_expr_single(e.b)
+            let r = self.alloc_reg()
+            let _ = self.emit(OP_BINARY, r, lhs, rhs, e.op as i64, e.offset)
+            return Ok(r)
+        }
+        if e.kind == LEX_LOGICAL {
+            let lhs = try self.compile_expr_single(e.a)
+            let out = self.alloc_reg()
+            let _ = self.emit(OP_MOVE, out, lhs, 0, 0, e.offset)
+            let jop = if e.op == LLOG_AND { OP_JUMP_IF_FALSE } else { OP_JUMP_IF_TRUE }
+            let jskip = self.emit(jop, out, 0, 0, 0, e.offset)
+            let rhs = try self.compile_expr_single(e.b)
+            let _ = self.emit(OP_MOVE, out, rhs, 0, 0, e.offset)
+            self.patch_jump(jskip, self.cur_pc())
+            return Ok(out)
+        }
+        if e.kind == LEX_TABLE {
+            return self.compile_table_expr(e)
+        }
+        if e.kind == LEX_CALL {
+            return self.compile_call_expr(e, false)
+        }
+        if e.kind == LEX_METHOD_CALL {
+            return self.compile_call_expr(e, true)
+        }
+        let r = self.alloc_reg()
+        let _ = self.emit(OP_LOAD_UNDEF, r, 0, 0, 0, e.offset)
+        return Ok(r)
+    }
+
+    fn compile_table_expr(self, e: LuaExprNode) -> Result[u16, ScriptError] {
+        let tbl_reg = self.alloc_reg()
+        let _ = self.emit(OP_NEW_OBJ, tbl_reg, 0, 0, 0, e.offset)
+        let mut array_idx: i64 = 1
+        let n = e.table_fields.len()
+        let mut i = 0
+        while i < n {
+            let fld = e.table_fields.iter_get(i)
+            let is_last = i + 1 == n
+            if fld.kind == LTF_ARRAY {
+                if is_last && self.is_multi_result_expr(fld.val_expr) {
+                    let raw = try self.compile_expr_raw(fld.val_expr)
+                    let sp_base = self.alloc_reg_block(4)
+                    let g_atom = self.atoms.intern("__lua_table_spread_tail")
+                    let _ = self.emit(OP_GET_GLOBAL, sp_base, 0, 0, g_atom as i64, e.offset)
+                    let _ = self.emit(OP_MOVE, sp_base + 1, tbl_reg, 0, 0, e.offset)
+                    let _ = self.emit(OP_LOAD_INT, sp_base + 2, 0, 0, array_idx, e.offset)
+                    let _ = self.emit(OP_MOVE, sp_base + 3, raw, 0, 0, e.offset)
+                    let dummy = self.alloc_reg()
+                    let _ = self.emit(OP_CALL, dummy, sp_base, 3, 0, e.offset)
+                } else {
+                    let vreg = try self.compile_expr_single(fld.val_expr)
+                    let kreg = self.alloc_reg()
+                    let _ = self.emit(OP_LOAD_INT, kreg, 0, 0, array_idx, e.offset)
+                    let _ = self.emit(OP_SET_ELEM, tbl_reg, kreg, vreg, 0, e.offset)
+                    array_idx += 1
+                }
+            } else if fld.kind == LTF_NAME {
+                let vreg = try self.compile_expr_single(fld.val_expr)
+                let katom = self.atoms.intern(fld.key_name)
+                let ic = self.next_ic()
+                let _ = self.emit(OP_SET_PROP_IC, tbl_reg, vreg, ic, katom as i64, e.offset)
+            } else {
+                let kreg = try self.compile_expr_single(fld.key_expr)
+                let vreg = try self.compile_expr_single(fld.val_expr)
+                let _ = self.emit(OP_SET_ELEM, tbl_reg, kreg, vreg, 0, e.offset)
+            }
+            i += 1
+        }
+        return Ok(tbl_reg)
+    }
+
+    fn is_coroutine_yield_callee(self, expr_id: i32) -> bool {
+        let ce = self.ast.exprs.iter_get(expr_id as i64)
+        if ce.kind == LEX_FIELD && ce.text == "yield" {
+            let base = self.ast.exprs.iter_get(ce.a as i64)
+            if base.kind == LEX_IDENT && base.text == "coroutine" {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn compile_call_expr(self, e: LuaExprNode, is_method: bool) -> Result[u16, ScriptError] {
+        let nargs = e.args.len()
+        let last_expands = nargs > 0 && self.is_multi_result_expr(e.args.iter_get(nargs - 1))
+
+        if !is_method && self.is_coroutine_yield_callee(e.a) {
+            let mut yield_val_reg: u16 = 0
+            if nargs == 0 {
+                yield_val_reg = self.alloc_reg()
+                let _ = self.emit(OP_LOAD_UNDEF, yield_val_reg, 0, 0, 0, e.offset)
+            } else if nargs == 1 && !last_expands {
+                yield_val_reg = try self.compile_expr_single(e.args.iter_get(0))
+            } else {
+                let pack_base = self.alloc_reg_block((nargs + 2) as u16)
+                let g_atom = self.atoms.intern(if last_expands { "__lua_pack_mret_tail" } else { "__lua_pack_mret" })
+                let _ = self.emit(OP_GET_GLOBAL, pack_base, 0, 0, g_atom as i64, e.offset)
+                let mut i = 0
+                while i < nargs - 1 {
+                    let r = try self.compile_expr_single(e.args.iter_get(i))
+                    let _ = self.emit(OP_MOVE, pack_base + 1 + (i as u16), r, 0, 0, e.offset)
+                    i += 1
+                }
+                let last_e = e.args.iter_get(nargs - 1)
+                let last_r = if last_expands {
+                    try self.compile_expr_raw(last_e)
+                } else {
+                    try self.compile_expr_single(last_e)
+                }
+                let _ = self.emit(OP_MOVE, pack_base + (nargs as u16), last_r, 0, 0, e.offset)
+                yield_val_reg = self.alloc_reg()
+                let _ = self.emit(OP_CALL, yield_val_reg, pack_base, nargs as u16, 0, e.offset)
+            }
+            let dst = self.alloc_reg()
+            let _ = self.emit(OP_YIELD, dst, yield_val_reg, 0, 0, e.offset)
+            return Ok(dst)
+        }
+
+        if !is_method && !last_expands {
+            let callee = try self.compile_expr_single(e.a)
+            let call_base = self.alloc_reg_block((nargs + 2) as u16)
+            let g_atom = self.atoms.intern("__lua_call")
+            let _ = self.emit(OP_GET_GLOBAL, call_base, 0, 0, g_atom as i64, e.offset)
+            let _ = self.emit(OP_MOVE, call_base + 1, callee, 0, 0, e.offset)
+            let mut i = 0
+            while i < nargs {
+                let areg = try self.compile_expr_single(e.args.iter_get(i))
+                let _ = self.emit(OP_MOVE, call_base + 2 + (i as u16), areg, 0, 0, e.offset)
+                i += 1
+            }
+            let dst = self.alloc_reg()
+            let _ = self.emit(OP_CALL, dst, call_base, (nargs + 1) as u16, 0, e.offset)
+            return Ok(dst)
+        }
+
+        if is_method && !last_expands {
+            let recv = try self.compile_expr_single(e.a)
+            let fn_reg = self.alloc_reg()
+            let matom = self.atoms.intern(e.text)
+            let ic = self.next_ic()
+            let _ = self.emit(OP_GET_PROP_IC, fn_reg, recv, ic, matom as i64, e.offset)
+
+            let call_base = self.alloc_reg_block((nargs + 2) as u16)
+            let _ = self.emit(OP_MOVE, call_base, fn_reg, 0, 0, e.offset)
+            let _ = self.emit(OP_MOVE, call_base + 1, recv, 0, 0, e.offset)
+            let mut i = 0
+            while i < nargs {
+                let areg = try self.compile_expr_single(e.args.iter_get(i))
+                let _ = self.emit(OP_MOVE, call_base + 2 + (i as u16), areg, 0, 0, e.offset)
+                i += 1
+            }
+            let dst = self.alloc_reg()
+            let _ = self.emit(OP_CALL, dst, call_base, (nargs + 1) as u16, 0, e.offset)
+            return Ok(dst)
+        }
+
+        // Trailing multi-return argument expansion (`f(a, g())` or `obj:m(a, ...)`):
+        // Delegate to `__lua_call_expand(callee, arg1, ..., tail_mret)`.
+        let mut recv_reg: u16 = 0
+        let mut callee_reg: u16 = 0
+        if is_method {
+            recv_reg = try self.compile_expr_single(e.a)
+            callee_reg = self.alloc_reg()
+            let matom = self.atoms.intern(e.text)
+            let ic = self.next_ic()
+            let _ = self.emit(OP_GET_PROP_IC, callee_reg, recv_reg, ic, matom as i64, e.offset)
+        } else {
+            callee_reg = try self.compile_expr_single(e.a)
+        }
+
+        let extra_self = if is_method { 1 } else { 0 }
+        let total_passed = 1 + extra_self + nargs
+        let call_base = self.alloc_reg_block((total_passed + 1) as u16)
+        let g_atom = self.atoms.intern("__lua_call_expand")
+        let _ = self.emit(OP_GET_GLOBAL, call_base, 0, 0, g_atom as i64, e.offset)
+        let _ = self.emit(OP_MOVE, call_base + 1, callee_reg, 0, 0, e.offset)
+        if is_method {
+            let _ = self.emit(OP_MOVE, call_base + 2, recv_reg, 0, 0, e.offset)
+        }
+        let mut i = 0
+        while i < nargs - 1 {
+            let areg = try self.compile_expr_single(e.args.iter_get(i))
+            let _ = self.emit(OP_MOVE, call_base + 2 + (extra_self as u16) + (i as u16), areg, 0, 0, e.offset)
+            i += 1
+        }
+        let last_reg = try self.compile_expr_raw(e.args.iter_get(nargs - 1))
+        let _ = self.emit(OP_MOVE, call_base + (total_passed as u16), last_reg, 0, 0, e.offset)
+        let dst = self.alloc_reg()
+        let _ = self.emit(OP_CALL, dst, call_base, total_passed as u16, 0, e.offset)
+        return Ok(dst)
+    }
+}
+
+fn evacuate_lua_module(raw: ScriptModule) -> ScriptModule {
+    let out_atoms = AtomTable {
+        strings: Vec[String].with_capacity(raw.atoms.strings.len()),
+        ascii_flags: raw.atoms.ascii_flags.clone(),
+        map: HashMap[String, i64].with_capacity(raw.atoms.strings.len()),
+        sym_descriptions: Vec[String].with_capacity(raw.atoms.sym_descriptions.len()),
+        global_sym_map: HashMap[String, i64].new(),
+    }
+    let mut i = 0
+    while i < raw.atoms.strings.len() {
+        let s = "" ++ raw.atoms.strings.iter_get(i)
+        out_atoms.strings.push(s)
+        let _ = out_atoms.map.insert(s, i)
+        i += 1
+    }
+    i = 0
+    while i < raw.atoms.sym_descriptions.len() {
+        out_atoms.sym_descriptions.push("" ++ raw.atoms.sym_descriptions.iter_get(i))
+        i += 1
+    }
+    let out_consts = raw.constants.clone()
+    let out_funcs = Vec[CompiledFunc].with_capacity(raw.funcs.len())
+    i = 0
+    while i < raw.funcs.len() {
+        let f = raw.funcs.iter_get(i)
+        out_funcs.push(CompiledFunc {
+            name_atom: f.name_atom,
+            param_count: f.param_count,
+            reg_count: f.reg_count,
+            is_arrow: f.is_arrow,
+            is_async: f.is_async,
+            is_generator: f.is_generator,
+            is_constructor: f.is_constructor,
+            is_derived_ctor: f.is_derived_ctor,
+            ic_count: f.ic_count,
+            code: f.code.clone(),
+            upvals: f.upvals.clone(),
+        })
+        i += 1
+    }
+    return ScriptModule {
+        name: "" ++ raw.name,
+        atoms: out_atoms,
+        constants: out_consts,
+        funcs: out_funcs,
+        imports: raw.imports.clone(),
+        exports: raw.exports.clone(),
+        is_module: false,
+        line_map: raw.line_map.clone(),
+        instantiate_func: None,
+        entry_func: raw.entry_func,
+        total_ic_slots: raw.total_ic_slots,
+    }
+}
+
+pub fn compile_lua_module(file: String, source: String) -> Result[ScriptModule, ScriptError] {
+    let parse_arena = ArenaMgr.create(8 * 1024 * 1024)
+    defer parse_arena.destroy()
+
+    let scratch_res: Result[ScriptModule, ScriptError] = with (mem: parse_arena) {
+        let lmap = LineMap.build(source)
+        let toks = try tokenize_lua(file, source, lmap)
+        let ast = LuaAstArena.create()
+        let parser = LuaParser.create(file, toks, lmap, ast)
+        try parser.parse_chunk()
+
+        let ctrs = Vec[i64].with_capacity(1)
+        ctrs.push(0)
+        let mc = LuaModuleCompiler {
+            file: file,
+            ast: ast,
+            line_map: lmap,
+            atoms: AtomTable.create(),
+            constants: Vec[ScriptValue].with_capacity(32),
+            funcs: Vec[CompiledFunc].with_capacity(8),
+            active_frames: Vec[LuaFuncState].with_capacity(4),
+            counters: ctrs,
+        }
+        let entry = try mc.compile_chunk()
+        Ok(ScriptModule {
+            name: file,
+            atoms: mc.atoms,
+            constants: mc.constants,
+            funcs: mc.funcs,
+            imports: Vec[ImportBinding].new(),
+            exports: Vec[ExportBinding].new(),
+            is_module: false,
+            line_map: lmap,
+            instantiate_func: None,
+            entry_func: entry,
+            total_ic_slots: mc.counters.iter_get(0) as u32,
+        })
+    }
+
+    return match scratch_res {
+        Ok(raw_mod) => Ok(evacuate_lua_module(raw_mod)),
+        Err(err) => Err(ScriptError {
+            kind: err.kind,
+            name: "" ++ err.name,
+            message: "" ++ err.message,
+            file: "" ++ err.file,
+            line: err.line,
+            col: err.col,
+            stack: "" ++ err.stack,
+            thrown: err.thrown,
+        }),
+    }
+}

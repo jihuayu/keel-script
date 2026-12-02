@@ -1,0 +1,541 @@
+//! Lua 5.4 Lexer: keywords, operators, short/long strings, comments, and numeric literals.
+
+package x.script.lua
+
+import x.script.{LineMap, ScriptError, parse_f64_str, push_utf8_codepoint}
+import std.collections.{Vec}
+import std.internal.rt.{byte_slice_raw, keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_str_byte_at, keel_str_byte_len}
+
+pub const LTK_EOF: u16 = 0
+pub const LTK_IDENT: u16 = 1
+pub const LTK_INT: u16 = 2
+pub const LTK_FLOAT: u16 = 3
+pub const LTK_STRING: u16 = 4
+
+// Keywords
+pub const LTK_AND: u16 = 10
+pub const LTK_BREAK: u16 = 11
+pub const LTK_DO: u16 = 12
+pub const LTK_ELSE: u16 = 13
+pub const LTK_ELSEIF: u16 = 14
+pub const LTK_END: u16 = 15
+pub const LTK_FALSE: u16 = 16
+pub const LTK_FOR: u16 = 17
+pub const LTK_FUNCTION: u16 = 18
+pub const LTK_GOTO: u16 = 19
+pub const LTK_IF: u16 = 20
+pub const LTK_IN: u16 = 21
+pub const LTK_LOCAL: u16 = 22
+pub const LTK_NIL: u16 = 23
+pub const LTK_NOT: u16 = 24
+pub const LTK_OR: u16 = 25
+pub const LTK_REPEAT: u16 = 26
+pub const LTK_RETURN: u16 = 27
+pub const LTK_THEN: u16 = 28
+pub const LTK_TRUE: u16 = 29
+pub const LTK_UNTIL: u16 = 30
+pub const LTK_WHILE: u16 = 31
+
+// Punctuators & Operators
+pub const LTK_LPAREN: u16 = 40
+pub const LTK_RPAREN: u16 = 41
+pub const LTK_LBRACE: u16 = 42
+pub const LTK_RBRACE: u16 = 43
+pub const LTK_LBRACKET: u16 = 44
+pub const LTK_RBRACKET: u16 = 45
+pub const LTK_SEMI: u16 = 46
+pub const LTK_COLON: u16 = 47
+pub const LTK_DOUBLE_COLON: u16 = 48
+pub const LTK_COMMA: u16 = 49
+pub const LTK_DOT: u16 = 50
+pub const LTK_CONCAT: u16 = 51
+pub const LTK_ELLIPSIS: u16 = 52
+
+pub const LTK_PLUS: u16 = 60
+pub const LTK_MINUS: u16 = 61
+pub const LTK_STAR: u16 = 62
+pub const LTK_SLASH: u16 = 63
+pub const LTK_IDIV: u16 = 64
+pub const LTK_PERCENT: u16 = 65
+pub const LTK_CARET: u16 = 66
+pub const LTK_HASH: u16 = 67
+pub const LTK_AMP: u16 = 68
+pub const LTK_PIPE: u16 = 69
+pub const LTK_TILDE: u16 = 70
+pub const LTK_SHL: u16 = 71
+pub const LTK_SHR: u16 = 72
+pub const LTK_EQ: u16 = 73
+pub const LTK_NE: u16 = 74
+pub const LTK_LT: u16 = 75
+pub const LTK_LE: u16 = 76
+pub const LTK_GT: u16 = 77
+pub const LTK_GE: u16 = 78
+pub const LTK_ASSIGN: u16 = 79
+
+pub struct LuaToken {
+    pub kind: u16,
+    pub offset: i32,
+    pub text: String,
+    pub int_val: i64,
+    pub num_val: f64,
+}
+
+fn is_ident_start(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 || ch >= 128
+}
+
+fn is_ident_part(ch: i64) -> bool {
+    return is_ident_start(ch) || (ch >= 48 && ch <= 57)
+}
+
+fn hex_val(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    return -1
+}
+
+fn classify_keyword(ident: String) -> u16 {
+    if ident == "and" { return LTK_AND }
+    if ident == "break" { return LTK_BREAK }
+    if ident == "do" { return LTK_DO }
+    if ident == "else" { return LTK_ELSE }
+    if ident == "elseif" { return LTK_ELSEIF }
+    if ident == "end" { return LTK_END }
+    if ident == "false" { return LTK_FALSE }
+    if ident == "for" { return LTK_FOR }
+    if ident == "function" { return LTK_FUNCTION }
+    if ident == "goto" { return LTK_GOTO }
+    if ident == "if" { return LTK_IF }
+    if ident == "in" { return LTK_IN }
+    if ident == "local" { return LTK_LOCAL }
+    if ident == "nil" { return LTK_NIL }
+    if ident == "not" { return LTK_NOT }
+    if ident == "or" { return LTK_OR }
+    if ident == "repeat" { return LTK_REPEAT }
+    if ident == "return" { return LTK_RETURN }
+    if ident == "then" { return LTK_THEN }
+    if ident == "true" { return LTK_TRUE }
+    if ident == "until" { return LTK_UNTIL }
+    if ident == "while" { return LTK_WHILE }
+    return LTK_IDENT
+}
+
+// Check if pos starts a Lua long bracket [=[ and return the count of = signs, or -1 if not.
+fn match_long_bracket_open(source: String, len: i64, pos: i64) -> i64 {
+    if pos >= len || unsafe { keel_str_byte_at(source, pos) } != 91 {
+        return -1
+    }
+    let mut p = pos + 1
+    let mut eqs: i64 = 0
+    while p < len && unsafe { keel_str_byte_at(source, p) } == 61 {
+        eqs += 1
+        p += 1
+    }
+    if p < len && unsafe { keel_str_byte_at(source, p) } == 91 {
+        return eqs
+    }
+    return -1
+}
+
+struct LongBracketRes {
+    text: String,
+    next_pos: i64,
+}
+
+fn scan_long_bracket(file: String, source: String, len: i64, open_pos: i64, eqs: i64, line_map: LineMap) -> Result[LongBracketRes, ScriptError] {
+    let mut pos = open_pos + 2 + eqs
+    // Lua skips an immediate newline right after the opening long bracket.
+    if pos < len {
+        let c0 = unsafe { keel_str_byte_at(source, pos) }
+        if c0 == 13 && pos + 1 < len && unsafe { keel_str_byte_at(source, pos + 1) } == 10 {
+            pos += 2
+        } else if c0 == 10 || c0 == 13 {
+            pos += 1
+        }
+    }
+    let content_start = pos
+    while pos < len {
+        if unsafe { keel_str_byte_at(source, pos) } == 93 {
+            let mut p = pos + 1
+            let mut matched: i64 = 0
+            while matched < eqs && p < len && unsafe { keel_str_byte_at(source, p) } == 61 {
+                matched += 1
+                p += 1
+            }
+            if matched == eqs && p < len && unsafe { keel_str_byte_at(source, p) } == 93 {
+                let text = byte_slice_raw(source, content_start, pos)
+                return Ok(LongBracketRes { text: text, next_pos: p + 1 })
+            }
+        }
+        pos += 1
+    }
+    let loc = line_map.locate(open_pos)
+    return Err(ScriptError.syntax(file, loc.line, loc.col, "unfinished long string or comment"))
+}
+
+fn scan_short_string(file: String, source: String, len: i64, quote_pos: i64, quote: i64, line_map: LineMap) -> Result[LongBracketRes, ScriptError] {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut pos = quote_pos + 1
+    while pos < len {
+        let ch = unsafe { keel_str_byte_at(source, pos) }
+        if ch == quote {
+            return Ok(LongBracketRes {
+                text: unsafe { keel_buf_as_str(buf) } ++ "",
+                next_pos: pos + 1,
+            })
+        }
+        if ch == 10 || ch == 13 {
+            break
+        }
+        if ch == 92 {
+            if pos + 1 >= len { break }
+            let esc = unsafe { keel_str_byte_at(source, pos + 1) }
+            pos += 2
+            if esc == 97 { unsafe { keel_buf_push_byte(buf, 7) } }
+            else if esc == 98 { unsafe { keel_buf_push_byte(buf, 8) } }
+            else if esc == 102 { unsafe { keel_buf_push_byte(buf, 12) } }
+            else if esc == 110 { unsafe { keel_buf_push_byte(buf, 10) } }
+            else if esc == 114 { unsafe { keel_buf_push_byte(buf, 13) } }
+            else if esc == 116 { unsafe { keel_buf_push_byte(buf, 9) } }
+            else if esc == 118 { unsafe { keel_buf_push_byte(buf, 11) } }
+            else if esc == 92 { unsafe { keel_buf_push_byte(buf, 92) } }
+            else if esc == 34 { unsafe { keel_buf_push_byte(buf, 34) } }
+            else if esc == 39 { unsafe { keel_buf_push_byte(buf, 39) } }
+            else if esc == 10 { unsafe { keel_buf_push_byte(buf, 10) } }
+            else if esc == 122 {
+                // \z skips following whitespace including newlines.
+                while pos < len {
+                    let ws = unsafe { keel_str_byte_at(source, pos) }
+                    if ws == 32 || ws == 9 || ws == 10 || ws == 13 || ws == 11 || ws == 12 {
+                        pos += 1
+                    } else {
+                        break
+                    }
+                }
+            } else if esc == 120 && pos + 1 < len {
+                let h1 = hex_val(unsafe { keel_str_byte_at(source, pos) })
+                let h2 = hex_val(unsafe { keel_str_byte_at(source, pos + 1) })
+                if h1 < 0 || h2 < 0 {
+                    let loc = line_map.locate(pos)
+                    return Err(ScriptError.syntax(file, loc.line, loc.col, "hexadecimal digit expected"))
+                }
+                unsafe { keel_buf_push_byte(buf, (h1 << 4) | h2) }
+                pos += 2
+            } else if esc == 117 && pos < len && unsafe { keel_str_byte_at(source, pos) } == 123 {
+                pos += 1
+                let mut cp: i64 = 0
+                let mut digits = 0
+                while pos < len && unsafe { keel_str_byte_at(source, pos) } != 125 {
+                    let hv = hex_val(unsafe { keel_str_byte_at(source, pos) })
+                    if hv < 0 { break }
+                    cp = (cp << 4) | hv
+                    digits += 1
+                    pos += 1
+                }
+                if digits == 0 || pos >= len || unsafe { keel_str_byte_at(source, pos) } != 125 {
+                    let loc = line_map.locate(pos)
+                    return Err(ScriptError.syntax(file, loc.line, loc.col, "invalid UTF-8 escape"))
+                }
+                push_utf8_codepoint(buf, cp)
+                pos += 1
+            } else if esc >= 48 && esc <= 57 {
+                let mut dec = esc - 48
+                let mut count = 1
+                while count < 3 && pos < len {
+                    let d = unsafe { keel_str_byte_at(source, pos) }
+                    if d >= 48 && d <= 57 {
+                        dec = dec * 10 + (d - 48)
+                        pos += 1
+                        count += 1
+                    } else {
+                        break
+                    }
+                }
+                unsafe { keel_buf_push_byte(buf, dec & 0xff) }
+            } else {
+                unsafe { keel_buf_push_byte(buf, esc) }
+            }
+        } else {
+            unsafe { keel_buf_push_byte(buf, ch) }
+            pos += 1
+        }
+    }
+    let loc = line_map.locate(quote_pos)
+    return Err(ScriptError.syntax(file, loc.line, loc.col, "unfinished string"))
+}
+
+struct LuaNumRes {
+    tok: LuaToken,
+    next_pos: i64,
+}
+
+fn scan_lua_number(file: String, source: String, len: i64, start: i64, line_map: LineMap) -> Result[LuaNumRes, ScriptError] {
+    let mut pos = start
+    let c0 = unsafe { keel_str_byte_at(source, pos) }
+    let c1 = if pos + 1 < len { unsafe { keel_str_byte_at(source, pos + 1) } } else { -1 }
+
+    // Hex integer or hex float (0x...)
+    if c0 == 48 && (c1 == 120 || c1 == 88) {
+        pos += 2
+        let mut acc: i64 = 0
+        let mut digits = 0
+        while pos < len {
+            let hv = hex_val(unsafe { keel_str_byte_at(source, pos) })
+            if hv < 0 { break }
+            acc = (acc << 4) | hv
+            digits += 1
+            pos += 1
+        }
+        if digits == 0 {
+            let loc = line_map.locate(start)
+            return Err(ScriptError.syntax(file, loc.line, loc.col, "malformed hex number"))
+        }
+        let raw = byte_slice_raw(source, start, pos)
+        return Ok(LuaNumRes {
+            tok: LuaToken { kind: LTK_INT, offset: start as i32, text: raw, int_val: acc, num_val: acc as f64 },
+            next_pos: pos,
+        })
+    }
+
+    let mut is_float = false
+    while pos < len {
+        let b = unsafe { keel_str_byte_at(source, pos) }
+        if b >= 48 && b <= 57 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos < len && unsafe { keel_str_byte_at(source, pos) } == 46 {
+        // Ensure .. concatenation is not consumed as a decimal point.
+        let next_b = if pos + 1 < len { unsafe { keel_str_byte_at(source, pos + 1) } } else { -1 }
+        if next_b != 46 {
+            is_float = true
+            pos += 1
+            while pos < len {
+                let b = unsafe { keel_str_byte_at(source, pos) }
+                if b >= 48 && b <= 57 {
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    if pos < len {
+        let e = unsafe { keel_str_byte_at(source, pos) }
+        if e == 101 || e == 69 {
+            is_float = true
+            pos += 1
+            if pos < len {
+                let sign = unsafe { keel_str_byte_at(source, pos) }
+                if sign == 43 || sign == 45 {
+                    pos += 1
+                }
+            }
+            let exp_start = pos
+            while pos < len {
+                let b = unsafe { keel_str_byte_at(source, pos) }
+                if b >= 48 && b <= 57 {
+                    pos += 1
+                } else {
+                    break
+                }
+            }
+            if pos == exp_start {
+                let loc = line_map.locate(start)
+                return Err(ScriptError.syntax(file, loc.line, loc.col, "malformed number exponent"))
+            }
+        }
+    }
+
+    let raw = byte_slice_raw(source, start, pos)
+    if !is_float {
+        let rlen = unsafe { keel_str_byte_len(raw) }
+        let mut acc: i64 = 0
+        let mut i = 0
+        while i < rlen {
+            acc = acc * 10 + (unsafe { keel_str_byte_at(raw, i) } - 48)
+            i += 1
+        }
+        return Ok(LuaNumRes {
+            tok: LuaToken { kind: LTK_INT, offset: start as i32, text: raw, int_val: acc, num_val: acc as f64 },
+            next_pos: pos,
+        })
+    }
+    let fval = parse_f64_str(raw)
+    return Ok(LuaNumRes {
+        tok: LuaToken { kind: LTK_FLOAT, offset: start as i32, text: raw, int_val: fval as i64, num_val: fval },
+        next_pos: pos,
+    })
+}
+
+pub fn tokenize_lua(file: String, source: String, line_map: LineMap) -> Result[Vec[LuaToken], ScriptError] {
+    let tokens = Vec[LuaToken].with_capacity(128)
+    let len = unsafe { keel_str_byte_len(source) }
+    let mut pos: i64 = 0
+
+    // Optional shebang #!... on first line
+    if len >= 2 && unsafe { keel_str_byte_at(source, 0) } == 35 && unsafe { keel_str_byte_at(source, 1) } == 33 {
+        pos = 2
+        while pos < len && unsafe { keel_str_byte_at(source, pos) } != 10 {
+            pos += 1
+        }
+    }
+
+    while true {
+        while pos < len {
+            let ch = unsafe { keel_str_byte_at(source, pos) }
+            if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 11 || ch == 12 {
+                pos += 1
+            } else if ch == 45 && pos + 1 < len && unsafe { keel_str_byte_at(source, pos + 1) } == 45 {
+                // Comment --... or --[[ ... ]]
+                pos += 2
+                let eqs = match_long_bracket_open(source, len, pos)
+                if eqs >= 0 {
+                    match scan_long_bracket(file, source, len, pos, eqs, line_map) {
+                        Ok(res) => { pos = res.next_pos },
+                        Err(e) => {
+                            tokens.destroy()
+                            return Err(e)
+                        },
+                    }
+                } else {
+                    while pos < len && unsafe { keel_str_byte_at(source, pos) } != 10 {
+                        pos += 1
+                    }
+                }
+            } else {
+                break
+            }
+        }
+
+        if pos >= len {
+            tokens.push(LuaToken { kind: LTK_EOF, offset: pos as i32, text: "", int_val: 0, num_val: 0.0 })
+            break
+        }
+
+        let start = pos
+        let ch = unsafe { keel_str_byte_at(source, pos) }
+
+        // Identifiers & Keywords
+        if is_ident_start(ch) {
+            pos += 1
+            while pos < len && is_ident_part(unsafe { keel_str_byte_at(source, pos) }) {
+                pos += 1
+            }
+            let ident = byte_slice_raw(source, start, pos)
+            let kw = classify_keyword(ident)
+            tokens.push(LuaToken { kind: kw, offset: start as i32, text: ident, int_val: 0, num_val: 0.0 })
+            continue
+        }
+
+        // Numeric literals
+        if (ch >= 48 && ch <= 57) || (ch == 46 && pos + 1 < len && unsafe { keel_str_byte_at(source, pos + 1) } >= 48 && unsafe { keel_str_byte_at(source, pos + 1) } <= 57) {
+            match scan_lua_number(file, source, len, pos, line_map) {
+                Ok(nres) => {
+                    pos = nres.next_pos
+                    tokens.push(nres.tok)
+                    continue
+                },
+                Err(e) => {
+                    tokens.destroy()
+                    return Err(e)
+                },
+            }
+        }
+
+        // Short strings '...' or "..."
+        if ch == 34 || ch == 39 {
+            match scan_short_string(file, source, len, pos, ch, line_map) {
+                Ok(sres) => {
+                    pos = sres.next_pos
+                    tokens.push(LuaToken { kind: LTK_STRING, offset: start as i32, text: sres.text, int_val: 0, num_val: 0.0 })
+                    continue
+                },
+                Err(e) => {
+                    tokens.destroy()
+                    return Err(e)
+                },
+            }
+        }
+
+        // Long strings [[ ... ]] or [=[ ... ]=]
+        if ch == 91 {
+            let eqs = match_long_bracket_open(source, len, pos)
+            if eqs >= 0 {
+                match scan_long_bracket(file, source, len, pos, eqs, line_map) {
+                    Ok(sres) => {
+                        pos = sres.next_pos
+                        tokens.push(LuaToken { kind: LTK_STRING, offset: start as i32, text: sres.text, int_val: 0, num_val: 0.0 })
+                        continue
+                    },
+                    Err(e) => {
+                        tokens.destroy()
+                        return Err(e)
+                    },
+                }
+            }
+        }
+
+        let c1 = if pos + 1 < len { unsafe { keel_str_byte_at(source, pos + 1) } } else { -1 }
+        let c2 = if pos + 2 < len { unsafe { keel_str_byte_at(source, pos + 2) } } else { -1 }
+
+        let mut kind: u16 = 0
+        let mut width: i64 = 1
+
+        if ch == 40 { kind = LTK_LPAREN }
+        else if ch == 41 { kind = LTK_RPAREN }
+        else if ch == 123 { kind = LTK_LBRACE }
+        else if ch == 125 { kind = LTK_RBRACE }
+        else if ch == 91 { kind = LTK_LBRACKET }
+        else if ch == 93 { kind = LTK_RBRACKET }
+        else if ch == 59 { kind = LTK_SEMI }
+        else if ch == 44 { kind = LTK_COMMA }
+        else if ch == 43 { kind = LTK_PLUS }
+        else if ch == 45 { kind = LTK_MINUS }
+        else if ch == 42 { kind = LTK_STAR }
+        else if ch == 37 { kind = LTK_PERCENT }
+        else if ch == 94 { kind = LTK_CARET }
+        else if ch == 35 { kind = LTK_HASH }
+        else if ch == 38 { kind = LTK_AMP }
+        else if ch == 124 { kind = LTK_PIPE }
+        else if ch == 47 {
+            if c1 == 47 { kind = LTK_IDIV; width = 2 }
+            else { kind = LTK_SLASH }
+        } else if ch == 58 {
+            if c1 == 58 { kind = LTK_DOUBLE_COLON; width = 2 }
+            else { kind = LTK_COLON }
+        } else if ch == 46 {
+            if c1 == 46 && c2 == 46 { kind = LTK_ELLIPSIS; width = 3 }
+            else if c1 == 46 { kind = LTK_CONCAT; width = 2 }
+            else { kind = LTK_DOT }
+        } else if ch == 61 {
+            if c1 == 61 { kind = LTK_EQ; width = 2 }
+            else { kind = LTK_ASSIGN }
+        } else if ch == 126 {
+            if c1 == 61 { kind = LTK_NE; width = 2 }
+            else { kind = LTK_TILDE }
+        } else if ch == 60 {
+            if c1 == 60 { kind = LTK_SHL; width = 2 }
+            else if c1 == 61 { kind = LTK_LE; width = 2 }
+            else { kind = LTK_LT }
+        } else if ch == 62 {
+            if c1 == 62 { kind = LTK_SHR; width = 2 }
+            else if c1 == 61 { kind = LTK_GE; width = 2 }
+            else { kind = LTK_GT }
+        } else {
+            let loc = line_map.locate(start)
+            tokens.destroy()
+            return Err(ScriptError.syntax(file, loc.line, loc.col, "unexpected symbol near '" ++ byte_slice_raw(source, start, start + 1) ++ "'"))
+        }
+
+        let spelling = byte_slice_raw(source, start, start + width)
+        pos += width
+        tokens.push(LuaToken { kind: kind, offset: start as i32, text: spelling, int_val: 0, num_val: 0.0 })
+    }
+
+    return Ok(tokens)
+}
