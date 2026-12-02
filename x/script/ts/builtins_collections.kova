@@ -727,8 +727,7 @@ pub fn alloc_typed_array_view(vm: RegisterVm, kind: u8, buffer: u32, offset: i64
     if bytes.detached {
         return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot construct TypedArray on detached ArrayBuffer"))
     }
-    let total_blen = array_buffer_live_len(bytes)
-    let remaining = total_blen - offset
+    let remaining = bytes.byte_len() - offset
     let auto_len = length < 0 && bytes.resizable
     if offset % elem_size != 0 || remaining < 0 || length > remaining / elem_size ||
         (length < 0 && !auto_len && remaining % elem_size != 0) {
@@ -761,7 +760,7 @@ pub fn typed_array_in_bounds(vm: RegisterVm, view_oid: u32) -> bool {
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
     let esz = typed_elem_size(tv.kind)
-    let remaining = array_buffer_live_len(ab) - tv.byte_offset
+    let remaining = ab.byte_len() - tv.byte_offset
     return !ab.detached && remaining >= 0 && (tv.auto_len || tv.elem_len <= remaining / esz)
 }
 
@@ -773,7 +772,7 @@ pub fn typed_array_len(vm: RegisterVm, view_oid: u32) -> i64 {
     let bobj = vm.realm.objects.iter_get(tv.buffer_obj as i64)
     let ab = vm.realm.buffers.iter_get(bobj.exotic_idx as i64)
     let esz = typed_elem_size(tv.kind)
-    return (array_buffer_live_len(ab) - tv.byte_offset) / esz
+    return (ab.byte_len() - tv.byte_offset) / esz
 }
 
 fn round_to_float16(value: f64) -> u16 {

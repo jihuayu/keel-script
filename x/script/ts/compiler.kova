@@ -7,7 +7,7 @@ import lexer
 import parser
 import type_stripper
 import x.script.{
-    ATOM_DEFAULT, ATOM_LENGTH, ATOM_NEXT, ATOM_PROTOTYPE, ATOM_RAW, AtomTable,
+    ATOM_DEFAULT, ATOM_LENGTH, ATOM_NEXT, ATOM_PREDEFINED_COUNT, ATOM_PROTOTYPE, ATOM_RAW, AtomTable,
     BIN_ADD, BIN_BIT_AND, BIN_BIT_OR, BIN_BIT_XOR, BIN_DIV, BIN_EQ_STRICT, BIN_GE, BIN_GT,
     BIN_LE, BIN_LT, BIN_MOD, BIN_MUL, BIN_NE_STRICT, BIN_POW, BIN_SAR, BIN_SHL, BIN_SHR, BIN_SUB,
     CompiledFunc, ExportBinding, ImportBinding, Instr, LineMap,
@@ -603,6 +603,9 @@ impl ModuleCompiler {
         }
         if k == EX_MEMBER || k == EX_PRIVATE_MEMBER {
             return self.expr_is_local_mutation_free(ex.a)
+        }
+        if k == EX_INDEX {
+            return self.expr_is_local_mutation_free(ex.a) && self.expr_is_local_mutation_free(ex.b)
         }
         if k == EX_UNARY {
             return self.expr_is_local_mutation_free(ex.a)
@@ -1729,7 +1732,7 @@ impl ModuleCompiler {
                     if m.kind == CM_GET || m.kind == CM_SET {
                         let _ = self.emit(OP_DEFINE_ACCESSOR, holder, key_r, fn_r, if m.kind == CM_SET { 1 } else { 0 }, cls.offset)
                     } else {
-                        let _ = self.emit(OP_DEFINE_PROP, holder, key_r, fn_r, PROP_METHOD as i64, cls.offset)
+                        let _ = self.emit(OP_DEFINE_PROP, holder, key_r, fn_r, 5, cls.offset)
                     }
                 }
             }
@@ -2221,13 +2224,23 @@ impl ModuleCompiler {
         }
         if ex.kind == EX_OBJECT {
             let obj_r = self.alloc_reg()
-            let _ = self.emit(OP_NEW_OBJ, obj_r, 0, 0, 0, off)
+            let prop_cap = if ex.obj_props.len() <= 64 { ex.obj_props.len() as u16 } else { 64 as u16 }
+            let _ = self.emit(OP_NEW_OBJ, obj_r, prop_cap, 0, 0, off)
             let mut i = 0
             while i < ex.obj_props.len() {
                 let p = ex.obj_props.iter_get(i)
                 if p.kind == PROP_SPREAD {
                     let sr = try self.compile_expr(p.val_expr)
                     let _ = self.emit(OP_OBJ_SPREAD, obj_r, sr, 0, 0, off)
+                } else if p.kind != PROP_GET && p.kind != PROP_SET && p.key_expr < 0 && p.key_name != "__proto__" {
+                    let katom = self.atoms.intern(p.key_name)
+                    let val_r = try self.compile_expr(p.val_expr)
+                    let ic_idx = self.next_ic()
+                    let pc = self.emit(OP_SET_PROP_IC, obj_r, val_r, ic_idx, katom as i64, off)
+                    let code = self.active_frames.iter_get(self.top_idx()).code
+                    let mut ins = code.iter_get(pc)
+                    ins.flags = 1
+                    let _ = code.set(pc, ins)
                 } else {
                     let key_r = try self.compile_member_key(p.key_name, p.key_expr, off)
                     let val_r = try self.compile_expr(p.val_expr)
@@ -2581,7 +2594,8 @@ impl ModuleCompiler {
     fn compile_property_reference(self, ex: ExprNode, exits: Option[Vec[i64]], deleting: bool) -> Result[ExprReference, ScriptError] {
         let recv = match exits {
             Some(_) => (try self.compile_reference(ex.a, exits)).value_reg,
-            None => if ex.kind == EX_MEMBER || ex.kind == EX_PRIVATE_MEMBER {
+            None => if ex.kind == EX_MEMBER || ex.kind == EX_PRIVATE_MEMBER ||
+                       (ex.kind == EX_INDEX && self.expr_is_local_mutation_free(ex.b)) {
                 try self.compile_readonly_expr(ex.a)
             } else {
                 try self.compile_expr(ex.a)
@@ -2597,7 +2611,7 @@ impl ModuleCompiler {
                 let _ = self.emit(OP_GET_PROP_IC, dst, recv, self.next_ic(), key, ex.offset)
             }
         } else if ex.kind == EX_INDEX {
-            let idx = try self.compile_expr(ex.b)
+            let idx = try self.compile_readonly_expr(ex.b)
             let _ = self.emit(if deleting { OP_DELETE_ELEM } else { OP_GET_ELEM }, dst, recv, idx, 0, ex.offset)
         } else {
             if deleting { return Err(ScriptError.syntax(self.file, 1, 1, "Cannot delete a private field")) }
@@ -2767,6 +2781,23 @@ impl ModuleCompiler {
 
         if ex.op == TK_ASSIGN {
             if lhs.kind == EX_IDENT {
+                let lreg = self.find_initialized_local_reg(lhs.text, true)
+                if lreg >= 0 {
+                    let rhs = self.ast.exprs.iter_get(ex.b as i64)
+                    if rhs.kind == EX_BINARY && rhs.op == TK_PLUS && rhs.a >= 0 && rhs.b >= 0 {
+                        let ra_node = self.ast.exprs.iter_get(rhs.a as i64)
+                        if ra_node.kind == EX_IDENT && ra_node.text == lhs.text && self.expr_is_local_mutation_free(rhs.b) {
+                            let rb_node = self.ast.exprs.iter_get(rhs.b as i64)
+                            if rb_node.kind == EX_INT && (rb_node.int_val == 1 || rb_node.int_val == -1) {
+                                let _ = self.emit(OP_INC_LOCAL_INT, lreg as u16, 65535, 0, rb_node.int_val, off)
+                                return Ok(lreg as u16)
+                            }
+                            let rr_add = try self.compile_readonly_expr(rhs.b)
+                            let _ = self.emit(OP_ADD_LOCAL_INT, lreg as u16, rr_add, 0, 0, off)
+                            return Ok(lreg as u16)
+                        }
+                    }
+                }
                 let rr = try self.compile_expr(ex.b)
                 try self.emit_store_named_var(lhs.text, rr, off)
                 return Ok(rr)
@@ -2964,7 +2995,7 @@ fn peephole_optimize_code(code: Vec[Instr]) -> void {
 // (and into the caller's active string arena if present), allowing O(1) parse_arena.destroy().
 fn evacuate_compiled_module(raw: ScriptModule) -> ScriptModule {
     let out_atoms = AtomTable.create()
-    let mut i = 0
+    let mut i = ATOM_PREDEFINED_COUNT
     while i < raw.atoms.strings.len() {
         let s = "" ++ raw.atoms.strings.iter_get(i)
         let _ = out_atoms.intern(s)
@@ -3010,7 +3041,8 @@ fn evacuate_compiled_module(raw: ScriptModule) -> ScriptModule {
 }
 
 pub fn compile_ts_module(file: String, source: String) -> Result[ScriptModule, ScriptError] {
-    let parse_arena = ArenaMgr.create(8 * 1024 * 1024)
+    let parse_budget = if source.len() < 256 { 256 * 1024 } else { 8 * 1024 * 1024 }
+    let parse_arena = ArenaMgr.create(parse_budget)
     defer parse_arena.destroy()
 
     let scratch_res: Result[ScriptModule, ScriptError] = with (mem: parse_arena) {

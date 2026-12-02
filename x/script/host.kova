@@ -8,6 +8,9 @@ import shape
 import value
 import std.collections.{Vec}
 
+pub const ASYNC_MODE_PROMISE: u8 = 0
+pub const ASYNC_MODE_AUTO_AWAIT: u8 = 1
+
 pub struct IterStepResult {
     pub value: ScriptValue,
     pub done: bool,
@@ -16,6 +19,7 @@ pub struct IterStepResult {
 // Pluggable language semantics hook invoked by RegisterVm on polymorphic / slow-path ops.
 pub trait LangSemantics {
     pub fn lang_name(self) -> String
+    pub fn async_call_mode(self) -> u8
     pub fn is_truthy(self, realm: Realm, val: ScriptValue) -> bool
     pub fn typeof_str(self, realm: Realm, val: ScriptValue) -> String
     pub fn to_string_val(self, vm: RegisterVm, val: ScriptValue) -> Result[String, ScriptError]
@@ -41,11 +45,49 @@ impl Realm {
     pub fn register_host_fn(self, name: String, callback: HostCallback) -> Result[ScriptValue, ScriptError] {
         let host_idx = self.host_fns.len()
         let fn_obj = try self.alloc_native_fn(name, -1, host_idx)
-        self.host_fns.push(HostFnEntry { name: name, callback: callback, has_view_cb: false, view_cb: default_host_view_cb, fast_sig: 0, fast_fn_addr: 0 })
+        self.host_fns.push(HostFnEntry {
+            name: name,
+            callback: Some(callback),
+            reg_callback: None,
+            is_async: false,
+            is_ctor: false,
+            has_view_cb: false,
+            view_cb: default_host_view_cb,
+            fast_sig: 0,
+            fast_fn_addr: 0,
+        })
         let fn_val = ScriptValue.from_object(fn_obj)
         let atom = self.atoms.intern(name)
         let _ = self.globals.insert(atom as i64, fn_val)
         return Ok(fn_val)
+    }
+
+    pub fn register_host_reg_fn(
+        self,
+        name: String,
+        reg_cb: HostRegCallback,
+        is_async: bool,
+        is_ctor: bool,
+        bind_global: bool
+    ) -> Result[u32, ScriptError] {
+        let host_idx = self.host_fns.len()
+        let fn_obj = try self.alloc_native_fn(name, -1, host_idx)
+        self.host_fns.push(HostFnEntry {
+            name: name,
+            callback: None,
+            reg_callback: Some(reg_cb),
+            is_async: is_async,
+            is_ctor: is_ctor,
+            has_view_cb: false,
+            view_cb: default_host_view_cb,
+            fast_sig: 0,
+            fast_fn_addr: 0,
+        })
+        if bind_global {
+            let atom = self.atoms.intern(name)
+            let _ = self.globals.insert(atom as i64, ScriptValue.from_object(fn_obj))
+        }
+        return Ok(fn_obj)
     }
 
     pub fn set_global(self, name: String, val: ScriptValue, is_const: bool) -> void {

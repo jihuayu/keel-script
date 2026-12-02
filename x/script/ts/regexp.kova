@@ -994,8 +994,36 @@ fn tagged_find_reusable(
 //   - `dfa[1]` = accept_end_mask (bitmask of DFA states `0..62` that reach `RX_OP_MATCH` at end-of-input)
 //   - `dfa[2]` = accept_any_mask (bitmask of DFA states `0..62` that reach `RX_OP_MATCH` without needing `$`)
 //   - `dfa[3 + dstate * 256 + byte]` = next DFA state (`0..62`), or `-1` on dead transition.
-fn dfa_epsilon_close(code: Vec[i64], seeds: Vec[i64], can_begin: bool, can_end: bool, stack: Vec[i64]) -> i64 {
-    let mut mask: i64 = 0
+struct DfaStateMask {
+    w0: i64,
+    w1: i64,
+    w2: i64,
+    w3: i64,
+    valid: bool,
+}
+
+fn dfa_mask_has(m: DfaStateMask, st: i64) -> bool {
+    let w = st >> 6
+    let b = (1 as i64) << (st & 63)
+    if w == 0 { return (m.w0 & b) != 0 }
+    if w == 1 { return (m.w1 & b) != 0 }
+    if w == 2 { return (m.w2 & b) != 0 }
+    return (m.w3 & b) != 0
+}
+
+fn dfa_mask_eq(a: DfaStateMask, b: DfaStateMask) -> bool {
+    return a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2 && a.w3 == b.w3
+}
+
+fn dfa_mask_empty(m: DfaStateMask) -> bool {
+    return m.w0 == 0 && m.w1 == 0 && m.w2 == 0 && m.w3 == 0
+}
+
+fn dfa_epsilon_close(code: Vec[i64], seeds: Vec[i64], can_begin: bool, can_end: bool, stack: Vec[i64]) -> DfaStateMask {
+    let mut w0: i64 = 0
+    let mut w1: i64 = 0
+    let mut w2: i64 = 0
+    let mut w3: i64 = 0
     stack.clear()
     let mut i = 0
     while i < seeds.len() {
@@ -1003,10 +1031,24 @@ fn dfa_epsilon_close(code: Vec[i64], seeds: Vec[i64], can_begin: bool, can_end: 
         i += 1
     }
     while let Some(st) = stack.pop() {
-        if st < 0 || st >= 62 { return -1 }
-        let bit = (1 as i64) << st
-        if (mask & bit) != 0 { continue }
-        mask = mask | bit
+        if st < 0 || st >= 256 {
+            return DfaStateMask { w0: 0, w1: 0, w2: 0, w3: 0, valid: false }
+        }
+        let w = st >> 6
+        let bit = (1 as i64) << (st & 63)
+        if w == 0 {
+            if (w0 & bit) != 0 { continue }
+            w0 = w0 | bit
+        } else if w == 1 {
+            if (w1 & bit) != 0 { continue }
+            w1 = w1 | bit
+        } else if w == 2 {
+            if (w2 & bit) != 0 { continue }
+            w2 = w2 | bit
+        } else {
+            if (w3 & bit) != 0 { continue }
+            w3 = w3 | bit
+        }
         let op = code.iter_get(st * 3)
         let a = code.iter_get(st * 3 + 1)
         let target = code.iter_get(st * 3 + 2)
@@ -1021,13 +1063,13 @@ fn dfa_epsilon_close(code: Vec[i64], seeds: Vec[i64], can_begin: bool, can_end: 
             if can_end { stack.push(target) }
         }
     }
-    return mask
+    return DfaStateMask { w0: w0, w1: w1, w2: w2, w3: w3, valid: true }
 }
 
 fn try_build_anchored_ascii_dfa(regex: TaggedRegex, out_dfa: Vec[i32]) -> void {
     out_dfa.clear()
     let nstates = regex.code.len() / 3
-    if regex.ignore_case || regex.multiline || nstates <= 0 || nstates > 60 {
+    if regex.ignore_case || regex.multiline || nstates <= 0 || nstates > 256 {
         out_dfa.push(-1)
         return
     }
@@ -1038,13 +1080,13 @@ fn try_build_anchored_ascii_dfa(regex: TaggedRegex, out_dfa: Vec[i32]) -> void {
     defer stack.destroy()
     seeds.push(regex.entry)
     let no_begin_mask = dfa_epsilon_close(regex.code, seeds, false, false, stack)
-    if no_begin_mask < 0 {
+    if !no_begin_mask.valid {
         out_dfa.push(-1)
         return
     }
     let mut s = 0
     while s < nstates {
-        if (no_begin_mask & ((1 as i64) << s)) != 0 {
+        if dfa_mask_has(no_begin_mask, s) {
             let op = regex.code.iter_get(s * 3)
             if op == RX_OP_LITERAL || op == RX_OP_ANY || op == RX_OP_CLASS || op == RX_OP_NOT_CLASS || op == RX_OP_MATCH {
                 // Unanchored: can consume or match at offset > 0 without `^`
@@ -1056,12 +1098,12 @@ fn try_build_anchored_ascii_dfa(regex: TaggedRegex, out_dfa: Vec[i32]) -> void {
     }
 
     let init_mask = dfa_epsilon_close(regex.code, seeds, true, false, stack)
-    if init_mask <= 0 {
+    if !init_mask.valid || dfa_mask_empty(init_mask) {
         out_dfa.push(-1)
         return
     }
 
-    let dfa_masks = Vec[i64].with_capacity(32)
+    let dfa_masks = Vec[DfaStateMask].with_capacity(32)
     defer dfa_masks.destroy()
     dfa_masks.push(init_mask)
 
@@ -1086,7 +1128,7 @@ fn try_build_anchored_ascii_dfa(regex: TaggedRegex, out_dfa: Vec[i32]) -> void {
         s = 0
         let mut reaches_any = false
         while s < nstates {
-            if (cur_mask & ((1 as i64) << s)) != 0 {
+            if dfa_mask_has(cur_mask, s) {
                 next_seeds.push(s)
                 if regex.code.iter_get(s * 3) == RX_OP_MATCH {
                     reaches_any = true
@@ -1098,7 +1140,7 @@ fn try_build_anchored_ascii_dfa(regex: TaggedRegex, out_dfa: Vec[i32]) -> void {
         let mut reaches_end = reaches_any
         s = 0
         while !reaches_end && s < nstates {
-            if (end_closed & ((1 as i64) << s)) != 0 && regex.code.iter_get(s * 3) == RX_OP_MATCH {
+            if dfa_mask_has(end_closed, s) && regex.code.iter_get(s * 3) == RX_OP_MATCH {
                 reaches_end = true
             }
             s += 1
@@ -1124,7 +1166,7 @@ fn try_build_anchored_ascii_dfa(regex: TaggedRegex, out_dfa: Vec[i32]) -> void {
             next_seeds.clear()
             s = 0
             while s < nstates {
-                if (cur_mask & ((1 as i64) << s)) != 0 {
+                if dfa_mask_has(cur_mask, s) {
                     let op = regex.code.iter_get(s * 3)
                     if op == RX_OP_LITERAL || op == RX_OP_ANY || op == RX_OP_CLASS || op == RX_OP_NOT_CLASS {
                         if regex.accepts(s, b, dummy_cases) {
@@ -1136,7 +1178,7 @@ fn try_build_anchored_ascii_dfa(regex: TaggedRegex, out_dfa: Vec[i32]) -> void {
             }
             if next_seeds.len() > 0 {
                 let nmask = dfa_epsilon_close(regex.code, next_seeds, false, false, stack)
-                if nmask < 0 {
+                if !nmask.valid || dfa_mask_empty(nmask) {
                     out_dfa.clear()
                     out_dfa.push(-1)
                     return
@@ -1144,7 +1186,7 @@ fn try_build_anchored_ascii_dfa(regex: TaggedRegex, out_dfa: Vec[i32]) -> void {
                 let mut found_d = -1
                 let mut k = 0
                 while k < dfa_masks.len() {
-                    if dfa_masks.iter_get(k) == nmask {
+                    if dfa_mask_eq(dfa_masks.iter_get(k), nmask) {
                         found_d = k
                         break
                     }
@@ -1265,20 +1307,35 @@ pub fn exec_regexp_cached(
             let mut st: i32 = 0
             let mut i: i64 = 0
             let mut non_ascii = false
-            while i < len {
-                if (accept_any & ((1 as i32) << st)) != 0 {
-                    return Ok(Some(RegExpMatch { start: 0, end: i << 1, groups: groups }))
+            if accept_any == 0 {
+                while i < len {
+                    let b = unsafe { kovar_str_byte_at(text, i) }
+                    if b >= 128 {
+                        non_ascii = true
+                        break
+                    }
+                    st = dfa.iter_get(3 + (st as i64) * 256 + b)
+                    if st < 0 {
+                        return Ok(None)
+                    }
+                    i += 1
                 }
-                let b = unsafe { kovar_str_byte_at(text, i) }
-                if b >= 128 {
-                    non_ascii = true
-                    break
+            } else {
+                while i < len {
+                    if (accept_any & ((1 as i32) << st)) != 0 {
+                        return Ok(Some(RegExpMatch { start: 0, end: i << 1, groups: groups }))
+                    }
+                    let b = unsafe { kovar_str_byte_at(text, i) }
+                    if b >= 128 {
+                        non_ascii = true
+                        break
+                    }
+                    st = dfa.iter_get(3 + (st as i64) * 256 + b)
+                    if st < 0 {
+                        return Ok(None)
+                    }
+                    i += 1
                 }
-                st = dfa.iter_get(3 + (st as i64) * 256 + b)
-                if st < 0 {
-                    return Ok(None)
-                }
-                i += 1
             }
             if !non_ascii {
                 if ((accept_end | accept_any) & ((1 as i32) << st)) != 0 {

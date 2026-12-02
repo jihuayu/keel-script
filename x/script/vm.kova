@@ -11,12 +11,13 @@ import opcode
 import shape
 import value
 import std.collections.{Vec}
-import std.internal.rt.{kovar_str_byte_at, kovar_str_byte_len}
+import std.internal.rt.{kovar_buf_as_str, kovar_buf_free, kovar_buf_new, kovar_buf_push_byte, kovar_str_byte_at, kovar_str_byte_len}
+import std.mem.{__free_state}
 
 // The register VM currently lowers nested script calls through host recursion.
 // Keep a conservative ceiling so a high configured limit cannot exhaust the
 // native stack before the deterministic RangeError path runs.
-const SAFE_NATIVE_CALL_DEPTH: i64 = 16
+const SAFE_NATIVE_CALL_DEPTH: i64 = 8
 
 enum ExportResolution {
     Missing,
@@ -37,20 +38,6 @@ struct DisposeProgress {
 struct AsyncIteratorSource {
     iterator: ScriptValue,
     is_async: bool,
-}
-
-struct SavedCallerFrame {
-    mod_idx: u32,
-    func_idx: u32,
-    base_reg: i64,
-    reg_count: i64,
-    pc: i64,
-    ic_base: i64,
-    this_val: ScriptValue,
-    closure_idx: i64,
-    try_base: i64,
-    dispose_base: i64,
-    ret_dst_reg: i64,
 }
 
 struct ExecFrame {
@@ -272,6 +259,10 @@ impl RegisterVm {
     }
 
     pub fn eval_module(self, mod_idx: u32) -> Result[ScriptValue, ScriptError] {
+        let lm0 = self.realm.modules.iter_get(mod_idx as i64)
+        if !lm0.isolated && lm0.module.imports.is_empty() && lm0.module.exports.is_empty() {
+            return self.rerun_cached_module(mod_idx)
+        }
         try self.link_module(mod_idx)
         try self.instantiate_linked_module(mod_idx)
         let stack = Vec[u32].new()
@@ -289,7 +280,7 @@ impl RegisterVm {
         let roots = self.realm.pinned_roots
         roots.push(result)
         defer { let _ = roots.pop() }
-        try self.drain_microtasks()
+        try self.drive_async_until_quiescent()
         let lm = self.realm.modules.iter_get(mod_idx as i64)
         if let Some(err) = lm.failure { return Err(err) }
         let evaluation_promise = self.module_dependency_promise(lm)
@@ -311,11 +302,20 @@ impl RegisterVm {
             return self.eval_module(mod_idx)
         }
         let result = try self.run_module_body(mod_idx, lm)
-        if self.realm.counter(CNT_MICROTASK_HEAD) < self.realm.microtasks.len() {
+        if self.realm.counter(CNT_MICROTASK_HEAD) < self.realm.microtasks.len() || self.realm.has_inflight_async() {
             let roots = self.realm.pinned_roots
             roots.push(result)
             defer { let _ = roots.pop() }
-            try self.drain_microtasks()
+            try self.drive_async_until_quiescent()
+            if result.is_object() {
+                let robj = self.realm.objects.iter_get(result.obj_id() as i64)
+                if robj.exotic_kind == EXOTIC_PROMISE &&
+                   (lm.module.funcs.iter_get(lm.module.entry_func as i64).is_async || self.lang.async_call_mode() == ASYNC_MODE_AUTO_AWAIT) {
+                    let p = self.promise_cell(result.obj_id())
+                    if p.state == PROMISE_REJECTED { return Err(self.error_from_js_val(p.result)) }
+                    if p.state == PROMISE_FULFILLED { return Ok(p.result) }
+                }
+            }
         }
         return Ok(result)
     }
@@ -399,6 +399,10 @@ impl RegisterVm {
 
     fn run_module_initializer(self, mod_idx: u32, module: ScriptModule) -> Result[void, ScriptError] {
         if let Some(init_func) = module.instantiate_func {
+            let f = module.funcs.iter_get(init_func as i64)
+            if f.code.len() == 0 {
+                return self.realm.consume_fuel(1)
+            }
             let _ = try self.run_sync_entry(mod_idx, init_func)
         }
         return Ok(void)
@@ -448,6 +452,11 @@ impl RegisterVm {
         let result = try self.run_module_body(mod_idx, lm)
         if lm.module.funcs.iter_get(lm.module.entry_func as i64).is_async {
             lm.evaluation_promise = result.obj_id() as i64
+        } else if self.lang.async_call_mode() == ASYNC_MODE_AUTO_AWAIT && result.is_object() {
+            let robj = self.realm.objects.iter_get(result.obj_id() as i64)
+            if robj.exotic_kind == EXOTIC_PROMISE {
+                lm.evaluation_promise = result.obj_id() as i64
+            }
         }
         let _ = self.realm.modules.set(mod_idx as i64, lm)
         return Ok(result)
@@ -537,6 +546,51 @@ impl RegisterVm {
         let base_reg = self.reg_stack.len()
         let rcount = (func.reg_count as i64) + 2
         let pcount = func.param_count as i64
+        if cl.jit_code_addr != 0 && jit_compiled_in() && self.realm.is_jit_enabled() && self.open_upvals.len() == 0 {
+            if self.reg_stack.capacity() < base_reg + rcount {
+                self.reg_stack.reserve(base_reg + rcount)
+            }
+            let bit_scratch = self.realm.bit_scratch
+            let reg_data = vec_raw_data_ptr(self.reg_stack, bit_scratch)
+            let regs_ptr = reg_data + base_reg * 16
+            let reg_end_ptr = reg_data + self.reg_stack.capacity() * 16
+            let mut k = 0
+            while k < rcount {
+                let sv = if k == 0 && argc >= 1 && pcount >= 1 { a0 }
+                         else if k == 1 && argc >= 2 && pcount >= 2 { a1 }
+                         else if k == (func.reg_count as i64) + 1 { eff_this }
+                         else { ScriptValue.undefined() }
+                unsafe { ptr_store[ScriptValue](regs_ptr, k, sv) }
+                k += 1
+            }
+            let counters_ptr = vec_raw_data_ptr(self.realm.counters, bit_scratch)
+            let objects_ptr = vec_raw_data_ptr(self.realm.objects, bit_scratch)
+            let consts_ptr = vec_raw_data_ptr(lm.module.constants, bit_scratch)
+            let ics_ptr = vec_raw_data_ptr(self.realm.ics, bit_scratch)
+            let buffers_ptr = vec_raw_data_ptr(self.realm.buffers, bit_scratch)
+            let views_ptr = vec_raw_data_ptr(self.realm.views, bit_scratch)
+            let jentry = JitCompiledEntry {
+                code_addr: cl.jit_code_addr, code_cap: 0, compiled: true, unjittable: false,
+                has_self_call: false, self_global_atom: 0, self_closure_oid: 0, frame_rcount: rcount, fast_fn_addr: 0,
+            }
+            let _ = self.realm.counters.set(CNT_JIT_EXECS, self.realm.counters.iter_get(CNT_JIT_EXECS) + 1)
+            let rc = jit_invoke(
+                self.realm.jit, jentry, regs_ptr, reg_end_ptr, counters_ptr,
+                objects_ptr, 64, consts_ptr, ics_ptr,
+                cur_depth + 1, configured_depth, 0, 0, 0,
+                buffers_ptr, views_ptr, bit_scratch
+            )
+            if rc == JIT_RC_RETURNED {
+                return Ok(jit_read_return_val(self.realm.jit))
+            }
+            if rc == JIT_RC_FUEL_EXHAUSTED {
+                return Err(ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+            }
+            if rc == JIT_RC_STACK_OVERFLOW {
+                return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum call stack size exceeded"))
+            }
+            let _ = self.realm.counters.set(CNT_FUEL, self.realm.counters.iter_get(CNT_FUEL) + 1)
+        }
         let mut i = 0
         while i < rcount {
             if i == 0 && argc >= 1 && pcount >= 1 {
@@ -623,9 +677,29 @@ impl RegisterVm {
                     let vcb = entry.view_cb
                     return vcb(ctx, view)
                 }
-                let ctx = HostCallCtx { realm: self.realm, this_val: eff_this }
-                let cb = entry.callback
-                return cb(ctx, args)
+                if let Some(reg_cb) = entry.reg_callback {
+                    try self.realm.consume_fuel(1)
+                    let arg_base = self.reg_stack.len()
+                    let mut ai = 0
+                    while ai < args.len() {
+                        self.reg_stack.push(args.iter_get(ai))
+                        ai += 1
+                    }
+                    let out_res = reg_cb(self, eff_this, arg_base, args.len())
+                    while self.reg_stack.len() > arg_base {
+                        let _ = self.reg_stack.pop()
+                    }
+                    let out_val = try out_res
+                    if entry.is_async && self.lang.async_call_mode() == ASYNC_MODE_AUTO_AWAIT {
+                        return self.await_promise_blocking(out_val)
+                    }
+                    return Ok(out_val)
+                }
+                if let Some(cb) = entry.callback {
+                    let ctx = HostCallCtx { realm: self.realm, this_val: eff_this }
+                    return cb(ctx, args)
+                }
+                return Ok(ScriptValue.undefined())
             }
             return self.lang.call_builtin(self, nf.builtin_id, eff_this, args, nf)
         }
@@ -692,6 +766,26 @@ impl RegisterVm {
         }
         if obj.exotic_kind == EXOTIC_NATIVE_FN {
             let nf = self.realm.native_fns.iter_get(obj.exotic_idx as i64)
+            if nf.host_idx >= 0 {
+                let entry = self.realm.host_fns.iter_get(nf.host_idx)
+                if !entry.is_ctor {
+                    return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "host function is not a constructor"))
+                }
+                if let Some(reg_cb) = entry.reg_callback {
+                    try self.realm.consume_fuel(1)
+                    let arg_base = self.reg_stack.len()
+                    let mut ai = 0
+                    while ai < args.len() {
+                        self.reg_stack.push(args.iter_get(ai))
+                        ai += 1
+                    }
+                    let out_res = reg_cb(self, new_target, arg_base, args.len())
+                    while self.reg_stack.len() > arg_base {
+                        let _ = self.reg_stack.pop()
+                    }
+                    return out_res
+                }
+            }
             return self.lang.construct_builtin(self, nf.builtin_id, args, nf)
         }
         if obj.exotic_kind != EXOTIC_CLOSURE {
@@ -850,6 +944,167 @@ impl RegisterVm {
             }
         }
         return Ok(void)
+    }
+
+    fn raw_slice_to_str(self, ptr: i64, len: i64) -> String {
+        if ptr == 0 || len <= 0 { return "" }
+        let buf = unsafe { kovar_buf_new() }
+        defer { unsafe { kovar_buf_free(buf) } }
+        let mut i = 0
+        while i < len {
+            let b = unsafe { ptr_load[u8](ptr, i) } as i64
+            unsafe { kovar_buf_push_byte(buf, b) }
+            i += 1
+        }
+        return unsafe { kovar_buf_as_str(buf) } ++ ""
+    }
+
+    pub fn packet_to_script_value(self, pkt: HostAsyncPacket) -> Result[ScriptValue, ScriptError] {
+        if pkt.wire_kind == HOST_WIRE_UNDEF { return Ok(ScriptValue.undefined()) }
+        if pkt.wire_kind == HOST_WIRE_NULL { return Ok(ScriptValue.null()) }
+        if pkt.wire_kind == HOST_WIRE_BOOL { return Ok(ScriptValue.from_bool(pkt.int_val != 0)) }
+        if pkt.wire_kind == HOST_WIRE_INT { return Ok(ScriptValue.from_i64(pkt.int_val)) }
+        if pkt.wire_kind == HOST_WIRE_FLOAT { return Ok(ScriptValue.from_f64(bits_to_f64(pkt.float_bits))) }
+        if pkt.wire_kind == HOST_WIRE_STRING {
+            let s = self.raw_slice_to_str(pkt.data_ptr, pkt.data_len)
+            return Ok(ScriptValue.from_atom(self.realm.atoms.intern(s)))
+        }
+        if pkt.wire_kind == HOST_WIRE_BYTES {
+            let n = if pkt.data_len > 0 { pkt.data_len } else { 0 }
+            try self.realm.reserve_arena_bytes(n)
+            let bidx = self.realm.buffers.len() as u32
+            let buf_oid = try self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_ARRAYBUFFER), EXOTIC_ARRAY_BUFFER, bidx)
+            let bytes = Vec[u8].with_capacity(n)
+            let mut i = 0
+            while i < n {
+                bytes.push(unsafe { ptr_load[u8](pkt.data_ptr, i) })
+                i += 1
+            }
+            self.realm.buffers.push(ArrayBufferCell {
+                bytes: bytes,
+                max_byte_len: n,
+                resizable: false,
+                detached: false,
+            })
+            let vidx = self.realm.views.len() as u32
+            let view_oid = try self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_UINT8ARRAY), EXOTIC_TYPED_ARRAY, vidx)
+            self.realm.views.push(TypedViewCell {
+                kind: TYPED_UINT8,
+                buffer_obj: buf_oid,
+                byte_offset: 0,
+                elem_len: n,
+                auto_len: false,
+            })
+            return Ok(ScriptValue.from_object(view_oid))
+        }
+        if pkt.wire_kind == HOST_WIRE_ERR {
+            let ename = self.raw_slice_to_str(pkt.err_name_ptr, pkt.err_name_len)
+            let emsg = self.raw_slice_to_str(pkt.data_ptr, pkt.data_len)
+            let ekind = if pkt.err_kind_code == 1 { ScriptErrKind.TypeError }
+                        else if pkt.err_kind_code == 2 { ScriptErrKind.RangeError }
+                        else { ScriptErrKind.HostError }
+            return Err(ScriptError.runtime(ekind, if ename == "" { "HostError" } else { ename }, emsg))
+        }
+        return Ok(ScriptValue.undefined())
+    }
+
+    pub fn apply_async_packet(self, pkt_addr: i64) -> Result[void, ScriptError] {
+        defer free_async_packet(pkt_addr)
+        let pkt = unsafe { ptr_load[HostAsyncPacket](pkt_addr, 0) }
+        let waiter = self.realm.async_waiters.remove(pkt.op_id) orelse {
+            return Ok(void)
+        }
+        let outcome: Result[ScriptValue, ScriptError] = match waiter.commit_fn {
+            Some(commit) => {
+                if waiter.pinned_host_obj >= 0 {
+                    let hobj = self.realm.objects.iter_get(waiter.pinned_host_obj)
+                    let hcell = self.realm.host_objects.iter_get(hobj.exotic_idx as i64)
+                    if hcell.closed || hcell.pending_close {
+                        Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "native host object was disposed"))
+                    } else if pkt.wire_kind == HOST_WIRE_ERR {
+                        self.packet_to_script_value(pkt)
+                    } else {
+                        commit(self, waiter.raw_host_ptr, pkt)
+                    }
+                } else {
+                    commit(self, waiter.raw_host_ptr, pkt)
+                }
+            },
+            None => self.packet_to_script_value(pkt),
+        }
+        if waiter.pinned_host_obj >= 0 {
+            self.realm.unpin_host_object(waiter.pinned_host_obj as u32)
+        }
+        match outcome {
+            Ok(val) => {
+                let roots = self.realm.pinned_roots
+                roots.push(val)
+                defer { let _ = roots.pop() }
+                return self.resolve_promise(waiter.promise_obj, val)
+            },
+            Err(err) => {
+                if err.kind == ScriptErrKind.FuelExhausted || err.kind == ScriptErrKind.MemoryQuotaExceeded {
+                    return Err(err)
+                }
+                let js_err = try self.error_to_js_val(err)
+                return self.settle_promise(waiter.promise_obj, false, js_err)
+            },
+        }
+    }
+
+    pub fn drive_async_until_quiescent(self) -> Result[void, ScriptError] {
+        while true {
+            try self.drain_microtasks()
+            while let Some(ready_pkt) = self.realm.try_pop_async_packet() {
+                try self.apply_async_packet(ready_pkt)
+            }
+            if self.realm.has_pending_microtasks() {
+                continue
+            }
+            if !self.realm.has_inflight_async() {
+                break
+            }
+            let next_pkt = try self.realm.wait_next_async_packet()
+            try self.apply_async_packet(next_pkt)
+        }
+        return Ok(void)
+    }
+
+    pub fn await_promise_blocking(self, val: ScriptValue) -> Result[ScriptValue, ScriptError] {
+        if !val.is_object() { return Ok(val) }
+        let obj = self.realm.objects.iter_get(val.obj_id() as i64)
+        if obj.exotic_kind != EXOTIC_PROMISE { return Ok(val) }
+        let pid = val.obj_id()
+        let roots = self.realm.pinned_roots
+        roots.push(val)
+        defer { let _ = roots.pop() }
+        while true {
+            let pcell = self.promise_cell(pid)
+            if pcell.state == PROMISE_FULFILLED {
+                return Ok(pcell.result)
+            }
+            if pcell.state == PROMISE_REJECTED {
+                return Err(self.error_from_js_val(pcell.result))
+            }
+            try self.drain_microtasks()
+            let pcell2 = self.promise_cell(pid)
+            if pcell2.state == PROMISE_FULFILLED {
+                return Ok(pcell2.result)
+            }
+            if pcell2.state == PROMISE_REJECTED {
+                return Err(self.error_from_js_val(pcell2.result))
+            }
+            if let Some(ready_pkt) = self.realm.try_pop_async_packet() {
+                try self.apply_async_packet(ready_pkt)
+                continue
+            }
+            if !self.realm.has_inflight_async() {
+                return Err(ScriptError.runtime(ScriptErrKind.HostError, "HostError", "unsettled promise with no pending host async operations"))
+            }
+            let next_pkt = try self.realm.wait_next_async_packet()
+            try self.apply_async_packet(next_pkt)
+        }
+        return Ok(ScriptValue.undefined())
     }
 
     fn create_generator_object(self, mod_idx: u32, func_idx: u32, this_val: ScriptValue, args: Vec[ScriptValue], upvals: Vec[u32], is_async: bool) -> Result[ScriptValue, ScriptError] {
@@ -1026,11 +1281,12 @@ impl RegisterVm {
     fn resume_suspended_raw(self, susp_obj_id: u32, sent: ScriptValue, mode: u8) -> Result[StepSignal, ScriptError] {
         let obj = self.realm.objects.iter_get(susp_obj_id as i64)
         let mut sp = self.realm.suspended.iter_get(obj.exotic_idx as i64)
-        let was_suspended = sp.status == SUSP_YIELD || sp.status == SUSP_AWAIT
+        let prev_status = sp.status
+        let was_suspended = prev_status == SUSP_YIELD || prev_status == SUSP_AWAIT
         sp.status = SUSP_RUNNING
         let _ = self.realm.suspended.set(obj.exotic_idx as i64, sp)
 
-        let base = self.reg_stack.len()
+        let stack_floor = self.reg_stack.len()
         let rcount = sp.regs.len()
         let mut i = 0
         while i < rcount {
@@ -1038,6 +1294,91 @@ impl RegisterVm {
             i += 1
         }
 
+        if prev_status == SUSP_AUTO_AWAIT && sp.auto_stack_idx >= 0 {
+            let astk = self.realm.auto_stacks.iter_get(sp.auto_stack_idx as i64)
+            let caller_floor = self.call_stack_pool.len()
+            let try_floor = self.try_pool.len()
+            let disp_floor = self.dispose_pool.len()
+            let mut ti = 0
+            while ti < sp.try_stack.len() {
+                let mut te = sp.try_stack.iter_get(ti)
+                te.dispose_base = te.dispose_base + disp_floor
+                self.try_pool.push(te)
+                ti += 1
+            }
+            let mut di = 0
+            while di < sp.dispose_stack.len() {
+                self.dispose_pool.push(sp.dispose_stack.iter_get(di))
+                di += 1
+            }
+            let mut ci = 0
+            while ci < astk.saved_callers.len() {
+                let mut c = astk.saved_callers.iter_get(ci)
+                c.base_reg = c.base_reg + stack_floor
+                c.ret_dst_reg = c.ret_dst_reg + stack_floor
+                c.try_base = c.try_base + try_floor
+                c.dispose_base = c.dispose_base + disp_floor
+                self.call_stack_pool.push(c)
+                ci += 1
+            }
+            let mut uvi = 0
+            while uvi < astk.saved_open_upvals.len() {
+                let sou = astk.saved_open_upvals.iter_get(uvi)
+                let mut uv = self.realm.upvalues.iter_get(sou.uid as i64)
+                let _ = self.reg_stack.set(stack_floor + sou.rel_reg, uv.closed)
+                uv.is_open = true
+                uv.abs_reg = stack_floor + sou.rel_reg
+                let _ = self.realm.upvalues.set(sou.uid as i64, uv)
+                self.open_upvals.push(sou.uid)
+                uvi += 1
+            }
+            if mode == 0 {
+                let _ = self.reg_stack.set(stack_floor + astk.await_dst_rel, sent)
+            }
+            let frame = ExecFrame {
+                mod_idx: sp.mod_idx,
+                func_idx: sp.func_idx,
+                base_reg: stack_floor + astk.leaf_base_rel,
+                reg_count: astk.leaf_reg_count,
+                pc: sp.pc,
+                this_val: sp.this_val,
+                upvals: sp.upvals.clone(),
+                try_stack: self.try_pool,
+                dispose_stack: self.dispose_pool,
+                susp_obj: susp_obj_id as i64,
+                owns_stacks: false,
+                closure_idx: astk.leaf_closure_idx,
+                try_base: try_floor + astk.leaf_try_base_rel,
+                dispose_base: disp_floor + astk.leaf_dispose_base_rel,
+            }
+            let res = self.exec_loop_with_bounds(
+                frame, stack_floor, caller_floor, try_floor, disp_floor, mode, sent, sp.dispose_work
+            )
+            let upvals_tmp = frame.upvals
+            upvals_tmp.destroy()
+            match res {
+                Ok(sig) => {
+                    match sig {
+                        StepSignal.ReturnVal(_) => {
+                            let mut finished = self.realm.suspended.iter_get(obj.exotic_idx as i64)
+                            finished.status = SUSP_DONE
+                            finished.dispose_work = None
+                            let _ = self.realm.suspended.set(obj.exotic_idx as i64, finished)
+                        },
+                        StepSignal.Suspended(_) => {},
+                    }
+                },
+                Err(_) => {
+                    let mut finished = self.realm.suspended.iter_get(obj.exotic_idx as i64)
+                    finished.status = SUSP_DONE
+                    finished.dispose_work = None
+                    let _ = self.realm.suspended.set(obj.exotic_idx as i64, finished)
+                },
+            }
+            return res
+        }
+
+        let base = stack_floor
         let start_pc = sp.pc
         let resuming_disposal = match sp.dispose_work { Some(_) => true, None => false }
         if was_suspended && mode == 0 && !resuming_disposal {
@@ -1247,7 +1588,7 @@ impl RegisterVm {
         while self.reg_stack.len() > base_reg {
             let _ = self.reg_stack.pop()
         }
-        if frame.susp_obj >= 0 {
+        if frame.susp_obj >= 0 && frame.owns_stacks {
             let upvals = frame.upvals
             let try_stack = frame.try_stack
             let dispose_stack = frame.dispose_stack
@@ -1504,6 +1845,139 @@ impl RegisterVm {
         return StepSignal.Suspended(value)
     }
 
+    fn suspend_auto_await_stack(
+        self,
+        mut frame: ExecFrame,
+        depth: i64,
+        initial_base_reg: i64,
+        initial_try_base: i64,
+        initial_dispose_base: i64,
+        caller_pool_base: i64,
+        abs_dst_reg: i64,
+        awaited_promise_id: u32
+    ) -> Result[StepSignal, ScriptError] {
+        let total_regs = self.reg_stack.len() - initial_base_reg
+        let regs_snap = Vec[ScriptValue].with_capacity(total_regs)
+        let mut ri = 0
+        while ri < total_regs {
+            regs_snap.push(self.reg_stack.iter_get(initial_base_reg + ri))
+            ri += 1
+        }
+        let saved_callers = Vec[SavedCallerFrame].with_capacity(self.call_stack_pool.len() - caller_pool_base)
+        let mut ci = caller_pool_base
+        while ci < self.call_stack_pool.len() {
+            let mut c = self.call_stack_pool.iter_get(ci)
+            c.base_reg = c.base_reg - initial_base_reg
+            c.ret_dst_reg = c.ret_dst_reg - initial_base_reg
+            c.try_base = c.try_base - initial_try_base
+            c.dispose_base = c.dispose_base - initial_dispose_base
+            saved_callers.push(c)
+            ci += 1
+        }
+        let try_snap = Vec[TryEntry].with_capacity(frame.try_stack.len() - initial_try_base)
+        let mut ti = initial_try_base
+        while ti < frame.try_stack.len() {
+            let mut te = frame.try_stack.iter_get(ti)
+            te.dispose_base = te.dispose_base - initial_dispose_base
+            try_snap.push(te)
+            ti += 1
+        }
+        let disp_snap = Vec[DisposeEntry].with_capacity(frame.dispose_stack.len() - initial_dispose_base)
+        let mut di = initial_dispose_base
+        while di < frame.dispose_stack.len() {
+            disp_snap.push(frame.dispose_stack.iter_get(di))
+            di += 1
+        }
+        let saved_open_uvs = Vec[SavedOpenUpval].new()
+        let mut uvi = 0
+        while uvi < self.open_upvals.len() {
+            let uid = self.open_upvals.iter_get(uvi)
+            let uv = self.realm.upvalues.iter_get(uid as i64)
+            if uv.is_open && uv.abs_reg >= initial_base_reg {
+                saved_open_uvs.push(SavedOpenUpval { uid: uid, rel_reg: uv.abs_reg - initial_base_reg })
+            }
+            uvi += 1
+        }
+        self.close_upvals_from(initial_base_reg)
+
+        let astk = AutoAwaitStackCell {
+            saved_callers: saved_callers,
+            saved_open_upvals: saved_open_uvs,
+            leaf_base_rel: frame.base_reg - initial_base_reg,
+            leaf_reg_count: frame.reg_count,
+            leaf_closure_idx: frame.closure_idx,
+            leaf_try_base_rel: frame.try_base - initial_try_base,
+            leaf_dispose_base_rel: frame.dispose_base - initial_dispose_base,
+            await_dst_rel: abs_dst_reg - initial_base_reg,
+        }
+
+        while self.call_stack_pool.len() > caller_pool_base {
+            let _ = self.call_stack_pool.pop()
+        }
+        frame.try_base = initial_try_base
+        frame.dispose_base = initial_dispose_base
+
+        if frame.susp_obj >= 0 {
+            let sobj = self.realm.objects.iter_get(frame.susp_obj)
+            let mut sp = self.realm.suspended.iter_get(sobj.exotic_idx as i64)
+            let old_regs = sp.regs
+            let old_try = sp.try_stack
+            let old_disp = sp.dispose_stack
+            old_regs.destroy()
+            old_try.destroy()
+            old_disp.destroy()
+            if sp.auto_stack_idx >= 0 {
+                let old_astk = self.realm.auto_stacks.iter_get(sp.auto_stack_idx as i64)
+                let oc = old_astk.saved_callers
+                let ou = old_astk.saved_open_upvals
+                oc.destroy()
+                ou.destroy()
+                let _ = self.realm.auto_stacks.set(sp.auto_stack_idx as i64, astk)
+            } else {
+                let new_aidx = self.realm.auto_stacks.len() as i32
+                self.realm.auto_stacks.push(astk)
+                sp.auto_stack_idx = new_aidx
+            }
+            sp.status = SUSP_AUTO_AWAIT
+            sp.mod_idx = frame.mod_idx
+            sp.func_idx = frame.func_idx
+            sp.pc = frame.pc
+            sp.this_val = frame.this_val
+            sp.regs = regs_snap
+            sp.try_stack = try_snap
+            sp.dispose_stack = disp_snap
+            sp.dispose_work = None
+            let _ = self.realm.suspended.set(sobj.exotic_idx as i64, sp)
+            self.set_depth(depth)
+            self.cleanup_frame_stack(initial_base_reg, frame)
+            return Ok(StepSignal.Suspended(ScriptValue.from_object(awaited_promise_id)))
+        }
+
+        let completion_promise_id = try self.alloc_promise_object()
+        let auto_idx = self.realm.auto_stacks.len() as i32
+        self.realm.auto_stacks.push(astk)
+        let sidx = self.realm.suspended.len() as u32
+        self.realm.suspended.push(SuspendedCell {
+            status: SUSP_AUTO_AWAIT,
+            mod_idx: frame.mod_idx,
+            func_idx: frame.func_idx,
+            pc: frame.pc,
+            regs: regs_snap,
+            this_val: frame.this_val,
+            upvals: frame.upvals.clone(),
+            try_stack: try_snap,
+            dispose_stack: disp_snap,
+            dispose_work: None,
+            async_promise_obj: completion_promise_id as i64,
+            auto_stack_idx: auto_idx,
+        })
+        let susp_obj = try self.realm.alloc_object_with_proto(-1, EXOTIC_SUSPENDED, sidx)
+        self.set_depth(depth)
+        self.cleanup_frame_stack(initial_base_reg, frame)
+        self.attach_promise_reaction(awaited_promise_id, ScriptValue.undefined(), ScriptValue.undefined(), -1, susp_obj as i64)
+        return Ok(StepSignal.Suspended(ScriptValue.from_object(completion_promise_id)))
+    }
+
     fn can_cache_proto_lookup(self, obj: HeapObject, key: u32) -> bool {
         let ek = obj.exotic_kind
         if ek == EXOTIC_ARRAY_BUFFER || ek == EXOTIC_TYPED_ARRAY || ek == EXOTIC_PROXY || ek == EXOTIC_MODULE_NAMESPACE {
@@ -1514,7 +1988,7 @@ impl RegisterVm {
             if !is_symbol_prop_key(key) {
                 let s = self.realm.atoms.resolve(key)
                 if s != "" {
-                    let b0 = (unsafe { kovar_str_byte_at(s, 0) }) as i64
+                    let b0 = unsafe { kovar_str_byte_at(s, 0) }
                     if b0 >= 48 && b0 <= 57 { return false }
                 }
             }
@@ -1613,6 +2087,34 @@ impl RegisterVm {
                     }
                     return Ok(self.realm.objects.iter_get(proto_ic.holder_obj).slots.iter_get(proto_ic.slot))
                 }
+                if obj.exotic_kind == EXOTIC_HOST_OBJECT {
+                    let mut pid = self.realm.shapes.get_proto(obj.shape_id)
+                    let mut hops = 0
+                    let mut hit_proxy = false
+                    while pid >= 0 && hops < 16 {
+                        let pobj = self.realm.objects.iter_get(pid)
+                        if pobj.exotic_kind == EXOTIC_PROXY {
+                            hit_proxy = true
+                            break
+                        }
+                        if let Some(pprop) = self.realm.shapes.find_prop(pobj.shape_id, key) {
+                            if (pprop.attrs & PROP_ACCESSOR) != 0 {
+                                let acc_idx = pobj.slots.iter_get(pprop.slot as i64).payload
+                                let acc = pobj.accessors.iter_get(acc_idx)
+                                if acc.getter.is_undefined() { return Ok(ScriptValue.undefined()) }
+                                let empty = Vec[ScriptValue].new()
+                                defer empty.destroy()
+                                return self.call_value(acc.getter, recv, empty)
+                            }
+                            return Ok(pobj.slots.iter_get(pprop.slot as i64))
+                        }
+                        pid = self.realm.shapes.get_proto(pobj.shape_id)
+                        hops += 1
+                    }
+                    if !hit_proxy {
+                        return Ok(ScriptValue.undefined())
+                    }
+                }
             }
         }
         return self.lang.get_prop_slow(self, recv, key)
@@ -1645,10 +2147,132 @@ impl RegisterVm {
                         let _ = obj.slots.set(prop.slot as i64, val)
                         return Ok(void)
                     }
+                } else if (obj.flags & (OBJ_IS_PROTOTYPE | OBJ_SEALED)) == 0 && (obj.flags & OBJ_EXTENSIBLE) != 0 {
+                    let mut pid = self.realm.shapes.get_proto(obj.shape_id)
+                    let mut hops = 0
+                    let mut proto_blocked = false
+                    while pid >= 0 && hops < 16 {
+                        let pobj = self.realm.objects.iter_get(pid)
+                        if pobj.exotic_kind != EXOTIC_ORDINARY {
+                            proto_blocked = true
+                            break
+                        }
+                        if let Some(_) = self.realm.shapes.find_prop(pobj.shape_id, key) {
+                            proto_blocked = true
+                            break
+                        }
+                        pid = self.realm.shapes.get_proto(pobj.shape_id)
+                        hops += 1
+                    }
+                    if !proto_blocked {
+                        let mut mobj = obj
+                        let from_shape = mobj.shape_id
+                        let new_slot = mobj.slots.len()
+                        let to_shape = self.realm.shapes.transition_add(from_shape, key, PROP_DEFAULT)
+                        mobj.slots.push(val)
+                        mobj.shape_id = to_shape
+                        let _ = self.realm.objects.set(oid as i64, mobj)
+                        if ic_slot >= 0 {
+                            self.realm.set_counter(CNT_IC_MISSES, self.realm.counter(CNT_IC_MISSES) + 1)
+                            let _ = self.realm.ics.set(ic_slot, InlineCache {
+                                shape_id: from_shape as i64,
+                                slot: new_slot,
+                                holder_obj: to_shape as i64,
+                                proto_epoch: self.realm.shapes.epoch(),
+                            })
+                        }
+                        return Ok(void)
+                    }
+                }
+            } else if obj.exotic_kind == EXOTIC_HOST_OBJECT && (obj.flags & OBJ_FROZEN) == 0 {
+                if let Some(prop) = self.realm.shapes.find_prop(obj.shape_id, key) {
+                    if (prop.attrs & PROP_ACCESSOR) != 0 {
+                        let acc_idx = obj.slots.iter_get(prop.slot as i64).payload
+                        let acc = obj.accessors.iter_get(acc_idx)
+                        if acc.setter.is_undefined() {
+                            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot set property which has only a getter"))
+                        }
+                        let sargs = Vec[ScriptValue].with_capacity(1)
+                        defer sargs.destroy()
+                        sargs.push(val)
+                        let _ = try self.call_value(acc.setter, recv, sargs)
+                        return Ok(void)
+                    }
+                    if (prop.attrs & PROP_WRITABLE) == 0 {
+                        return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot assign to read only property"))
+                    }
+                    let _ = obj.slots.set(prop.slot as i64, val)
+                    return Ok(void)
+                }
+                let mut pid = self.realm.shapes.get_proto(obj.shape_id)
+                let mut hops = 0
+                let mut hit_proxy = false
+                while pid >= 0 && hops < 16 {
+                    let pobj = self.realm.objects.iter_get(pid)
+                    if pobj.exotic_kind == EXOTIC_PROXY {
+                        hit_proxy = true
+                        break
+                    }
+                    if let Some(pprop) = self.realm.shapes.find_prop(pobj.shape_id, key) {
+                        if (pprop.attrs & PROP_ACCESSOR) != 0 {
+                            let acc_idx = pobj.slots.iter_get(pprop.slot as i64).payload
+                            let acc = pobj.accessors.iter_get(acc_idx)
+                            if acc.setter.is_undefined() {
+                                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot set property which has only a getter"))
+                            }
+                            let sargs = Vec[ScriptValue].with_capacity(1)
+                            defer sargs.destroy()
+                            sargs.push(val)
+                            let _ = try self.call_value(acc.setter, recv, sargs)
+                            return Ok(void)
+                        }
+                        break
+                    }
+                    pid = self.realm.shapes.get_proto(pobj.shape_id)
+                    hops += 1
+                }
+                if !hit_proxy {
+                    return self.realm.define_own_prop(oid, key, val, PROP_DEFAULT)
                 }
             }
         }
         return self.lang.set_prop_slow(self, recv, key, val)
+    }
+
+    fn define_own_prop_ic(self, oid: u32, key: u32, val: ScriptValue, ic_slot: i64) -> Result[void, ScriptError] {
+        let mut obj = self.realm.objects.iter_get(oid as i64)
+        if obj.exotic_kind == EXOTIC_ORDINARY && (obj.flags & (OBJ_IS_PROTOTYPE | OBJ_FROZEN | OBJ_SEALED)) == 0 && (obj.flags & OBJ_EXTENSIBLE) != 0 {
+            if let Some(existing) = self.realm.shapes.find_prop(obj.shape_id, key) {
+                if existing.attrs == PROP_DEFAULT {
+                    let _ = obj.slots.set(existing.slot as i64, val)
+                    if ic_slot >= 0 {
+                        self.realm.set_counter(CNT_IC_MISSES, self.realm.counter(CNT_IC_MISSES) + 1)
+                        let _ = self.realm.ics.set(ic_slot, InlineCache {
+                            shape_id: obj.shape_id as i64, slot: existing.slot as i64, holder_obj: -1, proto_epoch: -1
+                        })
+                    }
+                    return Ok(void)
+                }
+            } else {
+                let from_shape = obj.shape_id
+                let new_slot = obj.slots.len()
+                let to_shape = self.realm.shapes.transition_add(from_shape, key, PROP_DEFAULT)
+                obj.slots.push(val)
+                obj.shape_id = to_shape
+                let _ = self.realm.objects.set(oid as i64, obj)
+                if ic_slot >= 0 {
+                    self.realm.set_counter(CNT_IC_MISSES, self.realm.counter(CNT_IC_MISSES) + 1)
+                    let _ = self.realm.ics.set(ic_slot, InlineCache {
+                        shape_id: from_shape as i64,
+                        slot: new_slot,
+                        holder_obj: to_shape as i64,
+                        proto_epoch: self.realm.shapes.epoch(),
+                    })
+                }
+                return Ok(void)
+            }
+        }
+        return self.realm.define_own_prop(oid, key, val, PROP_DEFAULT)
     }
 
     fn lookup_name(self, mod_idx: u32, atom: u32) -> Option[ScriptValue] {
@@ -1778,46 +2402,116 @@ impl RegisterVm {
             return None
         }
         let jkey = jit_func_key(mod_idx, func_idx)
-        let prev_hot = self.realm.jit.hot_counts.get(jkey) orelse 0
-        if prev_hot < 0 {
-            return None
+        let mut next_hot: i64 = 0
+        let mut entry = JitCompiledEntry {
+            code_addr: 0, code_cap: 0, compiled: false, unjittable: false,
+            has_self_call: false, self_global_atom: 0, self_closure_oid: 0, frame_rcount: 0, fast_fn_addr: 0,
         }
-        let next_hot = prev_hot + 1
-        let _ = self.realm.jit.hot_counts.insert(jkey, next_hot)
-        if next_hot < self.realm.jit_threshold() {
-            return None
-        }
-
-        let mut allow_self_call = false
-        let mut self_gatom: u32 = 0
-        let mut self_coid: u32 = 0
-        if cur_closure_idx >= 0 && func.name_atom != 0 && func.upvals.len() == 0 && !func.needs_rest_args {
-            let remapped_name = if (func.name_atom as i64) < lm.atom_remap.len() {
-                lm.atom_remap.iter_get(func.name_atom as i64)
-            } else {
-                func.name_atom
+        if let Some(cached) = self.realm.jit.entries.get(jkey) {
+            if cached.unjittable {
+                return None
             }
-            if let Some(gval) = self.lookup_name(mod_idx, remapped_name) {
-                if gval.tag == TAG_OBJECT {
-                    let gobj = self.realm.objects.iter_get(gval.aux as i64)
-                    if gobj.alive != 0 && gobj.exotic_kind == EXOTIC_CLOSURE && (gobj.exotic_idx as i64) == cur_closure_idx {
-                        allow_self_call = true
-                        self_gatom = remapped_name
-                        self_coid = gval.aux
+            entry = cached
+        } else {
+            let prev_hot = self.realm.jit.hot_counts.get(jkey) orelse 0
+            if prev_hot < 0 {
+                return None
+            }
+            next_hot = prev_hot + 1
+            let _ = self.realm.jit.hot_counts.insert(jkey, next_hot)
+            if next_hot < self.realm.jit_threshold() {
+                return None
+            }
+
+            let mut allow_self_call = false
+            let mut self_gatom: u32 = 0
+            let mut self_coid: u32 = 0
+            let mut fast_addr: usize = 0
+            if cur_closure_idx >= 0 && func.name_atom != 0 && func.upvals.len() == 0 && !func.needs_rest_args {
+                let remapped_name = if (func.name_atom as i64) < lm.atom_remap.len() {
+                    lm.atom_remap.iter_get(func.name_atom as i64)
+                } else {
+                    func.name_atom
+                }
+                let mut refs_self = false
+                let mut rsi = 0
+                while rsi < func.code.len() {
+                    let rins = func.code.iter_get(rsi)
+                    if rins.op == OP_GET_GLOBAL {
+                        let rg = if rins.imm >= 0 && rins.imm < lm.atom_remap.len() {
+                            lm.atom_remap.iter_get(rins.imm)
+                        } else {
+                            rins.imm as u32
+                        }
+                        if rg == remapped_name {
+                            refs_self = true
+                            break
+                        }
+                    }
+                    rsi += 1
+                }
+                if refs_self {
+                    if let Some(gval) = self.lookup_name(mod_idx, remapped_name) {
+                        if gval.tag == TAG_OBJECT {
+                            let gobj = self.realm.objects.iter_get(gval.aux as i64)
+                            if gobj.alive != 0 && gobj.exotic_kind == EXOTIC_CLOSURE && (gobj.exotic_idx as i64) == cur_closure_idx {
+                                allow_self_call = true
+                                self_gatom = remapped_name
+                                self_coid = gval.aux
+                            }
+                        }
                     }
                 }
             }
-        }
+            if !allow_self_call {
+                let mut si = 0
+                while si < func.code.len() {
+                    let sins = func.code.iter_get(si)
+                    if sins.op == OP_GET_GLOBAL {
+                        let gatom = if sins.imm >= 0 && sins.imm < lm.atom_remap.len() {
+                            lm.atom_remap.iter_get(sins.imm)
+                        } else {
+                            sins.imm as u32
+                        }
+                        if let Some(gval) = self.lookup_name(mod_idx, gatom) {
+                            if gval.tag == TAG_OBJECT {
+                                let gobj = self.realm.objects.iter_get(gval.aux as i64)
+                                if gobj.alive != 0 && gobj.exotic_kind == EXOTIC_NATIVE_FN {
+                                    let nf = self.realm.native_fns.iter_get(gobj.exotic_idx as i64)
+                                    if nf.host_idx >= 0 {
+                                        let hent = self.realm.host_fns.iter_get(nf.host_idx)
+                                        if hent.fast_sig >= FAST_SIG_I64_1 && hent.fast_sig <= FAST_SIG_F64_2 && hent.fast_fn_addr != 0 {
+                                            self_gatom = ((hent.fast_sig as u32) << 28) | (gatom & 0x0fffffff)
+                                            self_coid = gval.aux
+                                            fast_addr = hent.fast_fn_addr
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    si += 1
+                }
+            }
 
-        let had_cached = self.realm.jit.entries.contains(jkey)
-        let entry = jit_compile_function(
-            self.realm.jit, jkey, func, lm.module.constants, lm.atom_remap, ic_base,
-            allow_self_call, self_gatom, self_coid
-        ) orelse {
-            return None
-        }
-        if !had_cached {
+            let mut compiled = jit_compile_function(
+                self.realm.jit, jkey, func, lm.module.constants, lm.atom_remap, ic_base,
+                allow_self_call, self_gatom, self_coid
+            ) orelse {
+                return None
+            }
+            if fast_addr != 0 {
+                compiled.fast_fn_addr = fast_addr
+                let _ = self.realm.jit.entries.insert(jkey, compiled)
+            }
             self.realm.set_counter(CNT_JIT_COMPILES, self.realm.counter(CNT_JIT_COMPILES) + 1)
+            if start_pc == 0 && cur_closure_idx >= 0 && !compiled.has_self_call && compiled.fast_fn_addr == 0 {
+                let mut cl = self.realm.closures.iter_get(cur_closure_idx)
+                cl.jit_code_addr = compiled.code_addr
+                let _ = self.realm.closures.set(cur_closure_idx, cl)
+            }
+            entry = compiled
         }
 
         let mut cur_self_oid: i64 = 0
@@ -1838,6 +2532,16 @@ impl RegisterVm {
             let needed_regs = base + max_rem_depth * entry.frame_rcount
             if self.reg_stack.capacity() < needed_regs {
                 self.reg_stack.reserve(needed_regs)
+            }
+        } else if entry.fast_fn_addr != 0 {
+            let target_atom = entry.self_global_atom & 0x0fffffff
+            if let Some(gval) = self.lookup_name(mod_idx, target_atom) {
+                if gval.tag != TAG_OBJECT || gval.aux != entry.self_closure_oid {
+                    return None
+                }
+                cur_self_oid = gval.aux as i64
+            } else {
+                return None
             }
         }
 
@@ -1925,32 +2629,33 @@ impl RegisterVm {
         }
         let try_base = self.try_pool.len()
         let dispose_base = self.dispose_pool.len()
+        let reg_cnt_i64 = func.reg_count as i64
+        let _ = self.reg_stack.set(base_reg + reg_cnt_i64 + 1, eff_this)
+        if pcount >= 1 { let _ = self.reg_stack.set(base_reg + 0, ScriptValue.undefined()) }
+        let cb_frame = ExecFrame {
+            mod_idx: cl.mod_idx,
+            func_idx: cl.func_idx,
+            base_reg: base_reg,
+            reg_count: 0,
+            pc: 0,
+            this_val: eff_this,
+            upvals: cl.upvals,
+            try_stack: self.try_pool,
+            dispose_stack: self.dispose_pool,
+            susp_obj: -1,
+            owns_stacks: false,
+            closure_idx: cobj.exotic_idx as i64,
+            try_base: try_base,
+            dispose_base: dispose_base,
+        }
         let mut i: i64 = 0
         while i < len {
-            let mut k = 0
-            while k < rcount {
+            let mut k = pcount
+            while k < reg_cnt_i64 {
                 let _ = self.reg_stack.set(base_reg + k, ScriptValue.undefined())
                 k += 1
             }
-            if pcount >= 1 { let _ = self.reg_stack.set(base_reg + 0, ScriptValue.undefined()) }
             if pcount >= 2 { let _ = self.reg_stack.set(base_reg + 1, ScriptValue.from_i64(i)) }
-            let _ = self.reg_stack.set(base_reg + (func.reg_count as i64) + 1, eff_this)
-            let cb_frame = ExecFrame {
-                mod_idx: cl.mod_idx,
-                func_idx: cl.func_idx,
-                base_reg: base_reg,
-                reg_count: 0,
-                pc: 0,
-                this_val: eff_this,
-                upvals: cl.upvals,
-                try_stack: self.try_pool,
-                dispose_stack: self.dispose_pool,
-                susp_obj: -1,
-                owns_stacks: false,
-                closure_idx: cobj.exotic_idx as i64,
-                try_base: try_base,
-                dispose_base: dispose_base,
-            }
             let rval = match self.exec_batch_callback(cb_frame, base_reg + rcount) {
                 Ok(v) => v,
                 Err(e) => { return Some(Err(e)) },
@@ -2061,6 +2766,29 @@ impl RegisterVm {
         let mut i: i64 = if mode == 2 && !has_init { 1 } else { 0 }
         let try_base = self.try_pool.len()
         let dispose_base = self.dispose_pool.len()
+        let reg_cnt_i64 = func.reg_count as i64
+        let _ = self.reg_stack.set(base_reg + reg_cnt_i64 + 1, eff_this)
+        if mode == 2 {
+            if pcount >= 4 { let _ = self.reg_stack.set(base_reg + 3, arr_val) }
+        } else {
+            if pcount >= 3 { let _ = self.reg_stack.set(base_reg + 2, arr_val) }
+        }
+        let cb_frame = ExecFrame {
+            mod_idx: cl.mod_idx,
+            func_idx: cl.func_idx,
+            base_reg: base_reg,
+            reg_count: 0, // Managed by outer batch defer so exec_loop won't pop base_reg!
+            pc: 0,
+            this_val: eff_this,
+            upvals: cl.upvals,
+            try_stack: self.try_pool,
+            dispose_stack: self.dispose_pool,
+            susp_obj: -1,
+            owns_stacks: false,
+            closure_idx: cobj.exotic_idx as i64,
+            try_base: try_base,
+            dispose_base: dispose_base,
+        }
 
         while i < len {
             let cur_elems = self.realm.objects.iter_get(arr_val.aux as i64).elements
@@ -2078,9 +2806,9 @@ impl RegisterVm {
                 }
             }
 
-            // Reset register window in-place for the next callback invocation.
-            let mut k = 0
-            while k < rcount {
+            // Reset only non-parameter temporary registers in-place for the next callback invocation.
+            let mut k = pcount
+            while k < reg_cnt_i64 {
                 let _ = self.reg_stack.set(base_reg + k, ScriptValue.undefined())
                 k += 1
             }
@@ -2088,29 +2816,9 @@ impl RegisterVm {
                 if pcount >= 1 { let _ = self.reg_stack.set(base_reg + 0, acc) }
                 if pcount >= 2 { let _ = self.reg_stack.set(base_reg + 1, item) }
                 if pcount >= 3 { let _ = self.reg_stack.set(base_reg + 2, ScriptValue.from_i64(i)) }
-                if pcount >= 4 { let _ = self.reg_stack.set(base_reg + 3, arr_val) }
             } else {
                 if pcount >= 1 { let _ = self.reg_stack.set(base_reg + 0, item) }
                 if pcount >= 2 { let _ = self.reg_stack.set(base_reg + 1, ScriptValue.from_i64(i)) }
-                if pcount >= 3 { let _ = self.reg_stack.set(base_reg + 2, arr_val) }
-            }
-            let _ = self.reg_stack.set(base_reg + (func.reg_count as i64) + 1, eff_this)
-
-            let cb_frame = ExecFrame {
-                mod_idx: cl.mod_idx,
-                func_idx: cl.func_idx,
-                base_reg: base_reg,
-                reg_count: 0, // Managed by outer batch defer so exec_loop won't pop base_reg!
-                pc: 0,
-                this_val: eff_this,
-                upvals: cl.upvals,
-                try_stack: self.try_pool,
-                dispose_stack: self.dispose_pool,
-                susp_obj: -1,
-                owns_stacks: false,
-                closure_idx: cobj.exotic_idx as i64,
-                try_base: try_base,
-                dispose_base: dispose_base,
             }
             // Note: pass initial_base_reg = base_reg + rcount via reg_stack top so exec_loop leaves [base_reg..base_reg+rcount] intact!
             let r = match self.exec_batch_callback(cb_frame, base_reg + rcount) {
@@ -2165,11 +2873,42 @@ impl RegisterVm {
         }
         let _ = self.realm.counters.set(CNT_FUEL, rem_f)
 
-        if jit_compiled_in() && self.realm.is_jit_enabled() {
-            if let Some(rc) = self.try_jit_step(
-                frame.mod_idx, frame.func_idx, lm, func, frame.base_reg, lm.ic_base,
-                frame.closure_idx, cur_depth + 1, configured_depth, 0
-            ) {
+        if jit_compiled_in() && self.realm.is_jit_enabled() && self.open_upvals.len() == 0 {
+            let cached_addr = if frame.closure_idx >= 0 {
+                self.realm.closures.iter_get(frame.closure_idx).jit_code_addr
+            } else {
+                0 as usize
+            }
+            let jit_rc_opt = if cached_addr != 0 {
+                let bit_scratch = self.realm.bit_scratch
+                let reg_data = vec_raw_data_ptr(self.reg_stack, bit_scratch)
+                let regs_ptr = reg_data + frame.base_reg * 16
+                let reg_end_ptr = reg_data + self.reg_stack.capacity() * 16
+                let counters_ptr = vec_raw_data_ptr(self.realm.counters, bit_scratch)
+                let objects_ptr = vec_raw_data_ptr(self.realm.objects, bit_scratch)
+                let consts_ptr = vec_raw_data_ptr(lm.module.constants, bit_scratch)
+                let ics_ptr = vec_raw_data_ptr(self.realm.ics, bit_scratch)
+                let buffers_ptr = vec_raw_data_ptr(self.realm.buffers, bit_scratch)
+                let views_ptr = vec_raw_data_ptr(self.realm.views, bit_scratch)
+                let jentry = JitCompiledEntry {
+                    code_addr: cached_addr, code_cap: 0, compiled: true, unjittable: false,
+                    has_self_call: false, self_global_atom: 0, self_closure_oid: 0,
+                    frame_rcount: (func.reg_count as i64) + 2, fast_fn_addr: 0,
+                }
+                let _ = self.realm.counters.set(CNT_JIT_EXECS, self.realm.counters.iter_get(CNT_JIT_EXECS) + 1)
+                Some(jit_invoke(
+                    self.realm.jit, jentry, regs_ptr, reg_end_ptr, counters_ptr,
+                    objects_ptr, 64, consts_ptr, ics_ptr,
+                    cur_depth + 1, configured_depth, 0, 0, 0,
+                    buffers_ptr, views_ptr, bit_scratch
+                ))
+            } else {
+                self.try_jit_step(
+                    frame.mod_idx, frame.func_idx, lm, func, frame.base_reg, lm.ic_base,
+                    frame.closure_idx, cur_depth + 1, configured_depth, 0
+                )
+            }
+            if let Some(rc) = jit_rc_opt {
                 if rc == JIT_RC_RETURNED {
                     return Ok(jit_read_return_val(self.realm.jit))
                 }
@@ -2202,28 +2941,46 @@ impl RegisterVm {
         return self.exec_loop_with_floor(frame, frame.base_reg, resume_mode, resume_val, resumed_disposal)
     }
 
-    fn exec_loop_with_floor(self, mut frame: ExecFrame, initial_base_reg: i64, resume_mode: u8, resume_val: ScriptValue, resumed_disposal: Option[DisposeWork]) -> Result[StepSignal, ScriptError] {
+    fn exec_loop_with_floor(self, frame: ExecFrame, initial_base_reg: i64, resume_mode: u8, resume_val: ScriptValue, resumed_disposal: Option[DisposeWork]) -> Result[StepSignal, ScriptError] {
+        let cbase = self.call_stack_pool.len()
+        let tbase = frame.try_base
+        let dbase = frame.dispose_base
+        return self.exec_loop_with_bounds(frame, initial_base_reg, cbase, tbase, dbase, resume_mode, resume_val, resumed_disposal)
+    }
+
+    fn exec_loop_with_bounds(
+        self,
+        mut frame: ExecFrame,
+        initial_base_reg: i64,
+        caller_pool_base: i64,
+        initial_try_base: i64,
+        initial_dispose_base: i64,
+        resume_mode: u8,
+        resume_val: ScriptValue,
+        resumed_disposal: Option[DisposeWork]
+    ) -> Result[StepSignal, ScriptError] {
         let cur_depth = self.depth()
         let configured_depth = self.realm.counter(CNT_MAX_DEPTH)
         let max_host_depth = if configured_depth < SAFE_NATIVE_CALL_DEPTH { configured_depth } else { SAFE_NATIVE_CALL_DEPTH }
         if cur_depth >= max_host_depth {
-            self.cleanup_frame_stack(initial_base_reg, frame)
+            frame.try_base = initial_try_base
+            frame.dispose_base = initial_dispose_base
+            self.unwind_pooled_callers(caller_pool_base, initial_base_reg, frame)
             return Err(ScriptError.runtime(ScriptErrKind.RangeError, "RangeError", "Maximum call stack size exceeded"))
         }
         if let Err(fuel_err) = self.realm.consume_fuel(1) {
-            self.cleanup_frame_stack(initial_base_reg, frame)
+            frame.try_base = initial_try_base
+            frame.dispose_base = initial_dispose_base
+            self.unwind_pooled_callers(caller_pool_base, initial_base_reg, frame)
             return Err(fuel_err)
         }
         self.set_depth(cur_depth + 1)
-        let initial_try_base = frame.try_base
-        let initial_dispose_base = frame.dispose_base
-        let caller_pool_base = self.call_stack_pool.len()
 
         let root_idx = self.realm.active_frames.len()
         let mut roots = ActiveFrameRoots {
             regs: self.reg_stack,
-            base: frame.base_reg,
-            count: if frame.susp_obj < 0 { -1 } else { frame.reg_count },
+            base: initial_base_reg,
+            count: -1,
             this_val: frame.this_val,
             upvals: frame.upvals,
             try_stack: frame.try_stack,
@@ -2913,18 +3670,33 @@ impl RegisterVm {
                     let val = self.reg_stack.iter_get(rb)
                     let ic_idx = if ins.c == 65535 { -1 } else { ic_base + (ins.c as i64) }
                     if ic_idx >= 0 && recv.tag == TAG_OBJECT {
-                        let obj = self.realm.objects.iter_get(recv.aux as i64)
+                        let mut obj = self.realm.objects.iter_get(recv.aux as i64)
                         if obj.exotic_kind == EXOTIC_ORDINARY && (obj.flags & (OBJ_IS_PROTOTYPE | OBJ_FROZEN)) == 0 {
                             let ic = self.realm.ics.iter_get(ic_idx)
-                            if ic.shape_id == (obj.shape_id as i64) && ic.slot >= 0 && ic.holder_obj < 0 {
-                                local_ic_hits += 1
-                                let _ = obj.slots.set(ic.slot, val)
-                                continue
+                            if ic.shape_id == (obj.shape_id as i64) && ic.slot >= 0 {
+                                if ic.holder_obj < 0 {
+                                    local_ic_hits += 1
+                                    let _ = obj.slots.set(ic.slot, val)
+                                    continue
+                                }
+                                if (obj.flags & (OBJ_EXTENSIBLE | OBJ_SEALED)) == OBJ_EXTENSIBLE &&
+                                   (ins.flags != 0 || ic.proto_epoch == self.realm.shapes.epoch()) {
+                                    local_ic_hits += 1
+                                    obj.slots.push(val)
+                                    obj.shape_id = ic.holder_obj as u32
+                                    let _ = self.realm.objects.set(recv.aux as i64, obj)
+                                    continue
+                                }
                             }
                         }
                     }
-                    let key = lm.atom_remap.get(ins.imm) orelse (ins.imm as u32)
-                    match self.set_prop_fast_or_slow(recv, key, val, ic_idx) {
+                    let key = if ins.imm >= 0 && ins.imm < lm.atom_remap.len() { lm.atom_remap.iter_get(ins.imm) } else { ins.imm as u32 }
+                    let set_res = if ins.flags != 0 && recv.tag == TAG_OBJECT {
+                        self.define_own_prop_ic(recv.aux, key, val, ic_idx)
+                    } else {
+                        self.set_prop_fast_or_slow(recv, key, val, ic_idx)
+                    }
+                    match set_res {
                         Ok(_) => {},
                         Err(e) => { pending_err = Some(e); break },
                     }
@@ -3157,24 +3929,61 @@ impl RegisterVm {
                             let nf = self.realm.native_fns.iter_get(nobj.exotic_idx as i64)
                             let eff_this = if nf.has_bound_recv { nf.bound_recv } else { recv }
                             if nf.host_idx < 0 {
-                                if let Some(fast_res) = self.lang.call_builtin_regs(self, nf.builtin_id, eff_this, arg_start, argc, nf) {
-                                    match fast_res {
-                                        Ok(v) => { let _ = self.reg_stack.set(ra, v); continue },
-                                        Err(e) => { pending_err = Some(e); break },
-                                    }
+                                match self.lang.call_builtin_regs(self, nf.builtin_id, eff_this, arg_start, argc, nf) {
+                                    Some(Ok(v)) => { let _ = self.reg_stack.set(ra, v); continue },
+                                    Some(Err(e)) => { pending_err = Some(e); break },
+                                    None => {},
                                 }
                             } else {
-                                let rem_hf = self.realm.counters.iter_get(CNT_FUEL) - 1
-                                if rem_hf < 0 {
+                                let rem_f = self.realm.counters.iter_get(CNT_FUEL) - 1
+                                if rem_f < 0 {
                                     let _ = self.realm.counters.set(CNT_FUEL, 0)
                                     pending_err = Some(ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
                                     break
                                 }
-                                let _ = self.realm.counters.set(CNT_FUEL, rem_hf)
-                                let hentry = self.realm.host_fns.iter_get(nf.host_idx)
-                                if let Some(hres) = self.dispatch_fast_host_fn(hentry, eff_this, arg_start, argc) {
+                                let _ = self.realm.counters.set(CNT_FUEL, rem_f)
+                                let entry = self.realm.host_fns.iter_get(nf.host_idx)
+                                if let Some(hres) = self.dispatch_fast_host_fn(entry, eff_this, arg_start, argc) {
                                     match hres {
                                         Ok(v) => { let _ = self.reg_stack.set(ra, v); continue },
+                                        Err(e) => { pending_err = Some(e); break },
+                                    }
+                                }
+                                if let Some(reg_cb) = entry.reg_callback {
+                                    match reg_cb(self, eff_this, arg_start, argc) {
+                                        Ok(v) => {
+                                            if entry.is_async && self.lang.async_call_mode() == ASYNC_MODE_AUTO_AWAIT && v.is_object() {
+                                                let vobj = self.realm.objects.iter_get(v.obj_id() as i64)
+                                                if vobj.exotic_kind == EXOTIC_PROMISE {
+                                                    let pcell = self.realm.promises.iter_get(vobj.exotic_idx as i64)
+                                                    if pcell.state == PROMISE_FULFILLED {
+                                                        let _ = self.reg_stack.set(ra, pcell.result)
+                                                        continue
+                                                    }
+                                                    if pcell.state == PROMISE_REJECTED {
+                                                        pending_err = Some(self.error_from_js_val(pcell.result))
+                                                        break
+                                                    }
+                                                    if local_ic_hits > 0 {
+                                                        self.realm.set_counter(CNT_IC_HITS, self.realm.counter(CNT_IC_HITS) + local_ic_hits)
+                                                        local_ic_hits = 0
+                                                    }
+                                                    frame.base_reg = base
+                                                    frame.closure_idx = cur_closure_idx
+                                                    frame.try_base = try_base
+                                                    frame.dispose_base = dispose_base
+                                                    match self.suspend_auto_await_stack(
+                                                        frame, cur_depth, initial_base_reg, initial_try_base,
+                                                        initial_dispose_base, caller_pool_base, ra, v.obj_id()
+                                                    ) {
+                                                        Ok(sig) => { return Ok(sig) },
+                                                        Err(se) => { return Err(se) },
+                                                    }
+                                                }
+                                            }
+                                            let _ = self.reg_stack.set(ra, v)
+                                            continue
+                                        },
                                         Err(e) => { pending_err = Some(e); break },
                                     }
                                 }
@@ -3347,7 +4156,7 @@ impl RegisterVm {
                     roots.this_val = frame.this_val
                     let _ = self.realm.active_frames.set(root_idx, roots)
                 } else if op == OP_NEW_OBJ {
-                    match self.realm.alloc_ordinary() {
+                    match self.realm.alloc_ordinary_with_cap(ins.b as i64) {
                         Ok(oid) => { let _ = self.reg_stack.set(ra, ScriptValue.from_object(oid)) },
                         Err(e) => { pending_err = Some(e); break },
                     }
@@ -3362,76 +4171,7 @@ impl RegisterVm {
                     let mut obj = self.realm.objects.iter_get(arr_v.obj_id() as i64)
                     obj.elements.push(item_v)
                     self.realm.update_object(arr_v.obj_id(), obj)
-                } else if op == OP_ARR_SPREAD {
-                    let arr_v = self.reg_stack.iter_get(ra)
-                    let iter_src = self.reg_stack.iter_get(rb)
-                    match self.spread_into_array(arr_v.obj_id(), iter_src) {
-                        Ok(_) => {},
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_OBJ_SPREAD {
-                    let dst_v = self.reg_stack.iter_get(ra)
-                    let src_v = self.reg_stack.iter_get(rb)
-                    match self.copy_data_props(dst_v.obj_id(), src_v, self.empty_u32) {
-                        Ok(_) => {},
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_COPY_DATA_PROPS {
-                    let dst_v = self.reg_stack.iter_get(ra)
-                    let src_v = self.reg_stack.iter_get(rb)
-                    let excl_v = self.reg_stack.iter_get(rc)
-                    let excl = Vec[u32].new()
-                    if excl_v.is_object() {
-                        let eobj = self.realm.objects.iter_get(excl_v.obj_id() as i64)
-                        let mut ei = 0
-                        while ei < eobj.elements.len() {
-                            let k = eobj.elements.iter_get(ei)
-                            if k.is_string() {
-                                excl.push(k.atom_id())
-                            } else if k.is_symbol() {
-                                excl.push(symbol_to_prop_key(k.aux))
-                            }
-                            ei += 1
-                        }
-                    }
-                    match self.copy_data_props(dst_v.obj_id(), src_v, excl) {
-                        Ok(_) => { excl.destroy() },
-                        Err(e) => { excl.destroy(); pending_err = Some(e); break },
-                    }
-                } else if op == OP_DEFINE_PROP {
-                    let recv = self.reg_stack.iter_get(ra)
-                    let key_v = self.reg_stack.iter_get(rb)
-                    let val = self.reg_stack.iter_get(rc)
-                    let attrs = (ins.imm & 0xff) as u8
-                    match self.lang.to_prop_key(self, key_v) {
-                        Ok(key) => {
-                            if recv.is_object() {
-                                if let Err(e) = self.realm.define_own_prop(recv.obj_id(), key, val, attrs) {
-                                    pending_err = Some(e)
-                                    break
-                                }
-                            }
-                        },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_DEFINE_ACCESSOR {
-                    let recv = self.reg_stack.iter_get(ra)
-                    let key_v = self.reg_stack.iter_get(rb)
-                    let fn_v = self.reg_stack.iter_get(rc)
-                    let is_setter = ins.imm != 0
-                    match self.lang.to_prop_key(self, key_v) {
-                        Ok(key) => {
-                            if recv.is_object() {
-                                let getter = if is_setter { ScriptValue.undefined() } else { fn_v }
-                                let setter = if is_setter { fn_v } else { ScriptValue.undefined() }
-                                if let Err(e) = self.realm.define_accessor(recv.obj_id(), key, getter, setter) {
-                                    pending_err = Some(e)
-                                    break
-                                }
-                            }
-                        },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
+
                 } else if op == OP_GET_ELEM {
                     let recv = self.reg_stack.iter_get(rb)
                     let idx_v = self.reg_stack.iter_get(rc)
@@ -3501,287 +4241,6 @@ impl RegisterVm {
                         Ok(_) => {},
                         Err(e) => { pending_err = Some(e); break },
                     }
-                } else if op == OP_DELETE_PROP {
-                    let recv = self.reg_stack.iter_get(rb)
-                    let key = lm.atom_remap.get(ins.imm) orelse (ins.imm as u32)
-                    match self.lang.delete_prop(self, recv, key) {
-                        Ok(ok) => { let _ = self.reg_stack.set(ra, ScriptValue.from_bool(ok)) },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_DELETE_ELEM {
-                    let recv = self.reg_stack.iter_get(rb)
-                    let idx_v = self.reg_stack.iter_get(rc)
-                    match self.lang.delete_elem(self, recv, idx_v) {
-                        Ok(ok) => { let _ = self.reg_stack.set(ra, ScriptValue.from_bool(ok)) },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_DEF_PRIVATE {
-                    let recv = self.reg_stack.iter_get(ra)
-                    let val = self.reg_stack.iter_get(rb)
-                    let pkey = lm.atom_remap.get(ins.imm) orelse (ins.imm as u32)
-                    if recv.is_object() {
-                        let mut obj = self.realm.objects.iter_get(recv.obj_id() as i64)
-                        let mut found = -1
-                        let mut pi = 0
-                        while pi < obj.private_keys.len() {
-                            if obj.private_keys.iter_get(pi) == pkey {
-                                found = pi
-                                break
-                            }
-                            pi += 1
-                        }
-                        if found >= 0 {
-                            let _ = obj.private_vals.set(found, val)
-                        } else {
-                            obj.private_keys.push(pkey)
-                            obj.private_vals.push(val)
-                        }
-                        self.realm.update_object(recv.obj_id(), obj)
-                    }
-                } else if op == OP_GET_PRIVATE {
-                    let recv = self.reg_stack.iter_get(rb)
-                    let pkey = lm.atom_remap.get(ins.imm) orelse (ins.imm as u32)
-                    if !recv.is_object() {
-                        pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot read private member from non-object"))
-                        break
-                    } else {
-                        let obj = self.realm.objects.iter_get(recv.obj_id() as i64)
-                        let mut found = -1
-                        let mut pi = 0
-                        while pi < obj.private_keys.len() {
-                            if obj.private_keys.iter_get(pi) == pkey {
-                                found = pi
-                                break
-                            }
-                            pi += 1
-                        }
-                        if found < 0 {
-                            pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot read private member from an object whose class did not declare it"))
-                            break
-                        } else {
-                            let _ = self.reg_stack.set(ra, obj.private_vals.iter_get(found))
-                        }
-                    }
-                } else if op == OP_SET_PRIVATE {
-                    let recv = self.reg_stack.iter_get(ra)
-                    let val = self.reg_stack.iter_get(rb)
-                    let pkey = lm.atom_remap.get(ins.imm) orelse (ins.imm as u32)
-                    if !recv.is_object() {
-                        pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot write private member to non-object"))
-                        break
-                    } else {
-                        let obj = self.realm.objects.iter_get(recv.obj_id() as i64)
-                        let mut found = -1
-                        let mut pi = 0
-                        while pi < obj.private_keys.len() {
-                            if obj.private_keys.iter_get(pi) == pkey {
-                                found = pi
-                                break
-                            }
-                            pi += 1
-                        }
-                        if found < 0 {
-                            pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot write private member to an object whose class did not declare it"))
-                            break
-                        } else {
-                            let _ = obj.private_vals.set(found, val)
-                        }
-                    }
-                } else if op == OP_HAS_PRIVATE {
-                    let recv = self.reg_stack.iter_get(rb)
-                    let pkey = lm.atom_remap.get(ins.imm) orelse (ins.imm as u32)
-                    if !recv.is_object() {
-                        pending_err = Some(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot use 'in' operator to search for private field in non-object"))
-                        break
-                    } else {
-                        let obj = self.realm.objects.iter_get(recv.obj_id() as i64)
-                        let mut has_it = false
-                        let mut pi = 0
-                        while pi < obj.private_keys.len() {
-                            if obj.private_keys.iter_get(pi) == pkey {
-                                has_it = true
-                                break
-                            }
-                            pi += 1
-                        }
-                        let _ = self.reg_stack.set(ra, ScriptValue.from_bool(has_it))
-                    }
-                } else if op == OP_CLOSURE {
-                    let child_fn_idx = ins.imm as u32
-                    let child_meta = lm.module.funcs.iter_get(child_fn_idx as i64)
-                    let uv_ids = Vec[u32].with_capacity(child_meta.upvals.len())
-                    let mut ui = 0
-                    while ui < child_meta.upvals.len() {
-                        let desc = child_meta.upvals.iter_get(ui)
-                        if desc.is_local {
-                            uv_ids.push(self.capture_open_upval(base + (desc.index as i64)))
-                        } else {
-                            let puid = if cur_closure_idx >= 0 {
-                                self.realm.closures.iter_get(cur_closure_idx).upvals.iter_get(desc.index as i64)
-                            } else {
-                                frame.upvals.iter_get(desc.index as i64)
-                            }
-                            uv_ids.push(puid)
-                        }
-                        ui += 1
-                    }
-                    let cidx = self.realm.closures.len() as u32
-                    self.realm.closures.push(ClosureCell {
-                        mod_idx: frame.mod_idx,
-                        func_idx: child_fn_idx,
-                        upvals: uv_ids,
-                        has_bound_this: child_meta.is_arrow,
-                        bound_this: if child_meta.is_arrow { frame.this_val } else { ScriptValue.undefined() },
-                        bound_args: Vec[ScriptValue].new(),
-                        home_obj: -1,
-                        super_ctor: -1,
-                    })
-                    match self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_FUNCTION), EXOTIC_CLOSURE, cidx) {
-                        Ok(fn_oid) => {
-                            let fn_name = lm.atom_remap.get(child_meta.name_atom as i64) orelse child_meta.name_atom
-                            if let Err(_) = self.realm.define_own_prop(fn_oid, ATOM_NAME, ScriptValue.from_atom(fn_name), PROP_CONFIGURABLE) {}
-                            if let Err(_) = self.realm.define_own_prop(fn_oid, ATOM_LENGTH, ScriptValue.from_i64(child_meta.param_count as i64), PROP_CONFIGURABLE) {}
-                            if !child_meta.is_arrow && !child_meta.is_async && !child_meta.is_generator {
-                                if let Ok(proto_oid) = self.realm.alloc_ordinary() {
-                                    if let Err(_) = self.realm.define_own_prop(proto_oid, ATOM_CONSTRUCTOR, ScriptValue.from_object(fn_oid), PROP_METHOD) {}
-                                    if let Err(_) = self.realm.define_own_prop(fn_oid, ATOM_PROTOTYPE, ScriptValue.from_object(proto_oid), PROP_WRITABLE) {}
-                                }
-                            }
-                            let _ = self.reg_stack.set(ra, ScriptValue.from_object(fn_oid))
-                        },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_SET_HOME_OBJ {
-                    let fn_v = self.reg_stack.iter_get(ra)
-                    let home_v = self.reg_stack.iter_get(rb)
-                    if fn_v.is_object() && home_v.is_object() {
-                        let fobj = self.realm.objects.iter_get(fn_v.obj_id() as i64)
-                        if fobj.exotic_kind == EXOTIC_CLOSURE {
-                            let mut cl = self.realm.closures.iter_get(fobj.exotic_idx as i64)
-                            cl.home_obj = home_v.obj_id() as i64
-                            let _ = self.realm.closures.set(fobj.exotic_idx as i64, cl)
-                        }
-                    }
-                } else if op == OP_CLASS_EXTENDS {
-                    let sub_v = self.reg_stack.iter_get(ra)
-                    let sup_v = self.reg_stack.iter_get(rb)
-                    match self.wire_class_extends(sub_v, sup_v) {
-                        Ok(_) => {},
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_SUPER_CALL || op == OP_SUPER_CALL_SPREAD {
-                    let ctor_fn_v = self.reg_stack.iter_get(rb)
-                    let args = Vec[ScriptValue].new()
-                    if op == OP_SUPER_CALL {
-                        let argc = ins.c as i64
-                        let mut ai = 0
-                        while ai < argc {
-                            args.push(self.reg_stack.iter_get(rb + 1 + ai))
-                            ai += 1
-                        }
-                    } else {
-                        let arr_v = self.reg_stack.iter_get(rc)
-                        if arr_v.is_object() {
-                            args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
-                        }
-                    }
-                    match self.exec_super_call(ctor_fn_v, frame.this_val, args) {
-                        Ok(new_this) => {
-                            args.destroy()
-                            frame.this_val = new_this
-                            let _ = self.reg_stack.set(base + (func.reg_count as i64) + 1, new_this)
-                            let _ = self.reg_stack.set(ra, new_this)
-                        },
-                        Err(e) => { args.destroy(); pending_err = Some(e); break },
-                    }
-                } else if op == OP_GET_SUPER_PROP {
-                    let method_fn_v = self.reg_stack.iter_get(rb)
-                    let key = lm.atom_remap.get(ins.imm) orelse (ins.imm as u32)
-                    match self.get_super_prop(method_fn_v, frame.this_val, key) {
-                        Ok(v) => { let _ = self.reg_stack.set(ra, v) },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_REST_ARGS {
-                    let start_param = ins.b as i64
-                    let full_args_v = self.reg_stack.iter_get(base + (func.reg_count as i64))
-                    match self.realm.alloc_array(4) {
-                        Ok(rest_id) => {
-                            if full_args_v.is_object() {
-                                let src_elems = self.realm.objects.iter_get(full_args_v.obj_id() as i64).elements
-                                let mut dst_obj = self.realm.objects.iter_get(rest_id as i64)
-                                let mut ai = start_param
-                                while ai < src_elems.len() {
-                                    dst_obj.elements.push(src_elems.iter_get(ai))
-                                    ai += 1
-                                }
-                                self.realm.update_object(rest_id, dst_obj)
-                            }
-                            let _ = self.reg_stack.set(ra, ScriptValue.from_object(rest_id))
-                        },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_ARR_SLICE_REST {
-                    let iter_v = self.reg_stack.iter_get(rb)
-                    match self.realm.alloc_array(4) {
-                        Ok(rest_id) => {
-                            match self.drain_iter_into_array(rest_id, iter_v) {
-                                Ok(_) => { let _ = self.reg_stack.set(ra, ScriptValue.from_object(rest_id)) },
-                                Err(e) => { pending_err = Some(e); break },
-                            }
-                        },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_CALL_SPREAD {
-                    let recv = self.reg_stack.iter_get(rb)
-                    let callee = self.reg_stack.iter_get(rb + 1)
-                    let arr_v = self.reg_stack.iter_get(rc)
-                    let args = Vec[ScriptValue].new()
-                    if arr_v.is_object() {
-                        args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
-                    }
-                    match self.call_value(callee, recv, args) {
-                        Ok(v) => { args.destroy(); let _ = self.reg_stack.set(ra, v) },
-                        Err(e) => { args.destroy(); pending_err = Some(e); break },
-                    }
-                } else if op == OP_CONSTRUCT {
-                    let ctor = self.reg_stack.iter_get(rb)
-                    let argc = ins.c as i64
-                    let args = Vec[ScriptValue].with_capacity(argc)
-                    let mut ai = 0
-                    while ai < argc {
-                        args.push(self.reg_stack.iter_get(rb + 1 + ai))
-                        ai += 1
-                    }
-                    match self.construct_value(ctor, args, ctor) {
-                        Ok(v) => { args.destroy(); let _ = self.reg_stack.set(ra, v) },
-                        Err(e) => { args.destroy(); pending_err = Some(e); break },
-                    }
-                } else if op == OP_CONSTRUCT_SPREAD {
-                    let ctor = self.reg_stack.iter_get(rb)
-                    let arr_v = self.reg_stack.iter_get(rc)
-                    let args = Vec[ScriptValue].new()
-                    if arr_v.is_object() {
-                        args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
-                    }
-                    match self.construct_value(ctor, args, ctor) {
-                        Ok(v) => { args.destroy(); let _ = self.reg_stack.set(ra, v) },
-                        Err(e) => { args.destroy(); pending_err = Some(e); break },
-                    }
-                } else if op == OP_UNARY {
-                    let operand = self.reg_stack.iter_get(rb)
-                    let uop = ins.imm as u16
-                    if uop == UN_NOT && operand.tag == TAG_BOOL {
-                        let _ = self.reg_stack.set(ra, ScriptValue.from_bool(operand.payload == 0))
-                        continue
-                    }
-                    if uop == UN_NEG && operand.tag == TAG_INT && operand.payload != 0 && operand.payload > -2147483648 {
-                        let _ = self.reg_stack.set(ra, ScriptValue.from_i64(-operand.payload))
-                        continue
-                    }
-                    match self.lang.unary_op(self, uop, operand) {
-                        Ok(v) => { let _ = self.reg_stack.set(ra, v) },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
                 } else if op == OP_PUSH_ITER_CLOSE {
                     frame.try_stack.push(TryEntry {
                         catch_pc: -1, finally_pc: -1, catch_reg: 0, iterator_reg: ins.a,
@@ -3829,37 +4288,6 @@ impl RegisterVm {
                 } else if op == OP_RUN_DISPOSE {
                     disposal = Some(DisposeWork { target: dispose_base + ins.imm, after: DisposeAfter.Continue, error: None, has_awaited: false })
                     break
-                } else if op == OP_GET_ITER {
-                    let iterable = self.reg_stack.iter_get(rb)
-                    match self.lang.get_iterator(self, iterable, ins.c != 0) {
-                        Ok(it) => { let _ = self.reg_stack.set(ra, it) },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_GET_ASYNC_ITER {
-                    let iterable = self.reg_stack.iter_get(rb)
-                    match self.get_async_iterator(iterable) {
-                        Ok(source) => {
-                            let _ = self.reg_stack.set(ra, source.iterator)
-                            let _ = self.reg_stack.set(rc, ScriptValue.from_bool(source.is_async))
-                        },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_ITER_NEXT || op == OP_ITER_UNPACK {
-                    let input = self.reg_stack.iter_get(rc)
-                    let step_result = if op == OP_ITER_NEXT { self.lang.iter_next(self, input) }
-                                      else { self.unpack_iterator_result(input) }
-                    match step_result {
-                        Ok(step) => {
-                            let _ = self.reg_stack.set(ra, step.value)
-                            let _ = self.reg_stack.set(rb, ScriptValue.from_bool(step.done))
-                        },
-                        Err(e) => { pending_err = Some(e); break },
-                    }
-                } else if op == OP_ITER_CLOSE {
-                    if let Err(err) = self.close_iterator(self.reg_stack.iter_get(ra)) {
-                        pending_err = Some(err)
-                        break
-                    }
                 } else if op == OP_YIELD || op == OP_AWAIT {
                     let yielded = self.reg_stack.iter_get(rb)
                     if frame.susp_obj >= 0 {
@@ -3867,49 +4295,443 @@ impl RegisterVm {
                         let status = if op == OP_YIELD { SUSP_YIELD } else { SUSP_AWAIT }
                         return Ok(self.suspend_frame(frame, cur_depth, status, yielded, None))
                     }
-                } else if op == OP_NEW_REGEXP {
-                    let pat_atom = lm.atom_remap.get(ins.b as i64) orelse (ins.b as u32)
-                    let flg_atom = lm.atom_remap.get(ins.c as i64) orelse (ins.c as u32)
-                    let flg_str = self.realm.atoms.resolve(flg_atom)
-                    let mut fmask: u8 = 0
-                    let mut fi = 0
-                    let flg_len = unsafe { kovar_str_byte_len(flg_str) }
-                    while fi < flg_len {
-                        let fb = unsafe { kovar_str_byte_at(flg_str, fi) }
-                        if fb == 103 { fmask = fmask | 1 } // 'g'
-                        else if fb == 121 { fmask = fmask | 2 } // 'y'
-                        else if fb == 117 || fb == 118 { fmask = fmask | 4 } // 'u' / 'v'
-                        else if fb == 105 { fmask = fmask | 8 } // 'i'
-                        else if fb == 109 { fmask = fmask | 16 } // 'm'
-                        else if fb == 115 { fmask = fmask | 32 } // 's'
-                        fi += 1
-                    }
-                    let rx_key = (((pat_atom as i64) << 32) | (flg_atom as i64))
-                    let cached_cidx = self.realm.rx_cache.get(rx_key) orelse -1
-                    let ridx = self.realm.regexps.len() as u32
-                    self.realm.regexps.push(RegExpCell {
-                        pattern: self.realm.atoms.resolve(pat_atom),
-                        flags: flg_str,
-                        pat_atom: pat_atom,
-                        flg_atom: flg_atom,
-                        flags_mask: fmask,
-                        compiled_idx: cached_cidx,
-                    })
-                    match self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_REGEXP), EXOTIC_REGEXP, ridx) {
-                        Ok(roid) => {
-                            if let Err(_) = self.realm.define_own_prop(roid, ATOM_SOURCE, ScriptValue.from_atom(pat_atom), 0) {}
-                            let _ = self.reg_stack.set(ra, ScriptValue.from_object(roid))
-                        },
+                } else {
+                    match self.exec_cold_opcode(op, ins, ra, rb, rc, base, frame.mod_idx, cur_closure_idx, lm, func, frame.this_val, frame.upvals) {
+                        Ok(Some(new_this)) => { frame.this_val = new_this },
+                        Ok(None) => {},
                         Err(e) => { pending_err = Some(e); break },
                     }
-                } else if op == OP_THROW {
-                    let thrown_val = self.reg_stack.iter_get(ra)
-                    pending_err = Some(self.error_from_js_val(thrown_val))
-                    break
                 }
             }
         }
         return Ok(StepSignal.ReturnVal(ScriptValue.undefined()))
+    }
+
+    fn exec_cold_opcode(
+        self,
+        op: u8,
+        ins: Instr,
+        ra: i64,
+        rb: i64,
+        rc: i64,
+        base: i64,
+        mod_idx: u32,
+        cur_closure_idx: i64,
+        lm: LoadedModule,
+        func: CompiledFunc,
+        cur_this: ScriptValue,
+        frame_upvals: Vec[u32]
+    ) -> Result[Option[ScriptValue], ScriptError] {
+        if op == OP_ARR_SPREAD {
+            let arr_v = self.reg_stack.iter_get(ra)
+            let iter_src = self.reg_stack.iter_get(rb)
+            try self.spread_into_array(arr_v.obj_id(), iter_src)
+            return Ok(None)
+        }
+        if op == OP_OBJ_SPREAD {
+            let dst_v = self.reg_stack.iter_get(ra)
+            let src_v = self.reg_stack.iter_get(rb)
+            try self.copy_data_props(dst_v.obj_id(), src_v, self.empty_u32)
+            return Ok(None)
+        }
+        if op == OP_COPY_DATA_PROPS {
+            let dst_v = self.reg_stack.iter_get(ra)
+            let src_v = self.reg_stack.iter_get(rb)
+            let excl_v = self.reg_stack.iter_get(rc)
+            let excl = Vec[u32].new()
+            defer excl.destroy()
+            if excl_v.is_object() {
+                let eobj = self.realm.objects.iter_get(excl_v.obj_id() as i64)
+                let mut ei = 0
+                while ei < eobj.elements.len() {
+                    let k = eobj.elements.iter_get(ei)
+                    if k.is_string() {
+                        excl.push(k.atom_id())
+                    } else if k.is_symbol() {
+                        excl.push(symbol_to_prop_key(k.aux))
+                    }
+                    ei += 1
+                }
+            }
+            try self.copy_data_props(dst_v.obj_id(), src_v, excl)
+            return Ok(None)
+        }
+        if op == OP_DEFINE_PROP {
+            let recv = self.reg_stack.iter_get(ra)
+            let key_v = self.reg_stack.iter_get(rb)
+            let val = self.reg_stack.iter_get(rc)
+            let attrs = (ins.imm & 0xff) as u8
+            let key = try self.lang.to_prop_key(self, key_v)
+            if recv.is_object() {
+                try self.realm.define_own_prop(recv.obj_id(), key, val, attrs)
+            }
+            return Ok(None)
+        }
+        if op == OP_DEFINE_ACCESSOR {
+            let recv = self.reg_stack.iter_get(ra)
+            let key_v = self.reg_stack.iter_get(rb)
+            let fn_v = self.reg_stack.iter_get(rc)
+            let is_setter = ins.imm != 0
+            let key = try self.lang.to_prop_key(self, key_v)
+            if recv.is_object() {
+                let getter = if is_setter { ScriptValue.undefined() } else { fn_v }
+                let setter = if is_setter { fn_v } else { ScriptValue.undefined() }
+                try self.realm.define_accessor(recv.obj_id(), key, getter, setter)
+            }
+            return Ok(None)
+        }
+        if op == OP_DELETE_PROP {
+            let recv = self.reg_stack.iter_get(rb)
+            let key = lm.atom_remap.get(ins.imm) orelse (ins.imm as u32)
+            let ok = try self.lang.delete_prop(self, recv, key)
+            let _ = self.reg_stack.set(ra, ScriptValue.from_bool(ok))
+            return Ok(None)
+        }
+        if op == OP_DELETE_ELEM {
+            let recv = self.reg_stack.iter_get(rb)
+            let idx_v = self.reg_stack.iter_get(rc)
+            let ok = try self.lang.delete_elem(self, recv, idx_v)
+            let _ = self.reg_stack.set(ra, ScriptValue.from_bool(ok))
+            return Ok(None)
+        }
+        if op == OP_DEF_PRIVATE || op == OP_GET_PRIVATE || op == OP_SET_PRIVATE || op == OP_HAS_PRIVATE {
+            try self.exec_private_opcode(op, ins, ra, rb, lm)
+            return Ok(None)
+        }
+        if op == OP_CLOSURE {
+            let child_fn_idx = ins.imm as u32
+            let child_meta = lm.module.funcs.iter_get(child_fn_idx as i64)
+            let uv_ids = Vec[u32].with_capacity(child_meta.upvals.len())
+            let mut ui = 0
+            while ui < child_meta.upvals.len() {
+                let desc = child_meta.upvals.iter_get(ui)
+                if desc.is_local {
+                    uv_ids.push(self.capture_open_upval(base + (desc.index as i64)))
+                } else {
+                    let puid = if cur_closure_idx >= 0 {
+                        self.realm.closures.iter_get(cur_closure_idx).upvals.iter_get(desc.index as i64)
+                    } else {
+                        frame_upvals.iter_get(desc.index as i64)
+                    }
+                    uv_ids.push(puid)
+                }
+                ui += 1
+            }
+            let cidx = self.realm.closures.len() as u32
+            self.realm.closures.push(ClosureCell {
+                mod_idx: mod_idx,
+                func_idx: child_fn_idx,
+                upvals: uv_ids,
+                has_bound_this: child_meta.is_arrow,
+                bound_this: if child_meta.is_arrow { cur_this } else { ScriptValue.undefined() },
+                bound_args: Vec[ScriptValue].new(),
+                home_obj: -1,
+                super_ctor: -1,
+            })
+            let fn_oid = try self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_FUNCTION), EXOTIC_CLOSURE, cidx)
+            let fn_name = lm.atom_remap.get(child_meta.name_atom as i64) orelse child_meta.name_atom
+            if let Err(_) = self.realm.define_own_prop(fn_oid, ATOM_NAME, ScriptValue.from_atom(fn_name), PROP_CONFIGURABLE) {}
+            if let Err(_) = self.realm.define_own_prop(fn_oid, ATOM_LENGTH, ScriptValue.from_i64(child_meta.param_count as i64), PROP_CONFIGURABLE) {}
+            if !child_meta.is_arrow && !child_meta.is_async && !child_meta.is_generator {
+                if let Ok(proto_oid) = self.realm.alloc_ordinary() {
+                    if let Err(_) = self.realm.define_own_prop(proto_oid, ATOM_CONSTRUCTOR, ScriptValue.from_object(fn_oid), PROP_METHOD) {}
+                    if let Err(_) = self.realm.define_own_prop(fn_oid, ATOM_PROTOTYPE, ScriptValue.from_object(proto_oid), PROP_WRITABLE) {}
+                }
+            }
+            let _ = self.reg_stack.set(ra, ScriptValue.from_object(fn_oid))
+            return Ok(None)
+        }
+        if op == OP_SET_HOME_OBJ {
+            let fn_v = self.reg_stack.iter_get(ra)
+            let home_v = self.reg_stack.iter_get(rb)
+            if fn_v.is_object() && home_v.is_object() {
+                let fobj = self.realm.objects.iter_get(fn_v.obj_id() as i64)
+                if fobj.exotic_kind == EXOTIC_CLOSURE {
+                    let mut cl = self.realm.closures.iter_get(fobj.exotic_idx as i64)
+                    cl.home_obj = home_v.obj_id() as i64
+                    let _ = self.realm.closures.set(fobj.exotic_idx as i64, cl)
+                }
+            }
+            return Ok(None)
+        }
+        if op == OP_CLASS_EXTENDS {
+            try self.wire_class_extends(self.reg_stack.iter_get(ra), self.reg_stack.iter_get(rb))
+            return Ok(None)
+        }
+        if op == OP_SUPER_CALL || op == OP_SUPER_CALL_SPREAD {
+            let ctor_fn_v = self.reg_stack.iter_get(rb)
+            let args = Vec[ScriptValue].new()
+            defer args.destroy()
+            if op == OP_SUPER_CALL {
+                let argc = ins.c as i64
+                let mut ai = 0
+                while ai < argc {
+                    args.push(self.reg_stack.iter_get(rb + 1 + ai))
+                    ai += 1
+                }
+            } else {
+                let arr_v = self.reg_stack.iter_get(rc)
+                if arr_v.is_object() {
+                    args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
+                }
+            }
+            let new_this = try self.exec_super_call(ctor_fn_v, cur_this, args)
+            let _ = self.reg_stack.set(base + (func.reg_count as i64) + 1, new_this)
+            let _ = self.reg_stack.set(ra, new_this)
+            return Ok(Some(new_this))
+        }
+        if op == OP_GET_SUPER_PROP {
+            let method_fn_v = self.reg_stack.iter_get(rb)
+            let key = lm.atom_remap.get(ins.imm) orelse (ins.imm as u32)
+            let v = try self.get_super_prop(method_fn_v, cur_this, key)
+            let _ = self.reg_stack.set(ra, v)
+            return Ok(None)
+        }
+        if op == OP_REST_ARGS {
+            let start_param = ins.b as i64
+            let full_args_v = self.reg_stack.iter_get(base + (func.reg_count as i64))
+            let rest_id = try self.realm.alloc_array(4)
+            if full_args_v.is_object() {
+                let src_elems = self.realm.objects.iter_get(full_args_v.obj_id() as i64).elements
+                let mut dst_obj = self.realm.objects.iter_get(rest_id as i64)
+                let mut ai = start_param
+                while ai < src_elems.len() {
+                    dst_obj.elements.push(src_elems.iter_get(ai))
+                    ai += 1
+                }
+                self.realm.update_object(rest_id, dst_obj)
+            }
+            let _ = self.reg_stack.set(ra, ScriptValue.from_object(rest_id))
+            return Ok(None)
+        }
+        if op == OP_ARR_SLICE_REST {
+            let iter_v = self.reg_stack.iter_get(rb)
+            let rest_id = try self.realm.alloc_array(4)
+            try self.drain_iter_into_array(rest_id, iter_v)
+            let _ = self.reg_stack.set(ra, ScriptValue.from_object(rest_id))
+            return Ok(None)
+        }
+        if op == OP_CALL_SPREAD {
+            let recv = self.reg_stack.iter_get(rb)
+            let callee = self.reg_stack.iter_get(rb + 1)
+            let arr_v = self.reg_stack.iter_get(rc)
+            let args = Vec[ScriptValue].new()
+            defer args.destroy()
+            if arr_v.is_object() {
+                args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
+            }
+            let v = try self.call_value(callee, recv, args)
+            let _ = self.reg_stack.set(ra, v)
+            return Ok(None)
+        }
+        if op == OP_CONSTRUCT {
+            let ctor = self.reg_stack.iter_get(rb)
+            let argc = ins.c as i64
+            if ctor.tag == TAG_OBJECT {
+                let cobj = self.realm.objects.iter_get(ctor.aux as i64)
+                if cobj.alive != 0 && cobj.exotic_kind == EXOTIC_NATIVE_FN {
+                    let nf = self.realm.native_fns.iter_get(cobj.exotic_idx as i64)
+                    if nf.host_idx >= 0 {
+                        let entry = self.realm.host_fns.iter_get(nf.host_idx)
+                        if !entry.is_ctor {
+                            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "host function is not a constructor"))
+                        }
+                        if let Some(reg_cb) = entry.reg_callback {
+                            let rem_f = self.realm.counters.iter_get(CNT_FUEL) - 1
+                            if rem_f < 0 {
+                                let _ = self.realm.counters.set(CNT_FUEL, 0)
+                                return Err(ScriptError.runtime(ScriptErrKind.FuelExhausted, "RangeError", "script execution fuel limit exceeded"))
+                            }
+                            let _ = self.realm.counters.set(CNT_FUEL, rem_f)
+                            let v = try reg_cb(self, ctor, rb + 1, argc)
+                            let _ = self.reg_stack.set(ra, v)
+                            return Ok(None)
+                        }
+                    }
+                }
+            }
+            let args = Vec[ScriptValue].with_capacity(argc)
+            defer args.destroy()
+            let mut ai = 0
+            while ai < argc {
+                args.push(self.reg_stack.iter_get(rb + 1 + ai))
+                ai += 1
+            }
+            let v = try self.construct_value(ctor, args, ctor)
+            let _ = self.reg_stack.set(ra, v)
+            return Ok(None)
+        }
+        if op == OP_CONSTRUCT_SPREAD {
+            let ctor = self.reg_stack.iter_get(rb)
+            let arr_v = self.reg_stack.iter_get(rc)
+            let args = Vec[ScriptValue].new()
+            defer args.destroy()
+            if arr_v.is_object() {
+                args.extend(self.realm.objects.iter_get(arr_v.obj_id() as i64).elements)
+            }
+            let v = try self.construct_value(ctor, args, ctor)
+            let _ = self.reg_stack.set(ra, v)
+            return Ok(None)
+        }
+        if op == OP_UNARY {
+            let operand = self.reg_stack.iter_get(rb)
+            let uop = ins.imm as u16
+            if uop == UN_NOT && operand.tag == TAG_BOOL {
+                let _ = self.reg_stack.set(ra, ScriptValue.from_bool(operand.payload == 0))
+                return Ok(None)
+            }
+            if uop == UN_NEG && operand.tag == TAG_INT && operand.payload != 0 && operand.payload > -2147483648 {
+                let _ = self.reg_stack.set(ra, ScriptValue.from_i64(-operand.payload))
+                return Ok(None)
+            }
+            let v = try self.lang.unary_op(self, uop, operand)
+            let _ = self.reg_stack.set(ra, v)
+            return Ok(None)
+        }
+        if op == OP_GET_ITER {
+            let iterable = self.reg_stack.iter_get(rb)
+            let it = try self.lang.get_iterator(self, iterable, ins.c != 0)
+            let _ = self.reg_stack.set(ra, it)
+            return Ok(None)
+        }
+        if op == OP_GET_ASYNC_ITER {
+            let iterable = self.reg_stack.iter_get(rb)
+            let source = try self.get_async_iterator(iterable)
+            let _ = self.reg_stack.set(ra, source.iterator)
+            let _ = self.reg_stack.set(rc, ScriptValue.from_bool(source.is_async))
+            return Ok(None)
+        }
+        if op == OP_ITER_NEXT || op == OP_ITER_UNPACK {
+            let input = self.reg_stack.iter_get(rc)
+            let step = if op == OP_ITER_NEXT { try self.lang.iter_next(self, input) }
+                       else { try self.unpack_iterator_result(input) }
+            let _ = self.reg_stack.set(ra, step.value)
+            let _ = self.reg_stack.set(rb, ScriptValue.from_bool(step.done))
+            return Ok(None)
+        }
+        if op == OP_ITER_CLOSE {
+            try self.close_iterator(self.reg_stack.iter_get(ra))
+            return Ok(None)
+        }
+        if op == OP_NEW_REGEXP {
+            let pat_atom = lm.atom_remap.get(ins.b as i64) orelse (ins.b as u32)
+            let flg_atom = lm.atom_remap.get(ins.c as i64) orelse (ins.c as u32)
+            let flg_str = self.realm.atoms.resolve(flg_atom)
+            let mut fmask: u8 = 0
+            let mut fi = 0
+            let flg_len = unsafe { kovar_str_byte_len(flg_str) }
+            while fi < flg_len {
+                let fb = unsafe { kovar_str_byte_at(flg_str, fi) }
+                if fb == 103 { fmask = fmask | 1 }
+                else if fb == 121 { fmask = fmask | 2 }
+                else if fb == 117 || fb == 118 { fmask = fmask | 4 }
+                else if fb == 105 { fmask = fmask | 8 }
+                else if fb == 109 { fmask = fmask | 16 }
+                else if fb == 115 { fmask = fmask | 32 }
+                fi += 1
+            }
+            let rx_key = (((pat_atom as i64) << 32) | (flg_atom as i64))
+            let cached_cidx = self.realm.rx_cache.get(rx_key) orelse -1
+            let ridx = self.realm.regexps.len() as u32
+            self.realm.regexps.push(RegExpCell {
+                pattern: self.realm.atoms.resolve(pat_atom),
+                flags: flg_str,
+                pat_atom: pat_atom,
+                flg_atom: flg_atom,
+                flags_mask: fmask,
+                compiled_idx: cached_cidx,
+            })
+            let roid = try self.realm.alloc_object_with_proto(self.realm.counter(CNT_PROTO_REGEXP), EXOTIC_REGEXP, ridx)
+            if let Err(_) = self.realm.define_own_prop(roid, ATOM_SOURCE, ScriptValue.from_atom(pat_atom), 0) {}
+            let _ = self.reg_stack.set(ra, ScriptValue.from_object(roid))
+            return Ok(None)
+        }
+        if op == OP_THROW {
+            return Err(self.error_from_js_val(self.reg_stack.iter_get(ra)))
+        }
+        return Ok(None)
+    }
+
+    fn exec_private_opcode(
+        self,
+        op: u8,
+        ins: Instr,
+        ra: i64,
+        rb: i64,
+        lm: LoadedModule
+    ) -> Result[void, ScriptError] {
+        let pkey = lm.atom_remap.get(ins.imm) orelse (ins.imm as u32)
+        if op == OP_DEF_PRIVATE {
+            let recv = self.reg_stack.iter_get(ra)
+            let val = self.reg_stack.iter_get(rb)
+            if recv.is_object() {
+                let mut obj = self.realm.objects.iter_get(recv.obj_id() as i64)
+                let mut found = -1
+                let mut pi = 0
+                while pi < obj.private_keys.len() {
+                    if obj.private_keys.iter_get(pi) == pkey { found = pi; break }
+                    pi += 1
+                }
+                if found >= 0 {
+                    let _ = obj.private_vals.set(found, val)
+                } else {
+                    obj.private_keys.push(pkey)
+                    obj.private_vals.push(val)
+                }
+                self.realm.update_object(recv.obj_id(), obj)
+            }
+            return Ok(void)
+        }
+        if op == OP_GET_PRIVATE {
+            let recv = self.reg_stack.iter_get(rb)
+            if !recv.is_object() {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot read private member from non-object"))
+            }
+            let obj = self.realm.objects.iter_get(recv.obj_id() as i64)
+            let mut found = -1
+            let mut pi = 0
+            while pi < obj.private_keys.len() {
+                if obj.private_keys.iter_get(pi) == pkey { found = pi; break }
+                pi += 1
+            }
+            if found < 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot read private member from an object whose class did not declare it"))
+            }
+            let _ = self.reg_stack.set(ra, obj.private_vals.iter_get(found))
+            return Ok(void)
+        }
+        if op == OP_SET_PRIVATE {
+            let recv = self.reg_stack.iter_get(ra)
+            let val = self.reg_stack.iter_get(rb)
+            if !recv.is_object() {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot write private member to non-object"))
+            }
+            let obj = self.realm.objects.iter_get(recv.obj_id() as i64)
+            let mut found = -1
+            let mut pi = 0
+            while pi < obj.private_keys.len() {
+                if obj.private_keys.iter_get(pi) == pkey { found = pi; break }
+                pi += 1
+            }
+            if found < 0 {
+                return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot write private member to an object whose class did not declare it"))
+            }
+            let _ = obj.private_vals.set(found, val)
+            return Ok(void)
+        }
+        let recv = self.reg_stack.iter_get(rb)
+        if !recv.is_object() {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot use 'in' operator to search for private field in non-object"))
+        }
+        let obj = self.realm.objects.iter_get(recv.obj_id() as i64)
+        let mut has_it = false
+        let mut pi = 0
+        while pi < obj.private_keys.len() {
+            if obj.private_keys.iter_get(pi) == pkey { has_it = true; break }
+            pi += 1
+        }
+        let _ = self.reg_stack.set(ra, ScriptValue.from_bool(has_it))
+        return Ok(void)
     }
 
     fn make_dispose_entry(self, resource: ScriptValue, is_async: bool) -> Result[DisposeEntry, ScriptError] {

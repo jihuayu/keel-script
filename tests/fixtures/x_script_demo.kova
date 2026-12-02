@@ -7,7 +7,7 @@ import std.task.{TaskMgr, TaskScope}
 import std.text.{contains}
 import std.time.{monotonic_now_ns}
 import x.script.{
-    CNT_GC_RUNS, CNT_IC_HITS, CNT_LIVE_OBJECTS,
+    ASYNC_MODE_AUTO_AWAIT, CNT_GC_RUNS, CNT_IC_HITS, CNT_LIVE_OBJECTS,
     HostArgsView, HostCallCtx, IterStepResult, LangSemantics, NativeFnCell, Realm, RegisterVm,
     SandboxLimits, ScriptErrKind, ScriptError, ScriptModule, ScriptValue,
     bits_to_f64, emit_arm64_byte_code, emit_x64_byte_code, f64_to_bits, is_neg_zero_f64, vec_raw_data_ptr,
@@ -48,6 +48,8 @@ fn unsupported_rule_operation() -> ScriptError {
 
 impl LangSemantics for RuleSemantics {
     pub fn lang_name(self) -> String { return "rules" }
+
+    pub fn async_call_mode(self) -> u8 { return ASYNC_MODE_AUTO_AWAIT }
 
     pub fn is_truthy(self, _realm: Realm, value: ScriptValue) -> bool {
         return !value.is_nullish() && (!value.is_bool() || value.payload != 0)

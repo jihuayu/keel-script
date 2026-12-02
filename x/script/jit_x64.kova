@@ -46,13 +46,17 @@ pub fn is_jit_supported_ins(ins: Instr, allow_self_call: bool, self_global_atom:
         }
         return false
     }
-    if allow_self_call {
+    let fast_sig = if allow_self_call { 0 as u8 } else { ((self_global_atom >> 28) & 0xf) as u8 }
+    let target_gatom = if allow_self_call { self_global_atom } else { self_global_atom & 0x0fffffff }
+    if allow_self_call || fast_sig != 0 {
         if op == OP_GET_GLOBAL {
             let gatom = if ins.imm >= 0 && ins.imm < atom_remap.len() { atom_remap.iter_get(ins.imm) } else { ins.imm as u32 }
-            return gatom == self_global_atom
+            return gatom == target_gatom
         }
         if op == OP_CALL {
-            return (ins.c as i64) <= 4
+            if allow_self_call { return (ins.c as i64) <= 4 }
+            if fast_sig == 1 { return (ins.c as i64) >= 1 }
+            if fast_sig == 2 || fast_sig == 3 { return (ins.c as i64) >= 2 }
         }
     }
     return false
@@ -243,60 +247,6 @@ fn emit_load_num_xmm_x64(buf: Vec[u8], lbl_fixups: Vec[LabelFixup], reg: u16, xm
 fn emit_store_xmm0_canonical_x64(buf: Vec[u8], dst: u16) -> void {
     let disp_tag = (dst as i32) * 16
     let disp_pay = disp_tag + 8
-    emit_u8(buf, 0xf2)
-    emit_u8(buf, 0x0f)
-    emit_u8(buf, 0x2c)
-    emit_u8(buf, 0xc0)
-    emit_u8(buf, 0x48)
-    emit_u8(buf, 0x63)
-    emit_u8(buf, 0xc0)
-    emit_u8(buf, 0x0f)
-    emit_u8(buf, 0x57)
-    emit_u8(buf, 0xd2)
-    emit_u8(buf, 0xf2)
-    emit_u8(buf, 0x48)
-    emit_u8(buf, 0x0f)
-    emit_u8(buf, 0x2a)
-    emit_u8(buf, 0xd0)
-    emit_u8(buf, 0x66)
-    emit_u8(buf, 0x0f)
-    emit_u8(buf, 0x2e)
-    emit_u8(buf, 0xc2)
-    let jp_pos = buf.len()
-    emit_u8(buf, 0x7a)
-    emit_u8(buf, 0)
-    let jne_pos = buf.len()
-    emit_u8(buf, 0x75)
-    emit_u8(buf, 0)
-    emit_u8(buf, 0x48)
-    emit_u8(buf, 0x85)
-    emit_u8(buf, 0xc0)
-    let jnz_int_pos = buf.len()
-    emit_u8(buf, 0x75)
-    emit_u8(buf, 0)
-    emit_u8(buf, 0x66)
-    emit_u8(buf, 0x48)
-    emit_u8(buf, 0x0f)
-    emit_u8(buf, 0x7e)
-    emit_u8(buf, 0xc2)
-    emit_u8(buf, 0x48)
-    emit_u8(buf, 0x85)
-    emit_u8(buf, 0xd2)
-    let js_float_pos = buf.len()
-    emit_u8(buf, 0x78)
-    emit_u8(buf, 0)
-
-    let store_int_pos = buf.len()
-    let _ = buf.set(jnz_int_pos + 1, (store_int_pos - (jnz_int_pos + 2)) as u8)
-    emit_store_int_rax(buf, dst)
-    let jmp_end_pos = buf.len()
-    emit_u8(buf, 0xeb)
-    emit_u8(buf, 0)
-
-    let store_float_pos = buf.len()
-    let _ = buf.set(jp_pos + 1, (store_float_pos - (jp_pos + 2)) as u8)
-    let _ = buf.set(jne_pos + 1, (store_float_pos - (jne_pos + 2)) as u8)
-    let _ = buf.set(js_float_pos + 1, (store_float_pos - (js_float_pos + 2)) as u8)
     emit_u8(buf, 0x48)
     emit_u8(buf, 0xc7)
     emit_u8(buf, 0x83)
@@ -307,9 +257,6 @@ fn emit_store_xmm0_canonical_x64(buf: Vec[u8], dst: u16) -> void {
     emit_u8(buf, 0x11)
     emit_u8(buf, 0x83)
     emit_i32_le(buf, disp_pay)
-
-    let end_pos = buf.len()
-    let _ = buf.set(jmp_end_pos + 1, (end_pos - (jmp_end_pos + 2)) as u8)
 }
 
 // Resolve EXOTIC_TYPED_ARRAY (rax = obj_ptr, rcx = idx >= 0, r15 = ctx_ptr) into:
@@ -427,7 +374,7 @@ pub fn emit_x64_byte_code(
                 }
             }
         } else if ins.op == OP_BINARY || ins.op == OP_ADD_LOCAL_INT || ins.op == OP_INC_LOCAL_INT ||
-                  ins.op == OP_GET_PROP_IC || ins.op == OP_GET_ELEM || ins.op == OP_SET_ELEM {
+                  ins.op == OP_GET_PROP_IC || ins.op == OP_GET_ELEM || ins.op == OP_SET_ELEM || ins.op == OP_CALL {
             has_hot_ops = true
         }
         scan_i += 1
@@ -462,9 +409,10 @@ pub fn emit_x64_byte_code(
     emit_u8(buf, 0x41); emit_u8(buf, 0x56) // push r14
     emit_u8(buf, 0x41); emit_u8(buf, 0x57) // push r15
     if is_win64 {
-        // Save non-volatile rdi, rsi on Windows x64 and remap (rcx, rdx, r8, r9) -> (rdi, rsi, rdx, rcx)
+        // Save non-volatile rdi, rsi on Windows x64, allocate 32-byte Win64 shadow space, and remap (rcx, rdx, r8, r9) -> (rdi, rsi, rdx, rcx)
         emit_u8(buf, 0x57) // push rdi
         emit_u8(buf, 0x56) // push rsi
+        emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x20) // sub rsp, 32
         emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xcf) // mov rdi, rcx
         emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xd6) // mov rsi, rdx
         emit_u8(buf, 0x4c); emit_u8(buf, 0x89); emit_u8(buf, 0xc2) // mov rdx, r8
@@ -473,6 +421,8 @@ pub fn emit_x64_byte_code(
     emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xfb) // mov rbx, rdi
     emit_u8(buf, 0x49); emit_u8(buf, 0x89); emit_u8(buf, 0xf6) // mov r14, rsi
     emit_u8(buf, 0x49); emit_u8(buf, 0x89); emit_u8(buf, 0xd7) // mov r15, rdx
+    emit_u8(buf, 0x4d); emit_u8(buf, 0x8b); emit_u8(buf, 0x26) // mov r12, [r14] (CNT_FUEL)
+    emit_u8(buf, 0x4d); emit_u8(buf, 0x8b); emit_u8(buf, 0x6e); emit_u8(buf, 0x38) // mov r13, [r14 + 56] (CNT_IC_HITS)
 
     // OSR dispatch if rcx != 0
     emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc9) // test rcx, rcx
@@ -637,7 +587,7 @@ pub fn emit_x64_byte_code(
             patch_i32_le(buf, jne_fb2 + 2, (fb_pos - (jne_fb2 + 6)) as i32)
             emit_side_exit_x64(buf, lbl_fixups, pc)
         } else if op == OP_LOOP_BACKEDGE {
-            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0x6e); emit_u8(buf, 0x00); emit_u8(buf, 0x01)
+            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x01) // sub r12, 1
             emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
             lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
             emit_i32_le(buf, 0)
@@ -780,7 +730,7 @@ pub fn emit_x64_byte_code(
                 emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc9)
                 emit_u8(buf, 0x79); emit_u8(buf, 10)
                 emit_side_exit_x64(buf, lbl_fixups, pc)
-                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0x46); emit_u8(buf, 56); emit_u8(buf, 0x01)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xc5); emit_u8(buf, 0x01)
                 emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x40); emit_u8(buf, 16)
                 emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x00)
                 emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe1); emit_u8(buf, 0x04)
@@ -819,7 +769,7 @@ pub fn emit_x64_byte_code(
                 emit_u8(buf, 0x48); emit_u8(buf, 0x85); emit_u8(buf, 0xc9)
                 emit_u8(buf, 0x79); emit_u8(buf, 10)
                 emit_side_exit_x64(buf, lbl_fixups, pc)
-                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0x46); emit_u8(buf, 56); emit_u8(buf, 0x01)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xc5); emit_u8(buf, 0x01)
                 emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x40); emit_u8(buf, 16)
                 emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x00)
                 emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe1); emit_u8(buf, 0x04)
@@ -963,15 +913,74 @@ pub fn emit_x64_byte_code(
             let set_done_pos = buf.len()
             patch_i32_le(buf, jmp_set_done + 1, (set_done_pos - (jmp_set_done + 5)) as i32)
             patch_i32_le(buf, jmp_set_u8_done + 1, (set_done_pos - (jmp_set_u8_done + 5)) as i32)
-        } else if op == OP_GET_GLOBAL && allow_self_call {
+        } else if op == OP_GET_GLOBAL && (allow_self_call || ((self_global_atom >> 28) & 0xf) != 0) {
+            let target_gatom = if allow_self_call { self_global_atom } else { self_global_atom & 0x0fffffff }
             let gatom = if ins.imm >= 0 && ins.imm < atom_remap.len() { atom_remap.iter_get(ins.imm) } else { ins.imm as u32 }
-            if gatom == self_global_atom {
+            if gatom == target_gatom {
                 emit_u8(buf, 0x41); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 72)
                 emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xc2)
                 emit_u8(buf, 0x48); emit_u8(buf, 0xc1); emit_u8(buf, 0xe2); emit_u8(buf, 32)
                 emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xca); emit_u8(buf, TAG_OBJECT)
                 emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x93); emit_i32_le(buf, (ins.a as i32) * 16)
                 emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.a as i32) * 16 + 8)
+            } else {
+                emit_side_exit_x64(buf, lbl_fixups, pc)
+            }
+        } else if op == OP_CALL && !allow_self_call && ((self_global_atom >> 28) & 0xf) != 0 {
+            let fast_sig = ((self_global_atom >> 28) & 0xf) as u8
+            let argc = ins.c as i64
+            emit_guard_tag_x64(buf, lbl_fixups, ins.b, TAG_OBJECT, pc)
+            emit_u8(buf, 0x41); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 72)
+            emit_u8(buf, 0x39); emit_u8(buf, 0x83); emit_i32_le(buf, (ins.b as i32) * 16 + 4)
+            emit_u8(buf, 0x74); emit_u8(buf, 10)
+            emit_side_exit_x64(buf, lbl_fixups, pc)
+
+            if fast_sig == 1 && argc >= 1 {
+                let arg0 = ins.b + 1
+                emit_guard_tag_x64(buf, lbl_fixups, arg0, TAG_INT, pc)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x01)
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_i32_le(buf, 0)
+                if is_win64 {
+                    emit_load_payload_rcx(buf, arg0)
+                } else {
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0xbb); emit_i32_le(buf, (arg0 as i32) * 16 + 8)
+                }
+                emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 32)
+                emit_u8(buf, 0xff); emit_u8(buf, 0xd0)
+                emit_store_int_rax(buf, ins.a)
+            } else if fast_sig == 2 && argc >= 2 {
+                let arg0 = ins.b + 1
+                let arg1 = ins.b + 2
+                emit_guard_tag_x64(buf, lbl_fixups, arg0, TAG_INT, pc)
+                emit_guard_tag_x64(buf, lbl_fixups, arg1, TAG_INT, pc)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x01)
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_i32_le(buf, 0)
+                if is_win64 {
+                    emit_load_payload_rcx(buf, arg0)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0x93); emit_i32_le(buf, (arg1 as i32) * 16 + 8)
+                } else {
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0xbb); emit_i32_le(buf, (arg0 as i32) * 16 + 8)
+                    emit_u8(buf, 0x48); emit_u8(buf, 0x8b); emit_u8(buf, 0xb3); emit_i32_le(buf, (arg1 as i32) * 16 + 8)
+                }
+                emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 32)
+                emit_u8(buf, 0xff); emit_u8(buf, 0xd0)
+                emit_store_int_rax(buf, ins.a)
+            } else if fast_sig == 3 && argc >= 2 {
+                let arg0 = ins.b + 1
+                let arg1 = ins.b + 2
+                emit_load_num_xmm_x64(buf, lbl_fixups, arg0, 0, pc)
+                emit_load_num_xmm_x64(buf, lbl_fixups, arg1, 1, pc)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x01)
+                emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
+                lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
+                emit_i32_le(buf, 0)
+                emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x47); emit_u8(buf, 32)
+                emit_u8(buf, 0xff); emit_u8(buf, 0xd0)
+                emit_store_xmm0_canonical_x64(buf, ins.a)
             } else {
                 emit_side_exit_x64(buf, lbl_fixups, pc)
             }
@@ -998,7 +1007,7 @@ pub fn emit_x64_byte_code(
             lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 2 })
             emit_i32_le(buf, 0)
 
-            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0x6e); emit_u8(buf, 0x00); emit_u8(buf, 0x01)
+            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xec); emit_u8(buf, 0x01)
             emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
             lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 1 })
             emit_i32_le(buf, 0)
@@ -1021,6 +1030,9 @@ pub fn emit_x64_byte_code(
                 ai += 1
             }
 
+            // Flush r12 (CNT_FUEL) and r13 (CNT_IC_HITS) before recursive call
+            emit_u8(buf, 0x4d); emit_u8(buf, 0x89); emit_u8(buf, 0x26)
+            emit_u8(buf, 0x4d); emit_u8(buf, 0x89); emit_u8(buf, 0x6e); emit_u8(buf, 0x38)
             if is_win64 {
                 // Win64 recursive call arguments: rcx=rdi(new_regs), rdx=r14(counters), r8=r15(ctx), r9=0
                 emit_u8(buf, 0x48); emit_u8(buf, 0x89); emit_u8(buf, 0xf9) // mov rcx, rdi
@@ -1035,14 +1047,17 @@ pub fn emit_x64_byte_code(
             emit_u8(buf, 0xe8)
             lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 3 })
             emit_i32_le(buf, 0)
+            // Reload r12 (CNT_FUEL) and r13 (CNT_IC_HITS) after recursive call
+            emit_u8(buf, 0x4d); emit_u8(buf, 0x8b); emit_u8(buf, 0x26)
+            emit_u8(buf, 0x4d); emit_u8(buf, 0x8b); emit_u8(buf, 0x6e); emit_u8(buf, 0x38)
 
             emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0x6f); emit_u8(buf, 40); emit_u8(buf, 0x01)
             emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xf8); emit_u8(buf, 0xff)
-            emit_u8(buf, 0x74); emit_u8(buf, 21)
+            emit_u8(buf, 0x74); emit_u8(buf, 20)
             emit_u8(buf, 0x0f); emit_u8(buf, 0x8c)
             lbl_fixups.push(LabelFixup { patch_offset: buf.len(), kind: 0 })
             emit_i32_le(buf, 0)
-            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0x46); emit_u8(buf, 0x00); emit_u8(buf, 0x01)
+            emit_u8(buf, 0x49); emit_u8(buf, 0x83); emit_u8(buf, 0xc4); emit_u8(buf, 0x01)
             emit_side_exit_x64(buf, lbl_fixups, pc)
 
             emit_u8(buf, 0x49); emit_u8(buf, 0x8b); emit_u8(buf, 0x57); emit_u8(buf, 64)
@@ -1074,7 +1089,7 @@ pub fn emit_x64_byte_code(
     emit_u8(buf, 0xeb); emit_u8(buf, 0)
 
     let fuel_err_offset = buf.len()
-    emit_u8(buf, 0x49); emit_u8(buf, 0xc7); emit_u8(buf, 0x46); emit_u8(buf, 0x00); emit_i32_le(buf, 0)
+    emit_u8(buf, 0x45); emit_u8(buf, 0x31); emit_u8(buf, 0xe4) // xor r12d, r12d
     emit_u8(buf, 0x48); emit_u8(buf, 0xc7); emit_u8(buf, 0xc0); emit_i32_le(buf, -2)
     let jmp_ep_fuel = buf.len()
     emit_u8(buf, 0xeb); emit_u8(buf, 0)
@@ -1085,7 +1100,10 @@ pub fn emit_x64_byte_code(
     let epilogue_offset = buf.len()
     let _ = buf.set(jmp_ep_fall + 1, (epilogue_offset - (jmp_ep_fall + 2)) as u8)
     let _ = buf.set(jmp_ep_fuel + 1, (epilogue_offset - (jmp_ep_fuel + 2)) as u8)
+    emit_u8(buf, 0x4d); emit_u8(buf, 0x89); emit_u8(buf, 0x26) // mov [r14], r12 (CNT_FUEL)
+    emit_u8(buf, 0x4d); emit_u8(buf, 0x89); emit_u8(buf, 0x6e); emit_u8(buf, 0x38) // mov [r14 + 56], r13 (CNT_IC_HITS)
     if is_win64 {
+        emit_u8(buf, 0x48); emit_u8(buf, 0x83); emit_u8(buf, 0xc4); emit_u8(buf, 0x20) // add rsp, 32
         emit_u8(buf, 0x5e) // pop rsi
         emit_u8(buf, 0x5f) // pop rdi
     }

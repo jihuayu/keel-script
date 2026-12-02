@@ -7,7 +7,7 @@ import regexp
 import builtins_ids
 import compiler
 import x.script.{
-    ATOM_CAUSE, ATOM_CONSTRUCTOR, ATOM_DEFAULT, ATOM_DONE, ATOM_EMPTY, ATOM_ERROR,
+    ASYNC_MODE_PROMISE, ATOM_CAUSE, ATOM_CONSTRUCTOR, ATOM_DEFAULT, ATOM_DONE, ATOM_EMPTY, ATOM_ERROR,
     ATOM_LENGTH, ATOM_MESSAGE, ATOM_NAME, ATOM_NEXT, ATOM_PROMISE, ATOM_PROTOTYPE,
     ATOM_RAW, ATOM_RAW_JSON, ATOM_REJECT, ATOM_RESOLVE, ATOM_RETURN, ATOM_SOURCE,
     ATOM_SUPPRESSED, ATOM_THEN, ATOM_THROW, ATOM_TO_STRING, ATOM_VALUE, ATOM_VALUE_OF,
@@ -19,7 +19,7 @@ import x.script.{
     CNT_PROTO_NUMBER, CNT_PROTO_OBJECT, CNT_PROTO_PROMISE, CNT_PROTO_REGEXP,
     CNT_PROTO_SET, CNT_PROTO_STRING, CNT_PROTO_UINT8ARRAY, CNT_PROTO_WEAKMAP, CNT_PROTO_WEAKSET,
     EXOTIC_ARRAY, EXOTIC_ARRAY_BUFFER, EXOTIC_CLOSURE, EXOTIC_ERROR, EXOTIC_ITERATOR,
-    EXOTIC_MAP, EXOTIC_NATIVE_FN, EXOTIC_ORDINARY, EXOTIC_PROMISE, EXOTIC_PROXY,
+    EXOTIC_HOST_OBJECT, EXOTIC_MAP, EXOTIC_NATIVE_FN, EXOTIC_ORDINARY, EXOTIC_PROMISE, EXOTIC_PROXY,
     EXOTIC_RAW_JSON, EXOTIC_REGEXP, EXOTIC_TYPED_ARRAY,
     ITER_ARRAY_ENTRIES, ITER_ARRAY_KEYS, ITER_ARRAY_VALUES, ITER_GENERATOR,
     ITER_HELPER_CONCAT, ITER_HELPER_DROP, ITER_HELPER_FILTER, ITER_HELPER_MAP, ITER_HELPER_TAKE,
@@ -187,6 +187,10 @@ fn is_callable_obj(realm: Realm, val: ScriptValue) -> bool {
 impl LangSemantics for TsSemantics {
     pub fn lang_name(self) -> String {
         return "typescript"
+    }
+
+    pub fn async_call_mode(self) -> u8 {
+        return ASYNC_MODE_PROMISE
     }
 
     pub fn is_truthy(self, realm: Realm, val: ScriptValue) -> bool {
@@ -477,8 +481,7 @@ impl LangSemantics for TsSemantics {
         if obj.exotic_kind == EXOTIC_ARRAY_BUFFER && !is_symbol_prop_key(key) {
             let kname = vm.realm.atoms.resolve(key)
             let ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
-            let blen = array_buffer_live_len(ab)
-            if kname == "byteLength" { return Ok(ScriptValue.from_i64(blen)) }
+            if kname == "byteLength" { return Ok(ScriptValue.from_i64(ab.byte_len())) }
             if kname == "maxByteLength" { return Ok(ScriptValue.from_i64(if ab.detached { 0 } else { ab.max_byte_len })) }
             if kname == "resizable" { return Ok(ScriptValue.from_bool(ab.resizable)) }
             if kname == "detached" { return Ok(ScriptValue.from_bool(ab.detached)) }
@@ -1073,11 +1076,10 @@ impl LangSemantics for TsSemantics {
                             else if builtin_id == BI_ARR_SOME { 5 }
                             else if builtin_id == BI_ARR_FIND { 6 }
                             else { 7 }
-            if let Some(batch_res) = vm.run_dense_array_hof(mode, this_val, cb, arg1, argc >= 2, arg1) {
-                return Some(match batch_res {
-                    Ok(v) => Ok(v),
-                    Err(e) => Err(e),
-                })
+            match vm.run_dense_array_hof(mode, this_val, cb, arg1, argc >= 2, arg1) {
+                Some(Ok(v)) => { return Some(Ok(v)) },
+                Some(Err(e)) => { return Some(Err(e)) },
+                None => {},
             }
         }
 
@@ -1634,6 +1636,19 @@ fn dispatch_object_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         return Ok(ScriptValue.from_bool(has_own_property(vm, value, key)))
     }
     if bid == BI_OBJECT_TO_STRING {
+        if this_val.is_undefined() {
+            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object Undefined]")))
+        }
+        if this_val.is_null() {
+            return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object Null]")))
+        }
+        if this_val.is_object() {
+            let tag_v = try vm.get_prop_fast_or_slow(this_val, symbol_to_prop_key(SYM_TO_STRING_TAG), -1)
+            if tag_v.is_string() {
+                let tag_s = vm.realm.atoms.resolve(tag_v.atom_id())
+                return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object " ++ tag_s ++ "]")))
+            }
+        }
         return Ok(ScriptValue.from_atom(vm.realm.atoms.intern("[object Object]")))
     }
     if bid == BI_OBJECT_KEYS || bid == BI_OBJECT_VALUES || bid == BI_OBJECT_ENTRIES {
@@ -3807,8 +3822,8 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         let length = arg_at(args, 0)
         let requested = if length.is_undefined() { -1 } else { try js_to_index(vm, length) }
         let mut ab = vm.realm.buffers.iter_get(obj.exotic_idx as i64)
-        if ab.detached {
-            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot transfer a detached ArrayBuffer"))
+        if ab.detached || ab.is_external {
+            return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot transfer a detached or host-borrowed ArrayBuffer"))
         }
         let target_len = if requested < 0 { ab.bytes.len() } else { requested }
         let new_buf_id = try alloc_array_buffer(vm, target_len, ab.max_byte_len, ab.resizable)
@@ -3832,7 +3847,7 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         if ab.detached {
             return Err(ScriptError.runtime(ScriptErrKind.TypeError, "TypeError", "Cannot slice a detached ArrayBuffer"))
         }
-        let blen = ab.bytes.len()
+        let blen = ab.byte_len()
         let mut s = if arg_at(args, 0).is_undefined() { 0 } else { (try js_to_number(vm, arg_at(args, 0))) as i64 }
         let mut e = if arg_at(args, 1).is_undefined() { blen } else { (try js_to_number(vm, arg_at(args, 1))) as i64 }
         if s < 0 { s = if blen + s < 0 { 0 } else { blen + s } }
@@ -3846,8 +3861,8 @@ fn dispatch_binary_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, this_val:
         }
         let dst = vm.realm.buffers.iter_get(vm.realm.objects.iter_get(new_id as i64).exotic_idx as i64)
         let mut i = 0
-        while i < cnt && s + i < src.bytes.len() {
-            let _ = dst.bytes.set(i, src.bytes.iter_get(s + i))
+        while i < cnt && s + i < src.byte_len() {
+            let _ = dst.bytes.set(i, src.read_u8(s + i))
             i += 1
         }
         return Ok(ScriptValue.from_object(new_id))
@@ -3961,13 +3976,14 @@ fn dispatch_reflect_builtin(sem: TsSemantics, vm: RegisterVm, bid: i64, args: Ve
 // ============================================================================
 
 fn put_method(realm: Realm, holder: u32, name: String, bid: i64) -> Result[void, ScriptError] {
-    let fn_oid = try realm.alloc_native_fn(name, bid, -1)
-    return realm.define_own_prop(holder, realm.atoms.intern(name), ScriptValue.from_object(fn_oid), PROP_METHOD)
+    let atom = realm.atoms.intern(name)
+    let fn_oid = try realm.alloc_native_fn_atom(atom, bid, -1)
+    return realm.define_intrinsic_prop(holder, atom, ScriptValue.from_object(fn_oid), PROP_METHOD)
 }
 
 fn put_sym_method(realm: Realm, holder: u32, sym_id: u32, name: String, bid: i64) -> Result[void, ScriptError] {
     let fn_oid = try realm.alloc_native_fn(name, bid, -1)
-    return realm.define_own_prop(holder, symbol_to_prop_key(sym_id), ScriptValue.from_object(fn_oid), PROP_METHOD)
+    return realm.define_intrinsic_prop(holder, symbol_to_prop_key(sym_id), ScriptValue.from_object(fn_oid), PROP_METHOD)
 }
 
 pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
@@ -4010,11 +4026,25 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     let rx_proto = try realm.alloc_object_with_proto(obj_proto as i64, EXOTIC_ORDINARY, 0)
     realm.set_counter(CNT_PROTO_REGEXP, rx_proto as i64)
 
+    try install_ts_core_intrinsics(realm, obj_proto, fn_proto, iter_proto, arr_proto, str_proto)
+    try install_ts_scalar_and_error_intrinsics(realm, num_proto, bool_proto, err_proto, prom_proto)
+    try install_ts_collection_and_binary_intrinsics(realm, map_proto, set_proto, wmap_proto, wset_proto, ab_proto, u8_proto, f16_proto, f64_proto, rx_proto)
+    return Ok(void)
+}
+
+fn install_ts_core_intrinsics(
+    realm: Realm,
+    obj_proto: u32,
+    fn_proto: u32,
+    iter_proto: u32,
+    arr_proto: u32,
+    str_proto: u32
+) -> Result[void, ScriptError] {
     // Object & Object.prototype
     try put_method(realm, obj_proto, "toString", BI_OBJECT_TO_STRING)
     try put_method(realm, obj_proto, "hasOwnProperty", BI_OBJECT_HAS_OWN_PROP)
     let obj_ctor = try realm.alloc_native_fn("Object", BI_OBJECT_CTOR, -1)
-    try realm.define_own_prop(obj_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(obj_proto), 0)
+    try realm.define_intrinsic_prop(obj_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(obj_proto), 0)
     try put_method(realm, obj_ctor, "keys", BI_OBJECT_KEYS)
     try put_method(realm, obj_ctor, "values", BI_OBJECT_VALUES)
     try put_method(realm, obj_ctor, "entries", BI_OBJECT_ENTRIES)
@@ -4057,7 +4087,7 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, iter_proto, "find", BI_ITER_FIND)
     try put_sym_method(realm, iter_proto, SYM_ITERATOR, "[Symbol.iterator]", BI_ITER_SELF)
     let iter_ctor = try realm.alloc_native_fn("Iterator", BI_ITERATOR_FROM, -1)
-    try realm.define_own_prop(iter_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(iter_proto), 0)
+    try realm.define_intrinsic_prop(iter_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(iter_proto), 0)
     try put_method(realm, iter_ctor, "from", BI_ITERATOR_FROM)
     try put_method(realm, iter_ctor, "concat", BI_ITERATOR_CONCAT)
     realm.set_global("Iterator", ScriptValue.from_object(iter_ctor), false)
@@ -4100,7 +4130,7 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, arr_proto, "entries", BI_ARR_ENTRIES)
     try put_sym_method(realm, arr_proto, SYM_ITERATOR, "values", BI_ARR_VALUES)
     let arr_ctor = try realm.alloc_native_fn("Array", BI_ARRAY_CTOR, -1)
-    try realm.define_own_prop(arr_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(arr_proto), 0)
+    try realm.define_intrinsic_prop(arr_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(arr_proto), 0)
     try put_method(realm, arr_ctor, "isArray", BI_ARRAY_IS_ARRAY)
     try put_method(realm, arr_ctor, "from", BI_ARRAY_FROM)
     try put_method(realm, arr_ctor, "of", BI_ARRAY_OF)
@@ -4134,34 +4164,44 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, str_proto, "toWellFormed", BI_STR_TO_WELL_FORMED)
     try put_sym_method(realm, str_proto, SYM_ITERATOR, "[Symbol.iterator]", BI_STR_ITER)
     let str_ctor = try realm.alloc_native_fn("String", BI_STRING_CTOR, -1)
-    try realm.define_own_prop(str_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(str_proto), 0)
+    try realm.define_intrinsic_prop(str_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(str_proto), 0)
     try put_method(realm, str_ctor, "fromCharCode", BI_STRING_FROM_CHAR_CODE)
     try put_method(realm, str_ctor, "fromCodePoint", BI_STRING_FROM_CODE_POINT)
     try put_method(realm, str_ctor, "raw", BI_STRING_RAW)
     realm.set_global("String", ScriptValue.from_object(str_ctor), false)
 
+    return Ok(void)
+}
+
+fn install_ts_scalar_and_error_intrinsics(
+    realm: Realm,
+    num_proto: u32,
+    bool_proto: u32,
+    err_proto: u32,
+    prom_proto: u32
+) -> Result[void, ScriptError] {
     // Number, Boolean, BigInt & Symbol
     try put_method(realm, num_proto, "toString", BI_NUM_TO_STRING)
     let num_ctor = try realm.alloc_native_fn("Number", BI_NUMBER_CTOR, -1)
-    try realm.define_own_prop(num_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(num_proto), 0)
+    try realm.define_intrinsic_prop(num_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(num_proto), 0)
     try put_method(realm, num_ctor, "isNaN", BI_NUM_IS_NAN)
     try put_method(realm, num_ctor, "isFinite", BI_NUM_IS_FINITE)
     try put_method(realm, num_ctor, "isInteger", BI_NUM_IS_INTEGER)
     try put_method(realm, num_ctor, "isSafeInteger", BI_NUM_IS_SAFE_INT)
     try put_method(realm, num_ctor, "parseInt", BI_PARSE_INT)
     try put_method(realm, num_ctor, "parseFloat", BI_PARSE_FLOAT)
-    try realm.define_own_prop(num_ctor, realm.atoms.intern("MAX_SAFE_INTEGER"), ScriptValue.from_f64(9007199254740991.0), 0)
-    try realm.define_own_prop(num_ctor, realm.atoms.intern("MIN_SAFE_INTEGER"), ScriptValue.from_f64(-9007199254740991.0), 0)
-    try realm.define_own_prop(num_ctor, realm.atoms.intern("EPSILON"), ScriptValue.from_f64(2.220446049250313e-16), 0)
-    try realm.define_own_prop(num_ctor, realm.atoms.intern("NaN"), ScriptValue.from_f64_raw(0.0 / 0.0), 0)
-    try realm.define_own_prop(num_ctor, realm.atoms.intern("POSITIVE_INFINITY"), ScriptValue.from_f64_raw(1.0 / 0.0), 0)
-    try realm.define_own_prop(num_ctor, realm.atoms.intern("NEGATIVE_INFINITY"), ScriptValue.from_f64_raw(-1.0 / 0.0), 0)
+    try realm.define_intrinsic_prop(num_ctor, realm.atoms.intern("MAX_SAFE_INTEGER"), ScriptValue.from_f64(9007199254740991.0), 0)
+    try realm.define_intrinsic_prop(num_ctor, realm.atoms.intern("MIN_SAFE_INTEGER"), ScriptValue.from_f64(-9007199254740991.0), 0)
+    try realm.define_intrinsic_prop(num_ctor, realm.atoms.intern("EPSILON"), ScriptValue.from_f64(2.220446049250313e-16), 0)
+    try realm.define_intrinsic_prop(num_ctor, realm.atoms.intern("NaN"), ScriptValue.from_f64_raw(0.0 / 0.0), 0)
+    try realm.define_intrinsic_prop(num_ctor, realm.atoms.intern("POSITIVE_INFINITY"), ScriptValue.from_f64_raw(1.0 / 0.0), 0)
+    try realm.define_intrinsic_prop(num_ctor, realm.atoms.intern("NEGATIVE_INFINITY"), ScriptValue.from_f64_raw(-1.0 / 0.0), 0)
     realm.set_global("Number", ScriptValue.from_object(num_ctor), false)
     realm.set_global("NaN", ScriptValue.from_f64_raw(0.0 / 0.0), true)
     realm.set_global("Infinity", ScriptValue.from_f64_raw(1.0 / 0.0), true)
 
     let bool_ctor = try realm.alloc_native_fn("Boolean", BI_BOOLEAN_CTOR, -1)
-    try realm.define_own_prop(bool_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(bool_proto), 0)
+    try realm.define_intrinsic_prop(bool_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(bool_proto), 0)
     realm.set_global("Boolean", ScriptValue.from_object(bool_ctor), false)
 
     let bi_ctor = try realm.alloc_native_fn("BigInt", BI_BIGINT_CTOR, -1)
@@ -4170,19 +4210,19 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     let sym_ctor = try realm.alloc_native_fn("Symbol", BI_SYMBOL_CTOR, -1)
     try put_method(realm, sym_ctor, "for", BI_SYMBOL_FOR)
     try put_method(realm, sym_ctor, "keyFor", BI_SYMBOL_KEY_FOR)
-    try realm.define_own_prop(sym_ctor, realm.atoms.intern("iterator"), ScriptValue.from_symbol(SYM_ITERATOR), 0)
-    try realm.define_own_prop(sym_ctor, realm.atoms.intern("asyncIterator"), ScriptValue.from_symbol(SYM_ASYNC_ITERATOR), 0)
-    try realm.define_own_prop(sym_ctor, realm.atoms.intern("dispose"), ScriptValue.from_symbol(SYM_DISPOSE), 0)
-    try realm.define_own_prop(sym_ctor, realm.atoms.intern("asyncDispose"), ScriptValue.from_symbol(SYM_ASYNC_DISPOSE), 0)
-    try realm.define_own_prop(sym_ctor, realm.atoms.intern("toStringTag"), ScriptValue.from_symbol(SYM_TO_STRING_TAG), 0)
-    try realm.define_own_prop(sym_ctor, realm.atoms.intern("hasInstance"), ScriptValue.from_symbol(SYM_HAS_INSTANCE), 0)
-    try realm.define_own_prop(sym_ctor, realm.atoms.intern("toPrimitive"), ScriptValue.from_symbol(SYM_TO_PRIMITIVE), 0)
+    try realm.define_intrinsic_prop(sym_ctor, realm.atoms.intern("iterator"), ScriptValue.from_symbol(SYM_ITERATOR), 0)
+    try realm.define_intrinsic_prop(sym_ctor, realm.atoms.intern("asyncIterator"), ScriptValue.from_symbol(SYM_ASYNC_ITERATOR), 0)
+    try realm.define_intrinsic_prop(sym_ctor, realm.atoms.intern("dispose"), ScriptValue.from_symbol(SYM_DISPOSE), 0)
+    try realm.define_intrinsic_prop(sym_ctor, realm.atoms.intern("asyncDispose"), ScriptValue.from_symbol(SYM_ASYNC_DISPOSE), 0)
+    try realm.define_intrinsic_prop(sym_ctor, realm.atoms.intern("toStringTag"), ScriptValue.from_symbol(SYM_TO_STRING_TAG), 0)
+    try realm.define_intrinsic_prop(sym_ctor, realm.atoms.intern("hasInstance"), ScriptValue.from_symbol(SYM_HAS_INSTANCE), 0)
+    try realm.define_intrinsic_prop(sym_ctor, realm.atoms.intern("toPrimitive"), ScriptValue.from_symbol(SYM_TO_PRIMITIVE), 0)
     realm.set_global("Symbol", ScriptValue.from_object(sym_ctor), false)
 
     // Math (including ES2026 Math.sumPrecise)
     let math_obj = try realm.alloc_ordinary()
-    try realm.define_own_prop(math_obj, realm.atoms.intern("PI"), ScriptValue.from_f64(3.14159265358979323846), 0)
-    try realm.define_own_prop(math_obj, realm.atoms.intern("E"), ScriptValue.from_f64(2.71828182845904523536), 0)
+    try realm.define_intrinsic_prop(math_obj, realm.atoms.intern("PI"), ScriptValue.from_f64(3.14159265358979323846), 0)
+    try realm.define_intrinsic_prop(math_obj, realm.atoms.intern("E"), ScriptValue.from_f64(2.71828182845904523536), 0)
     try put_method(realm, math_obj, "abs", BI_MATH_ABS)
     try put_method(realm, math_obj, "min", BI_MATH_MIN)
     try put_method(realm, math_obj, "max", BI_MATH_MAX)
@@ -4206,28 +4246,28 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     // Error family & ES2026 Error.isError + SuppressedError
     try put_method(realm, err_proto, "toString", BI_ERROR_TO_STRING)
     let err_ctor = try realm.alloc_native_fn("Error", BI_ERROR_CTOR, -1)
-    try realm.define_own_prop(err_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    try realm.define_intrinsic_prop(err_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
     try put_method(realm, err_ctor, "isError", BI_ERROR_IS_ERROR)
     realm.set_global("Error", ScriptValue.from_object(err_ctor), false)
 
     let te_ctor = try realm.alloc_native_fn("TypeError", BI_TYPE_ERROR_CTOR, -1)
-    try realm.define_own_prop(te_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    try realm.define_intrinsic_prop(te_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
     realm.set_global("TypeError", ScriptValue.from_object(te_ctor), false)
 
     let re_ctor = try realm.alloc_native_fn("ReferenceError", BI_REF_ERROR_CTOR, -1)
-    try realm.define_own_prop(re_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    try realm.define_intrinsic_prop(re_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
     realm.set_global("ReferenceError", ScriptValue.from_object(re_ctor), false)
 
     let rge_ctor = try realm.alloc_native_fn("RangeError", BI_RANGE_ERROR_CTOR, -1)
-    try realm.define_own_prop(rge_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    try realm.define_intrinsic_prop(rge_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
     realm.set_global("RangeError", ScriptValue.from_object(rge_ctor), false)
 
     let se_ctor = try realm.alloc_native_fn("SyntaxError", BI_SYNTAX_ERROR_CTOR, -1)
-    try realm.define_own_prop(se_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    try realm.define_intrinsic_prop(se_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
     realm.set_global("SyntaxError", ScriptValue.from_object(se_ctor), false)
 
     let sup_ctor = try realm.alloc_native_fn("SuppressedError", BI_SUPPRESSED_ERROR_CTOR, -1)
-    try realm.define_own_prop(sup_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
+    try realm.define_intrinsic_prop(sup_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(err_proto), 0)
     realm.set_global("SuppressedError", ScriptValue.from_object(sup_ctor), false)
 
     // Promise (including ES2024 withResolvers & ES2025 Promise.try)
@@ -4235,9 +4275,9 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, prom_proto, "catch", BI_PROMISE_CATCH)
     try put_method(realm, prom_proto, "finally", BI_PROMISE_FINALLY)
     let prom_ctor = try realm.alloc_native_fn("Promise", BI_PROMISE_CTOR, -1)
-    try realm.define_own_prop(prom_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(prom_proto), 0)
+    try realm.define_intrinsic_prop(prom_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(prom_proto), 0)
     let resolve = try realm.alloc_native_fn("resolve", BI_PROMISE_RESOLVE, -1)
-    try realm.define_own_prop(prom_ctor, ATOM_RESOLVE, ScriptValue.from_object(resolve), PROP_METHOD)
+    try realm.define_intrinsic_prop(prom_ctor, ATOM_RESOLVE, ScriptValue.from_object(resolve), PROP_METHOD)
     realm.set_counter(CNT_INTRINSIC_PROMISE_RESOLVE, resolve as i64)
     let adopt = try realm.alloc_native_fn("", BI_PROMISE_ADOPT, -1)
     realm.set_counter(CNT_INTRINSIC_PROMISE_ADOPT, adopt as i64)
@@ -4250,6 +4290,21 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, prom_ctor, "try", BI_PROMISE_TRY)
     realm.set_global("Promise", ScriptValue.from_object(prom_ctor), false)
 
+    return Ok(void)
+}
+
+fn install_ts_collection_and_binary_intrinsics(
+    realm: Realm,
+    map_proto: u32,
+    set_proto: u32,
+    wmap_proto: u32,
+    wset_proto: u32,
+    ab_proto: u32,
+    u8_proto: u32,
+    f16_proto: u32,
+    f64_proto: u32,
+    rx_proto: u32
+) -> Result[void, ScriptError] {
     // Map & WeakMap (including ES2024 groupBy & ES2026 getOrInsert / getOrInsertComputed)
     try put_method(realm, map_proto, "get", BI_MAP_GET)
     try put_method(realm, map_proto, "set", BI_MAP_SET)
@@ -4264,7 +4319,7 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, map_proto, "getOrInsertComputed", BI_MAP_GET_OR_INSERT_COMPUTED)
     try put_sym_method(realm, map_proto, SYM_ITERATOR, "entries", BI_MAP_ENTRIES)
     let map_ctor = try realm.alloc_native_fn("Map", BI_MAP_CTOR, -1)
-    try realm.define_own_prop(map_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(map_proto), 0)
+    try realm.define_intrinsic_prop(map_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(map_proto), 0)
     try put_method(realm, map_ctor, "groupBy", BI_MAP_GROUP_BY)
     realm.set_global("Map", ScriptValue.from_object(map_ctor), false)
 
@@ -4275,7 +4330,7 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, wmap_proto, "getOrInsert", BI_MAP_GET_OR_INSERT)
     try put_method(realm, wmap_proto, "getOrInsertComputed", BI_MAP_GET_OR_INSERT_COMPUTED)
     let wmap_ctor = try realm.alloc_native_fn("WeakMap", BI_WEAKMAP_CTOR, -1)
-    try realm.define_own_prop(wmap_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(wmap_proto), 0)
+    try realm.define_intrinsic_prop(wmap_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(wmap_proto), 0)
     realm.set_global("WeakMap", ScriptValue.from_object(wmap_ctor), false)
 
     // Set & WeakSet (including ES2025 7 Set Algebra methods)
@@ -4296,14 +4351,14 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, set_proto, "isDisjointFrom", BI_SET_IS_DISJOINT_FROM)
     try put_sym_method(realm, set_proto, SYM_ITERATOR, "values", BI_SET_VALUES)
     let set_ctor = try realm.alloc_native_fn("Set", BI_SET_CTOR, -1)
-    try realm.define_own_prop(set_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(set_proto), 0)
+    try realm.define_intrinsic_prop(set_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(set_proto), 0)
     realm.set_global("Set", ScriptValue.from_object(set_ctor), false)
 
     try put_method(realm, wset_proto, "add", BI_SET_ADD)
     try put_method(realm, wset_proto, "has", BI_SET_HAS)
     try put_method(realm, wset_proto, "delete", BI_SET_DELETE)
     let wset_ctor = try realm.alloc_native_fn("WeakSet", BI_WEAKSET_CTOR, -1)
-    try realm.define_own_prop(wset_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(wset_proto), 0)
+    try realm.define_intrinsic_prop(wset_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(wset_proto), 0)
     realm.set_global("WeakSet", ScriptValue.from_object(wset_ctor), false)
 
     // ArrayBuffer, Uint8Array (ES2026 Hex/Base64), Float16Array (ES2025)
@@ -4311,7 +4366,7 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, ab_proto, "resize", BI_AB_RESIZE)
     try put_method(realm, ab_proto, "transfer", BI_AB_TRANSFER)
     let ab_ctor = try realm.alloc_native_fn("ArrayBuffer", BI_ARRAY_BUFFER_CTOR, -1)
-    try realm.define_own_prop(ab_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(ab_proto), 0)
+    try realm.define_intrinsic_prop(ab_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(ab_proto), 0)
     realm.set_global("ArrayBuffer", ScriptValue.from_object(ab_ctor), false)
 
     try put_method(realm, u8_proto, "toHex", BI_UINT8_TO_HEX)
@@ -4320,7 +4375,7 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, u8_proto, "subarray", BI_TYPED_SLICE)
     try put_method(realm, u8_proto, "set", BI_TYPED_SET)
     let u8_ctor = try realm.alloc_native_fn("Uint8Array", BI_UINT8_CTOR, -1)
-    try realm.define_own_prop(u8_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(u8_proto), 0)
+    try realm.define_intrinsic_prop(u8_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(u8_proto), 0)
     try put_method(realm, u8_ctor, "fromHex", BI_UINT8_FROM_HEX)
     try put_method(realm, u8_ctor, "fromBase64", BI_UINT8_FROM_BASE64)
     realm.set_global("Uint8Array", ScriptValue.from_object(u8_ctor), false)
@@ -4329,14 +4384,14 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, f16_proto, "subarray", BI_TYPED_SLICE)
     try put_method(realm, f16_proto, "set", BI_TYPED_SET)
     let f16_ctor = try realm.alloc_native_fn("Float16Array", BI_FLOAT16_CTOR, -1)
-    try realm.define_own_prop(f16_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(f16_proto), 0)
+    try realm.define_intrinsic_prop(f16_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(f16_proto), 0)
     realm.set_global("Float16Array", ScriptValue.from_object(f16_ctor), false)
 
     try put_method(realm, f64_proto, "slice", BI_TYPED_SLICE)
     try put_method(realm, f64_proto, "subarray", BI_TYPED_SLICE)
     try put_method(realm, f64_proto, "set", BI_TYPED_SET)
     let f64_ctor = try realm.alloc_native_fn("Float64Array", BI_FLOAT64_CTOR, -1)
-    try realm.define_own_prop(f64_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(f64_proto), 0)
+    try realm.define_intrinsic_prop(f64_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(f64_proto), 0)
     realm.set_global("Float64Array", ScriptValue.from_object(f64_ctor), false)
 
     // JSON (with ES2026 rawJSON & isRawJSON), RegExp (with ES2025 escape), Proxy & Reflect
@@ -4350,7 +4405,7 @@ pub fn install_ts_intrinsics(realm: Realm) -> Result[void, ScriptError] {
     try put_method(realm, rx_proto, "test", BI_REGEXP_TEST)
     try put_method(realm, rx_proto, "exec", BI_REGEXP_EXEC)
     let rx_ctor = try realm.alloc_native_fn("RegExp", BI_REGEXP_CTOR, -1)
-    try realm.define_own_prop(rx_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(rx_proto), 0)
+    try realm.define_intrinsic_prop(rx_ctor, ATOM_PROTOTYPE, ScriptValue.from_object(rx_proto), 0)
     try put_method(realm, rx_ctor, "escape", BI_REGEXP_ESCAPE)
     realm.set_global("RegExp", ScriptValue.from_object(rx_ctor), false)
 

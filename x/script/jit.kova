@@ -96,8 +96,8 @@ fn compile_func_native(
     }
     if let Some(mut entry) = alloc_wx_code(buf) {
         entry.has_self_call = allow_self_call
-        entry.self_global_atom = if allow_self_call { self_global_atom } else { 0 }
-        entry.self_closure_oid = if allow_self_call { self_closure_oid } else { 0 }
+        entry.self_global_atom = self_global_atom
+        entry.self_closure_oid = self_closure_oid
         entry.frame_rcount = (func.reg_count as i64) + 2
         return Some(entry)
     }
@@ -121,8 +121,8 @@ fn compile_func_native(
     }
     if let Some(mut entry) = alloc_wx_code(buf) {
         entry.has_self_call = allow_self_call
-        entry.self_global_atom = if allow_self_call { self_global_atom } else { 0 }
-        entry.self_closure_oid = if allow_self_call { self_closure_oid } else { 0 }
+        entry.self_global_atom = self_global_atom
+        entry.self_closure_oid = self_closure_oid
         entry.frame_rcount = (func.reg_count as i64) + 2
         return Some(entry)
     }
@@ -259,7 +259,7 @@ fn jit_invoke_impl(
         obj_stride: obj_stride,
         consts_data_ptr: consts_ptr,
         ics_data_ptr: ics_ptr,
-        self_code_addr: entry.code_addr as i64,
+        self_code_addr: (if entry.fast_fn_addr != 0 { entry.fast_fn_addr } else { entry.code_addr }) as i64,
         cur_depth: cur_depth,
         max_depth: max_depth,
         reg_end_ptr: reg_end_ptr,
@@ -281,7 +281,11 @@ pub fn jit_read_return_val(table: JitTable) -> ScriptValue {
     if !compile_enable_jit() || !table.compiled_in {
         return ScriptValue.undefined()
     }
-    return unsafe { ptr_load[ScriptValue](table.ret_slot_buf, 0) }
+    let sv = unsafe { ptr_load[ScriptValue](table.ret_slot_buf, 0) }
+    if sv.tag == TAG_FLOAT {
+        return ScriptValue.from_f64(bits_to_f64(sv.payload))
+    }
+    return sv
 }
 
 pub fn jit_compile_function(

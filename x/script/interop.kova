@@ -35,7 +35,10 @@ impl Realm {
         let fn_obj = try self.alloc_native_fn(name, -1, host_idx)
         self.host_fns.push(HostFnEntry {
             name: name,
-            callback: noop_vec_host_cb,
+            callback: None,
+            reg_callback: None,
+            is_async: false,
+            is_ctor: false,
             has_view_cb: true,
             view_cb: view_cb,
             fast_sig: FAST_SIG_NONE,
@@ -92,7 +95,10 @@ impl Realm {
         let fn_obj = try self.alloc_native_fn(name, -1, host_idx)
         self.host_fns.push(HostFnEntry {
             name: name,
-            callback: noop_vec_host_cb,
+            callback: None,
+            reg_callback: None,
+            is_async: false,
+            is_ctor: false,
             has_view_cb: false,
             view_cb: default_host_view_cb,
             fast_sig: sig,
@@ -236,24 +242,4 @@ impl Realm {
         return Ok(((buf_oid as i64) << 32) | (view_oid as i64))
     }
 
-    // Deterministically detach an `ArrayBuffer` (invalidates all `TypedArray` views over it).
-    pub fn detach_array_buffer(self, buf_oid: u32) -> void {
-        if (buf_oid as i64) < 0 || (buf_oid as i64) >= self.objects.len() {
-            return
-        }
-        let bobj = self.objects.iter_get(buf_oid as i64)
-        if bobj.alive == 0 || bobj.exotic_kind != EXOTIC_ARRAY_BUFFER {
-            return
-        }
-        let mut ab = self.buffers.iter_get(bobj.exotic_idx as i64)
-        if !ab.detached {
-            let old_bytes = ab.bytes
-            ab.bytes = Vec[u8].new()
-            ab.detached = true
-            ab.ext_ptr = 0
-            ab.ext_byte_len = 0
-            old_bytes.destroy()
-            let _ = self.buffers.set(bobj.exotic_idx as i64, ab)
-        }
-    }
 }

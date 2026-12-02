@@ -14,7 +14,7 @@ import semantics
 
 import x.script.{
     CNT_JIT_COMPILES, CNT_JIT_EXECS, FastHostF64_2, FastHostI64_1, FastHostI64_2, FastHostSliceFn,
-    HostArgsView, HostCallback, HostViewCallback, LangSemantics, Realm, RegisterVm, SandboxLimits,
+    HostArgsView, HostCallback, HostRegistry, HostViewCallback, LangSemantics, Realm, RegisterVm, SandboxLimits,
     ScriptError, ScriptModule, ScriptValue, TYPED_FLOAT64, TYPED_UINT8, copy_frozen_module,
     freeze_module, jit_compiled_in,
 }
@@ -120,6 +120,21 @@ impl TsRuntime {
         }
     }
 
+    pub fn configure_async_pool(self, workers: i64, capacity: i64) -> void {
+        self.realm.configure_async_pool(workers, capacity)
+    }
+
+    pub fn install_registry(self, reg: HostRegistry) -> Result[void, ScriptError] {
+        let arena = self.string_arena
+        let result = with (mem: arena) {
+            reg.install_into(self.realm)
+        }
+        return match result {
+            Ok(_) => Ok(void),
+            Err(err) => Err(copy_error(err)),
+        }
+    }
+
     pub fn register_view_fn(self, name: String, callback: HostViewCallback) -> Result[ScriptValue, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
@@ -130,7 +145,6 @@ impl TsRuntime {
             Err(err) => Err(copy_error(err)),
         }
     }
-
     pub fn register_fast_i64_1(self, name: String, callback: FastHostI64_1) -> Result[ScriptValue, ScriptError] {
         let arena = self.string_arena
         let result = with (mem: arena) {
@@ -319,8 +333,23 @@ impl TsRuntime {
     }
 
     fn compile_and_run(self, name: String, code: String) -> Result[ScriptValue, ScriptError] {
+        if name == "<eval.ts>" {
+            if let Some(cached_midx) = self.realm.eval_cache.get(code) {
+                return self.vm.rerun_cached_module(cached_midx)
+            }
+        }
         let module = try compile_ts_module(name, code)
-        return self.run_module(module)
+        let is_mod = module.is_module
+        let midx = try self.realm.register_module_owned(module, true)
+        let lm_chk = self.realm.modules.iter_get(midx as i64)
+        let has_hoist = match lm_chk.module.instantiate_func {
+            Some(ifn) => lm_chk.module.funcs.iter_get(ifn as i64).code.len() > 0,
+            None => false,
+        }
+        if name == "<eval.ts>" && !is_mod && !has_hoist && lm_chk.module.funcs.len() == 2 && code.len() <= 512 {
+            let _ = self.realm.eval_cache.insert("" ++ code, midx)
+        }
+        return self.vm.eval_module(midx)
     }
 
     pub fn eval_named(self, name: String, code: String) -> Result[ScriptValue, ScriptError] {
